@@ -165,3 +165,7 @@ and <10% blind-noise goals. Passing the interim gates is not final-goal closure.
 - `engine/` — prompt → model → precision gate → comments
 - `ingest/` — gh CLI → data/prs.jsonl
 - `eval/` — ground truth (PR #44), matching, metrics, the bar
+
+## Test Review System
+
+This is a test to verify the review system leaves comments.
