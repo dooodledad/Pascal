@@ -209,8 +209,9 @@ class GitHubApp:
         commit_id: str,
         body: str,
         comments: list[dict],
+        event: str = "COMMENT",
     ) -> int:
-        """Submit one comment-only review; never approves or requests changes."""
+        """Submit a review; event can be COMMENT (requires comments) or APPROVE (no comments required)."""
         self._validate_pr_number(number)
         if not isinstance(commit_id, str) or not re.fullmatch(
             r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", commit_id
@@ -218,26 +219,27 @@ class GitHubApp:
             raise ValueError("commit_id must be a 40- or 64-character hex SHA")
         if not isinstance(body, str) or not body.strip():
             raise ValueError("review body is required for the idempotency marker")
-        if not isinstance(comments, list) or not comments:
-            raise ValueError("a review requires at least one inline comment")
-        for comment in comments:
-            path = comment.get("path")
-            line = comment.get("line")
-            if (
-                not isinstance(path, str)
-                or not path
-                or path.startswith("/")
-                or any(part in (".", "..") for part in path.split("/"))
-            ):
-                raise ValueError(
-                    "inline comment path must be a repository-relative path"
-                )
-            if isinstance(line, bool) or not isinstance(line, int) or line <= 0:
-                raise ValueError("inline comment line must be a positive integer")
-            if comment.get("side") != "RIGHT" or not isinstance(
-                comment.get("body"), str
-            ):
-                raise ValueError("inline comment requires a RIGHT side and body")
+        if event == "COMMENT" and (not isinstance(comments, list) or not comments):
+            raise ValueError("a COMMENT review requires at least one inline comment")
+        if event == "COMMENT":
+            for comment in comments:
+                path = comment.get("path")
+                line = comment.get("line")
+                if (
+                    not isinstance(path, str)
+                    or not path
+                    or path.startswith("/")
+                    or any(part in (".", "..") for part in path.split("/"))
+                ):
+                    raise ValueError(
+                        "inline comment path must be a repository-relative path"
+                    )
+                if isinstance(line, bool) or not isinstance(line, int) or line <= 0:
+                    raise ValueError("inline comment line must be a positive integer")
+                if comment.get("side") != "RIGHT" or not isinstance(
+                    comment.get("body"), str
+                ):
+                    raise ValueError("inline comment requires a RIGHT side and body")
         result = self._api_json(
             "POST",
             f"{self._repo_path(repo)}/pulls/{number}/reviews",
@@ -245,7 +247,7 @@ class GitHubApp:
             {
                 "commit_id": commit_id,
                 "body": body,
-                "event": "COMMENT",
+                "event": event,
                 "comments": comments,
             },
         )

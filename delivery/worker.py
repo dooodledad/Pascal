@@ -108,6 +108,7 @@ class DeliveryWorker:
         max_completion_tokens: int,
         dry_run: bool = True,
         lease_seconds: float = _DEFAULT_LEASE_S,
+        review_body: str = "",
     ):
         if isinstance(budget_usd, bool):
             raise ValueError("budget_usd must be a finite positive amount")
@@ -134,6 +135,7 @@ class DeliveryWorker:
         self.max_completion_tokens = max_completion_tokens
         self.dry_run = dry_run
         self.lease_seconds = lease_seconds
+        self.review_body = review_body
 
     def run_once(
         self, *, worker_id: str = "review-worker", now: float | None = None
@@ -260,14 +262,14 @@ class DeliveryWorker:
         if state == "blocked":
             self.store.finish(claim.job_id, claim.lease_token, now=now, state="blocked")
             return {"job_id": claim.job_id, "status": "blocked"}
-        if self.dry_run or not inline:
+        if self.dry_run:
             self.store.finish(
                 claim.job_id, claim.lease_token, now=now, state="complete"
             )
-            return {
-                "job_id": claim.job_id,
-                "status": "dry_run" if self.dry_run else "no_comments",
-            }
+            return {"job_id": claim.job_id, "status": "dry_run"}
+        if not inline:
+            # No issues found - post a positive LGTM review
+            return self._deliver(claim, marker, result, "ready", now)
         return self._deliver(claim, marker, result, "ready", now)
 
     def _attestation(self, claim: JobClaim) -> dict:
@@ -352,7 +354,42 @@ class DeliveryWorker:
     def _deliver(
         self, claim: JobClaim, marker: str, result: dict, state: str, now: float
     ) -> dict:
+        # If no inline comments but we're posting (LGTM case), use a positive body
         if not result.get("comments"):
+            if state == "ready":
+                # Post a positive LGTM review with APPROVE event (no comments required)
+                body = self.review_body + marker
+                try:
+                    review_id = self.github.create_review(
+                        claim.repo,
+                        claim.number,
+                        claim.installation_id,
+                        commit_id=claim.head_sha,
+                        body=body,
+                        comments=[],
+                        event="APPROVE",
+                    )
+                except HTTPError as exc:
+                    if exc.code == 429:
+                        rejected_at = time.time()
+                        if self.store.rearm_review_post(
+                            claim.job_id,
+                            marker,
+                            claim.lease_token,
+                            now=rejected_at,
+                            retry_after_s=_retry_after_seconds(exc, rejected_at),
+                        ):
+                            logger.warning("GitHub rate-limited review POST; retry deferred")
+                            return {"job_id": claim.job_id, "status": "retry_later"}
+                    logger.warning("GitHub review POST outcome uncertain (HTTP %s)", exc.code)
+                    return {"job_id": claim.job_id, "status": "post_uncertain"}
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("GitHub review POST outcome uncertain (%s)", type(exc).__name__)
+                    return {"job_id": claim.job_id, "status": "post_uncertain"}
+                self.store.mark_review_posted(claim.job_id, marker, review_id)
+                self.store.finish(claim.job_id, claim.lease_token, now=now, state="complete")
+                return {"job_id": claim.job_id, "status": "posted", "review_id": review_id}
+            # No comments and not ready to post
             self.store.finish(
                 claim.job_id, claim.lease_token, now=now, state="complete"
             )
@@ -511,6 +548,8 @@ def main() -> int:
             "GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY_PATH, "
             "REVIEW_MAX_REVIEW_COST_USD, and REVIEW_MAX_COMPLETION_TOKENS are required"
         )
+    dry_run = os.environ.get("REVIEW_DRY_RUN", "false").lower() == "true"
+    review_body = os.environ.get("REVIEW_REVIEW_BODY", "Pascal at your service 🐶\n\n")
     try:
         max_tokens = int(max_tokens)
         settings = Settings.from_env()
@@ -519,13 +558,14 @@ def main() -> int:
     store = DeliveryStore(os.environ.get("REVIEW_DELIVERY_DB", "data/delivery.sqlite3"))
     app = GitHubApp(app_id=app_id, private_key_path=key_path)
     worker = DeliveryWorker(
-        store,
-        app,
-        settings,
-        budget_usd=budget,
-        max_completion_tokens=max_tokens,
-        dry_run=True,
-    )
+            store,
+            app,
+            settings,
+            budget_usd=budget,
+            max_completion_tokens=max_tokens,
+            dry_run=dry_run,
+            review_body=review_body,
+        )
     try:
         run_worker_loop(worker, once=args.once, poll_seconds=args.poll_seconds)
     except KeyboardInterrupt:
