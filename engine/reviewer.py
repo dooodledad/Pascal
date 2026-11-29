@@ -292,7 +292,6 @@ def to_comment(d: dict) -> Comment | None:
         title=str(d.get("title") or "untitled").strip(),
         body=str(d.get("body") or "").strip(),
         confidence=min(max(confidence, 0.0), 1.0),
-        reasoning=str(d.get("reasoning") or "").strip(),
     )
 
 

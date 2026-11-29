@@ -269,6 +269,8 @@ class DeliveryWorker:
             return {"job_id": claim.job_id, "status": "dry_run"}
         if not inline:
             # No issues found - post a positive LGTM review
+            # Save review result first so _deliver can mark it as posted
+            self.store.save_review_result(claim.job_id, marker, result, state="ready")
             return self._deliver(claim, marker, result, "ready", now)
         return self._deliver(claim, marker, result, "ready", now)
 
@@ -359,6 +361,24 @@ class DeliveryWorker:
             if state == "ready":
                 # Post a positive LGTM review with APPROVE event (no comments required)
                 body = self.review_body + marker
+                # Check for existing review with our marker to avoid duplicates
+                try:
+                    remote_reviews = self.github.list_reviews(
+                        claim.repo, claim.number, claim.installation_id
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("LGTM review preflight deferred (%s)", type(exc).__name__)
+                    return {"job_id": claim.job_id, "status": "retry_later"}
+                existing = [
+                    r for r in remote_reviews
+                    if isinstance(r, dict)
+                    and isinstance(r.get("body"), str)
+                    and marker in r.get("body", "")
+                ]
+                if existing:
+                    logger.info("LGTM review already exists for %s#%s", claim.repo, claim.number)
+                    self.store.finish(claim.job_id, claim.lease_token, now=now, state="complete")
+                    return {"job_id": claim.job_id, "status": "duplicate"}
                 try:
                     review_id = self.github.create_review(
                         claim.repo,
@@ -549,7 +569,7 @@ def main() -> int:
             "REVIEW_MAX_REVIEW_COST_USD, and REVIEW_MAX_COMPLETION_TOKENS are required"
         )
     dry_run = os.environ.get("REVIEW_DRY_RUN", "false").lower() == "true"
-    review_body = os.environ.get("REVIEW_REVIEW_BODY", "Pascal at your service 🐶\n\n")
+    review_body = os.environ.get("REVIEW_REVIEW_BODY", "Pascal approves this change 🐶\n\n")
     try:
         max_tokens = int(max_tokens)
         settings = Settings.from_env()
