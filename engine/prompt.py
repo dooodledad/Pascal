@@ -288,7 +288,7 @@ def build_messages(
     context_caps = iter(_compute_context_caps(with_context))
     payload_files = []
     for f, cap in zip(with_patch, _compute_caps(with_patch)):
-        entry = {"path": f["path"], "patch": _truncate(f["patch"], cap)}
+        entry = {"path": f.get("path") or f.get("filename"), "patch": _truncate(f["patch"], cap)}
         if f.get("context"):
             context_cap = next(context_caps)
             if context_cap:
@@ -317,7 +317,7 @@ def build_messages_v7(
     context_caps = iter(_compute_context_caps(with_context))
     payload_files = []
     for f, cap in zip(with_patch, _compute_caps(with_patch)):
-        entry = {"path": f["path"], "patch": _truncate(f["patch"], cap)}
+        entry = {"path": f.get("path") or f.get("filename"), "patch": _truncate(f["patch"], cap)}
         if f.get("context"):
             context_cap = next(context_caps)
             if context_cap:
@@ -346,7 +346,7 @@ def build_messages_v8(
     context_caps = iter(_compute_context_caps(with_context))
     payload_files = []
     for f, cap in zip(with_patch, _compute_caps(with_patch)):
-        entry = {"path": f["path"], "patch": _truncate(f["patch"], cap)}
+        entry = {"path": f.get("path") or f.get("filename"), "patch": _truncate(f["patch"], cap)}
         if f.get("context"):
             context_cap = next(context_caps)
             if context_cap:
@@ -375,7 +375,7 @@ def build_messages_v9(
     context_caps = iter(_compute_context_caps(with_context))
     payload_files = []
     for f, cap in zip(with_patch, _compute_caps(with_patch)):
-        entry = {"path": f["path"], "patch": _truncate(f["patch"], cap)}
+        entry = {"path": f.get("path") or f.get("filename"), "patch": _truncate(f["patch"], cap)}
         if f.get("context"):
             context_cap = next(context_caps)
             if context_cap:
@@ -830,7 +830,7 @@ def build_messages(
     context_caps = iter(_compute_context_caps(with_context))
     payload_files = []
     for f, cap in zip(with_patch, _compute_caps(with_patch)):
-        entry = {"path": f["path"], "patch": _truncate(f["patch"], cap)}
+        entry = {"path": f.get("path") or f.get("filename"), "patch": _truncate(f["patch"], cap)}
         if f.get("context"):
             context_cap = next(context_caps)
             if context_cap:
