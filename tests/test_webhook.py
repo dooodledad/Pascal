@@ -52,17 +52,24 @@ def test_invalid_signature_is_rejected_before_json_parsing(tmp_path):
     assert store.claim_next(worker_id="test") is None
 
 
-def test_valid_pull_request_is_queued_once_and_bound_to_head(tmp_path):
+def test_valid_pull_request_is_queued_once_and_bound_to_head(tmp_path, caplog):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     headers, raw = _request(_payload())
+    import logging
 
-    first = handle_webhook(headers, raw, SECRET, store)
-    duplicate = handle_webhook(headers, raw, SECRET, store)
+    with caplog.at_level(logging.INFO, logger="delivery.webhook"):
+        first = handle_webhook(headers, raw, SECRET, store)
+        duplicate = handle_webhook(headers, raw, SECRET, store)
 
     assert first == (202, {"status": "queued"})
     assert duplicate == (202, {"status": "duplicate"})
     claim = store.claim_next(worker_id="test")
     assert (claim.repo, claim.number, claim.head_sha) == ("owner/repo", 17, "a" * 40)
+    # Both the queued and duplicate outcomes are logged with the delivery id so
+    # a GitHub delivery can be traced to the server's decision.
+    assert "queued job=" in caplog.text
+    assert "duplicate (already queued)" in caplog.text
+    assert "delivery-1" in caplog.text
 
 
 def test_unsupported_action_and_draft_are_accepted_without_queueing(tmp_path):

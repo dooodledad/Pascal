@@ -5,12 +5,15 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import sqlite3
 from collections.abc import Mapping
 
 from engine.prompt import PROMPT_VERSION
 
 from .store import DeliveryConflict, DeliveryStore
+
+logger = logging.getLogger(__name__)
 
 MAX_BODY_BYTES = 1_048_576
 SUPPORTED_ACTIONS = {"opened", "reopened", "synchronize", "ready_for_review"}
@@ -40,24 +43,34 @@ def handle_webhook(
         return _response(413, "body_too_large")
 
     normalized = {str(key).lower(): str(value) for key, value in headers.items()}
+    delivery_id = normalized.get("x-github-delivery", "") or "unknown"
+    event = normalized.get("x-github-event", "unknown")
     signature = normalized.get("x-hub-signature-256", "")
     expected = (
         "sha256=" + hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
     )
     if not hmac.compare_digest(signature, expected):
+        logger.warning(
+            "webhook %s event=%s rejected: invalid_signature",
+            delivery_id,
+            event,
+        )
         return _response(401, "invalid_signature")
 
-    if normalized.get("x-github-event") != "pull_request":
+    if event != "pull_request":
+        logger.info("webhook %s event=%s ignored (not pull_request)", delivery_id, event)
         return _response(202, "ignored")
-    delivery_id = normalized.get("x-github-delivery", "")
-    if not delivery_id:
+    if not delivery_id or delivery_id == "unknown":
+        logger.warning("webhook delivery=%s missing x-github-delivery", delivery_id)
         return _response(400, "missing_delivery_id")
 
     try:
         payload = json.loads(body)
     except (UnicodeDecodeError, json.JSONDecodeError):
+        logger.warning("webhook %s event=%s rejected: invalid_json", delivery_id, event)
         return _response(400, "invalid_json")
     if not isinstance(payload, dict):
+        logger.warning("webhook %s event=%s rejected: invalid_payload", delivery_id, event)
         return _response(400, "invalid_payload")
 
     action = payload.get("action")
@@ -65,13 +78,17 @@ def handle_webhook(
     installation = payload.get("installation")
     repository = payload.get("repository")
     if action not in SUPPORTED_ACTIONS or not isinstance(pr, dict):
+        logger.info("webhook %s action=%r ignored", delivery_id, action)
         return _response(202, "ignored")
     if pr.get("draft") is True:
+        logger.info("webhook %s action=%s ignored: draft", delivery_id, action)
         return _response(202, "ignored")
     if not isinstance(installation, dict) or not isinstance(repository, dict):
+        logger.warning("webhook %s rejected: invalid_payload (missing installation/repo)", delivery_id)
         return _response(400, "invalid_payload")
     head = pr.get("head")
     if not isinstance(head, dict):
+        logger.warning("webhook %s rejected: invalid_payload (missing head)", delivery_id)
         return _response(400, "invalid_payload")
     repo_name = repository.get("full_name")
     number = pr.get("number")
@@ -85,6 +102,13 @@ def handle_webhook(
         or isinstance(installation_id, bool)
         or not isinstance(installation_id, int)
     ):
+        logger.warning(
+            "webhook %s rejected: invalid_payload repo=%r pr=%r head=%r",
+            delivery_id,
+            repo_name,
+            number,
+            head_sha,
+        )
         return _response(400, "invalid_payload")
 
     try:
@@ -99,13 +123,32 @@ def handle_webhook(
             pass_mode="single",  # webhook deliveries default to single-pass
         )
     except DeliveryConflict:
+        logger.warning("webhook %s delivery_conflict", delivery_id)
         return _response(409, "delivery_conflict")
     except ValueError:
+        logger.warning("webhook %s rejected: invalid_payload (enqueue)", delivery_id)
         return _response(400, "invalid_payload")
     except sqlite3.Error:
         # Do not acknowledge work that was not durably queued; GitHub retries.
+        logger.error("webhook %s queue_unavailable", delivery_id, exc_info=True)
         return _response(503, "queue_unavailable")
 
     if result.duplicate_delivery or not result.created:
+        logger.info(
+            "webhook %s action=%s %s#%s duplicate (already queued)",
+            delivery_id,
+            action,
+            repo_name,
+            number,
+        )
         return _response(202, "duplicate")
+    logger.info(
+        "webhook %s action=%s %s#%s queued job=%s head=%s",
+        delivery_id,
+        action,
+        repo_name,
+        number,
+        result.job_id,
+        head_sha[:12],
+    )
     return _response(202, "queued")

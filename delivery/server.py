@@ -106,7 +106,15 @@ def create_server(
                     "X-Hub-Signature-256",
                 )
             }
-            status, value = handle_webhook(headers, body, secret, store)
+            try:
+                status, value = handle_webhook(headers, body, secret, store)
+            except Exception:
+                # Never let one delivery kill the listener or drop the request
+                # silently: return a 500 so GitHub knows to retry alerts, and
+                # log the traceback so the failure is actually debuggable.
+                delivery = headers.get("X-GitHub-Delivery", "unknown")
+                logger.exception("webhook %s handler raised", delivery)
+                status, value = 500, {"status": "handler_error"}
             self._send(status, value)
 
         def log_message(self, format: str, *args) -> None:
@@ -117,6 +125,10 @@ def create_server(
 
 
 def main() -> int:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
     load_dotenv()
     secret = os.environ.get("GITHUB_WEBHOOK_SECRET", "")
     if not secret:

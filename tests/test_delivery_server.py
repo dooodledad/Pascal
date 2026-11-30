@@ -80,6 +80,32 @@ def test_local_server_rejects_wrong_path(tmp_path):
         thread.join(timeout=2)
 
 
+def test_local_server_handles_unexpected_exception_with_500(tmp_path, monkeypatch):
+    """An unexpected handler exception must return 500 (GitHub retries) and
+    not kill the listener or drop the request silently."""
+    import delivery.server as server_module
+    from delivery.webhook import handle_webhook
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("simulated handler failure")
+
+    monkeypatch.setattr(server_module, "handle_webhook", boom)
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, thread = _serve(store, SECRET)
+    try:
+        headers, body = _request()
+        connection = http.client.HTTPConnection("127.0.0.1", server.server_port)
+        connection.request("POST", "/github/webhook", body, headers=headers)
+        response = connection.getresponse()
+        assert response.status == 500
+        assert json.loads(response.read()) == {"status": "handler_error"}
+        connection.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
 def test_local_server_rejects_oversized_declared_body_without_reading_it(tmp_path):
     server, thread = _serve(DeliveryStore(tmp_path / "delivery.sqlite3"), SECRET)
     try:
