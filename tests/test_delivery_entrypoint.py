@@ -105,6 +105,11 @@ def test_entrypoint_boots_and_reaps_children(_boot_env):
         while not _procs_named("delivery.worker") and time.time() < deadline:
             time.sleep(0.2)
         assert _procs_named("delivery.worker"), "no delivery.worker process found"
+        # Scope the reap assertion to the children this entrypoint spawned: a
+        # delivery.server daemon running outside the test (e.g. a dev shell)
+        # would otherwise false-fail the "no orphan" check below.
+        server_pids = set(_procs_named("delivery.server"))
+        worker_pids = set(_procs_named("delivery.worker"))
 
         proc.send_signal(signal.SIGTERM)
         rc = proc.wait(timeout=15)
@@ -112,8 +117,12 @@ def test_entrypoint_boots_and_reaps_children(_boot_env):
 
         # neither child survives as an orphan
         time.sleep(1.0)
-        assert not _procs_named("delivery.server"), "server child survived SIGTERM"
-        assert not _procs_named("delivery.worker"), "worker child survived SIGTERM"
+        assert not (server_pids & set(_procs_named("delivery.server"))), (
+            "server child survived SIGTERM"
+        )
+        assert not (worker_pids & set(_procs_named("delivery.worker"))), (
+            "worker child survived SIGTERM"
+        )
         assert not _wait_healthz(port, timeout_s=2.0), "healthz still answering"
     finally:
         if proc.poll() is None:
