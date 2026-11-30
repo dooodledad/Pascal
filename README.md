@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/pascal/pascal/main/assets/pascal-hero.png" alt="Pascal" width="600">
+  <img src="assets/pascal-hero.png" alt="Pascal" width="600">
 </p>
 
 <p align="center">
@@ -7,10 +7,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/pascal/pascal/actions"><img src="https://img.shields.io/github/actions/workflow/status/pascal/pascal/ci.yml?branch=main&label=CI" alt="CI"></a>
-  <a href="https://github.com/pascal/pascal/blob/main/LICENSE"><img src="https://img.shields.io/github/license/pascal/pascal" alt="License"></a>
-  <a href="https://github.com/pascal/pascal/releases"><img src="https://img.shields.io/github/v/release/pascal/pascal" alt="Release"></a>
-  <a href="https://discord.gg/pascal"><img src="https://img.shields.io/discord/1234567890?label=Discord&logo=discord&color=5865F2" alt="Discord"></a>
+  <a href="https://github.com/dooodledad/Pascal"><img src="https://img.shields.io/github/license/dooodledad/Pascal" alt="License"></a>
 </p>
 
 ---
@@ -37,8 +34,8 @@
 
 ### 2. Install
 ```bash
-git clone https://github.com/pascal/pascal.git
-cd pascal
+git clone https://github.com/dooodledad/Pascal.git
+cd Pascal
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env
@@ -219,9 +216,8 @@ MIT — see [LICENSE](LICENSE).
 
 ## Community
 
-- **Discord**: [discord.gg/pascal](https://discord.gg/pascal)
-- **Issues**: [GitHub Issues](https://github.com/pascal/pascal/issues)
-- **Discussions**: [GitHub Discussions](https://github.com/pascal/pascal/discussions)
+- **Issues**: [GitHub Issues](https://github.com/dooodledad/Pascal/issues)
+- **Discussions**: [GitHub Discussions](https://github.com/dooodledad/Pascal/discussions)
 
 ---
 

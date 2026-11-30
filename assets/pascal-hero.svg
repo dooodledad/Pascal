@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="600" viewBox="0 0 1200 600">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#020617"/>
+      <stop offset="100%" stop-color="#0b1220"/>
+    </linearGradient>
+    <linearGradient id="dog" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#fbbf24"/>
+      <stop offset="100%" stop-color="#f59e0b"/>
+    </linearGradient>
+    <linearGradient id="ear" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#78350f"/>
+      <stop offset="100%" stop-color="#92400e"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#22d3ee"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.30"/>
+      <stop offset="100%" stop-color="#22d3ee" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#1e293b" stroke-width="0.5"/>
+    </pattern>
+  </defs>
+
+  <rect width="1200" height="600" fill="url(#bg)"/>
+  <rect width="1200" height="600" fill="url(#grid)"/>
+  <ellipse cx="330" cy="300" rx="300" ry="280" fill="url(#glow)"/>
+
+  <!-- Pascal the puppy -->
+  <g transform="translate(330, 290)">
+    <!-- tail -->
+    <path d="M 118 60 Q 190 30 176 -40 Q 172 -78 140 -74 Q 116 -71 122 -40 Q 128 -6 96 8 Z"
+          fill="url(#dog)" stroke="#78350f" stroke-width="5" stroke-linejoin="round"/>
+    <!-- body -->
+    <path d="M -96 168 Q -104 66 -46 40 L 58 40 Q 112 70 106 168 Z"
+          fill="url(#dog)" stroke="#78350f" stroke-width="6" stroke-linejoin="round"/>
+    <!-- chest patch -->
+    <path d="M -34 168 Q -30 100 4 92 Q 38 100 42 168 Z" fill="#fffbeb" opacity="0.85"/>
+    <!-- front paws -->
+    <ellipse cx="-58" cy="170" rx="30" ry="20" fill="#fde68a" stroke="#78350f" stroke-width="5"/>
+    <ellipse cx="70" cy="170" rx="30" ry="20" fill="#fde68a" stroke="#78350f" stroke-width="5"/>
+    <!-- ears -->
+    <path d="M -92 -34 Q -128 -6 -118 62 Q -112 112 -76 96 Q -52 84 -58 40 Q -62 4 -92 -34 Z"
+          fill="url(#ear)" stroke="#451a03" stroke-width="6" stroke-linejoin="round"/>
+    <path d="M 92 -34 Q 128 -6 118 62 Q 112 112 76 96 Q 52 84 58 40 Q 62 4 92 -34 Z"
+          fill="url(#ear)" stroke="#451a03" stroke-width="6" stroke-linejoin="round"/>
+    <!-- head -->
+    <ellipse cx="0" cy="10" rx="92" ry="84" fill="url(#dog)" stroke="#78350f" stroke-width="6"/>
+    <!-- muzzle -->
+    <ellipse cx="0" cy="52" rx="52" ry="38" fill="#fffbeb" stroke="#d97706" stroke-width="4"/>
+    <!-- nose -->
+    <path d="M -16 30 Q 0 20 16 30 Q 16 48 0 52 Q -16 48 -16 30 Z" fill="#1c1917"/>
+    <!-- mouth -->
+    <path d="M 0 52 L 0 62 M 0 62 Q -16 74 -28 62 M 0 62 Q 16 74 28 62"
+          fill="none" stroke="#78350f" stroke-width="4.5" stroke-linecap="round"/>
+    <!-- eyes -->
+    <ellipse cx="-38" cy="-6" rx="15" ry="17" fill="#1c1917"/>
+    <ellipse cx="38" cy="-6" rx="15" ry="17" fill="#1c1917"/>
+    <circle cx="-33" cy="-12" r="5" fill="#f8fafc"/>
+    <circle cx="43" cy="-12" r="5" fill="#f8fafc"/>
+    <!-- brow -->
+    <path d="M -56 -38 Q -38 -50 -20 -40" fill="none" stroke="#92400e" stroke-width="5" stroke-linecap="round"/>
+    <path d="M 56 -38 Q 38 -50 20 -40" fill="none" stroke="#92400e" stroke-width="5" stroke-linecap="round"/>
+    <!-- collar -->
+    <path d="M -70 106 Q 0 128 70 106" fill="none" stroke="#22d3ee" stroke-width="13" stroke-linecap="round"/>
+    <circle cx="0" cy="124" r="14" fill="#22d3ee" stroke="#0e7490" stroke-width="4"/>
+    <!-- code glyph on the tag -->
+    <path d="M -4 118 L -8 124 L -4 130 M 4 118 L 8 124 L 4 130"
+          fill="none" stroke="#083344" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <!-- Wordmark -->
+  <g font-family="JetBrains Mono, SF Mono, Menlo, monospace">
+    <text x="560" y="228" font-size="96" font-weight="700" fill="#f8fafc" letter-spacing="-3">Pascal</text>
+    <rect x="560" y="252" width="330" height="6" rx="3" fill="url(#accent)"/>
+    <text x="560" y="308" font-size="25" fill="#22d3ee" font-weight="600">Precision-first AI code review</text>
+    <text x="560" y="350" font-size="21" fill="#94a3b8">Local models · BYOK providers · GitHub native</text>
+
+    <g font-size="17" fill="#cbd5e1">
+      <rect x="560" y="384" width="300" height="38" rx="19" fill="#0f172a" stroke="#334155"/>
+      <circle cx="580" cy="403" r="5" fill="#22d3ee"/>
+      <text x="596" y="410">Runs on your own infra</text>
+
+      <rect x="880" y="384" width="170" height="38" rx="19" fill="#0f172a" stroke="#334155"/>
+      <circle cx="900" cy="403" r="5" fill="#34d399"/>
+      <text x="916" y="410">Zero lock-in</text>
+    </g>
+
+    <text x="560" y="482" font-size="18" fill="#64748b">Self-hosted · MIT · One Docker image</text>
+  </g>
+</svg>
