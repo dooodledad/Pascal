@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/pascal-hero.png" alt="Pascal" width="600">
+  <img src="assets/pascal-hero.svg" alt="Pascal" width="600">
 </p>
 
 <p align="center">
