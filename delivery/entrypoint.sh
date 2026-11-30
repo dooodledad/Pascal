@@ -3,6 +3,11 @@
 # Both run as background children so this shell stays PID 1 and forwards
 # SIGTERM/SIGINT to each on shutdown. (An `exec` of the worker would reset the
 # trap on exec and orphan the server child.) Both share REVIEW_DELIVERY_DB.
+#
+# The trap is installed BEFORE any child spawns, so a shutdown signal at any
+# point — including during startup — reaps whichever children exist and exits
+# 0 (graceful). Without this, a signal in the startup window kills the shell
+# with -15 and orphans the server child.
 set -e
 
 # In the container the published port must reach the listener, so bind all
@@ -11,6 +16,19 @@ export GITHUB_WEBHOOK_HOST="${GITHUB_WEBHOOK_HOST:-0.0.0.0}"
 # Use the interpreter the image installs into (python on PATH), not a local
 # .venv that is gitignored and absent from the image.
 PYTHON="${PYTHON:-python}"
+
+SERVER_PID=""
+WORKER_PID=""
+
+# Reap any spawned children and exit 0 on a shutdown signal. Guard every kill
+# so an empty (not-yet-spawned) PID is harmless; `exit 0` after the kill gives
+# orchestrators a clean stop even if the signal lands mid-startup.
+_shutdown() {
+    [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null || true
+    [ -n "$WORKER_PID" ] && kill "$WORKER_PID" 2>/dev/null || true
+    exit 0
+}
+trap '_shutdown' TERM INT
 
 "$PYTHON" -m delivery.server &
 SERVER_PID=$!
@@ -29,8 +47,6 @@ done
 
 "$PYTHON" -m delivery.worker &
 WORKER_PID=$!
-
-trap 'echo "stopping..."; kill "$SERVER_PID" "$WORKER_PID" 2>/dev/null || true' TERM INT
 
 # Hold foreground; reap both children. wait returns the last's exit code.
 # Disable set -e here: a signaled child's nonzero wait would otherwise abort

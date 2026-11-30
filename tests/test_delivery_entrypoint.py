@@ -4,6 +4,10 @@ Spins the real shell wrapper in a subprocess (server + worker as background
 children of the shell), asserts /healthz comes up, then SIGTERMs the shell and
 confirms the worker and server are both reaped (no orphans). This is the
 contract a Docker deploy relies on, verified without a Docker host.
+
+Children are tracked by parent PID, never by process name, so a long-running
+delivery.server/worker daemon outside the test (e.g. a dev shell or the
+production tunnel process) never interferes with the boot/reap assertions.
 """
 
 import http.client
@@ -22,7 +26,7 @@ ENTRYPOINT = REPO_ROOT / "delivery" / "entrypoint.sh"
 
 def _free_port() -> int:
     """Ask the OS for an ephemeral port; close it so the server can bind it.
-    
+
     Note: There's a theoretical race between closing the socket and the server
     binding the port. In practice this is extremely unlikely in a test environment.
     If it does happen, the test will fail with "Address already in use" and can be retried.
@@ -79,11 +83,31 @@ def _wait_healthz(port: int, timeout_s: float = 30.0) -> bool:
     return False
 
 
-def _procs_named(needle: str) -> list[int]:
+def _child_pids(parent: int) -> set[int]:
+    """Direct children of `parent` (the entrypoint shell). Scoped by parent
+    PID rather than process name, so unrelated delivery daemons are ignored."""
     out = subprocess.run(
-        ["pgrep", "-f", needle], capture_output=True, text=True
+        ["pgrep", "-P", str(parent)], capture_output=True, text=True
     ).stdout
-    return [int(p) for p in out.split() if p.strip()]
+    return {int(p) for p in out.split() if p.strip()}
+
+
+def _pid_alive(pid: int) -> bool:
+    """True if a process with this PID still exists (signal 0 probes only)."""
+    try:
+        os.kill(pid, 0)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
+
+
+def _wait_until(predicate, timeout_s: float = 10.0) -> bool:
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.2)
+    return predicate()
 
 
 def test_entrypoint_boots_and_reaps_children(_boot_env):
@@ -98,31 +122,22 @@ def test_entrypoint_boots_and_reaps_children(_boot_env):
     )
     try:
         assert _wait_healthz(port), "webhook server did not become healthy"
-        # both children should be alive now (worker spawns after server is
-        # healthy, so poll briefly for it)
-        assert _procs_named("delivery.server"), "no delivery.server process found"
-        deadline = time.time() + 10
-        while not _procs_named("delivery.worker") and time.time() < deadline:
-            time.sleep(0.2)
-        assert _procs_named("delivery.worker"), "no delivery.worker process found"
-        # Scope the reap assertion to the children this entrypoint spawned: a
-        # delivery.server daemon running outside the test (e.g. a dev shell)
-        # would otherwise false-fail the "no orphan" check below.
-        server_pids = set(_procs_named("delivery.server"))
-        worker_pids = set(_procs_named("delivery.worker"))
+        # The entrypoint spawns the server first, then (after healthz) the
+        # worker — both as direct children of the shell. Poll for both.
+        assert _wait_until(lambda: len(_child_pids(proc.pid)) >= 2), (
+            "entrypoint did not spawn both server and worker children"
+        )
+        child_pids = _child_pids(proc.pid)
 
         proc.send_signal(signal.SIGTERM)
         rc = proc.wait(timeout=15)
         assert rc == 0, f"entrypoint exited {rc}, want 0"
 
-        # neither child survives as an orphan
+        # none of the entrypoint's children survive as orphans
         time.sleep(1.0)
-        assert not (server_pids & set(_procs_named("delivery.server"))), (
-            "server child survived SIGTERM"
-        )
-        assert not (worker_pids & set(_procs_named("delivery.worker"))), (
-            "worker child survived SIGTERM"
-        )
+        assert _wait_until(lambda: not any(
+            _pid_alive(p) for p in child_pids
+        )), "an entrypoint child survived SIGTERM"
         assert not _wait_healthz(port, timeout_s=2.0), "healthz still answering"
     finally:
         if proc.poll() is None:
