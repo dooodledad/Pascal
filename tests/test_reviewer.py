@@ -74,3 +74,45 @@ def test_review_pr_passes_optional_budget_to_client(monkeypatch):
     monkeypatch.setattr(reviewer, "chat", fake_chat)
     assert reviewer.review_pr(_pr(), _settings(), budget=budget) == []
     assert seen["budget"] is budget
+
+
+def test_parse_review_v15_object_envelope():
+    text = '{"summary": "Adds refund flow.", "findings": [{"path": "a.py", "line": 1, "confidence": 0.9}]}'
+    summary, raw = reviewer.parse_review_v15(text, _pr())
+    assert summary == "Adds refund flow."
+    assert raw == [{"path": "a.py", "line": 1, "confidence": 0.9}]
+
+
+def test_parse_review_v15_falls_back_to_array_on_bare_array():
+    text = '[{"path": "a.py", "line": 1, "confidence": 0.9}]'
+    summary, raw = reviewer.parse_review_v15(text, _pr())
+    assert summary == ""
+    assert raw == [{"path": "a.py", "line": 1, "confidence": 0.9}]
+
+
+def test_review_pr_v15_threads_summary_and_findings(monkeypatch):
+    payload = (
+        '{"summary": "Adds refund flow.", "findings": [{"path": "a.py", "line": 10, '
+        '"severity": "major", "category": "correctness", "title": "Bug", "body": "b", '
+        '"confidence": 0.9}]}'
+    )
+    monkeypatch.setattr(reviewer, "chat", lambda *a, **k: payload)
+    pr = _pr()
+    out = reviewer.review_pr(pr, _settings(prompt_version="v15"))
+    assert pr["summary"] == "Adds refund flow."
+    assert len(out) == 1 and out[0].title == "Bug"
+
+
+def test_to_comment_keeps_suggestion_and_drops_injection():
+    c = reviewer.to_comment(
+        {"path": "a.py", "line": 10, "confidence": 0.9, "suggestion": "return None"}
+    )
+    assert c is not None and c.suggestion == "return None"
+    fenced = reviewer.to_comment(
+        {"path": "a.py", "line": 10, "confidence": 0.9, "suggestion": "```\nrm -rf /"}
+    )
+    assert fenced is not None and fenced.suggestion == ""
+    huge = reviewer.to_comment(
+        {"path": "a.py", "line": 10, "confidence": 0.9, "suggestion": "x" * 501}
+    )
+    assert huge is not None and huge.suggestion == ""

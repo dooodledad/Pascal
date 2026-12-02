@@ -15,16 +15,17 @@ def build_inline_comments(
 ) -> tuple[list[dict], list[dict[str, str]]]:
     """Keep only findings anchored to actual added lines in changed files."""
     anchored, rejected = filter_added_line_comments(comments, files)
-    valid = [
-        {
-            "path": comment.path,
-            "line": comment.line,
-            "side": "RIGHT",
-            "body": (
-                f"**[{comment.severity}/{comment.category}] "
-                f"{comment.title}**\n\n{comment.body}"
-            ),
-        }
-        for comment in anchored
-    ]
+    valid = []
+    for comment in anchored:
+        body = f"**[{comment.severity}/{comment.category}] " f"{comment.title}**\n\n{comment.body}"
+        if comment.suggestion:
+            body += f"\n\n```suggestion\n{comment.suggestion}\n```"
+        valid.append(
+            {
+                "path": comment.path,
+                "line": comment.line,
+                "side": "RIGHT",
+                "body": body,
+            }
+        )
     return valid, rejected

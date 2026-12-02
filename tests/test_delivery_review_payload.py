@@ -69,3 +69,21 @@ def test_malformed_hunk_cannot_authorize_a_comment_line():
     valid, rejected = build_inline_comments([_comment()], files)
     assert valid == []
     assert rejected == [{"title": "Finding", "reason": "line_not_added"}]
+
+
+def test_suggestion_emitted_as_suggestion_block():
+    from engine.schema import Comment
+
+    files = [{"filename": "src/a.py", "patch": "@@ -1,2 +1,3 @@\n context\n+added\n old"}]
+    c = Comment(
+        path="src/a.py", line=2, severity="major", category="correctness",
+        title="T", body="B", confidence=0.9, suggestion="fixed = True",
+    )
+    valid, rejected = build_inline_comments([c], files)
+    assert valid[0]["body"].endswith("\n\n```suggestion\nfixed = True\n```")
+
+
+def test_no_suggestion_block_when_suggestion_empty():
+    files = [{"filename": "src/a.py", "patch": "@@ -1,2 +1,3 @@\n context\n+added\n old"}]
+    valid, _ = build_inline_comments([_comment(line=2)], files)
+    assert "```suggestion" not in valid[0]["body"]

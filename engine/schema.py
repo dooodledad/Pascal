@@ -23,6 +23,7 @@ class Comment:
     confidence: float
     reasoning: str = ""
     expert_origin: str = ""
+    suggestion: str = ""  # optional single-added-line replacement; emitted as a GitHub suggestion block
 
     def sort_key(self) -> tuple:
         """Blockers first, then by confidence, then stable by location."""

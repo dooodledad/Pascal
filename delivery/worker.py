@@ -7,6 +7,7 @@ import logging
 import math
 import os
 import time
+from dataclasses import replace
 from datetime import timezone
 from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
@@ -28,6 +29,7 @@ _DEFAULT_LEASE_S = 1800.0
 # anyway, these bound the GitHub API work and prompt payload size).
 _CONTEXT_MAX_FILES = 20
 _CONTEXT_MAX_TOTAL_CHARS = 262144
+_SUMMARY_MAX_CHARS = 1500
 
 
 def _valid_spend_attempt(attempt: dict) -> bool:
@@ -246,7 +248,14 @@ class DeliveryWorker:
             job_id=claim.job_id,
             max_completion_tokens=self.max_completion_tokens,
         )
-        findings = review_pr(pr, self.settings, budget=budget)
+        # The durably queued prompt version governs the review: settings.prompt_version
+        # defaults from env, but the queue stamps PROMPT_VERSION at enqueue time.
+        # Run what was queued, so v15 (summary/suggestions) actually takes effect
+        # and the executed prompt always matches the job's cache key.
+        run_settings = replace(self.settings, prompt_version=claim.prompt_version)
+        findings = review_pr(pr, run_settings, budget=budget)
+        summary = pr.get("summary")
+        summary = summary.strip()[:_SUMMARY_MAX_CHARS] if isinstance(summary, str) else ""
         inline, rejected = build_inline_comments(findings, files)
         attestation = self._attestation(claim)
         # Clean PRs use a head-stable LGTM tag as the store marker; it doubles
@@ -269,6 +278,7 @@ class DeliveryWorker:
             "number": claim.number,
             "head_sha": claim.head_sha,
             "prompt_version": claim.prompt_version,
+            "summary": summary,
             "comments": inline,
             "rejected_comments": rejected,
             "attestation": attestation,
@@ -335,6 +345,13 @@ class DeliveryWorker:
             kept = text[:budget]
             f["context"] = kept
             budget -= len(kept)
+
+    def _review_body(self, result: dict, event: str) -> str:
+        base = self.review_body if event == "APPROVE" else self.comment_body
+        summary = result.get("summary")
+        if isinstance(summary, str) and summary.strip():
+            return summary.strip() + "\n\n" + base
+        return base
 
     def _attestation(self, claim: JobClaim) -> dict:
         attempts = self.store.spend_attempts(claim.job_id)
@@ -498,11 +515,7 @@ class DeliveryWorker:
             return {"job_id": claim.job_id, "status": "blocked"}
         if not self.store.begin_review_post(claim.job_id, marker):
             return {"job_id": claim.job_id, "status": "post_claim_unavailable"}
-        body = (
-            self.review_body + marker
-            if event == "APPROVE"
-            else self.comment_body + marker
-        )
+        body = self._review_body(result, event) + marker
         try:
             review_id = self.github.create_review(
                 claim.repo,

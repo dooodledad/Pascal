@@ -7,7 +7,7 @@ import math
 from .client import chat
 from .config import Settings
 from .gate import apply_gate, filter_added_line_comments
-from .prompt import PROMPT_VERSION, PROMPT_VERSION_V7, PROMPT_VERSION_V8, PROMPT_VERSION_V11, PROMPT_VERSION_CHECKLIST, build_messages, build_messages_v7, build_messages_v8, build_messages_v9, build_messages_v11, build_messages_v14, build_messages_checklist, SYSTEM_V7, SYSTEM_V8, SYSTEM_V9, SYSTEM_V10, SYSTEM_V11
+from .prompt import PROMPT_VERSION, PROMPT_VERSION_V7, PROMPT_VERSION_V8, PROMPT_VERSION_V11, PROMPT_VERSION_CHECKLIST, build_messages, build_messages_v7, build_messages_v8, build_messages_v9, build_messages_v11, build_messages_v14, build_messages_v15, build_messages_checklist, SYSTEM_V7, SYSTEM_V8, SYSTEM_V9, SYSTEM_V10, SYSTEM_V11
 from .schema import Comment
 from .verify import VERIFY_PROMPT_VERSION, build_verify_messages
 
@@ -263,6 +263,30 @@ def parse_findings_v8(text: str, pr: dict) -> list[dict]:
     return valid
 
 
+def parse_review_v15(text: str, pr: dict) -> tuple[str, list[dict]]:
+    """v15: object envelope {"summary": str, "findings": [...]}.
+
+    Tolerant: an object that parses is preferred; anything else falls back
+    to the v8 array parser with an empty summary, so a model that emits a
+    bare array (or garbage) still yields findings.
+    """
+    start, end = text.find("{"), text.rfind("}")
+    if start != -1 and end > start:
+        try:
+            data = json.loads(text[start : end + 1])
+        except json.JSONDecodeError:
+            data = None
+        if isinstance(data, dict):
+            raw = data.get("findings")
+            if isinstance(raw, list):
+                summary = data.get("summary")
+                return (
+                    summary if isinstance(summary, str) else "",
+                    [d for d in raw if isinstance(d, dict)],
+                )
+    return "", parse_findings_v8(text, pr)
+
+
 def to_comment(d: dict) -> Comment | None:
     """Map one raw model dict to a Comment, clamping junk values."""
     path = d.get("path")
@@ -284,6 +308,15 @@ def to_comment(d: dict) -> Comment | None:
     if not math.isfinite(confidence):
         return None
     severity = d.get("severity") if d.get("severity") in VALID_SEVERITIES else "minor"
+    suggestion = d.get("suggestion")
+    if not isinstance(suggestion, str):
+        suggestion = ""
+    else:
+        suggestion = suggestion.strip()
+        # Fence injection and runaway suggestions are dropped at the trust
+        # boundary; the payload builder emits them verbatim into the PR body.
+        if len(suggestion) > 500 or "```" in suggestion:
+            suggestion = ""
     return Comment(
         path=path,
         line=max(line, 0),
@@ -293,6 +326,7 @@ def to_comment(d: dict) -> Comment | None:
         body=str(d.get("body") or "").strip(),
         confidence=min(max(confidence, 0.0), 1.0),
         reasoning=str(d.get("reasoning") or "").strip(),
+        suggestion=suggestion,
     )
 
 
@@ -383,14 +417,23 @@ def review_pr(pr: dict, settings: Settings, *, budget=None) -> list[Comment]:
     elif prompt_version == "v14":
         build = build_messages_v14
         parse = parse_findings_v8
+    elif prompt_version == "v15":
+        build = build_messages_v15
+        parse = parse_findings_v8  # unused on this path; envelope handled below
     else:
         build = build_messages
         parse = parse_findings_v8  # v8 parser tolerates findings without quotes
-    
+
     messages = build(pr.get("title", ""), pr.get("body") or "", pr.get("files", []))
     kwargs = {"budget": budget} if budget is not None else {}
     text = chat(messages, settings, prompt_version, **kwargs)
-    comments = [c for c in (to_comment(d) for d in parse(text, pr)) if c is not None]
+    if prompt_version == "v15":
+        summary, raw_findings = parse_review_v15(text, pr)
+        if summary:
+            pr["summary"] = summary
+    else:
+        raw_findings = parse(text, pr)
+    comments = [c for c in (to_comment(d) for d in raw_findings) if c is not None]
     comments, _ = filter_added_line_comments(comments, pr.get("files") or [])
     comments = sorted(
         apply_gate(comments, settings.min_confidence, settings.allow_nits, settings.category_thresholds),

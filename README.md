@@ -127,6 +127,9 @@ docker run -d \
 └─────────────────────────────────────────────────────────────────┘
 ```
 
+Each review call returns an object envelope: a short PR summary (written at
+the top of the review body) plus the findings. Findings that fix on a single
+added line carry a GitHub `suggestion` block you can apply in one click.
 ## Model Routing
 
 Pascal uses a **route chain** — each entry in `engine/config.py:ROUTES` defines a provider endpoint, model(s), and the environment variable that must be set for the route to be active. A route without its key is **skipped entirely** (never invented, never billed).
@@ -191,7 +194,7 @@ pascal/
 │   ├── config.py     # Routes, settings, env loading
 │   ├── client.py     # Provider routing, spend attestation
 │   ├── reviewer.py   # Prompt → model → gate → comments
-│   ├── prompt.py     # System prompts (v6, v11, v14...)
+│   ├── prompt.py     # System prompts (v6, v11, v14, v15...)
 │   └── providers.py  # OpenRouter catalog, pricing, pins
 ├── delivery/         # GitHub App webhook + worker
 │   ├── server.py     # HTTP webhook ingress

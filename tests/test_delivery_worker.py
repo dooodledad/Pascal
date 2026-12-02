@@ -686,6 +686,95 @@ def test_worker_truncates_context_to_total_budget(tmp_path, monkeypatch):
     assert total <= 10  # never exceeds the documented total cap
 
 
+def test_worker_runs_review_with_queued_prompt_version(tmp_path, monkeypatch):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)  # stamps PROMPT_VERSION, even if env defaults elsewhere
+    github = FakeGitHub()
+    seen = {}
+
+    def capture_review(pr, settings, *, budget):
+        seen["prompt_version"] = settings.prompt_version
+        return _fake_review(store)(pr, settings, budget=budget)
+
+    monkeypatch.setattr("delivery.worker.review_pr", capture_review)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+
+    result = worker.run_once(worker_id="test", now=time.time())
+
+    assert result is not None and result["status"] == "dry_run"
+    assert seen["prompt_version"] == PROMPT_VERSION
+
+
+def test_worker_prepends_summary_to_posted_review_body(tmp_path, monkeypatch):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+
+    class SummarizingGitHub(FakeGitHub):
+        def create_review(
+            self, repo, number, installation_id, *, commit_id, body, comments, event="COMMENT"
+        ) -> int:
+            self.create_count += 1
+            self.bodies.append(body)
+            self.reviews.append({"id": 45, "body": body, "commit_id": commit_id})
+            return 45
+
+    github = SummarizingGitHub()
+    github.bodies = []
+
+    def summary_review(pr, settings, *, budget):
+        pr["summary"] = "Adds the refund flow and tightens auth."
+        return _fake_review(store)(pr, settings, budget=budget)
+
+    monkeypatch.setattr("delivery.worker.review_pr", summary_review)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+        comment_body="Pascal at your service 🐶\n\n",
+    )
+
+    result = worker.run_once(worker_id="test", now=time.time())
+
+    assert result is not None and result["status"] == "posted"
+    body = github.bodies[0]
+    assert body.startswith("Adds the refund flow and tightens auth.\n\n")
+    assert "Pascal at your service 🐶\n\n" in body
+    assert "<!-- pascal:" in body  # idempotency marker preserved
+
+
+def test_worker_stores_summary_in_dry_run_result(tmp_path, monkeypatch):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+
+    def summary_review(pr, settings, *, budget):
+        pr["summary"] = "Dry-run summary text."
+        return _fake_review(store)(pr, settings, budget=budget)
+
+    monkeypatch.setattr("delivery.worker.review_pr", summary_review)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+
+    result = worker.run_once(worker_id="test", now=time.time())
+
+    assert result is not None and result["status"] == "dry_run"
+    assert store.get_review_result(job.job_id)["result"]["summary"] == "Dry-run summary text."
+
+
+
 def test_signed_webhook_flows_through_queue_to_dry_run_result(tmp_path, monkeypatch):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     secret = "test-webhook-secret"
