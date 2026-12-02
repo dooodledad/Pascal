@@ -627,6 +627,8 @@ def test_worker_fetches_repo_context_when_flag_enabled(tmp_path, monkeypatch):
 
     assert result is not None and result["status"] == "dry_run"
     assert captured["files"][0]["context"] == "// src/a.py@aaaaaaaa"
+
+
 def test_worker_skips_repo_context_when_flag_disabled(tmp_path, monkeypatch):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     job = _job(store)
@@ -648,6 +650,42 @@ def test_worker_skips_repo_context_when_flag_disabled(tmp_path, monkeypatch):
     result = worker.run_once(worker_id="test", now=time.time())
 
     assert result is not None and result["status"] == "dry_run"
+
+
+def test_worker_truncates_context_to_total_budget(tmp_path, monkeypatch):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    # Shrink the caps so the test exercises truncation with small strings.
+    monkeypatch.setattr("delivery.worker._CONTEXT_MAX_TOTAL_CHARS", 10)
+    monkeypatch.setattr("delivery.worker._CONTEXT_MAX_FILES", 2)
+
+    class BigContextGitHub(FakeGitHub):
+        def get_file_contents(self, repo, path, ref, installation_id):
+            return "x" * 100  # far larger than the remaining budget
+
+    github = BigContextGitHub()
+    captured = {}
+
+    def context_review(pr, settings, *, budget):
+        captured["files"] = pr["files"]
+        return _fake_review(store)(pr, settings, budget=budget)
+
+    monkeypatch.setattr("delivery.worker.review_pr", context_review)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(repo_context=True),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+
+    result = worker.run_once(worker_id="test", now=time.time())
+
+    assert result is not None and result["status"] == "dry_run"
+    total = sum(len(f.get("context") or "") for f in captured["files"])
+    assert total <= 10  # never exceeds the documented total cap
+
+
 def test_signed_webhook_flows_through_queue_to_dry_run_result(tmp_path, monkeypatch):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     secret = "test-webhook-secret"

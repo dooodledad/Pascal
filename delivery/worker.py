@@ -330,8 +330,11 @@ class DeliveryWorker:
                 continue
             if not isinstance(text, str) or not text:
                 continue
-            f["context"] = text
-            budget -= len(text)
+            # Never exceed the total budget: store only the remaining chars,
+            # so the summed context across files stays under the documented cap.
+            kept = text[:budget]
+            f["context"] = kept
+            budget -= len(kept)
 
     def _attestation(self, claim: JobClaim) -> dict:
         attempts = self.store.spend_attempts(claim.job_id)
