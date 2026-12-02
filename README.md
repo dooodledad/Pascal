@@ -178,8 +178,8 @@ Set `LOCAL_API_KEY` in `.env` (any non-empty string) and `REVIEW_MODEL=auto`. In
 unset PYTHONPATH
 .venv/bin/python -m pytest -q
 
-# Run a single review against a local PR diff
-.venv/bin/python -m eval.run --repo owner/repo --benchmark-prs 123 --summary-pr 124
+# Run a single review against a local PR record
+.venv/bin/python -m scripts.simple_review <pr.jsonl>
 ```
 
 ## Project Structure
@@ -198,8 +198,7 @@ pascal/
 │   ├── github.py     # GitHub App auth, PR fetch, review post
 │   ├── store.py      # SQLite queue, leases, spend ledger
 │   └── entrypoint.sh # Docker: server (bg) + worker (fg)
-├── ingest/           # PR fetching via gh CLI
-├── eval/             # Benchmarking, metrics, ground truth
+├── scripts/          # simple_review: one-off local review runner
 └── tests/            # Unit + integration tests
 ```
 

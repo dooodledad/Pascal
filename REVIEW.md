@@ -127,7 +127,7 @@ The shapes that recur here; check every changed surface for each:
    into a min/max or sort it should not enter.
 4. **Cache drift**: a cache key missing a field that changes the
    request (model, prompt version, reasoning), or a cached failure.
-5. **Metric integrity** (eval/ and reports/): unevaluable must read as
+5. **Metric integrity**: unevaluable must read as
    n/a, never as a plausible measured 0.0; a set-scoped ratio is gated
    on denominator completeness; exact-arithmetic comparisons at bar
    boundaries; every documented criterion needs a command.

@@ -5,7 +5,6 @@ from pathlib import Path
 
 from delivery import store as delivery_store
 from delivery.store import DeliveryStore
-from eval import store as score_store
 
 
 def _race_initializers(monkeypatch, db_path, table_name, initializer):
@@ -77,28 +76,4 @@ def test_delivery_store_serializes_legacy_status_migration(tmp_path, monkeypatch
     assert row == ("existing", "1.00", "open")
 
 
-def test_score_store_serializes_legacy_identity_migration(tmp_path, monkeypatch):
-    db = tmp_path / "scores.sqlite3"
-    with sqlite3.connect(db) as conn:
-        legacy_schema = score_store.SCHEMA.replace(
-            "    record_fingerprint TEXT,\n    repo_base_sha   TEXT,\n    repo_head_sha   TEXT,\n",
-            "",
-            1,
-        )
-        conn.executescript(legacy_schema)
-        conn.execute(
-            "INSERT INTO prs (version, repo, number, status) "
-            "VALUES ('legacy', 'o/r', 1, 'ok')"
-        )
-        columns = {row[1] for row in conn.execute("PRAGMA table_info(prs)")}
-        assert not {"record_fingerprint", "repo_base_sha", "repo_head_sha"} & columns
 
-    _race_initializers(monkeypatch, db, "prs", lambda: score_store.connect(db).close())
-
-    with sqlite3.connect(db) as conn:
-        columns = {row[1] for row in conn.execute("PRAGMA table_info(prs)")}
-        row = conn.execute(
-            "SELECT version, repo, number FROM prs"
-        ).fetchone()
-    assert {"record_fingerprint", "repo_base_sha", "repo_head_sha"} <= columns
-    assert row == ("legacy", "o/r", 1)

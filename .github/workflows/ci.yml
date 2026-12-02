@@ -15,11 +15,5 @@ jobs:
           python-version: "3.12"
       - run: pip install -r requirements.txt
       - name: Run tests
-        # Pascal's unit tests. The spx-forecaster benchmark lineage
-        # (test_plan_protocol, test_benchmark, test_eval_*, test_week4_*,
-        # test_ground_truth, test_gt_review, test_gen_reviews, test_rescore,
-        # test_adjudicate_*, test_comment_match, test_match, test_probe_match,
-        # test_metrics, test_ensemble_*, test_multi_agent, test_batch,
-        # test_ingest) shells out to a local .venv / network / eval data and
-        # is not part of the Pascal delivery product — it is excluded here.
-        run: python -m pytest -q tests/test_config.py tests/test_prompt.py tests/test_reviewer.py tests/test_providers.py tests/test_gate.py tests/test_schema.py tests/test_schema_migration_concurrency.py tests/test_webhook.py tests/test_delivery_deploy_boot.py tests/test_delivery_entrypoint.py tests/test_delivery_github.py tests/test_delivery_review_payload.py tests/test_delivery_server.py tests/test_delivery_store.py tests/test_delivery_worker.py
+        # Pascal engine + delivery suite (offline: fakes/mocks only).
+        run: python -m pytest -q

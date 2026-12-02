@@ -1,6 +1,0 @@
-{
-  "name": "review-agent-3484-candidate-prs-v1",
-  "key_count": 3484,
-  "keyset_sha256": "35547be0628f3b7cda485edbed4309896d459c7bfebb6875a18ccd55bbd506c9",
-  "source": "Original 3,484-PR candidate manifest described in reports/benchmark-report.md §2; local source artifact data/manifest.jsonl."
-}
