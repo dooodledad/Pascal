@@ -24,6 +24,10 @@ from .store import BudgetExceeded, DeliveryStore, JobClaim
 
 logger = logging.getLogger(__name__)
 _DEFAULT_LEASE_S = 1800.0
+# Repo-context fetch caps (best-effort; the prompt truncates context lines
+# anyway, these bound the GitHub API work and prompt payload size).
+_CONTEXT_MAX_FILES = 20
+_CONTEXT_MAX_TOTAL_CHARS = 262144
 
 
 def _valid_spend_attempt(attempt: dict) -> bool:
@@ -230,6 +234,8 @@ class DeliveryWorker:
         )
         if not isinstance(files, list):
             raise ValueError("invalid pull request file response")
+        if self.settings.repo_context:
+            self._add_repo_context(claim, files)
         pr = {
             "title": pull.get("title") if isinstance(pull.get("title"), str) else "",
             "body": pull.get("body") if isinstance(pull.get("body"), str) else "",
@@ -295,6 +301,37 @@ class DeliveryWorker:
                 "status": "no_comments",
             }
         return self._deliver(claim, marker, result, "ready", now)
+
+    def _add_repo_context(self, claim: JobClaim, files: list[dict]) -> None:
+        """Fetch surrounding file text at the queued head SHA for the prompt.
+
+        Best-effort: a missing, binary, oversized, or failing file is skipped;
+        context is optional and never blocks a review. Largest patches first,
+        capped by file count and total chars.
+        """
+        budget = _CONTEXT_MAX_TOTAL_CHARS
+        candidates = sorted(
+            (f for f in files if f.get("patch")),
+            key=lambda f: len(f.get("patch") or ""),
+            reverse=True,
+        )
+        for f in candidates[:_CONTEXT_MAX_FILES]:
+            if budget <= 0:
+                break
+            path = f.get("filename")
+            if not isinstance(path, str) or not path:
+                continue
+            try:
+                text = self.github.get_file_contents(
+                    claim.repo, path, claim.head_sha, claim.installation_id
+                )
+            except Exception:  # noqa: BLE001 — context is best-effort
+                logger.debug("repo context skipped for %s", path)
+                continue
+            if not isinstance(text, str) or not text:
+                continue
+            f["context"] = text
+            budget -= len(text)
 
     def _attestation(self, claim: JobClaim) -> dict:
         attempts = self.store.spend_attempts(claim.job_id)

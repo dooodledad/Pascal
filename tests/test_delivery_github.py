@@ -1,7 +1,8 @@
+import base64
 import json
 import pytest
 from datetime import datetime, timezone
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import unquote, parse_qs, urlsplit
 
 import jwt
 from cryptography.hazmat.primitives import serialization
@@ -172,3 +173,61 @@ def test_app_api_paginates_files_and_posts_one_review(tmp_path, monkeypatch):
     assert payload["commit_id"] == "a" * 40
     assert payload["event"] == "COMMENT"
     assert payload["comments"][0]["side"] == "RIGHT"
+
+
+def test_get_file_contents_decodes_base64_at_pinned_ref(tmp_path, monkeypatch):
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    sha = "a" * 40
+    calls = []
+
+    def fake_api(method, api_path, installation_id, payload=None):
+        calls.append(api_path)
+        assert method == "GET"
+        return {
+            "type": "file",
+            "encoding": "base64",
+            "content": base64.b64encode(b"def f():\n    pass\n").decode(),
+            "size": 19,
+        }
+
+    monkeypatch.setattr(app, "_api_json", fake_api)
+
+    assert app.get_file_contents("owner/repo", "src/a.py", sha, 3) == (
+        "def f():\n    pass\n"
+    )
+    from urllib.parse import unquote
+
+    assert unquote(calls[0]).endswith(f"/repos/owner/repo/contents/src/a.py?ref={sha}")
+
+
+def test_get_file_contents_skips_unusable_content(tmp_path, monkeypatch):
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    responses = iter(
+        [
+            {"type": "file", "encoding": "base64", "content": base64.b64encode(b"a\x00b").decode(), "size": 3},
+            {"type": "dir", "encoding": "base64", "content": base64.b64encode(b"x").decode(), "size": 1},
+            {"type": "file", "encoding": "base64", "content": base64.b64encode(b"x").decode(), "size": 100000},
+            {"type": "file", "encoding": "text", "content": "abc", "size": 3},
+        ]
+    )
+
+    def fake_api(method, api_path, installation_id, payload=None):
+        return next(responses)
+
+    monkeypatch.setattr(app, "_api_json", fake_api)
+
+    assert app.get_file_contents("o/r", "a.py", "a" * 40, 3) is None  # binary
+    assert app.get_file_contents("o/r", "b.py", "a" * 40, 3) is None  # not a file
+    assert app.get_file_contents("o/r", "c.py", "a" * 40, 3) is None  # oversized
+    assert app.get_file_contents("o/r", "d.py", "a" * 40, 3) is None  # not base64
+
+
+def test_get_file_contents_validates_path_and_ref(tmp_path):
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    with pytest.raises(ValueError, match="repository-relative"):
+        app.get_file_contents("o/r", "../escape", "a" * 40, 3)
+    with pytest.raises(ValueError, match="hex SHA"):
+        app.get_file_contents("o/r", "a.py", "not-a-sha", 3)

@@ -153,6 +153,7 @@ RouteSpec("nvidia",    "https://integrate.api.nvidia.com/v1", "z-ai/glm-5.3-flas
 | `REVIEW_API_KEY` | — | Key for explicit route |
 | `REVIEW_MIN_CONFIDENCE` | 0.7 | Gate threshold (0–1) |
 | `REVIEW_ALLOW_NITS` | false | Allow nit-picking comments |
+| `REVIEW_REPO_CONTEXT` | false | Fetch surrounding source of changed files (contents API, head SHA) as prompt context |
 | `REVIEW_MAX_BLENDED_RATE` | 0.3 | $/Mtok cap (OpenRouter only) |
 | `REVIEW_BATCH_WAIT_S` | 1800 | Batch timeout seconds |
 | `REVIEW_MAX_REVIEW_COST_USD` | — | Hard cap per review (worker) |

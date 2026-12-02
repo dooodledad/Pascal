@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 import threading
@@ -17,6 +18,9 @@ GITHUB_API = "https://api.github.com"
 GITHUB_API_VERSION = "2022-11-28"
 _TOKEN_SKEW_S = 60.0
 _JWT_TTL_S = 540
+# Max bytes of one file's contents fetched for review source context; the
+# prompt truncates context lines anyway, this bounds the GitHub fetch.
+MAX_CONTENT_BYTES = 65536
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -182,6 +186,53 @@ class GitHubApp:
             if len(result) < 100:
                 return files
         raise ValueError("pull request exceeds the supported 3000-file page bound")
+
+    def get_file_contents(
+        self, repo: str, path: str, ref: str, installation_id: int
+    ) -> str | None:
+        """Fetch one file's text at a pinned ref for review source context.
+
+        Returns None when the content is unusable for the prompt (not a
+        plain file, binary, oversized, or undecodable). Transport errors
+        propagate; the caller treats context as best-effort.
+        """
+        if (
+            not isinstance(path, str)
+            or not path
+            or path.startswith("/")
+            or any(part in (".", "..") for part in path.split("/"))
+        ):
+            raise ValueError("contents path must be repository-relative")
+        if not isinstance(ref, str) or not re.fullmatch(
+            r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", ref
+        ):
+            raise ValueError("contents ref must be a 40- or 64-character hex SHA")
+        result = self._api_json(
+            "GET",
+            f"{self._repo_path(repo)}/contents/{quote(path, safe='')}"
+            + "?" + urlencode({"ref": ref}),
+            installation_id,
+        )
+        if not isinstance(result, dict) or result.get("type") != "file":
+            return None
+        size = result.get("size")
+        if isinstance(size, int) and not isinstance(size, bool) and size > MAX_CONTENT_BYTES:
+            return None
+        if result.get("encoding") != "base64":
+            return None
+        content = result.get("content")
+        if not isinstance(content, str):
+            return None
+        try:
+            raw = base64.b64decode(content)
+        except (ValueError, TypeError):
+            return None
+        if len(raw) > MAX_CONTENT_BYTES or b"\x00" in raw:
+            return None
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
 
     def list_reviews(self, repo: str, number: int, installation_id: int) -> list[dict]:
         """List all reviews for idempotent recovery after an uncertain POST."""

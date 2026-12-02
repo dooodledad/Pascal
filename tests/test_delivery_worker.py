@@ -30,14 +30,14 @@ def _job(store, *, prompt_version=PROMPT_VERSION):
     )
 
 
-def _settings():
+def _settings(**kw):
     route = Route(
         provider="openrouter",
         base_url="https://openrouter.ai/api/v1",
         api_key="model-key",
         models=("model-x",),
     )
-    return Settings(
+    base = dict(
         base_url=route.base_url,
         api_key=route.api_key,
         model=route.model,
@@ -46,6 +46,8 @@ def _settings():
         routes=(route,),
         max_blended_rate=10.0,
     )
+    base.update(kw)
+    return Settings(**base)
 
 
 class FakeGitHub:
@@ -596,6 +598,56 @@ def test_worker_loop_polls_until_interrupted_and_one_shot_runs_once(monkeypatch)
     assert sleeps == [0.25]
 
 
+def test_worker_fetches_repo_context_when_flag_enabled(tmp_path, monkeypatch):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+
+    class ContextGitHub(FakeGitHub):
+        def get_file_contents(self, repo, path, ref, installation_id):
+            assert repo == "owner/repo" and installation_id == 3
+            return f"// {path}@{ref[:8]}"
+
+    github = ContextGitHub()
+    captured = {}
+
+    def context_review(pr, settings, *, budget):
+        captured["files"] = pr["files"]
+        return _fake_review(store)(pr, settings, budget=budget)
+
+    monkeypatch.setattr("delivery.worker.review_pr", context_review)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(repo_context=True),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+
+    result = worker.run_once(worker_id="test", now=time.time())
+
+    assert result is not None and result["status"] == "dry_run"
+    assert captured["files"][0]["context"] == "// src/a.py@aaaaaaaa"
+def test_worker_skips_repo_context_when_flag_disabled(tmp_path, monkeypatch):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+
+    class NoContextGitHub(FakeGitHub):
+        def get_file_contents(self, *a, **k):
+            raise AssertionError("context fetch must not run when disabled")
+
+    github = NoContextGitHub()
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+
+    result = worker.run_once(worker_id="test", now=time.time())
+
+    assert result is not None and result["status"] == "dry_run"
 def test_signed_webhook_flows_through_queue_to_dry_run_result(tmp_path, monkeypatch):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     secret = "test-webhook-secret"
