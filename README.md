@@ -90,6 +90,81 @@ docker run -d \
   pascal
 ```
 
+## GitHub App Setup (detailed)
+
+To have a fully working end-to-end review system, create and configure a GitHub App:
+
+### 1. Create the GitHub App
+1. Go to **Settings → Developer settings → GitHub Apps → New GitHub App**
+2. **GitHub App name**: e.g., `pascal-code-review` (must be unique)
+3. **Homepage URL**: your repo URL (e.g., `https://github.com/dooodledad/Pascal`)
+4. **Webhook**: Active ✓
+   - **Webhook URL**: `https://<your-domain>/github/webhook` (or use ngrok for local testing: `https://<ngrok-id>.ngrok.io/github/webhook`)
+   - **Webhook secret**: generate a random string (store in `.env` as `GITHUB_WEBHOOK_SECRET`)
+5. **Permissions** (Repository permissions):
+   - **Pull requests**: Read & write
+   - **Contents**: Read
+   - **Commit statuses**: Read & write (optional, for status feedback)
+   - **Issues**: Read & write (optional, for future conversational features)
+   - **Metadata**: Read (auto-granted)
+6. **Subscribe to events** (Repository events):
+   - **Pull request** ✓
+   - **Issue comment** ✓ (for future conversational commands like `@pascal review`)
+7. **Where can this GitHub App be installed?**: Any account (or specific org)
+8. Click **Create GitHub App**
+
+### 2. Generate Private Key
+1. After creation, scroll to **Private keys** → **Generate a private key**
+2. Save the `.pem` file securely (e.g., `~/.config/pascal/private-key.pem`)
+3. Set path in `.env`: `GITHUB_APP_PRIVATE_KEY_PATH=/path/to/private-key.pem`
+
+### 3. Install the App
+1. In the GitHub App settings, go to **Install App**
+2. Choose the account/org and repositories where Pascal should review PRs
+3. Note the **Installation ID** (shown in URL after install: `.../installations/<ID>`) — not needed in config but useful for debugging
+
+### 4. Configure Webhook Secret
+- The secret you set in step 1 must match `GITHUB_WEBHOOK_SECRET` in your `.env`
+- Used to verify `X-Hub-Signature-256` on every webhook payload
+
+### 5. Local Testing with ngrok
+```bash
+# Terminal 1: start ngrok tunnel to your local server
+ngrok http 8765
+
+# Terminal 2: run the webhook server
+unset PYTHONPATH
+python -m delivery.server
+# Listens on http://127.0.0.1:8765/github/webhook
+```
+- Copy the ngrok HTTPS URL (e.g., `https://abc123.ngrok.io`) and update the GitHub App's **Webhook URL** to `https://abc123.ngrok.io/github/webhook`
+
+### 6. Verify End-to-End
+1. Open a PR in a repo where the app is installed
+2. Watch the webhook server logs: you should see `webhook ... queued job=...`
+2. Run the worker: `python -m delivery.worker --once`
+3. Check the PR: Pascal should post a review (dry-run by default, set `REVIEW_DRY_RUN=false` for live)
+
+### Dry-run vs Live Mode
+- **Dry-run** (default): fetches PR, reviews, stores result, **does not post** to GitHub
+- **Live**: set `REVIEW_DRY_RUN=false` in `.env` → posts inline comments (or APPROVE on clean PRs)
+
+### Webhook Events Handled
+| Event | Action | Description |
+|-------|--------|-------------|
+| `pull_request` | opened, reopened, synchronize, ready_for_review | Queues a review |
+| `issue_comment` | created | Future: `@pascal review` / `@pascal explain <n>` commands |
+
+### Production Deployment Checklist
+- [ ] GitHub App created with correct permissions
+- [ ] Private key stored securely (not in repo)
+- [ ] Webhook URL points to production server (HTTPS)
+- [ ] Webhook secret matches `.env`
+- [ ] `REVIEW_DRY_RUN=false` for live reviews
+- [ ] Server runs behind reverse proxy (nginx/Traefik) with TLS
+- [ ] Worker runs continuously (`python -m delivery.worker` without `--once`)
+- [ ] Monitoring: watch `delivery.sqlite3` size, worker logs
+
 ## Architecture
 
 ```
