@@ -1,0 +1,195 @@
+"""TDD for scripts/review.py: the local pre-push CLI (issue #16)."""
+import json
+import subprocess
+
+import pytest
+
+from engine.config import Settings
+from engine.schema import Comment
+from scripts import review as cli
+
+SAMPLE_DIFF = """\
+diff --git a/src/a.py b/src/a.py
+index 1111111..2222222 100644
+--- a/src/a.py
++++ b/src/a.py
+@@ -1,2 +1,3 @@
+ x = 1
++unsafe()
+ y = 2
+diff --git a/old.py b/new.py
+similarity index 90%
+rename from old.py
+rename to new.py
+--- a/old.py
++++ b/new.py
+@@ -5 +5 @@
+-old
++new
+diff --git a/gone.py b/gone.py
+deleted file mode 100644
+--- a/gone.py
++++ /dev/null
+@@ -1 +0,0 @@
+-x
+diff --git a/logo.png b/logo.png
+index 1111111..2222222 100644
+Binary files a/logo.png and b/logo.png differ
+"""
+
+
+def _comment(**kw):
+    base = dict(path="src/a.py", line=2, severity="minor", category="correctness",
+                title="Issue", body="Details.", confidence=0.9)
+    base.update(kw)
+    return Comment(**base)
+
+
+def test_parse_unified_diff_splits_files_and_keeps_hunks():
+    files = cli.parse_unified_diff(SAMPLE_DIFF)
+    by_name = {f["filename"]: f["patch"] for f in files}
+    assert by_name["src/a.py"].startswith("@@ -1,2 +1,3 @@")
+    assert "+unsafe()" in by_name["src/a.py"]
+    # Rename takes the new path; deletion takes the old one.
+    assert by_name["new.py"].startswith("@@ -5 +5 @@")
+    assert by_name["gone.py"].startswith("@@ -1 +0,0 @@")
+    # Binary file: present, but no hunks to review.
+    assert by_name["logo.png"] == ""
+
+
+def test_build_pr_from_diff_shape():
+    pr = cli.build_pr_from_diff(SAMPLE_DIFF, title="T")
+    assert pr["title"] == "T" and pr["body"] == ""
+    assert [f["filename"] for f in pr["files"]] == [
+        "src/a.py", "new.py", "gone.py", "logo.png",
+    ]
+
+
+class _FakeResult:
+    def __init__(self, returncode=0, stdout="", stderr=""):
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+
+
+def test_fetch_diff_builds_expected_git_args():
+    seen = []
+
+    def runner(args, **kwargs):
+        seen.append(args)
+        return _FakeResult(stdout=SAMPLE_DIFF)
+
+    assert cli.fetch_diff(runner=runner) == SAMPLE_DIFF
+    cli.fetch_diff(staged=True, runner=runner)
+    cli.fetch_diff(base="main", runner=runner)
+    assert seen == [
+        ["git", "diff", "HEAD"],
+        ["git", "diff", "--staged"],
+        ["git", "diff", "main...HEAD"],
+    ]
+
+
+def test_fetch_diff_raises_with_stderr_on_git_failure():
+    def runner(args, **kwargs):
+        return _FakeResult(returncode=128, stderr="fatal: not a git repository\n")
+
+    with pytest.raises(RuntimeError, match="not a git repository"):
+        cli.fetch_diff(runner=runner)
+
+
+def _stub_main(monkeypatch, comments, diff=SAMPLE_DIFF):
+    monkeypatch.setattr(cli, "fetch_diff", lambda **kw: diff)
+    monkeypatch.setattr(
+        Settings, "from_env", classmethod(lambda cls: object())
+    )
+    captured = {}
+
+    def fake_review(pr, settings):
+        captured["pr"] = pr
+        return comments
+
+    monkeypatch.setattr(cli, "review_pr", fake_review)
+    return captured
+
+
+def test_main_default_output_and_no_fail_threshold(monkeypatch, capsys):
+    _stub_main(monkeypatch, [_comment(severity="blocker")])
+    assert cli.main([]) == 0
+    out = capsys.readouterr().out
+    assert "src/a.py:2 [blocker/correctness] Issue" in out
+    assert "Details." in out
+
+
+@pytest.mark.parametrize(
+    "fail_on,severity,expected",
+    [
+        ("major", "minor", 0),
+        ("major", "major", 1),
+        ("major", "blocker", 1),
+        ("blocker", "major", 0),
+        ("nit", "nit", 1),
+    ],
+)
+def test_main_fail_on_exit_code(monkeypatch, capsys, fail_on, severity, expected):
+    _stub_main(monkeypatch, [_comment(severity=severity)])
+    assert cli.main(["--fail-on", fail_on]) == expected
+
+
+def test_main_prompt_only_is_compact_single_line_json(monkeypatch, capsys):
+    _stub_main(monkeypatch, [
+        _comment(severity="major", suggestion="x = safe()"),
+        _comment(line=9, severity="minor", title="Second"),
+    ])
+    assert cli.main(["--prompt-only"]) == 0
+    out = capsys.readouterr().out
+    assert out.count("\n") == 1  # single line + trailing newline
+    data = json.loads(out)
+    assert data[0] == {
+        "path": "src/a.py", "line": 2, "severity": "major",
+        "category": "correctness", "title": "Issue", "body": "Details.",
+        "confidence": 0.9, "suggestion": "x = safe()",
+    }
+    assert "suggestion" not in data[1]  # omitted when empty
+
+
+def test_main_empty_diff_skips_model(monkeypatch, capsys):
+    def fail_review(pr, settings):
+        raise AssertionError("empty diff must not call the model")
+
+    monkeypatch.setattr(cli, "fetch_diff", lambda **kw: "")
+    monkeypatch.setattr(cli, "review_pr", fail_review)
+    assert cli.main([]) == 0
+    assert "No changes to review." in capsys.readouterr().out
+    assert cli.main(["--prompt-only"]) == 0
+    assert capsys.readouterr().out.strip() == "[]"
+
+
+def test_main_staged_and_base_are_mutually_exclusive(monkeypatch):
+    _stub_main(monkeypatch, [])
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["--staged", "--base", "main"])
+    assert excinfo.value.code == 2
+
+
+def test_main_no_findings_message(monkeypatch, capsys):
+    _stub_main(monkeypatch, [])
+    assert cli.main([]) == 0
+    assert capsys.readouterr().out.strip() == "No findings."
+
+
+def test_main_real_git_subprocess_default_runner(tmp_path):
+    """fetch_diff with the real subprocess runner in a real repo."""
+    def git(*args):
+        subprocess.run(["git", *args], cwd=tmp_path, check=True,
+                       capture_output=True, text=True)
+
+    git("init", "-q")
+    git("config", "user.email", "t@example.com")
+    git("config", "user.name", "T")
+    (tmp_path / "a.py").write_text("x = 1\n")
+    git("add", "a.py")
+    git("commit", "-qm", "init")
+    (tmp_path / "a.py").write_text("x = 2\n")
+    diff = cli.fetch_diff(cwd=str(tmp_path))
+    assert "+x = 2" in diff
+    assert cli.parse_unified_diff(diff)[0]["filename"] == "a.py"

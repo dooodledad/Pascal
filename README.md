@@ -258,6 +258,18 @@ Plain-language rules live in `.pascal/rules/*.md` (markdown body = rule text; op
 
 Config and rules are read from the PR's **base** branch head, not the PR head — so a PR cannot weaken its own review by editing `.pascal/` in the same PR; changes take effect once merged.
 
+### Local CLI (pre-push review)
+
+Review a git diff before opening a PR — same engine/gate as the worker, against your env-configured model (local models included):
+
+```bash
+python -m scripts.review                  # working tree vs HEAD
+python -m scripts.review --staged         # staged changes only
+python -m scripts.review --base main      # main...HEAD (this branch's commits)
+python -m scripts.review --fail-on major  # exit 1 on major/blocker findings (CI-gateable)
+python -m scripts.review --prompt-only    # compact one-line JSON for agent fix loops
+```
+
 ## Local Model Setup
 
 Any OpenAI-compatible server on `http://localhost:8080/v1` works:
