@@ -871,6 +871,11 @@ class ConversationalGitHub(FakeGitHub):
         self.issue_comments.append((repo, number, body))
         return 777
 
+    def create_review(self, repo, number, installation_id, *, commit_id, body, comments, event="COMMENT"):
+        self.create_count += 1
+        self.reviews.append({"id": 44, "body": body, "commit_id": commit_id})
+        return 44
+
     def list_review_comments(self, repo, number, installation_id):
         return list(self._review_comments)
 
@@ -911,10 +916,10 @@ def test_worker_drains_explain_command_with_stored_finding_reply(tmp_path, monke
     monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
     worker = DeliveryWorker(
         store, cast(GitHubApp, github), _settings(),
-        budget_usd="0.01", max_completion_tokens=100,
+        budget_usd="0.01", max_completion_tokens=100, dry_run=False,
     )
     result = worker.run_once(worker_id="test", now=time.time())
-    assert result is not None and result["status"] == "dry_run"
+    assert result is not None and result["status"] == "posted"
     assert len(github.issue_comments) == 1
     repo, number, body = github.issue_comments[0]
     assert (repo, number) == ("owner/repo", 17)
@@ -952,7 +957,7 @@ def test_worker_explain_replies_for_usage_and_out_of_range(tmp_path, monkeypatch
     github = ConversationalGitHub()
     worker = DeliveryWorker(
         store, cast(GitHubApp, github), _settings(),
-        budget_usd="0.01", max_completion_tokens=100,
+        budget_usd="0.01", max_completion_tokens=100, dry_run=False,
     )
     assert worker.run_once(worker_id="test", now=time.time()) is None
     bodies = [body for _, _, body in github.issue_comments]
@@ -970,11 +975,55 @@ def test_worker_explain_with_unicode_digit_argument_gets_usage_reply(tmp_path, m
     github = ConversationalGitHub()
     worker = DeliveryWorker(
         store, cast(GitHubApp, github), _settings(),
-        budget_usd="0.01", max_completion_tokens=100,
+        budget_usd="0.01", max_completion_tokens=100, dry_run=False,
     )
     assert worker.run_once(worker_id="test", now=time.time()) is None
     assert len(github.issue_comments) == 1
     assert "Usage: `@pascal explain <finding-number>`" in github.issue_comments[0][2]
+    assert store.pending_commands() == []
+
+
+def test_worker_explain_dry_run_posts_nothing_but_consumes_command(tmp_path, monkeypatch):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _seed_stored_review(store, [_STORED_FINDING])
+    store.record_command(repo="owner/repo", number=17, installation_id=3,
+                         command="explain", argument="1", actor="alice")
+    github = ConversationalGitHub()
+    worker = DeliveryWorker(  # dry_run defaults to True: no GitHub POSTs
+        store, cast(GitHubApp, github), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    assert worker.run_once(worker_id="test", now=time.time()) is None
+    assert github.issue_comments == []
+    assert store.pending_commands() == []
+
+
+def test_worker_retries_command_after_transient_failure(tmp_path, monkeypatch):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _seed_stored_review(store, [_STORED_FINDING])
+    store.record_command(repo="owner/repo", number=17, installation_id=3,
+                         command="explain", argument="1", actor="alice")
+
+    class FlakyGitHub(ConversationalGitHub):
+        def __init__(self):
+            super().__init__()
+            self.attempts = 0
+
+        def create_issue_comment(self, repo, number, installation_id, body):
+            self.attempts += 1
+            if self.attempts == 1:
+                raise RuntimeError("transient 502")
+            return super().create_issue_comment(repo, number, installation_id, body)
+
+    github = FlakyGitHub()
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, github), _settings(),
+        budget_usd="0.01", max_completion_tokens=100, dry_run=False,
+    )
+    assert worker.run_once(worker_id="test", now=time.time()) is None
+    assert len(store.pending_commands()) == 1  # failure left it pending
+    assert worker.run_once(worker_id="test", now=time.time()) is None
+    assert github.attempts == 2
     assert store.pending_commands() == []
 
 

@@ -93,7 +93,9 @@ CREATE TABLE IF NOT EXISTS pascal_commands (
     actor            TEXT,
     source_comment_id INTEGER,
     created_at       REAL NOT NULL,
-    processed_at     REAL
+    processed_at     REAL,
+    claimed_at       REAL,
+    claim_token      TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_pascal_commands_pending
     ON pascal_commands(processed_at, created_at);
@@ -231,6 +233,17 @@ class DeliveryStore:
                 if "status" not in columns:
                     conn.execute(
                         "ALTER TABLE spend_caps ADD COLUMN status TEXT NOT NULL DEFAULT 'open'"
+                    )
+                command_columns = {
+                    row[1] for row in conn.execute("PRAGMA table_info(pascal_commands)")
+                }
+                if "claimed_at" not in command_columns:
+                    conn.execute(
+                        "ALTER TABLE pascal_commands ADD COLUMN claimed_at REAL"
+                    )
+                if "claim_token" not in command_columns:
+                    conn.execute(
+                        "ALTER TABLE pascal_commands ADD COLUMN claim_token TEXT"
                     )
                 budget_columns = {
                     row[1] for row in conn.execute("PRAGMA table_info(review_budgets)")
@@ -1477,16 +1490,22 @@ class DeliveryStore:
             conn.commit()
         return command_id
 
-    def pending_commands(self, *, limit: int = 5) -> list[dict]:
+    # A claimed command whose worker dies becomes reclaimable after this
+    # lease, mirroring the review-job lease in claim_next.
+    _COMMAND_LEASE_S = 300.0
+
+    def pending_commands(self, *, limit: int = 5, now: float | None = None) -> list[dict]:
         if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
             raise ValueError("command limit must be a positive integer")
+        current = time.time() if now is None else float(now)
         with closing(self._connect()) as conn:
             rows = conn.execute(
                 "SELECT command_id, repo, number, installation_id, command, "
                 "argument, actor, source_comment_id, created_at "
                 "FROM pascal_commands WHERE processed_at IS NULL "
+                "AND (claimed_at IS NULL OR claimed_at <= ?) "
                 "ORDER BY created_at, command_id LIMIT ?",
-                (limit,),
+                (current - self._COMMAND_LEASE_S, limit),
             ).fetchall()
         keys = (
             "command_id", "repo", "number", "installation_id", "command",
@@ -1494,12 +1513,49 @@ class DeliveryStore:
         )
         return [dict(zip(keys, row)) for row in rows]
 
-    def mark_command_processed(self, command_id: str, *, now: float | None = None) -> bool:
+    def claim_command(
+        self, command_id: str, claim_token: str, *, now: float | None = None
+    ) -> bool:
+        """Atomically claim one pending command for this worker attempt."""
+        if not isinstance(claim_token, str) or not claim_token:
+            raise ValueError("command claim token is required")
+        current = time.time() if now is None else float(now)
+        with closing(self._connect()) as conn:
+            cursor = conn.execute(
+                "UPDATE pascal_commands SET claimed_at = ?, claim_token = ? "
+                "WHERE command_id = ? AND processed_at IS NULL "
+                "AND (claimed_at IS NULL OR claimed_at <= ?)",
+                (
+                    current, claim_token, command_id,
+                    current - self._COMMAND_LEASE_S,
+                ),
+            )
+            conn.commit()
+            return cursor.rowcount > 0
+
+    def release_command(self, command_id: str, claim_token: str) -> bool:
+        """Release a failed attempt's claim so the next drain retries it."""
+        with closing(self._connect()) as conn:
+            cursor = conn.execute(
+                "UPDATE pascal_commands SET claimed_at = NULL, claim_token = NULL "
+                "WHERE command_id = ? AND processed_at IS NULL AND claim_token = ?",
+                (command_id, claim_token),
+            )
+            conn.commit()
+            return cursor.rowcount > 0
+
+    def mark_command_processed(
+        self, command_id: str, *, claim_token: str | None = None, now: float | None = None
+    ) -> bool:
         with closing(self._connect()) as conn:
             cursor = conn.execute(
                 "UPDATE pascal_commands SET processed_at = ? "
-                "WHERE command_id = ? AND processed_at IS NULL",
-                (time.time() if now is None else float(now), command_id),
+                "WHERE command_id = ? AND processed_at IS NULL "
+                "AND (? IS NULL OR claim_token = ?)",
+                (
+                    time.time() if now is None else float(now),
+                    command_id, claim_token, claim_token,
+                ),
             )
             conn.commit()
             return cursor.rowcount > 0

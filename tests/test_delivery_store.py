@@ -63,6 +63,28 @@ def test_command_recording_is_idempotent_per_source_comment(tmp_path):
     assert len(store.pending_commands()) == 1
 
 
+def test_command_claim_lease_excludes_concurrent_workers(tmp_path):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    command_id = store.record_command(
+        repo="owner/repo", number=17, installation_id=3, command="review",
+    )
+    assert store.claim_command(command_id, "token-a", now=1000.0) is True
+    assert store.claim_command(command_id, "token-b", now=1001.0) is False
+    assert store.pending_commands(now=1001.0) == []  # leased: invisible
+    # Wrong-token mark/release are no-ops; the owner can release for retry.
+    assert store.mark_command_processed(command_id, claim_token="token-b") is False
+    assert store.release_command(command_id, "token-a") is True
+    assert store.claim_command(command_id, "token-b", now=1002.0) is True
+    assert store.mark_command_processed(command_id, claim_token="token-b", now=1003.0) is True
+    assert store.pending_commands(now=1004.0) == []
+    # An expired lease (crashed worker) becomes reclaimable.
+    other = store.record_command(
+        repo="owner/repo", number=18, installation_id=3, command="review",
+    )
+    assert store.claim_command(other, "token-a", now=1000.0) is True
+    assert store.claim_command(other, "token-b", now=1000.0 + 301.0) is True
+
+
 def test_feedback_upserts_reaction_counts(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     store.record_feedback(repo="owner/repo", number=17, comment_id=9,

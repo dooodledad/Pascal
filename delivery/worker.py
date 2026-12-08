@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import time
+import uuid
 from dataclasses import replace
 from datetime import timezone
 from decimal import Decimal, InvalidOperation
@@ -262,22 +263,30 @@ class DeliveryWorker:
     def _drain_commands(self, *, limit: int = 5) -> None:
         """Execute queued @pascal commands (issue #17), oldest first.
 
-        At-least-once: a command is marked processed after its attempt,
-        so a crash mid-handling may repeat it (a re-enqueue dedups by
-        PR head; an explain reply may duplicate) — never silently lost.
-        A failing command is logged and still marked, so one poison
-        command cannot wedge the queue ahead of review jobs.
+        Each command is atomically claimed (lease token, expiring after
+        the store's command lease) so concurrent workers never execute
+        the same command twice. At-least-once: a command is marked
+        processed only after a successful attempt; a failure releases
+        the claim so the next drain retries it — a crash mid-handling
+        may repeat the effect (a re-enqueue dedups by PR head; an
+        explain reply may duplicate), never silently lose the command.
         """
         for command in self.store.pending_commands(limit=limit):
+            claim_token = uuid.uuid4().hex
+            if not self.store.claim_command(command["command_id"], claim_token):
+                continue
             try:
                 self._handle_command(command)
-            except Exception as exc:  # noqa: BLE001 — one command must not wedge the worker
+            except Exception as exc:  # noqa: BLE001 — retry on the next drain, don't drop
                 logger.warning(
-                    "pascal command %s failed (%s)",
+                    "pascal command %s failed (%s); will retry",
                     command["command_id"], type(exc).__name__,
                 )
-            finally:
-                self.store.mark_command_processed(command["command_id"])
+                self.store.release_command(command["command_id"], claim_token)
+                continue
+            self.store.mark_command_processed(
+                command["command_id"], claim_token=claim_token
+            )
 
     def _handle_command(self, command: dict) -> None:
         if command["command"] == "explain":
@@ -340,6 +349,11 @@ class DeliveryWorker:
                 f"{prefix}I couldn't find finding #{index} — the latest review "
                 f"has {len(comments)} finding(s). Push a new commit to re-run the review."
             )
+        if self.dry_run:
+            # Class invariant: dry-run performs no GitHub POST. The
+            # command is still consumed (marked processed by the drain).
+            logger.debug("explain command %s skipped in dry-run", command["command_id"])
+            return
         self.github.create_issue_comment(
             command["repo"], command["number"], command["installation_id"], reply
         )
