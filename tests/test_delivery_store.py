@@ -52,6 +52,17 @@ def test_commands_are_recorded_drained_once_and_validated(tmp_path):
         store.record_command(repo="not-a-repo", number=17, installation_id=3, command="review")
 
 
+def test_command_recording_is_idempotent_per_source_comment(tmp_path):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    kwargs = dict(repo="owner/repo", number=17, installation_id=3,
+                  command="explain", argument="1", actor="alice",
+                  source_comment_id=42)
+    first = store.record_command(**kwargs)
+    second = store.record_command(**kwargs)  # redelivered webhook
+    assert second == first
+    assert len(store.pending_commands()) == 1
+
+
 def test_feedback_upserts_reaction_counts(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     store.record_feedback(repo="owner/repo", number=17, comment_id=9,

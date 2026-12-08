@@ -920,6 +920,7 @@ def test_worker_drains_explain_command_with_stored_finding_reply(tmp_path, monke
     assert (repo, number) == ("owner/repo", 17)
     assert body.startswith("@alice Finding #1 of 1 at `src/a.py:1`:")
     assert "**[major/correctness] Bug**" in body
+    assert "push a new commit to re-run the review" in body
     assert store.pending_commands() == []
 
 
@@ -958,6 +959,22 @@ def test_worker_explain_replies_for_usage_and_out_of_range(tmp_path, monkeypatch
     assert len(bodies) == 2
     assert "couldn't find finding #5" in bodies[0]
     assert "Usage: `@pascal explain <finding-number>`" in bodies[1]
+    assert store.pending_commands() == []
+
+
+def test_worker_explain_with_unicode_digit_argument_gets_usage_reply(tmp_path, monkeypatch):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _seed_stored_review(store, [_STORED_FINDING])
+    store.record_command(repo="owner/repo", number=17, installation_id=3,
+                         command="explain", argument="²", actor="bob")
+    github = ConversationalGitHub()
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, github), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    assert worker.run_once(worker_id="test", now=time.time()) is None
+    assert len(github.issue_comments) == 1
+    assert "Usage: `@pascal explain <finding-number>`" in github.issue_comments[0][2]
     assert store.pending_commands() == []
 
 

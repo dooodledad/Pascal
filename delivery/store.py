@@ -97,6 +97,8 @@ CREATE TABLE IF NOT EXISTS pascal_commands (
 );
 CREATE INDEX IF NOT EXISTS idx_pascal_commands_pending
     ON pascal_commands(processed_at, created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_pascal_commands_source
+    ON pascal_commands(repo, source_comment_id) WHERE source_comment_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS comment_feedback (
     repo           TEXT NOT NULL,
     number         INTEGER NOT NULL CHECK (number > 0),
@@ -1451,15 +1453,27 @@ class DeliveryStore:
             raise ValueError("source comment id must be a positive integer")
         command_id = uuid.uuid4().hex
         with closing(self._connect()) as conn:
-            conn.execute(
+            cursor = conn.execute(
                 "INSERT INTO pascal_commands "
                 "(command_id, repo, number, installation_id, command, argument, "
-                "actor, source_comment_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "actor, source_comment_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(repo, source_comment_id) "
+                "WHERE source_comment_id IS NOT NULL DO NOTHING",
                 (
                     command_id, repo, number, installation_id, command, argument,
                     actor, source_comment_id, time.time(),
                 ),
             )
+            if cursor.rowcount == 0 and source_comment_id is not None:
+                # Redelivered comment webhook: return the original command
+                # so the worker executes it exactly once.
+                existing = conn.execute(
+                    "SELECT command_id FROM pascal_commands "
+                    "WHERE repo = ? AND source_comment_id = ?",
+                    (repo, source_comment_id),
+                ).fetchone()
+                conn.commit()
+                return existing[0]
             conn.commit()
         return command_id
 

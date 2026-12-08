@@ -133,7 +133,7 @@ def compose_explain_reply(finding: dict, index: int, total: int) -> str:
     where = f"{path}:{line}" if isinstance(line, int) and not isinstance(line, bool) else path
     return (
         f"Finding #{index} of {total} at `{where}`:\n\n{body}\n\n"
-        "— Pascal (reply `@pascal review` to re-run the review on the current head)"
+        "— Pascal (push a new commit to re-run the review on the updated head)"
     )
 
 
@@ -322,7 +322,12 @@ class DeliveryWorker:
         actor = command.get("actor") if isinstance(command.get("actor"), str) else ""
         prefix = f"@{actor} " if actor else ""
         argument = command.get("argument")
-        index = int(argument) if isinstance(argument, str) and argument.isdigit() else None
+        try:
+            # int() rejects some str.isdigit() characters (e.g. "²"), so
+            # parse defensively: unparsable arguments get the usage reply.
+            index = int(argument) if isinstance(argument, str) else None
+        except ValueError:
+            index = None
         if index is None:
             reply = (
                 f"{prefix}Usage: `@pascal explain <finding-number>` "
@@ -333,7 +338,7 @@ class DeliveryWorker:
         else:
             reply = (
                 f"{prefix}I couldn't find finding #{index} — the latest review "
-                f"has {len(comments)} finding(s). Reply `@pascal review` to re-run it."
+                f"has {len(comments)} finding(s). Push a new commit to re-run the review."
             )
         self.github.create_issue_comment(
             command["repo"], command["number"], command["installation_id"], reply
