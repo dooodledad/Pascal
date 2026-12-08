@@ -49,7 +49,7 @@ def _unquote_git_path(raw: str) -> str:
     body = raw[1:-1]
     out = bytearray()
     i = 0
-    simple = {"n": 10, "t": 9}
+    simple = {"a": 7, "b": 8, "n": 10, "t": 9, "v": 11, "f": 12, "r": 13}
     while i < len(body):
         ch = body[i]
         if ch == "\\" and i + 1 < len(body):
@@ -95,7 +95,13 @@ def parse_unified_diff(diff: str) -> list[dict]:
     files: list[dict] = []
     current: dict | None = None
     old_path = ""
-    for line in diff.splitlines():
+    # Split on \n only: str.splitlines() also breaks on \x0b/\x0c/U+0085
+    # etc., which git emits verbatim inside changed lines — splitting
+    # there would insert spurious newlines mid-hunk.
+    lines = diff.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()  # artifact of a trailing newline, not a body line
+    for line in lines:
         if line.startswith("diff --git "):
             # Fallback name for files without ---/+++ headers (binary,
             # mode-only): the b-side of `diff --git a/<path> b/<path>`.

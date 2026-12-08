@@ -101,6 +101,20 @@ def test_fetch_diff_passes_errors_replace_to_runner():
     assert seen["text"] is True
 
 
+def test_parse_unified_diff_short_escapes_and_form_feed_content():
+    diff = (
+        'diff --git "a/dir\\rname.txt" "b/dir\\rname.txt"\n'
+        '--- "a/dir\\rname.txt"\n'
+        '+++ "b/dir\\rname.txt"\n'
+        "@@ -1 +1 @@\n"
+        "-old\n"
+        "+a\x0cb\n"
+    )
+    files = cli.parse_unified_diff(diff)
+    assert files[0]["filename"] == "dir\rname.txt"
+    assert "+a\x0cb\n" in files[0]["patch"]
+
+
 def test_build_pr_from_diff_shape():
     pr = cli.build_pr_from_diff(SAMPLE_DIFF, title="T")
     assert pr["title"] == "T" and pr["body"] == ""
