@@ -273,6 +273,29 @@ def test_create_status_posts_to_statuses_api_with_truncated_description(tmp_path
         app.create_status("o/r", "a" * 40, 3, "green", "d")
 
 
+def test_create_issue_comment_and_list_review_comments(tmp_path, monkeypatch):
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    calls = []
+
+    def fake_api(method, api_path, installation_id, payload=None):
+        calls.append((method, api_path, payload))
+        if "/issues/" in api_path:
+            return {"id": 777}
+        return [{"id": 99, "reactions": {"+1": 2}}]
+
+    monkeypatch.setattr(app, "_api_json", fake_api)
+    assert app.create_issue_comment("owner/repo", 17, 3, "hello") == 777
+    assert calls[0] == (
+        "POST", "/repos/owner/repo/issues/17/comments", {"body": "hello"},
+    )
+    comments = app.list_review_comments("owner/repo", 17, 3)
+    assert comments == [{"id": 99, "reactions": {"+1": 2}}]
+    assert calls[1][0] == "GET" and "/pulls/17/comments?" in calls[1][1]
+    with pytest.raises(ValueError, match="body"):
+        app.create_issue_comment("owner/repo", 17, 3, "  ")
+
+
 def test_get_file_contents_validates_path_and_ref(tmp_path):
     path, _ = _key_file(tmp_path)
     app = GitHubApp(app_id="12345", private_key_path=path)

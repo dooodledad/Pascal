@@ -34,6 +34,64 @@ def _payload(action="opened"):
     }
 
 
+def _comment_payload(body="@pascal review", *, number=17, user_type="User", action="created"):
+    return {
+        "action": action,
+        "installation": {"id": 3},
+        "repository": {"full_name": "owner/repo"},
+        "issue": {"number": number, "pull_request": {"url": "https://api.github.com/x/pulls/17"}},
+        "comment": {"id": 555, "body": body, "user": {"login": "alice", "type": user_type}},
+    }
+
+
+def test_issue_comment_review_command_is_queued_for_worker(tmp_path):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    headers, raw = _request(_comment_payload(), event="issue_comment")
+    assert handle_webhook(headers, raw, SECRET, store) == (202, {"status": "command_queued"})
+    pending = store.pending_commands()
+    assert len(pending) == 1
+    assert pending[0]["command"] == "review"
+    assert pending[0]["actor"] == "alice"
+    assert pending[0]["source_comment_id"] == 555
+    # Nothing is enqueued as a review job by the webhook itself.
+    assert store.claim_next(worker_id="test") is None
+
+
+def test_review_comment_explain_command_carries_argument(tmp_path):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    payload = _comment_payload(body="@pascal explain 2")
+    payload["pull_request"] = {"number": 17, "head": {"sha": "a" * 40}}
+    headers, raw = _request(payload, event="pull_request_review_comment")
+    assert handle_webhook(headers, raw, SECRET, store) == (202, {"status": "command_queued"})
+    pending = store.pending_commands()
+    assert pending[0]["command"] == "explain"
+    assert pending[0]["argument"] == "2"
+
+
+def test_comment_commands_ignore_bots_non_prs_and_non_create_actions(tmp_path):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    cases = [
+        _comment_payload(user_type="Bot"),  # Pascal must never trigger itself
+        _comment_payload(body="just a comment, no command"),
+        _comment_payload(action="edited"),
+    ]
+    for i, payload in enumerate(cases):
+        headers, raw = _request(payload, delivery=f"d-{i}", event="issue_comment")
+        assert handle_webhook(headers, raw, SECRET, store) == (202, {"status": "ignored"})
+    non_pr = _comment_payload()
+    del non_pr["issue"]["pull_request"]
+    headers, raw = _request(non_pr, delivery="d-nonpr", event="issue_comment")
+    assert handle_webhook(headers, raw, SECRET, store) == (202, {"status": "ignored"})
+    assert store.pending_commands() == []
+
+
+def test_comment_command_requires_valid_signature(tmp_path):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    headers, raw = _request(_comment_payload(), event="issue_comment", secret="wrong")
+    assert handle_webhook(headers, raw, SECRET, store) == (401, {"status": "invalid_signature"})
+    assert store.pending_commands() == []
+
+
 def test_invalid_signature_is_rejected_before_json_parsing(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     status, body = handle_webhook(

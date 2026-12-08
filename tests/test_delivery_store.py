@@ -34,6 +34,50 @@ def _enqueue(
     )
 
 
+def test_commands_are_recorded_drained_once_and_validated(tmp_path):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    command_id = store.record_command(
+        repo="owner/repo", number=17, installation_id=3, command="explain",
+        argument="2", actor="alice", source_comment_id=42,
+    )
+    pending = store.pending_commands()
+    assert [c["command_id"] for c in pending] == [command_id]
+    assert pending[0]["command"] == "explain" and pending[0]["argument"] == "2"
+    assert store.mark_command_processed(command_id) is True
+    assert store.mark_command_processed(command_id) is False  # already processed
+    assert store.pending_commands() == []
+    with pytest.raises(ValueError):
+        store.record_command(repo="owner/repo", number=17, installation_id=3, command="merge")
+    with pytest.raises(ValueError):
+        store.record_command(repo="not-a-repo", number=17, installation_id=3, command="review")
+
+
+def test_feedback_upserts_reaction_counts(tmp_path):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    store.record_feedback(repo="owner/repo", number=17, comment_id=9,
+                          sentiment="positive", reaction_count=2)
+    store.record_feedback(repo="owner/repo", number=17, comment_id=9,
+                          sentiment="positive", reaction_count=5)
+    store.record_feedback(repo="owner/repo", number=17, comment_id=9,
+                          sentiment="negative", reaction_count=1)
+    rows = store.feedback_for("owner/repo", 17)
+    assert [(r["comment_id"], r["sentiment"], r["reaction_count"]) for r in rows] == [
+        (9, "negative", 1), (9, "positive", 5),
+    ]
+    with pytest.raises(ValueError):
+        store.record_feedback(repo="owner/repo", number=17, comment_id=9,
+                              sentiment="meh", reaction_count=1)
+
+
+def test_latest_review_comments_reads_newest_result(tmp_path):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    comments = [{"path": "src/a.py", "line": 1, "body": "**[major] Bug**\n\nIt breaks."}]
+    store.save_review_result(job.job_id, "marker-1", {"comments": comments}, state="dry_run")
+    assert store.latest_review_comments("owner/repo", 17) == comments
+    assert store.latest_review_comments("owner/repo", 99) == []
+
+
 def test_delivery_and_review_identity_are_idempotent(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import hashlib
 import logging
 import math
 import os
@@ -119,6 +120,23 @@ def _path_skipped(file: dict, globs: tuple[str, ...]) -> bool:
     return isinstance(path, str) and any(fnmatch.fnmatch(path, g) for g in globs)
 
 
+def compose_explain_reply(finding: dict, index: int, total: int) -> str:
+    """Deterministic `@pascal explain` reply from a stored finding.
+
+    No model call (and no spend) is involved: the posted inline comment
+    already carries severity, title, body, and any suggestion, so the
+    reply restates that finding in-thread with its location.
+    """
+    path = finding.get("path") if isinstance(finding.get("path"), str) else "?"
+    line = finding.get("line")
+    body = finding.get("body") if isinstance(finding.get("body"), str) else ""
+    where = f"{path}:{line}" if isinstance(line, int) and not isinstance(line, bool) else path
+    return (
+        f"Finding #{index} of {total} at `{where}`:\n\n{body}\n\n"
+        "— Pascal (reply `@pascal review` to re-run the review on the current head)"
+    )
+
+
 class DeliveryWorker:
     """Process one leased job; dry-run is the default and performs no GitHub POST."""
 
@@ -167,6 +185,7 @@ class DeliveryWorker:
         self, *, worker_id: str = "review-worker", now: float | None = None
     ) -> dict | None:
         current = time.time() if now is None else float(now)
+        self._drain_commands()
         claim = self.store.claim_next(
             worker_id=worker_id, now=current, lease_seconds=self.lease_seconds
         )
@@ -239,6 +258,141 @@ class DeliveryWorker:
                 "review job %s deferred (%s)", claim.job_id, type(exc).__name__
             )
             return {"job_id": claim.job_id, "status": "retry_later"}
+
+    def _drain_commands(self, *, limit: int = 5) -> None:
+        """Execute queued @pascal commands (issue #17), oldest first.
+
+        At-least-once: a command is marked processed after its attempt,
+        so a crash mid-handling may repeat it (a re-enqueue dedups by
+        PR head; an explain reply may duplicate) — never silently lost.
+        A failing command is logged and still marked, so one poison
+        command cannot wedge the queue ahead of review jobs.
+        """
+        for command in self.store.pending_commands(limit=limit):
+            try:
+                self._handle_command(command)
+            except Exception as exc:  # noqa: BLE001 — one command must not wedge the worker
+                logger.warning(
+                    "pascal command %s failed (%s)",
+                    command["command_id"], type(exc).__name__,
+                )
+            finally:
+                self.store.mark_command_processed(command["command_id"])
+
+    def _handle_command(self, command: dict) -> None:
+        if command["command"] == "explain":
+            self._handle_explain(command)
+            return
+        # review: re-enqueue at the PR's CURRENT head (validated here,
+        # in the worker, never from the comment webhook payload).
+        pull = self.github.get_pull_request(
+            command["repo"], command["number"], command["installation_id"]
+        )
+        head = pull.get("head") if isinstance(pull, dict) else None
+        if (
+            not isinstance(pull, dict)
+            or pull.get("number") != command["number"]
+            or pull.get("state") != "open"
+            or pull.get("draft") is not False
+            or not isinstance(head, dict)
+            or not isinstance(head.get("sha"), str)
+        ):
+            logger.info("review command %s: PR no longer open at a reviewable head", command["command_id"])
+            return
+        # Same-head re-review dedups inside enqueue_review (one job per
+        # repo/number/head/version) — a command on an already-reviewed
+        # head is therefore a no-op, matching webhook idempotency.
+        self.store.enqueue_review(
+            delivery_id=f"command:{command['command_id']}",
+            payload_sha256=hashlib.sha256(
+                command["command_id"].encode("utf-8")
+            ).hexdigest(),
+            repo=command["repo"],
+            number=command["number"],
+            head_sha=head["sha"],
+            installation_id=command["installation_id"],
+            prompt_version=PROMPT_VERSION,
+            pass_mode="single",
+        )
+
+    def _handle_explain(self, command: dict) -> None:
+        comments = self.store.latest_review_comments(
+            command["repo"], command["number"]
+        )
+        actor = command.get("actor") if isinstance(command.get("actor"), str) else ""
+        prefix = f"@{actor} " if actor else ""
+        argument = command.get("argument")
+        index = int(argument) if isinstance(argument, str) and argument.isdigit() else None
+        if index is None:
+            reply = (
+                f"{prefix}Usage: `@pascal explain <finding-number>` "
+                f"(findings are numbered 1..{len(comments)} on the latest review)."
+            )
+        elif 1 <= index <= len(comments):
+            reply = prefix + compose_explain_reply(comments[index - 1], index, len(comments))
+        else:
+            reply = (
+                f"{prefix}I couldn't find finding #{index} — the latest review "
+                f"has {len(comments)} finding(s). Reply `@pascal review` to re-run it."
+            )
+        self.github.create_issue_comment(
+            command["repo"], command["number"], command["installation_id"], reply
+        )
+
+    def _poll_reaction_feedback(self, claim: JobClaim) -> None:
+        """Record 👍/👎 counts on Pascal's latest findings (best-effort).
+
+        GitHub sends no reaction webhooks, so counts are polled from the
+        review-comments API when a later job for the same PR starts and
+        upserted — this is the feedback feed for a future learning loop.
+        """
+        list_comments = getattr(self.github, "list_review_comments", None)
+        if list_comments is None:
+            return
+        try:
+            stored = self.store.latest_review_comments(claim.repo, claim.number)
+            remote = list_comments(
+                claim.repo, claim.number, claim.installation_id
+            )
+        except Exception:  # noqa: BLE001 — feedback polling is best-effort
+            logger.debug("reaction feedback poll skipped for %s#%s", claim.repo, claim.number)
+            return
+        wanted = {
+            (c.get("path"), c.get("line"), c.get("body"))
+            for c in stored
+            if isinstance(c, dict)
+        }
+        for remote_comment in remote:
+            if not isinstance(remote_comment, dict):
+                continue
+            key = (
+                remote_comment.get("path"),
+                remote_comment.get("line"),
+                remote_comment.get("body"),
+            )
+            comment_id = remote_comment.get("id")
+            reactions = remote_comment.get("reactions")
+            if (
+                key not in wanted
+                or not isinstance(reactions, dict)
+                or isinstance(comment_id, bool)
+                or not isinstance(comment_id, int)
+                or comment_id <= 0
+            ):
+                continue
+            for sentiment, reaction in (("positive", "+1"), ("negative", "-1")):
+                count = reactions.get(reaction)
+                if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+                    try:
+                        self.store.record_feedback(
+                            repo=claim.repo,
+                            number=claim.number,
+                            comment_id=comment_id,
+                            sentiment=sentiment,
+                            reaction_count=count,
+                        )
+                    except Exception:  # noqa: BLE001 — keep polling other comments
+                        logger.debug("feedback record skipped for comment %s", comment_id)
 
     def _current_pr(self, claim: JobClaim) -> dict:
         pull = self.github.get_pull_request(
@@ -332,6 +486,7 @@ class DeliveryWorker:
                 claim.job_id, claim.lease_token, now=now, state="complete"
             )
             return {"job_id": claim.job_id, "status": "skipped"}
+        self._poll_reaction_feedback(claim)
         files = self.github.list_pull_files(
             claim.repo, claim.number, claim.installation_id
         )

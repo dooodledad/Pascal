@@ -105,11 +105,11 @@ To have a fully working end-to-end review system, create and configure a GitHub 
    - **Pull requests**: Read & write
    - **Contents**: Read
    - **Commit statuses**: Read & write (posts the `pascal/review` pending/success/failure status on each PR head; without it, status feedback is skipped and reviews still post)
-   - **Issues**: Read & write (optional, for future conversational features)
+   - **Issues**: Read & write (for `@pascal review` / `@pascal explain` replies)
    - **Metadata**: Read (auto-granted)
 6. **Subscribe to events** (Repository events):
    - **Pull request** ✓
-   - **Issue comment** ✓ (for future conversational commands like `@pascal review`)
+   - **Issue comment** ✓ + **Pull request review comment** ✓ (for `@pascal review` / `@pascal explain <n>` commands; bot comments are ignored so Pascal never triggers itself)
 7. **Where can this GitHub App be installed?**: Any account (or specific org)
 8. Click **Create GitHub App**
 

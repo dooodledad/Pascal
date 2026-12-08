@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 import sqlite3
 from collections.abc import Mapping
 
@@ -17,6 +18,21 @@ logger = logging.getLogger(__name__)
 
 MAX_BODY_BYTES = 1_048_576
 SUPPORTED_ACTIONS = {"opened", "reopened", "synchronize", "ready_for_review"}
+COMMENT_EVENTS = {"issue_comment", "pull_request_review_comment"}
+_COMMAND_RE = re.compile(r"@pascal\s+(review|explain)\b(?:\s+(\S+))?", re.IGNORECASE)
+
+
+def parse_pascal_command(text: str) -> tuple[str, str | None] | None:
+    """Extract an `@pascal review|explain [arg]` command from a comment.
+
+    Comment bodies are untrusted input — this only recognizes the
+    mention; the worker re-validates everything against current PR
+    state before acting. Returns (verb, argument-or-None) or None.
+    """
+    match = _COMMAND_RE.search(text)
+    if match is None:
+        return None
+    return match.group(1).lower(), match.group(2)
 
 
 def _response(status: int, value: str) -> tuple[int, dict[str, str]]:
@@ -57,8 +73,8 @@ def handle_webhook(
         )
         return _response(401, "invalid_signature")
 
-    if event != "pull_request":
-        logger.info("webhook %s event=%s ignored (not pull_request)", delivery_id, event)
+    if event != "pull_request" and event not in COMMENT_EVENTS:
+        logger.info("webhook %s event=%s ignored (unsupported event)", delivery_id, event)
         return _response(202, "ignored")
     if not delivery_id or delivery_id == "unknown":
         logger.warning("webhook delivery=%s missing x-github-delivery", delivery_id)
@@ -72,6 +88,9 @@ def handle_webhook(
     if not isinstance(payload, dict):
         logger.warning("webhook %s event=%s rejected: invalid_payload", delivery_id, event)
         return _response(400, "invalid_payload")
+
+    if event in COMMENT_EVENTS:
+        return _handle_comment_event(event, delivery_id, payload, store)
 
     action = payload.get("action")
     pr = payload.get("pull_request")
@@ -152,3 +171,90 @@ def handle_webhook(
         head_sha[:12],
     )
     return _response(202, "queued")
+
+
+def _handle_comment_event(
+    event: str,
+    delivery_id: str,
+    payload: dict,
+    store: DeliveryStore,
+) -> tuple[int, dict[str, str]]:
+    """Queue an `@pascal review|explain` command from a PR comment.
+
+    The webhook only records the command durably; the worker drains it
+    later and re-validates against current PR state (the comment-webhook
+    payload carries no trustworthy head SHA for issue comments).
+    Bot-authored comments are ignored so Pascal can never command
+    itself, and non-PR issue comments are ignored.
+    """
+    if payload.get("action") != "created":
+        return _response(202, "ignored")
+    comment = payload.get("comment")
+    if not isinstance(comment, dict):
+        return _response(202, "ignored")
+    user = comment.get("user")
+    if isinstance(user, dict) and user.get("type") == "Bot":
+        return _response(202, "ignored")
+    text = comment.get("body")
+    if not isinstance(text, str):
+        return _response(202, "ignored")
+    parsed = parse_pascal_command(text)
+    if parsed is None:
+        return _response(202, "ignored")
+    verb, argument = parsed
+
+    if event == "issue_comment":
+        issue = payload.get("issue")
+        if not isinstance(issue, dict) or not isinstance(issue.get("pull_request"), dict):
+            return _response(202, "ignored")
+        number = issue.get("number")
+    else:  # pull_request_review_comment
+        pr = payload.get("pull_request")
+        if not isinstance(pr, dict):
+            return _response(202, "ignored")
+        number = pr.get("number")
+
+    repository = payload.get("repository")
+    installation = payload.get("installation")
+    repo_name = repository.get("full_name") if isinstance(repository, dict) else None
+    installation_id = installation.get("id") if isinstance(installation, dict) else None
+    if (
+        not isinstance(repo_name, str)
+        or isinstance(number, bool)
+        or not isinstance(number, int)
+        or number <= 0
+        or isinstance(installation_id, bool)
+        or not isinstance(installation_id, int)
+        or installation_id <= 0
+    ):
+        logger.warning("webhook %s rejected: invalid_payload (comment command)", delivery_id)
+        return _response(400, "invalid_payload")
+
+    actor = user.get("login") if isinstance(user, dict) else None
+    source_comment_id = comment.get("id")
+    try:
+        command_id = store.record_command(
+            repo=repo_name,
+            number=number,
+            installation_id=installation_id,
+            command=verb,
+            argument=argument[:50] if argument else None,
+            actor=actor if isinstance(actor, str) else None,
+            source_comment_id=(
+                source_comment_id
+                if isinstance(source_comment_id, int)
+                and not isinstance(source_comment_id, bool)
+                and source_comment_id > 0
+                else None
+            ),
+        )
+    except ValueError:
+        return _response(400, "invalid_payload")
+    except sqlite3.Error:
+        logger.error("webhook %s queue_unavailable", delivery_id, exc_info=True)
+        return _response(503, "queue_unavailable")
+    logger.info(
+        "webhook %s command=%s %s#%s queued command=%s",
+        delivery_id, verb, repo_name, number, command_id,
+    )
+    return _response(202, "command_queued")

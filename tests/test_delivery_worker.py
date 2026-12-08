@@ -861,6 +861,129 @@ def test_worker_status_failure_never_blocks_the_review(tmp_path, monkeypatch):
     assert len(github.statuses) == 2  # both posts attempted, both swallowed
 
 
+class ConversationalGitHub(FakeGitHub):
+    def __init__(self, *, review_comments=()):
+        super().__init__()
+        self.issue_comments = []
+        self._review_comments = list(review_comments)
+
+    def create_issue_comment(self, repo, number, installation_id, body):
+        self.issue_comments.append((repo, number, body))
+        return 777
+
+    def list_review_comments(self, repo, number, installation_id):
+        return list(self._review_comments)
+
+
+_STORED_FINDING = {
+    "path": "src/a.py", "line": 1, "side": "RIGHT",
+    "body": "**[major/correctness] Bug**\n\nIt breaks.",
+}
+
+
+def _seed_stored_review(store, comments):
+    """Persist a completed review result for PR 17 under a different head."""
+    import hashlib as _hashlib
+
+    seed = store.enqueue_review(
+        delivery_id="seed-delivery",
+        payload_sha256=_hashlib.sha256(b"seed").hexdigest(),
+        repo="owner/repo", number=17, head_sha="c" * 40,
+        installation_id=3, prompt_version=PROMPT_VERSION,
+    )
+    claim = store.claim_next(worker_id="seed")
+    assert claim is not None and claim.job_id == seed.job_id
+    store.save_review_result(
+        claim.job_id, "seed-marker", {"comments": comments}, state="dry_run"
+    )
+    store.finish(claim.job_id, claim.lease_token, now=time.time(), state="complete")
+
+
+def test_worker_drains_explain_command_with_stored_finding_reply(tmp_path, monkeypatch):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _seed_stored_review(store, [_STORED_FINDING])
+    store.record_command(
+        repo="owner/repo", number=17, installation_id=3,
+        command="explain", argument="1", actor="alice",
+    )
+    _job(store)
+    github = ConversationalGitHub()
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, github), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "dry_run"
+    assert len(github.issue_comments) == 1
+    repo, number, body = github.issue_comments[0]
+    assert (repo, number) == ("owner/repo", 17)
+    assert body.startswith("@alice Finding #1 of 1 at `src/a.py:1`:")
+    assert "**[major/correctness] Bug**" in body
+    assert store.pending_commands() == []
+
+
+def test_worker_drains_review_command_and_enqueues_current_head(tmp_path, monkeypatch):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    store.record_command(
+        repo="owner/repo", number=17, installation_id=3, command="review", actor="alice",
+    )
+    github = ConversationalGitHub()
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, github), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    # No job was queued by the webhook: the drain enqueues at the current
+    # head (FakeGitHub reports "a"*40) and this same run_once claims it.
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "dry_run"
+    assert store.pending_commands() == []
+
+
+def test_worker_explain_replies_for_usage_and_out_of_range(tmp_path, monkeypatch):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _seed_stored_review(store, [_STORED_FINDING])
+    store.record_command(repo="owner/repo", number=17, installation_id=3,
+                         command="explain", argument="5", actor="bob")
+    store.record_command(repo="owner/repo", number=17, installation_id=3,
+                         command="explain", actor="bob")
+    github = ConversationalGitHub()
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, github), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    assert worker.run_once(worker_id="test", now=time.time()) is None
+    bodies = [body for _, _, body in github.issue_comments]
+    assert len(bodies) == 2
+    assert "couldn't find finding #5" in bodies[0]
+    assert "Usage: `@pascal explain <finding-number>`" in bodies[1]
+    assert store.pending_commands() == []
+
+
+def test_worker_polls_reaction_feedback_for_stored_findings(tmp_path, monkeypatch):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _seed_stored_review(store, [_STORED_FINDING])
+    _job(store)
+    github = ConversationalGitHub(review_comments=[
+        {"id": 99, "path": "src/a.py", "line": 1, "body": _STORED_FINDING["body"],
+         "reactions": {"+1": 2, "-1": 1, "total_count": 3}},
+        {"id": 100, "path": "src/other.py", "line": 1, "body": "not pascal's",
+         "reactions": {"+1": 5}},
+    ])
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, github), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "dry_run"
+    rows = store.feedback_for("owner/repo", 17)
+    assert [(r["comment_id"], r["sentiment"], r["reaction_count"]) for r in rows] == [
+        (99, "negative", 1), (99, "positive", 2),
+    ]
+
+
 def test_worker_truncates_context_to_total_budget(tmp_path, monkeypatch):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     job = _job(store)

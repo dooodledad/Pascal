@@ -396,3 +396,49 @@ class GitHubApp:
             installation_id,
             payload,
         )
+    def create_issue_comment(
+        self, repo: str, number: int, installation_id: int, body: str
+    ) -> int:
+        """Post a conversation comment on a PR (e.g. `@pascal explain` replies)."""
+        self._validate_pr_number(number)
+        if not isinstance(body, str) or not body.strip():
+            raise ValueError("comment body is required")
+        result = self._api_json(
+            "POST",
+            f"{self._repo_path(repo)}/issues/{number}/comments",
+            installation_id,
+            {"body": body},
+        )
+        if not isinstance(result, dict):
+            raise ValueError("GitHub returned an invalid comment record")
+        comment_id = result.get("id")
+        if (
+            isinstance(comment_id, bool)
+            or not isinstance(comment_id, int)
+            or comment_id <= 0
+        ):
+            raise ValueError("GitHub comment response has no valid id")
+        return comment_id
+
+    def list_review_comments(
+        self, repo: str, number: int, installation_id: int
+    ) -> list[dict]:
+        """List review (inline) comments, incl. reaction summaries.
+
+        Used to poll 👍/👎 counts on Pascal's posted findings into the
+        feedback store (GitHub sends no reaction webhooks).
+        """
+        self._validate_pr_number(number)
+        base = f"{self._repo_path(repo)}/pulls/{number}/comments"
+        comments = []
+        for page in range(1, 31):
+            query = urlencode({"per_page": 100, "page": page})
+            result = self._api_json("GET", f"{base}?{query}", installation_id)
+            if not isinstance(result, list) or any(
+                not isinstance(c, dict) for c in result
+            ):
+                raise ValueError("GitHub returned invalid review comments")
+            comments.extend(result)
+            if len(result) < 100:
+                return comments
+        raise ValueError("pull request exceeds the supported 3000-comment page bound")
