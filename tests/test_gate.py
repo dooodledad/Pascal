@@ -89,6 +89,59 @@ def test_expert_agreement_keeps_only_multi_expert_findings():
     assert lone not in out
 
 
+def test_expert_agreement_within_window_across_line_buckets():
+    """Lines 5 and 7 are within ±3 even though they fall in different //3 buckets."""
+    from engine.gate import filter_expert_agreement
+
+    a = _c(line=5, title="same bug", expert_origin="correctness")
+    b = _c(line=7, title="same bug", expert_origin="security")
+
+    out = filter_expert_agreement([a, b], min_experts=2)
+
+    assert out == [a]  # both survived the gate; dedupe keeps one
+
+
+def test_expert_agreement_same_location_different_titles():
+    from engine.gate import filter_expert_agreement
+
+    a = _c(line=5, title="bug one", expert_origin="correctness")
+    b = _c(line=7, title="bug two", expert_origin="security")
+
+    out = filter_expert_agreement([a, b], min_experts=2)
+
+    assert out == [a]
+
+
+def test_expert_agreement_identical_title_at_distant_lines():
+    from engine.gate import filter_expert_agreement
+
+    a = _c(line=10, title="identical title", expert_origin="correctness")
+    b = _c(line=200, title="Identical Title", expert_origin="security")
+
+    out = filter_expert_agreement([a, b], min_experts=2)
+
+    assert out == [a]
+
+
+def test_expert_agreement_requires_distinct_experts():
+    """A single expert duplicated must not satisfy min_experts=2."""
+    from engine.gate import filter_expert_agreement
+
+    a = _c(line=10, title="dup", expert_origin="correctness")
+    b = _c(line=10, title="dup", expert_origin="correctness")
+
+    assert filter_expert_agreement([a, b], min_experts=2) == []
+
+
+def test_expert_agreement_distant_lines_different_titles_disagree():
+    from engine.gate import filter_expert_agreement
+
+    a = _c(line=10, title="one", expert_origin="correctness")
+    b = _c(line=50, title="two", expert_origin="security")
+
+    assert filter_expert_agreement([a, b], min_experts=2) == []
+
+
 def test_expert_agreement_min_experts_one_is_identity():
     from engine.gate import filter_expert_agreement
 

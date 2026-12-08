@@ -173,27 +173,48 @@ def apply_gate(
 
 
 def filter_expert_agreement(comments: list[Comment], min_experts: int = 2) -> list[Comment]:
-    """Require at least min_experts to agree on a finding.
-    
-    Agreement = same file + line within ±3, or identical title.
-    Only counts comments with non-empty expert_origin.
+    """Require at least min_experts distinct experts to agree on a finding.
+
+    Agreement = same file + line within ±3, or identical (normalized) title.
+    Agreement is not transitive, so findings are grouped as connected
+    components under that relation. Only comments with non-empty
+    expert_origin are grouped/counted; unattributed comments pass through.
     """
     if min_experts <= 1:
         return list(comments)
-    
-    # Group by (path, line bucket, title) to find agreements
-    by_key: dict[tuple, list[Comment]] = {}
-    for c in comments:
-        if not c.expert_origin:
-            continue
-        line_bucket = c.line // 3
-        key = (c.path, line_bucket, c.title.strip().lower())
-        by_key.setdefault(key, []).append(c)
-    
-    # Keep comments where agreement count >= min_experts
-    agreed_keys = {k for k, cs in by_key.items() if len(cs) >= min_experts}
-    result = [c for c in comments if c.expert_origin and ((c.path, c.line // 3, c.title.strip().lower()) in agreed_keys)]
-    
+
+    attributed = [c for c in comments if c.expert_origin]
+
+    # Union-find over attributed comments, joined when they agree.
+    parent = list(range(len(attributed)))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for i, a in enumerate(attributed):
+        for j in range(i + 1, len(attributed)):
+            b = attributed[j]
+            same_location = a.path == b.path and abs(a.line - b.line) <= 3
+            title_a = a.title.strip().lower()
+            same_title = bool(title_a) and title_a == b.title.strip().lower()
+            if same_location or same_title:
+                ra, rb = find(i), find(j)
+                if ra != rb:
+                    parent[rb] = ra
+
+    groups: dict[int, set[str]] = {}
+    for i, c in enumerate(attributed):
+        groups.setdefault(find(i), set()).add(c.expert_origin)
+
+    kept = {
+        i
+        for i, c in enumerate(attributed)
+        if len(groups[find(i)]) >= min_experts
+    }
+    result = [c for i, c in enumerate(attributed) if i in kept]
     # Also keep comments without expert_origin (single-expert fallback)
     result.extend(c for c in comments if not c.expert_origin)
     # Dedupe result
