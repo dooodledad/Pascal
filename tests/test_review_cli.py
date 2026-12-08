@@ -57,6 +57,50 @@ def test_parse_unified_diff_splits_files_and_keeps_hunks():
     assert by_name["logo.png"] == ""
 
 
+def test_parse_unified_diff_hunk_body_lookalikes_are_not_headers():
+    """Removed `-- x` / added `++ x` lines arrive as ---/+++ lookalikes
+    inside hunks and must stay body, not corrupt filename/patch."""
+    diff = (
+        "diff --git a/q.sql b/q.sql\n"
+        "--- a/q.sql\n"
+        "+++ b/q.sql\n"
+        "@@ -1,2 +1,2 @@\n"
+        "--- old_idx\n"
+        "+++ x\n"
+        " context\n"
+    )
+    files = cli.parse_unified_diff(diff)
+    assert files[0]["filename"] == "q.sql"
+    assert "--- old_idx\n" in files[0]["patch"]
+    assert "+++ x\n" in files[0]["patch"]
+
+
+def test_parse_unified_diff_unescapes_octal_quoted_paths():
+    diff = (
+        'diff --git "a/\\303\\251.txt" "b/\\303\\251.txt"\n'
+        '--- "a/\\303\\251.txt"\n'
+        '+++ "b/\\303\\251.txt"\n'
+        "@@ -1 +1 @@\n"
+        "-old\n"
+        "+new\n"
+    )
+    files = cli.parse_unified_diff(diff)
+    assert files[0]["filename"] == "é.txt"
+    assert "+new" in files[0]["patch"]
+
+
+def test_fetch_diff_passes_errors_replace_to_runner():
+    seen = {}
+
+    def runner(args, **kwargs):
+        seen.update(kwargs)
+        return _FakeResult(stdout="")
+
+    cli.fetch_diff(runner=runner)
+    assert seen["errors"] == "replace"
+    assert seen["text"] is True
+
+
 def test_build_pr_from_diff_shape():
     pr = cli.build_pr_from_diff(SAMPLE_DIFF, title="T")
     assert pr["title"] == "T" and pr["body"] == ""

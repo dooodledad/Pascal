@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 
@@ -36,16 +37,47 @@ _PROMPT_ONLY_FIELDS = (
 )
 
 
+def _unquote_git_path(raw: str) -> str:
+    """Unescape a git C-style quoted path (`"b/\\303\\251.txt"` → `b/é.txt`).
+
+    Git quotes non-ASCII paths as octal byte escapes under the default
+    core.quotepath; json.loads rejects those, so decode octal escapes
+    to bytes and UTF-8-decode the result instead.
+    """
+    if len(raw) < 2 or raw[0] != '"' or raw[-1] != '"':
+        return raw
+    body = raw[1:-1]
+    out = bytearray()
+    i = 0
+    simple = {"n": 10, "t": 9}
+    while i < len(body):
+        ch = body[i]
+        if ch == "\\" and i + 1 < len(body):
+            nxt = body[i + 1]
+            if nxt in "01234567":
+                j = i + 1
+                while j < len(body) and j < i + 4 and body[j] in "01234567":
+                    j += 1
+                out.append(int(body[i + 1:j], 8))
+                i = j
+            elif nxt in simple:
+                out.append(simple[nxt])
+                i += 2
+            else:  # \" and \\ (and any other escaped char, taken literally)
+                out.extend(nxt.encode("utf-8"))
+                i += 2
+        else:
+            out.extend(ch.encode("utf-8"))
+            i += 1
+    return out.decode("utf-8", errors="replace")
+
+
 def _diff_target_path(line: str, fallback: str) -> str:
     """Path from a `+++ b/<path>` / `--- a/<path>` header line."""
     raw = line[4:].strip()
     if raw == "/dev/null":
         return fallback
-    if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
-        try:
-            raw = json.loads(raw)  # git C-style quoting is JSON-compatible here
-        except ValueError:
-            raw = raw.strip('"')
+    raw = _unquote_git_path(raw)
     for prefix in ("a/", "b/"):
         if raw.startswith(prefix):
             return raw[len(prefix):]
@@ -68,24 +100,33 @@ def parse_unified_diff(diff: str) -> list[dict]:
             # Fallback name for files without ---/+++ headers (binary,
             # mode-only): the b-side of `diff --git a/<path> b/<path>`.
             rest = line[len("diff --git "):]
-            fallback = rest.split(" b/", 1)[1] if " b/" in rest else ""
-            current = {"filename": fallback.strip().strip('"'), "patch": ""}
+            if rest.startswith('"'):
+                tokens = re.findall(r'"(?:\\.|[^"\\])*"', rest)
+                fallback = _unquote_git_path(tokens[1]) if len(tokens) >= 2 else ""
+                fallback = fallback[2:] if fallback.startswith("b/") else fallback
+            else:
+                fallback = rest.split(" b/", 1)[1] if " b/" in rest else ""
+                fallback = fallback.strip().strip('"')
+            current = {"filename": fallback, "patch": ""}
             files.append(current)
             old_path = ""
             continue
         if current is None:
             continue
-        if line.startswith("--- "):
-            old_path = _diff_target_path(line, "")
+        if not current["patch"]:
+            # Still in this file's header region: only ---/+++ (and the
+            # first @@, which starts the patch) are meaningful. Once a
+            # hunk has started, EVERY line is body until the next
+            # `diff --git` — a removed line `-- foo` arrives as
+            # `--- foo` and must not be reparsed as a file header.
+            if line.startswith("--- "):
+                old_path = _diff_target_path(line, "")
+            elif line.startswith("+++ "):
+                current["filename"] = _diff_target_path(line, old_path)
+            elif line.startswith("@@"):
+                current["patch"] += line + "\n"
             continue
-        if line.startswith("+++ "):
-            current["filename"] = _diff_target_path(line, old_path)
-            continue
-        if line.startswith("@@"):
-            current["patch"] += line + "\n"
-            continue
-        if current["patch"]:
-            current["patch"] += line + "\n"
+        current["patch"] += line + "\n"
     return [f for f in files if f["filename"]]
 
 
@@ -105,7 +146,11 @@ def fetch_diff(
         args = ["git", "diff", "--staged"]
     else:
         args = ["git", "diff", "HEAD"]
-    result = runner(args, capture_output=True, text=True, cwd=cwd, check=False)
+    # errors="replace": a changed line in a legacy-encoded file must not
+    # crash the CLI with UnicodeDecodeError — review what we can decode.
+    result = runner(
+        args, capture_output=True, text=True, errors="replace", cwd=cwd, check=False
+    )
     if result.returncode != 0:
         detail = (result.stderr or "").strip() or f"git diff exited {result.returncode}"
         raise RuntimeError(detail)
