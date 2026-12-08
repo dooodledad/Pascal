@@ -104,7 +104,7 @@ To have a fully working end-to-end review system, create and configure a GitHub 
 5. **Permissions** (Repository permissions):
    - **Pull requests**: Read & write
    - **Contents**: Read
-   - **Commit statuses**: Read & write (optional, for status feedback)
+   - **Commit statuses**: Read & write (posts the `pascal/review` pending/success/failure status on each PR head; without it, status feedback is skipped and reviews still post)
    - **Issues**: Read & write (optional, for future conversational features)
    - **Metadata**: Read (auto-granted)
 6. **Subscribe to events** (Repository events):

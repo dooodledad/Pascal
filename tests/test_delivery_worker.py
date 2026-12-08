@@ -799,6 +799,68 @@ def test_worker_skips_review_when_every_path_is_skipped(tmp_path, monkeypatch):
     assert result is not None and result["status"] == "skipped"
 
 
+class StatusGitHub(FakeGitHub):
+    def __init__(self, *, fail_status=False):
+        super().__init__()
+        self.statuses = []
+        self.fail_status = fail_status
+
+    def create_status(self, repo, sha, installation_id, state, description):
+        self.statuses.append((repo, sha, installation_id, state, description))
+        if self.fail_status:
+            raise RuntimeError("statuses permission missing")
+
+
+def test_worker_posts_pending_then_success_status(tmp_path, monkeypatch):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    github = StatusGitHub()
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, github), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "dry_run"
+    assert github.statuses == [
+        ("owner/repo", "a" * 40, 3, "pending", "Pascal review in progress"),
+        ("owner/repo", "a" * 40, 3, "success", "Pascal review complete (dry run)"),
+    ]
+
+
+def test_worker_posts_failure_status_with_reason_when_blocked(tmp_path, monkeypatch):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store, prompt_version="v-ancient")
+    github = StatusGitHub()
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, github), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "blocked"
+    assert result["reason"] == "unsupported prompt version"
+    assert github.statuses == [
+        ("owner/repo", "a" * 40, 3, "pending", "Pascal review in progress"),
+        ("owner/repo", "a" * 40, 3, "failure",
+         "Pascal review blocked: unsupported prompt version"),
+    ]
+
+
+def test_worker_status_failure_never_blocks_the_review(tmp_path, monkeypatch):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    github = StatusGitHub(fail_status=True)
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, github), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "dry_run"
+    assert len(github.statuses) == 2  # both posts attempted, both swallowed
+
+
 def test_worker_truncates_context_to_total_budget(tmp_path, monkeypatch):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     job = _job(store)

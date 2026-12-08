@@ -250,6 +250,29 @@ def test_list_directory_returns_only_plain_file_names(tmp_path, monkeypatch):
         app.list_directory("o/r", ".pascal/rules", "not-a-sha", 3)
 
 
+def test_create_status_posts_to_statuses_api_with_truncated_description(tmp_path, monkeypatch):
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    calls = []
+
+    def fake_api(method, api_path, installation_id, payload=None):
+        calls.append((method, api_path, installation_id, payload))
+        return {"id": 1}
+
+    monkeypatch.setattr(app, "_api_json", fake_api)
+    app.create_status("owner/repo", "a" * 40, 3, "pending", "x" * 200)
+    assert calls == [(
+        "POST",
+        f"/repos/owner/repo/statuses/{'a' * 40}",
+        3,
+        {"state": "pending", "context": "pascal/review", "description": "x" * 140},
+    )]
+    with pytest.raises(ValueError, match="hex SHA"):
+        app.create_status("o/r", "nope", 3, "success", "d")
+    with pytest.raises(ValueError, match="state"):
+        app.create_status("o/r", "a" * 40, 3, "green", "d")
+
+
 def test_get_file_contents_validates_path_and_ref(tmp_path):
     path, _ = _key_file(tmp_path)
     app = GitHubApp(app_id="12345", private_key_path=path)

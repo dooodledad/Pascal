@@ -179,8 +179,16 @@ class DeliveryWorker:
             except KeyError:
                 prior = None
             if prior is not None:
-                return self._resume(claim, prior, current)
-            return self._review(claim, current)
+                result = self._resume(claim, prior, current)
+            else:
+                # Fresh job: make the queued/running state visible on the
+                # PR immediately, before the (slow) model work starts.
+                self._post_review_status(
+                    claim, "pending", "Pascal review in progress"
+                )
+                result = self._review(claim, current)
+            self._post_result_status(claim, result)
+            return result
         except SpendAttemptUnsettled as exc:
             attempts = self.store.spend_attempts(claim.job_id)
             recoverable = exc.recoverable
@@ -201,6 +209,9 @@ class DeliveryWorker:
                 self.store.finish(
                     claim.job_id, claim.lease_token, now=current, state="blocked"
                 )
+                self._post_review_status(
+                    claim, "failure", "Pascal review blocked: spend attempt unsettled"
+                )
                 return {"job_id": claim.job_id, "status": "blocked"}
             logger.warning("review job %s awaiting spend reconciliation", claim.job_id)
             return {"job_id": claim.job_id, "status": "retry_later"}
@@ -212,6 +223,13 @@ class DeliveryWorker:
             )
             self.store.finish(
                 claim.job_id, claim.lease_token, now=current, state="blocked"
+            )
+            reason = {
+                BudgetExceeded: "budget exceeded",
+                UnpriceableRoute: "unpriceable route",
+            }.get(type(exc), type(exc).__name__)
+            self._post_review_status(
+                claim, "failure", f"Pascal review blocked: {reason}"
             )
             return {"job_id": claim.job_id, "status": "blocked"}
         except (
@@ -240,15 +258,67 @@ class DeliveryWorker:
             raise ValueError("pull request is no longer the queued open head")
         return pull
 
+    def _post_review_status(self, claim: JobClaim, state: str, description: str) -> None:
+        """Best-effort commit status (issue #15): a status failure (missing
+        permission, API error, a client without create_status) must never
+        block or alter the review result itself."""
+        create_status = getattr(self.github, "create_status", None)
+        if create_status is None:
+            return
+        try:
+            create_status(
+                claim.repo, claim.head_sha, claim.installation_id, state, description
+            )
+        except Exception:  # noqa: BLE001 — status feedback is best-effort
+            logger.debug("review status post skipped (%s)", state)
+
+    def _post_result_status(self, claim: JobClaim, result: dict) -> None:
+        """Map a terminal job result to a commit status.
+
+        Success means the review job completed (posted, dry-run, or
+        nothing postable) — the findings themselves live in the posted
+        review. Blocked jobs surface their reason; non-terminal results
+        (retry_later, post_uncertain) leave the pending status standing.
+        """
+        status = result.get("status")
+        if status == "blocked":
+            reason = result.get("reason")
+            detail = f": {reason}" if isinstance(reason, str) and reason else ""
+            self._post_review_status(
+                claim, "failure", f"Pascal review blocked{detail}"
+            )
+        elif status == "skipped":
+            self._post_review_status(
+                claim, "success", "Pascal review skipped by repo config"
+            )
+        elif status == "dry_run":
+            self._post_review_status(
+                claim, "success", "Pascal review complete (dry run)"
+            )
+        elif status == "no_comments":
+            self._post_review_status(
+                claim, "success", "Pascal review complete: no postable findings"
+            )
+        elif status in ("posted", "complete"):
+            self._post_review_status(claim, "success", "Pascal review posted")
+
     def _review(self, claim: JobClaim, now: float) -> dict:
         if claim.prompt_version != PROMPT_VERSION:
             self.store.finish(claim.job_id, claim.lease_token, now=now, state="blocked")
-            return {"job_id": claim.job_id, "status": "blocked"}
+            return {
+                "job_id": claim.job_id,
+                "status": "blocked",
+                "reason": "unsupported prompt version",
+            }
         try:
             pull = self._current_pr(claim)
         except ValueError:
             self.store.finish(claim.job_id, claim.lease_token, now=now, state="blocked")
-            return {"job_id": claim.job_id, "status": "blocked"}
+            return {
+                "job_id": claim.job_id,
+                "status": "blocked",
+                "reason": "PR head changed or no longer open",
+            }
         # Per-repo config/rules come from the PR's base SHA: a PR author
         # must not be able to weaken their own review (or inject rules)
         # by editing .pascal/ files in the same PR. Best-effort inside.
@@ -335,7 +405,11 @@ class DeliveryWorker:
         self.store.save_review_result(claim.job_id, marker, result, state=state)
         if state == "blocked":
             self.store.finish(claim.job_id, claim.lease_token, now=now, state="blocked")
-            return {"job_id": claim.job_id, "status": "blocked"}
+            return {
+                "job_id": claim.job_id,
+                "status": "blocked",
+                "reason": "attestation unavailable",
+            }
         if self.dry_run:
             self.store.finish(
                 claim.job_id, claim.lease_token, now=now, state="complete"
@@ -515,7 +589,11 @@ class DeliveryWorker:
                     claim.job_id, marker, "required spend attestation unavailable"
                 )
             self.store.finish(claim.job_id, claim.lease_token, now=now, state="blocked")
-            return {"job_id": claim.job_id, "status": "blocked"}
+            return {
+                "job_id": claim.job_id,
+                "status": "blocked",
+                "reason": "attestation unavailable",
+            }
         try:
             pull = self._current_pr(claim)
             remote_reviews = self.github.list_reviews(
@@ -531,7 +609,11 @@ class DeliveryWorker:
                 claim.job_id, marker, "PR head changed before review submission"
             )
             self.store.finish(claim.job_id, claim.lease_token, now=now, state="blocked")
-            return {"job_id": claim.job_id, "status": "blocked"}
+            return {
+                "job_id": claim.job_id,
+                "status": "blocked",
+                "reason": "PR head changed before review submission",
+            }
         matches = [
             review
             for review in remote_reviews

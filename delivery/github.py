@@ -355,3 +355,44 @@ class GitHubApp:
         ):
             raise ValueError("GitHub review response has no valid id")
         return review_id
+
+    def create_status(
+        self,
+        repo: str,
+        sha: str,
+        installation_id: int,
+        state: str,
+        description: str,
+        *,
+        context: str = "pascal/review",
+        target_url: str | None = None,
+    ) -> None:
+        """Post a commit status (issue #15) so review progress is visible
+        on the PR itself while queued/running/blocked — a blocked job
+        must not fail silently.
+
+        ``state`` is the job state (pending/success/failure/error), not a
+        verdict on the code: success means the review job completed.
+        Descriptions are truncated to GitHub's 140-char limit.
+        """
+        if not isinstance(sha, str) or not re.fullmatch(
+            r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", sha
+        ):
+            raise ValueError("status sha must be a 40- or 64-character hex SHA")
+        if state not in ("pending", "success", "error", "failure"):
+            raise ValueError("status state must be pending, success, error, or failure")
+        if not isinstance(context, str) or not context:
+            raise ValueError("status context is required")
+        payload: dict = {
+            "state": state,
+            "context": context,
+            "description": str(description)[:140],
+        }
+        if target_url:
+            payload["target_url"] = target_url
+        self._api_json(
+            "POST",
+            f"{self._repo_path(repo)}/statuses/{sha}",
+            installation_id,
+            payload,
+        )
