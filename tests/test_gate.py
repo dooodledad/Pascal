@@ -142,6 +142,31 @@ def test_expert_agreement_distant_lines_different_titles_disagree():
     assert filter_expert_agreement([a, b], min_experts=2) == []
 
 
+def test_expert_agreement_identical_title_in_different_files_disagrees():
+    """Title agreement requires the same file, like location agreement."""
+    from engine.gate import filter_expert_agreement
+
+    a = _c(path="a.py", line=10, title="same bug", expert_origin="correctness")
+    b = _c(path="b.py", line=10, title="same bug", expert_origin="security")
+
+    assert filter_expert_agreement([a, b], min_experts=2) == []
+
+
+def test_expert_agreement_chain_does_not_carry_a_finding_over_threshold():
+    """A agrees only with B (same expert) and B with C: A is dropped, B/C kept
+    (then deduped to B). Agreement is direct, not transitive via components."""
+    from engine.gate import filter_expert_agreement
+
+    a = _c(line=10, title="x", expert_origin="correctness")
+    b = _c(line=500, title="x", expert_origin="correctness")  # title-agrees with a
+    c = _c(line=501, title="y", expert_origin="security")     # location-agrees with b
+
+    out = filter_expert_agreement([a, b, c], min_experts=2)
+
+    assert a not in out
+    assert out == [b]
+
+
 def test_expert_agreement_min_experts_one_is_identity():
     from engine.gate import filter_expert_agreement
 
