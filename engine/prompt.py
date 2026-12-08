@@ -317,15 +317,24 @@ def _truncate(patch: str, max_lines: int = MAX_PATCH_LINES) -> str:
 def _compute_caps(files: list[dict]) -> list[int]:
     """Per-file line caps so the whole diff fits MAX_TOTAL_LINES.
 
-    Under budget: every file gets the full per-file cap. Over budget: each
-    file gets a proportional share of the budget (floored at MIN_FILE_LINES)
-    so no changed file is dropped entirely.
+    Under budget: every file gets the full per-file cap (bounded by its own
+    line count). Over budget: each file gets a proportional share of the
+    budget, with MIN_FILE_LINES as a floor target so no changed file is
+    dropped entirely. The floor is scaled down when the file count is high
+    (``MAX_TOTAL_LINES // len(files)``) so the returned caps always sum to
+    at most MAX_TOTAL_LINES.
     """
     counts = [len(f["patch"].splitlines()) for f in files]
     total = sum(counts)
     if total <= MAX_TOTAL_LINES:
-        return [MAX_PATCH_LINES] * len(files)
-    return [max(MIN_FILE_LINES, int(MAX_TOTAL_LINES * n / total)) for n in counts]
+        return [min(MAX_PATCH_LINES, n) for n in counts]
+    floor = min(MIN_FILE_LINES, MAX_TOTAL_LINES // len(files))
+    caps = [floor] * len(files)
+    remaining = MAX_TOTAL_LINES - floor * len(files)
+    caps = [cap + remaining * n // total for cap, n in zip(caps, counts)]
+    for i in range(MAX_TOTAL_LINES - sum(caps)):
+        caps[i % len(caps)] += 1
+    return caps
 
 
 def _compute_context_caps(files: list[dict]) -> list[int]:

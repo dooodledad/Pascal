@@ -5,6 +5,7 @@ from engine.prompt import (
     MAX_TOTAL_LINES,
     PROMPT_VERSION,
     SYSTEM_V15,
+    _compute_caps,
     build_messages,
     build_messages_v15,
 )
@@ -60,6 +61,27 @@ def test_total_size_capped_proportionally():
     assert diff_lines <= MAX_TOTAL_LINES + 20 * 2  # slack for per-file floor
     # and proportional: no single file keeps its full 500 lines
     assert all("truncated" in f["patch"] for f in payload["files"])
+
+
+def _files(counts):
+    return [{"path": f"f{i}.py", "patch": "\n".join("+x" for _ in range(n))}
+            for i, n in enumerate(counts)]
+
+
+def test_compute_caps_never_exceeds_total_budget():
+    """Sum of caps <= MAX_TOTAL_LINES in both branches, however many files."""
+    for counts in ([100] * 200, [100] * 10, [500] * 20, [10000], [10000, 10],
+                   [1] * 199 + [19801], [10] * 2000, [0, 0, 5000]):
+        caps = _compute_caps(_files(counts))
+        assert len(caps) == len(counts)
+        assert sum(caps) <= MAX_TOTAL_LINES, counts[:3]
+
+
+def test_compute_caps_typical_proportional_shares_unchanged():
+    # 20 equal files over budget: 75 lines each, as before the floor fix.
+    assert _compute_caps(_files([500] * 20)) == [75] * 20
+    # Under budget: per-file cap bounded by the file's own size.
+    assert _compute_caps(_files([100, 900])) == [100, 400]
 
 
 def test_repository_context_is_bounded_and_marked_as_untrusted_source():
