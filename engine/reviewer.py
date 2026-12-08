@@ -79,11 +79,11 @@ def _review_files_batch(pr: dict, files: list[dict], settings: Settings, *, budg
     prompt_version = settings.prompt_version
     if prompt_version in ("v8", "v9"):
         build = build_messages_v9 if prompt_version == "v9" else build_messages_v8
-        messages = build(pr.get("title", ""), pr.get("body") or "", files)
+        messages = build(pr.get("title", ""), pr.get("body") or "", files, rules=pr.get("rules"))
     elif prompt_version == "v7":
-        messages = build_messages_v7(pr.get("title", ""), pr.get("body") or "", files)
+        messages = build_messages_v7(pr.get("title", ""), pr.get("body") or "", files, rules=pr.get("rules"))
     else:
-        messages = build_messages(pr.get("title", ""), pr.get("body") or "", files)
+        messages = build_messages(pr.get("title", ""), pr.get("body") or "", files, rules=pr.get("rules"))
     kwargs = {"budget": budget} if budget is not None else {}
     text = chat(messages, settings, prompt_version, **kwargs)
     if settings.prompt_version in ("v8", "v9"):
@@ -93,7 +93,7 @@ def _review_files_batch(pr: dict, files: list[dict], settings: Settings, *, budg
     else:
         comments = [c for c in (to_comment(d) for d in parse_findings(text)) if c is not None]
     comments, _ = filter_added_line_comments(comments, [f for f in files if f.get("patch")])
-    comments = apply_gate(comments, settings.min_confidence, settings.allow_nits, settings.category_thresholds)
+    comments = apply_gate(comments, settings.min_confidence, settings.allow_nits, settings.category_thresholds, max_comments=getattr(settings, "max_comments", None))
     return sorted(comments, key=lambda c: c.sort_key())
 
 
@@ -424,7 +424,7 @@ def review_pr(pr: dict, settings: Settings, *, budget=None) -> list[Comment]:
         build = build_messages
         parse = parse_findings_v8  # v8 parser tolerates findings without quotes
 
-    messages = build(pr.get("title", ""), pr.get("body") or "", pr.get("files", []))
+    messages = build(pr.get("title", ""), pr.get("body") or "", pr.get("files", []), rules=pr.get("rules"))
     kwargs = {"budget": budget} if budget is not None else {}
     text = chat(messages, settings, prompt_version, **kwargs)
     if prompt_version == "v15":
@@ -436,7 +436,7 @@ def review_pr(pr: dict, settings: Settings, *, budget=None) -> list[Comment]:
     comments = [c for c in (to_comment(d) for d in raw_findings) if c is not None]
     comments, _ = filter_added_line_comments(comments, pr.get("files") or [])
     comments = sorted(
-        apply_gate(comments, settings.min_confidence, settings.allow_nits, settings.category_thresholds),
+        apply_gate(comments, settings.min_confidence, settings.allow_nits, settings.category_thresholds, max_comments=getattr(settings, "max_comments", None)),
         key=lambda c: c.sort_key(),
     )
     if getattr(settings, "verify", False) and comments and budget is not None:

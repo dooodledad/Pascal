@@ -310,6 +310,7 @@ class Settings:
     prompt_version: str = "v6"
     pass_mode: str = "single"  # "single" | "per_file" | "checklist"
     category_thresholds: dict | None = None
+    max_comments: int | None = None  # per-repo cap from .pascal/review.toml; None = uncapped
 
     def __post_init__(self) -> None:
         for name in (
@@ -324,6 +325,12 @@ class Settings:
                 finite = False
             if not finite:
                 raise ValueError(f"{name} must be finite")
+        if self.max_comments is not None and (
+            isinstance(self.max_comments, bool)
+            or not isinstance(self.max_comments, int)
+            or self.max_comments <= 0
+        ):
+            raise ValueError("max_comments must be a positive integer or None")
 
     @classmethod
     def from_env(

@@ -63,6 +63,31 @@ def test_review_pr_applies_gate_and_sorts(monkeypatch):
     assert out[0].title == "real"
 
 
+def test_review_pr_applies_max_comments_and_threads_rules(monkeypatch):
+    import json
+
+    payload = ('[{"path": "a.py", "line": 10, "severity": "minor",'
+               ' "category": "correctness", "title": "minor", "body": "b", "confidence": 0.99},'
+               ' {"path": "a.py", "line": 100, "severity": "blocker",'
+               ' "category": "correctness", "title": "blocker", "body": "b", "confidence": 0.8}]')
+    seen = {}
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        seen["messages"] = messages
+        return payload
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    pr = _pr()
+    pr["files"] = [{"path": "a.py", "patch": "@@ -9 +10 @@\n+x\n@@ -99 +100 @@\n+y"}]
+    pr["rules"] = [{"source": "AGENTS.md", "text": "Always add tests."}]
+
+    out = reviewer.review_pr(pr, _settings(max_comments=1))
+
+    assert [c.title for c in out] == ["blocker"]
+    user = json.loads(seen["messages"][1]["content"].split("\n", 1)[1])
+    assert user["review_rules"] == [{"source": "AGENTS.md", "text": "Always add tests."}]
+
+
 def test_review_pr_passes_optional_budget_to_client(monkeypatch):
     seen = {}
     budget = object()

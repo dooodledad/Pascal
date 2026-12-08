@@ -635,6 +635,12 @@ def test_worker_skips_repo_context_when_flag_disabled(tmp_path, monkeypatch):
 
     class NoContextGitHub(FakeGitHub):
         def get_file_contents(self, *a, **k):
+            # Repo config/rules fetches (issue #14) are a separate,
+            # always-on best-effort path; only repo *context* is gated
+            # by the setting this test pins.
+            path = a[1] if len(a) > 1 else ""
+            if path in (".pascal/review.toml", "AGENTS.md", "CLAUDE.md", ".cursorrules") or str(path).startswith(".pascal/rules/"):
+                return None
             raise AssertionError("context fetch must not run when disabled")
 
     github = NoContextGitHub()
@@ -650,6 +656,147 @@ def test_worker_skips_repo_context_when_flag_disabled(tmp_path, monkeypatch):
     result = worker.run_once(worker_id="test", now=time.time())
 
     assert result is not None and result["status"] == "dry_run"
+
+
+class RepoRulesGitHub(FakeGitHub):
+    """FakeGitHub + base/labels + .pascal files served at the BASE sha."""
+
+    BASE_SHA = "b" * 40
+
+    def __init__(self, files, *, labels=(), listing=("db.md",), pull_files=None):
+        super().__init__()
+        self.repo_files = files
+        self._labels = [{"name": name} for name in labels]
+        self._listing = list(listing)
+        self._pull_files = pull_files
+        self.refs = []
+
+    def get_pull_request(self, repo, number, installation_id):
+        pull = super().get_pull_request(repo, number, installation_id)
+        pull["base"] = {"sha": self.BASE_SHA}
+        pull["labels"] = self._labels
+        return pull
+
+    def list_pull_files(self, repo, number, installation_id):
+        if self._pull_files is not None:
+            return self._pull_files
+        return super().list_pull_files(repo, number, installation_id)
+
+    def get_file_contents(self, repo, path, ref, installation_id):
+        self.refs.append(ref)
+        return self.repo_files.get(path)
+
+    def list_directory(self, repo, path, ref, installation_id):
+        self.refs.append(ref)
+        return list(self._listing)
+
+
+def _repo_rules_worker(store, github, monkeypatch, captured):
+    def capture_review(pr, settings, *, budget):
+        captured["pr"] = pr
+        captured["settings"] = settings
+        return _fake_review(store)(pr, settings, budget=budget)
+
+    monkeypatch.setattr("delivery.worker.review_pr", capture_review)
+    return DeliveryWorker(
+        store, cast(GitHubApp, github), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+
+
+def test_worker_applies_repo_config_and_rules_from_base_sha(tmp_path, monkeypatch):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    github = RepoRulesGitHub(
+        files={
+            ".pascal/review.toml": (
+                "min_confidence = 0.9\nmax_comments = 2\n"
+                'skip_paths = ["src/skip.py"]\n'
+            ),
+            ".pascal/rules/db.md": "---\npaths: [src/db/**]\n---\nNever raw SQL.\n",
+            "AGENTS.md": "Always add tests.\n",
+        },
+        pull_files=[
+            {"filename": "src/a.py", "patch": "@@ -1 +1 @@\n-old\n+new"},
+            {"filename": "src/skip.py", "patch": "@@ -1 +1 @@\n-old\n+new"},
+            {"filename": "src/db/q.py", "patch": "@@ -1 +1 @@\n-old\n+new"},
+        ],
+    )
+    captured = {}
+    worker = _repo_rules_worker(store, github, monkeypatch, captured)
+
+    result = worker.run_once(worker_id="test", now=time.time())
+
+    assert result is not None and result["status"] == "dry_run"
+    # Config + rules fetched at the base SHA, never the PR head ("a"*40).
+    assert github.refs and all(ref == RepoRulesGitHub.BASE_SHA for ref in github.refs)
+    # skip_paths filtered before review; rules filtered to applicable ones.
+    assert [f["filename"] for f in captured["pr"]["files"]] == ["src/a.py", "src/db/q.py"]
+    assert captured["pr"]["rules"] == [
+        {"source": ".pascal/rules/db.md", "text": "Never raw SQL.", "paths": ["src/db/**"]},
+        {"source": "AGENTS.md", "text": "Always add tests."},
+    ]
+    # Repo config overrides the corresponding env settings.
+    assert captured["settings"].min_confidence == 0.9
+    assert captured["settings"].max_comments == 2
+    assert captured["settings"].allow_nits is False
+
+
+def test_worker_skips_review_on_skip_label_unless_always_review(tmp_path, monkeypatch):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    called = {}
+
+    def fail_review(pr, settings, *, budget):
+        called["yes"] = True
+        raise AssertionError("label-skipped PR must not be reviewed")
+
+    config_toml = 'skip_labels = ["skip-review"]\nalways_review_labels = ["must-review"]\n'
+    monkeypatch.setattr("delivery.worker.review_pr", fail_review)
+    github = RepoRulesGitHub(
+        files={".pascal/review.toml": config_toml}, labels=["skip-review"]
+    )
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, github), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "skipped"
+    assert "yes" not in called
+
+    # always_review wins when both labels are present.
+    store2 = DeliveryStore(tmp_path / "second.sqlite3")
+    _job(store2)
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store2))
+    github2 = RepoRulesGitHub(
+        files={".pascal/review.toml": config_toml},
+        labels=["skip-review", "must-review"],
+    )
+    worker2 = DeliveryWorker(
+        store2, cast(GitHubApp, github2), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    result2 = worker2.run_once(worker_id="test", now=time.time())
+    assert result2 is not None and result2["status"] == "dry_run"
+
+
+def test_worker_skips_review_when_every_path_is_skipped(tmp_path, monkeypatch):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+
+    def fail_review(pr, settings, *, budget):
+        raise AssertionError("fully-skipped PR must not be reviewed")
+
+    monkeypatch.setattr("delivery.worker.review_pr", fail_review)
+    github = RepoRulesGitHub(
+        files={".pascal/review.toml": 'skip_paths = ["src/**"]\n'}
+    )
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, github), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "skipped"
 
 
 def test_worker_truncates_context_to_total_budget(tmp_path, monkeypatch):

@@ -168,8 +168,26 @@ def apply_gate(
     min_confidence: float,
     allow_nits: bool,
     category_thresholds: dict[str, float] | None = None,
+    max_comments: int | None = None,
 ) -> list[Comment]:
-    return dedupe([c for c in comments if passes_gate(c, min_confidence, allow_nits, category_thresholds)])
+    """Gate + dedupe, then optionally cap to the top ``max_comments``.
+
+    The cap keeps the most important findings (severity, then confidence,
+    then location — ``Comment.sort_key``), so a repo-imposed ceiling sheds
+    minor noise before it sheds blockers.
+    """
+    if max_comments is not None and (
+        isinstance(max_comments, bool)
+        or not isinstance(max_comments, int)
+        or max_comments <= 0
+    ):
+        raise ValueError("max_comments must be a positive integer or None")
+    gated = dedupe(
+        [c for c in comments if passes_gate(c, min_confidence, allow_nits, category_thresholds)]
+    )
+    if max_comments is not None and len(gated) > max_comments:
+        gated = sorted(gated, key=lambda c: c.sort_key())[:max_comments]
+    return gated
 
 
 def filter_expert_agreement(comments: list[Comment], min_experts: int = 2) -> list[Comment]:

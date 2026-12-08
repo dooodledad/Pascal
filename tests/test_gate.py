@@ -165,6 +165,22 @@ def test_expert_agreement_chain_does_not_carry_a_finding_over_threshold():
 
     assert a not in out
     assert out == [b]
+def test_apply_gate_max_comments_keeps_blockers_first():
+    """The repo cap sheds noise before blockers: severity, then confidence."""
+    import pytest
+
+    minor = _c(severity="minor", confidence=0.99, line=1, title="loud minor")
+    blocker = _c(severity="blocker", confidence=0.7, line=100, title="quiet blocker")
+    major = _c(severity="major", confidence=0.8, line=200, title="major one")
+
+    out = apply_gate([minor, blocker, major], min_confidence=0.7,
+                     allow_nits=False, max_comments=2)
+
+    assert out == [blocker, major]
+    with pytest.raises(ValueError):
+        apply_gate([minor], min_confidence=0.7, allow_nits=False, max_comments=0)
+    with pytest.raises(ValueError):
+        apply_gate([minor], min_confidence=0.7, allow_nits=False, max_comments=True)
 
 
 def test_expert_agreement_min_experts_one_is_identity():

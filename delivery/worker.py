@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import logging
 import math
 import os
@@ -16,6 +17,7 @@ from urllib.error import HTTPError
 from engine.config import Settings, load_dotenv
 from engine.prompt import PROMPT_VERSION
 from engine.reviewer import review_pr
+from engine.rules import effective_settings, fetch_repo_rules, rules_for_files
 
 from engine.budget import ReviewBudget, SpendAttemptUnsettled
 from .github import GitHubApp
@@ -99,6 +101,22 @@ def _retry_after_seconds(error: HTTPError, now: float) -> float:
         if math.isfinite(delay):
             return min(max(delay, 1.0), 86400.0)
     return 60.0
+
+
+def _label_names(pull: dict) -> set[str]:
+    labels = pull.get("labels")
+    if not isinstance(labels, list):
+        return set()
+    return {
+        label["name"]
+        for label in labels
+        if isinstance(label, dict) and isinstance(label.get("name"), str)
+    }
+
+
+def _path_skipped(file: dict, globs: tuple[str, ...]) -> bool:
+    path = file.get("filename") or file.get("path") if isinstance(file, dict) else None
+    return isinstance(path, str) and any(fnmatch.fnmatch(path, g) for g in globs)
 
 
 class DeliveryWorker:
@@ -231,17 +249,44 @@ class DeliveryWorker:
         except ValueError:
             self.store.finish(claim.job_id, claim.lease_token, now=now, state="blocked")
             return {"job_id": claim.job_id, "status": "blocked"}
+        # Per-repo config/rules come from the PR's base SHA: a PR author
+        # must not be able to weaken their own review (or inject rules)
+        # by editing .pascal/ files in the same PR. Best-effort inside.
+        repo_config, repo_rules = self._repo_config_and_rules(claim, pull)
+        labels = _label_names(pull)
+        # always_review wins over skip when both match.
+        if labels & set(repo_config.skip_labels) and not labels & set(
+            repo_config.always_review_labels
+        ):
+            self.store.finish(
+                claim.job_id, claim.lease_token, now=now, state="complete"
+            )
+            return {"job_id": claim.job_id, "status": "skipped"}
         files = self.github.list_pull_files(
             claim.repo, claim.number, claim.installation_id
         )
         if not isinstance(files, list):
             raise ValueError("invalid pull request file response")
+        if repo_config.skip_paths:
+            files = [
+                f
+                for f in files
+                if not _path_skipped(f, repo_config.skip_paths)
+            ]
+        if not files:
+            self.store.finish(
+                claim.job_id, claim.lease_token, now=now, state="complete"
+            )
+            return {"job_id": claim.job_id, "status": "skipped"}
         if self.settings.repo_context:
             self._add_repo_context(claim, files)
         pr = {
             "title": pull.get("title") if isinstance(pull.get("title"), str) else "",
             "body": pull.get("body") if isinstance(pull.get("body"), str) else "",
             "files": files,
+            "rules": [
+                rule.as_payload() for rule in rules_for_files(repo_rules, files)
+            ],
         }
         budget = ReviewBudget(
             ledger=self.store,
@@ -252,7 +297,10 @@ class DeliveryWorker:
         # defaults from env, but the queue stamps PROMPT_VERSION at enqueue time.
         # Run what was queued, so v15 (summary/suggestions) actually takes effect
         # and the executed prompt always matches the job's cache key.
-        run_settings = replace(self.settings, prompt_version=claim.prompt_version)
+        run_settings = replace(
+            effective_settings(self.settings, repo_config),
+            prompt_version=claim.prompt_version,
+        )
         findings = review_pr(pr, run_settings, budget=budget)
         summary = pr.get("summary")
         summary = summary.strip()[:_SUMMARY_MAX_CHARS] if isinstance(summary, str) else ""
@@ -311,6 +359,14 @@ class DeliveryWorker:
                 "status": "no_comments",
             }
         return self._deliver(claim, marker, result, "ready", now)
+
+    def _repo_config_and_rules(self, claim: JobClaim, pull: dict):
+        """Repo .pascal config + rules at the base SHA (never the PR head)."""
+        base = pull.get("base") if isinstance(pull, dict) else None
+        base_sha = base.get("sha") if isinstance(base, dict) else None
+        return fetch_repo_rules(
+            self.github, claim.repo, base_sha, claim.installation_id
+        )
 
     def _add_repo_context(self, claim: JobClaim, files: list[dict]) -> None:
         """Fetch surrounding file text at the queued head SHA for the prompt.

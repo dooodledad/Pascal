@@ -82,6 +82,21 @@ def test_compute_caps_typical_proportional_shares_unchanged():
     assert _compute_caps(_files([500] * 20)) == [75] * 20
     # Under budget: per-file cap bounded by the file's own size.
     assert _compute_caps(_files([100, 900])) == [100, 400]
+def test_review_rules_are_injected_as_untrusted_payload_data():
+    """Repo rules ride in the JSON payload (untrusted banner), not system."""
+    rules = [{"source": ".pascal/rules/db.md", "text": "Never raw SQL.",
+              "paths": ["src/db/**"], "severity": "major"}]
+    msgs = build_messages("t", "b", [{"path": "src/db/q.py", "patch": "+x"}], rules=rules)
+    payload = _payload(msgs[1]["content"])
+    assert payload["review_rules"] == rules
+    assert "Never raw SQL" not in msgs[0]["content"]
+    # v15 shares the payload shaping, rules included.
+    v15 = _payload(build_messages_v15("t", "b", [{"path": "a.py", "patch": "+x"}],
+                                      rules=rules)[1]["content"])
+    assert v15["review_rules"] == rules
+    # Absent rules: payload shape is unchanged.
+    plain = _payload(build_messages("t", "b", [{"path": "a.py", "patch": "+x"}])[1]["content"])
+    assert "review_rules" not in plain
 
 
 def test_repository_context_is_bounded_and_marked_as_untrusted_source():

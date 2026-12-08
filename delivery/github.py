@@ -234,6 +234,46 @@ class GitHubApp:
         except UnicodeDecodeError:
             return None
 
+    def list_directory(
+        self, repo: str, path: str, ref: str, installation_id: int
+    ) -> list[str]:
+        """List file names directly under a directory at a pinned ref.
+
+        Returns [] for a non-directory response; transport errors (e.g. a
+        missing directory's 404) propagate so the caller can treat the
+        listing as best-effort. Entry names are validated to be plain
+        file names — never paths — since callers join them under ``path``.
+        """
+        if (
+            not isinstance(path, str)
+            or not path
+            or path.startswith("/")
+            or any(part in (".", "..") for part in path.split("/"))
+        ):
+            raise ValueError("contents path must be repository-relative")
+        if not isinstance(ref, str) or not re.fullmatch(
+            r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", ref
+        ):
+            raise ValueError("contents ref must be a 40- or 64-character hex SHA")
+        result = self._api_json(
+            "GET",
+            f"{self._repo_path(repo)}/contents/{quote(path, safe='')}"
+            + "?" + urlencode({"ref": ref}),
+            installation_id,
+        )
+        if not isinstance(result, list):
+            return []
+        return [
+            entry["name"]
+            for entry in result
+            if isinstance(entry, dict)
+            and entry.get("type") == "file"
+            and isinstance(entry.get("name"), str)
+            and entry["name"]
+            and "/" not in entry["name"]
+            and entry["name"] not in (".", "..")
+        ]
+
     def list_reviews(self, repo: str, number: int, installation_id: int) -> list[dict]:
         """List all reviews for idempotent recovery after an uncertain POST."""
         self._validate_pr_number(number)

@@ -240,6 +240,24 @@ RouteSpec("nvidia",    "https://integrate.api.nvidia.com/v1", "z-ai/glm-5.3-flas
 | `GITHUB_WEBHOOK_PORT` | 8765 | Webhook port |
 | `REVIEW_DELIVERY_DB` | data/delivery.sqlite3 | SQLite ledger path |
 
+### Per-repo config & rules (`.pascal/`)
+
+A repository can override review behavior without touching the server env:
+
+```toml
+# .pascal/review.toml
+min_confidence = 0.85        # 0..1 gate threshold (overrides REVIEW_MIN_CONFIDENCE)
+allow_nits = true
+skip_paths = ["generated/**", "*.lock"]   # changed files matching these globs are not reviewed
+skip_labels = ["skip-review"]              # PRs with this label are not reviewed...
+always_review_labels = ["must-review"]     # ...unless this label is also present (wins)
+max_comments = 10            # cap posted findings (blockers kept first)
+```
+
+Plain-language rules live in `.pascal/rules/*.md` (markdown body = rule text; optional frontmatter `paths: [...]` globs + `severity:`). `AGENTS.md`, `CLAUDE.md`, and `.cursorrules` at the repo root are auto-detected as always-applicable rules. Rules are injected into the prompt as untrusted data under a total size budget (8k chars).
+
+Config and rules are read from the PR's **base** branch head, not the PR head — so a PR cannot weaken its own review by editing `.pascal/` in the same PR; changes take effect once merged.
+
 ## Local Model Setup
 
 Any OpenAI-compatible server on `http://localhost:8080/v1` works:

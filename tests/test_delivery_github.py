@@ -224,6 +224,32 @@ def test_get_file_contents_skips_unusable_content(tmp_path, monkeypatch):
     assert app.get_file_contents("o/r", "d.py", "a" * 40, 3) is None  # not base64
 
 
+def test_list_directory_returns_only_plain_file_names(tmp_path, monkeypatch):
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    calls = []
+
+    def fake_api(method, api_path, installation_id, payload=None):
+        calls.append(api_path)
+        return [
+            {"type": "file", "name": "a.md"},
+            {"type": "dir", "name": "sub"},
+            {"type": "file", "name": "evil/../escape.md"},
+            {"type": "file", "name": ".."},
+            {"type": "file"},
+            "not-a-dict",
+        ]
+
+    monkeypatch.setattr(app, "_api_json", fake_api)
+    assert app.list_directory("o/r", ".pascal/rules", "a" * 40, 3) == ["a.md"]
+    assert ".pascal%2Frules" in calls[0] or "/contents/.pascal/rules" in calls[0]
+
+    monkeypatch.setattr(app, "_api_json", lambda *a, **k: {"type": "file"})
+    assert app.list_directory("o/r", ".pascal/rules", "a" * 40, 3) == []
+    with pytest.raises(ValueError, match="hex SHA"):
+        app.list_directory("o/r", ".pascal/rules", "not-a-sha", 3)
+
+
 def test_get_file_contents_validates_path_and_ref(tmp_path):
     path, _ = _key_file(tmp_path)
     app = GitHubApp(app_id="12345", private_key_path=path)
