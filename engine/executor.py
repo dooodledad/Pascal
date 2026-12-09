@@ -1,13 +1,23 @@
 """Bounded out-of-process check execution for the verify pass (#25).
 
-Trust boundary: this module NEVER runs code in the worker process.
-An operator-configured check command (env only — never repo config,
-which a PR author controls) runs as a separate subprocess inside an
-ephemeral workspace populated with fetched head-SHA file contents,
-under a hard timeout, with a scrubbed environment (no secrets from
-the worker's env leak in) and capped output. Its result is evidence
-for the verify prompt only; it cannot approve, post, or otherwise
-act by itself.
+WARNING — this is NOT a security sandbox. The check command runs as a
+separate subprocess, but with the worker's own UID and unrestricted
+network egress: workspace files are PR-controlled, so a typical check
+command (make/pytest/npm over repo files) executes attacker-influenced
+code that can read anything the worker user can read (on-disk config,
+`/proc/<pid>/environ` where permitted) and exfiltrate it. The scrubbed
+environment only prevents *passive* inheritance of the worker's env
+secrets; it is not exfiltration protection. Only enable
+`REVIEW_VERIFY_EXEC_CMD` for repositories whose code you trust the
+operator-configured command to execute — that opt-in is the trust
+decision, and a container/netns jail remains the follow-on for
+untrusted code.
+
+What is enforced: out-of-process execution (never in the worker),
+ephemeral workspace populated only with fetched head-SHA contents,
+hard timeout with whole-process-group kill, stdin=/dev/null, and
+streamed capped output. The result is evidence for the verify prompt
+only; it cannot approve, post, or otherwise act by itself.
 
 The workspace is partial by design (only files whose full head
 content was fetched, e.g. repo-context files): commands needing a
@@ -17,6 +27,7 @@ being run against anything outside the workspace.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shlex
 import signal
@@ -148,6 +159,7 @@ def parse_check_command(command: str) -> list[str]:
     return shlex.split(command)
 
 
+@contextlib.contextmanager
 def ephemeral_workspace(files: dict[str, str]):
     """Context manager: temp dir populated with {repo_path: content}.
 
@@ -155,24 +167,18 @@ def ephemeral_workspace(files: dict[str, str]):
     escaping paths raise ValueError before anything is written.
     The directory is deleted on exit.
     """
-    import contextlib
-
-    @contextlib.contextmanager
-    def _workspace():
-        with tempfile.TemporaryDirectory(prefix="pascal-exec-") as tmp:
-            root = Path(tmp).resolve()
-            for relative, content in files.items():
-                if (
-                    not isinstance(relative, str) or not relative
-                    or relative.startswith("/")
-                    or any(part in ("", ".", "..") for part in relative.split("/"))
-                ):
-                    raise ValueError(f"unsafe workspace path {relative!r}")
-                target = (root / relative).resolve()
-                if not target.is_relative_to(root):
-                    raise ValueError(f"workspace path escapes root: {relative!r}")
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(content, encoding="utf-8")
-            yield root
-
-    return _workspace()
+    with tempfile.TemporaryDirectory(prefix="pascal-exec-") as tmp:
+        root = Path(tmp).resolve()
+        for relative, content in files.items():
+            if (
+                not isinstance(relative, str) or not relative
+                or relative.startswith("/")
+                or any(part in ("", ".", "..") for part in relative.split("/"))
+            ):
+                raise ValueError(f"unsafe workspace path {relative!r}")
+            target = (root / relative).resolve()
+            if not target.is_relative_to(root):
+                raise ValueError(f"workspace path escapes root: {relative!r}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+        yield root

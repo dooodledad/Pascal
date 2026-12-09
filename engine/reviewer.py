@@ -297,9 +297,11 @@ def _exec_evidence(pr: dict, settings: Settings) -> str:
     """Optional executed-check evidence for the verify prompt (#25).
 
     Runs the OPERATOR-configured check command (env only, never repo
-    config) as a separate scrubbed subprocess in an ephemeral
-    workspace of fetched head contents. Returns evidence text or ""
-    when disabled/unavailable; execution can never approve by itself.
+    config) as a separate subprocess in an ephemeral workspace of
+    fetched head contents. Not a security sandbox (worker UID +
+    network; see engine/executor.py) — operator opt-in is the trust
+    decision. Returns evidence text or "" when disabled/unavailable;
+    execution can never approve by itself.
     """
     command = getattr(settings, "verify_exec_cmd", None)
     if not command:

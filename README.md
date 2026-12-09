@@ -233,7 +233,7 @@ RouteSpec("nvidia",    "https://integrate.api.nvidia.com/v1", "z-ai/glm-5.3-flas
 | `REVIEW_ALLOW_NITS` | false | Allow nit-picking comments |
 | `REVIEW_REPO_CONTEXT` | false | Fetch surrounding source of changed files (contents API, head SHA) as prompt context |
 | `REVIEW_VERIFY` | false | Adversarial verification pass over findings (separate model call per review) |
-| `REVIEW_VERIFY_EXEC_CMD` | — | Optional operator check command run in a scrubbed ephemeral workspace during verification; output is evidence only, never auto-approval (env-only, never repo config) |
+| `REVIEW_VERIFY_EXEC_CMD` | — | Optional operator check command run in an ephemeral workspace during verification; output is evidence only, never auto-approval. NOT a security sandbox (runs with worker UID + network) — enable only for trusted repos (env-only, never repo config) |
 | `REVIEW_PASS_MODE` | single | `single` \| `per_file` \| `experts` (specialist deep mode: correctness/security/performance passes, findings must be agreed by ≥2 specialists) |
 | `REVIEW_EXPERT_CATEGORIES` | correctness,security,performance | Specialists for `experts` mode (subset of correctness/security/performance/style/documentation/maintainability) |
 | `REVIEW_MAX_BLENDED_RATE` | 0.3 | $/Mtok cap (OpenRouter only) |
