@@ -1898,6 +1898,49 @@ class DeliveryStore:
         )
         return [dict(zip(keys, row)) for row in rows]
 
+    def job_state_counts(self) -> dict[str, int]:
+        """Job counts by state for the dashboard pipeline view (#76)."""
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT state, COUNT(*) FROM review_jobs GROUP BY state"
+            ).fetchall()
+        return {state: count for state, count in rows}
+
+    def recent_jobs(self, *, limit: int = 20) -> list[dict]:
+        """Newest jobs with their stored review comments, for history (#76)."""
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            raise ValueError("limit must be a positive integer")
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT j.job_id, j.repo, j.number, j.head_sha, j.state, "
+                "j.prompt_version, j.pass_mode, j.attempt_count, "
+                "j.created_at, j.updated_at, r.result_json, r.state "
+                "FROM review_jobs j LEFT JOIN review_results r "
+                "ON r.job_id = j.job_id "
+                "ORDER BY j.created_at DESC, j.job_id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        jobs = []
+        for row in rows:
+            comments: list[dict] = []
+            if row[10]:
+                try:
+                    result = json.loads(row[10])
+                except json.JSONDecodeError:
+                    result = {}
+                raw = result.get("comments") if isinstance(result, dict) else None
+                if isinstance(raw, list):
+                    comments = [c for c in raw if isinstance(c, dict)]
+            jobs.append({
+                "job_id": row[0], "repo": row[1], "number": row[2],
+                "head_sha": row[3], "state": row[4],
+                "prompt_version": row[5], "pass_mode": row[6],
+                "attempt_count": row[7], "created_at": row[8],
+                "updated_at": row[9], "comments_count": len(comments),
+                "comments": comments, "result_state": row[11],
+            })
+        return jobs
+
     def feedback_memory(
         self, repo: str, *, min_total: int = 3, limit: int = 10
     ) -> list[dict]:

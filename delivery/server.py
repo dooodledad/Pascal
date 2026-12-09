@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import os
+import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
-from engine.config import load_dotenv
+from engine.config import Settings, load_dotenv
 
 from .store import DeliveryStore
 from .webhook import MAX_BODY_BYTES, handle_webhook
@@ -53,12 +57,198 @@ def _env_port() -> int:
     return int(os.environ.get("GITHUB_WEBHOOK_PORT", str(DEFAULT_WEBHOOK_PORT)))
 
 
+def _set_env_model(env_path: str | Path, model: str) -> None:
+    """Persist REVIEW_MODEL=<model> in the .env file (backup selection, #76).
+
+    Replaces the first active REVIEW_MODEL line, preserving every other
+    line byte-for-byte; appends one when absent. Atomic via temp+replace.
+    A running worker/server picks the change up on restart (settings are
+    resolved at process start) — callers surface that honestly.
+    """
+    path = Path(env_path)
+    lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    out: list[str] = []
+    replaced = False
+    for line in lines:
+        if not replaced and line.strip().startswith("REVIEW_MODEL="):
+            out.append(f"REVIEW_MODEL={model}")
+            replaced = True
+        else:
+            out.append(line)
+    if not replaced:
+        out.append(f"REVIEW_MODEL={model}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".env.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(out) + "\n")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _dashboard_status(store: DeliveryStore, settings) -> dict:
+    routes = []
+    if settings is not None:
+        for route in settings.routes:
+            routes.append({
+                "provider": route.provider,
+                "base_url": route.base_url,
+                "models": list(route.models),
+                "allowed_providers": list(route.allowed_providers),
+            })
+    recent = []
+    for job in store.recent_jobs(limit=10):
+        recent.append({k: v for k, v in job.items() if k != "comments"})
+    return {
+        "jobs": store.job_state_counts(),
+        "routes": routes,
+        "pass_mode": settings.pass_mode if settings else None,
+        "prompt_version": settings.prompt_version if settings else None,
+        "min_confidence": settings.min_confidence if settings else None,
+        "allow_nits": settings.allow_nits if settings else None,
+        "recent": recent,
+    }
+
+
+DASHBOARD_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Pascal Dashboard</title>
+<style>
+body { font-family: system-ui, sans-serif; margin: 2rem; max-width: 960px; }
+table { border-collapse: collapse; margin: 0.5rem 0 1.5rem; }
+th, td { border: 1px solid #999; padding: 0.3rem 0.6rem; text-align: left; }
+summary { cursor: pointer; margin: 0.3rem 0; }
+.hash { color: #666; font-family: monospace; }
+</style>
+</head>
+<body>
+<h1>Pascal Dashboard</h1>
+<label>Webhook secret <input id="secret" type="password" autocomplete="current-password"></label>
+<button id="reload" type="button">Load</button>
+<p id="error" role="alert"></p>
+<h2>Pipeline</h2>
+<div id="counts"></div>
+<h2>Model / provider chain</h2>
+<div id="routes"></div>
+<p><label>Backup model
+<select id="backup-model"></select></label>
+<button id="save-backup" type="button">Save backup model</button>
+<span id="backup-result"></span></p>
+<h2>History</h2>
+<div id="history"></div>
+<script>
+(function () {
+  var secretInput = document.getElementById('secret');
+  secretInput.value = sessionStorage.getItem('pascal-secret') || '';
+  function el(tag, text) {
+    var node = document.createElement(tag);
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+  function api(path, options) {
+    sessionStorage.setItem('pascal-secret', secretInput.value);
+    var headers = Object.assign(
+      {'X-Pascal-Secret': secretInput.value}, (options && options.headers) || {});
+    return fetch(path, Object.assign({}, options, {headers: headers}))
+      .then(function (r) {
+        return r.json().then(function (data) {
+          if (!r.ok) throw new Error(data.status || ('HTTP ' + r.status));
+          return data;
+        });
+      });
+  }
+  function renderTable(rows, columns) {
+    var table = el('table');
+    var head = el('tr');
+    columns.forEach(function (c) { head.appendChild(el('th', c)); });
+    table.appendChild(head);
+    rows.forEach(function (row) {
+      var tr = el('tr');
+      columns.forEach(function (c) { tr.appendChild(el('td', String(row[c] ?? ''))); });
+      table.appendChild(tr);
+    });
+    return table;
+  }
+  function load() {
+    document.getElementById('error').textContent = '';
+    api('/api/status').then(function (status) {
+      var counts = document.getElementById('counts');
+      counts.textContent = '';
+      Object.keys(status.jobs).sort().forEach(function (state) {
+        counts.appendChild(el('span', state + ': ' + status.jobs[state] + '  '));
+      });
+      var routes = document.getElementById('routes');
+      routes.textContent = '';
+      routes.appendChild(renderTable(status.routes, ['provider', 'base_url', 'models']));
+      var select = document.getElementById('backup-model');
+      select.textContent = '';
+      status.routes.forEach(function (route) {
+        route.models.forEach(function (model) {
+          var option = el('option', model);
+          option.value = model;
+          select.appendChild(option);
+        });
+      });
+      return api('/api/history?limit=20');
+    }).then(function (data) {
+      var history = document.getElementById('history');
+      history.textContent = '';
+      data.jobs.forEach(function (job) {
+        var details = el('details');
+        details.appendChild(el('summary',
+          job.repo + '#' + job.number + ' [' + job.state + '] ' +
+          (job.head_sha || '').slice(0, 7) + ' — ' + job.comments_count + ' comment(s)'));
+        if (job.comments_count === 0) {
+          details.appendChild(el('p', 'No comments.'));
+        }
+        job.comments.forEach(function (comment) {
+          var pre = el('pre', (comment.path || '?') + ':' + (comment.line ?? '?') +
+            '\\n' + (comment.body || ''));
+          details.appendChild(pre);
+        });
+        history.appendChild(details);
+      });
+    }).catch(function (err) {
+      document.getElementById('error').textContent = 'Failed to load: ' + err.message;
+    });
+  }
+  document.getElementById('reload').addEventListener('click', load);
+  document.getElementById('save-backup').addEventListener('click', function () {
+    var model = document.getElementById('backup-model').value;
+    api('/api/backup-model', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({model: model})
+    }).then(function () {
+      document.getElementById('backup-result').textContent =
+        'Saved ' + model + ' (restart server/worker to apply).';
+    }).catch(function (err) {
+      document.getElementById('backup-result').textContent = 'Failed: ' + err.message;
+    });
+  });
+  if (secretInput.value) load();
+})();
+</script>
+</body>
+</html>
+"""
+
+
 def create_server(
     *,
     store: DeliveryStore,
     secret: str,
     host: str = "127.0.0.1",
     port: int = DEFAULT_WEBHOOK_PORT,
+    settings: Settings | None = None,
+    env_path: str | Path = ".env",
 ) -> ThreadingHTTPServer:
     """Create an HTTP listener; loopback-only by default, TLS belongs upstream."""
     if not secret:
@@ -71,7 +261,7 @@ def create_server(
             super().setup()
             self.connection.settimeout(10.0)
 
-        def _send(self, status: int, value: dict[str, str]) -> None:
+        def _send(self, status: int, value: dict) -> None:
             raw = json.dumps(value, separators=(",", ":")).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
@@ -80,13 +270,83 @@ def create_server(
             self.end_headers()
             self.wfile.write(raw)
 
+        def _send_html(self, status: int, html: str) -> None:
+            raw = html.encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _authorized(self) -> bool:
+            provided = self.headers.get("X-Pascal-Secret", "")
+            return hmac.compare_digest(provided, secret)
+
         def do_GET(self) -> None:
-            if self.path == "/healthz":
+            parsed = urlparse(self.path)
+            if parsed.path == "/healthz":
                 self._send(200, {"status": "ok"})
+            elif parsed.path == "/":
+                self._send_html(200, DASHBOARD_HTML)
+            elif parsed.path in ("/api/status", "/api/history"):
+                if not self._authorized():
+                    self._send(401, {"status": "unauthorized"})
+                elif parsed.path == "/api/status":
+                    self._send(200, _dashboard_status(store, settings))
+                else:
+                    params = parse_qs(parsed.query)
+                    try:
+                        limit = int(params.get("limit", ["20"])[0])
+                    except ValueError:
+                        self._send(400, {"status": "invalid_limit"})
+                        return
+                    limit = max(1, min(limit, 100))
+                    jobs = store.recent_jobs(limit=limit)
+                    for job in jobs:
+                        job["comments"] = job["comments"][:10]
+                    self._send(200, {"jobs": jobs})
             else:
                 self._send(404, {"status": "not_found"})
 
+        def _handle_backup_model(self) -> None:
+            if not self._authorized():
+                self._send(401, {"status": "unauthorized"})
+                return
+            raw_length = self.headers.get("Content-Length")
+            if raw_length is None or not raw_length.isdecimal() or int(raw_length) > 65536:
+                self._send(413, {"status": "body_too_large"})
+                return
+            body = self.rfile.read(int(raw_length))
+            try:
+                payload = json.loads(body)
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send(400, {"status": "invalid_json"})
+                return
+            model = payload.get("model") if isinstance(payload, dict) else None
+            if settings is None:
+                self._send(503, {"status": "settings_unavailable"})
+                return
+            known_models = {
+                m for route in settings.routes for m in route.models
+            }
+            if not isinstance(model, str) or model not in known_models:
+                self._send(400, {"status": "unknown_model"})
+                return
+            try:
+                _set_env_model(env_path, model)
+            except OSError:
+                logger.exception("backup model env write failed")
+                self._send(500, {"status": "env_write_failed"})
+                return
+            self._send(
+                200, {"status": "ok", "model": model, "restart_required": True}
+            )
+
         def do_POST(self) -> None:
+            if self.path == "/api/backup-model":
+                self._handle_backup_model()
+                return
             if self.path != WEBHOOK_PATH:
                 self._send(404, {"status": "not_found"})
                 return
@@ -149,7 +409,17 @@ def main() -> int:
     except ValueError as exc:
         raise SystemExit("GITHUB_WEBHOOK_PORT must be an integer") from exc
     store = DeliveryStore(os.environ.get("REVIEW_DELIVERY_DB", "data/delivery.sqlite3"))
-    server = create_server(store=store, secret=secret, host=host, port=port)
+    # Dashboard model display (#76) is best-effort: a keyless/misconfigured
+    # environment must not stop webhook intake.
+    try:
+        dashboard_settings = Settings.from_env()
+    except Exception:  # noqa: BLE001 — dashboard degrades to no route info
+        logger.warning("dashboard settings unavailable; routes will be empty")
+        dashboard_settings = None
+    server = create_server(
+        store=store, secret=secret, host=host, port=port,
+        settings=dashboard_settings,
+    )
     logger.info("webhook server listening at http://%s:%s%s", host, port, WEBHOOK_PATH)
     try:
         server.serve_forever()
