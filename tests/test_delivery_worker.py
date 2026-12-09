@@ -1498,6 +1498,37 @@ def test_worker_records_verify_failed_in_result(tmp_path, monkeypatch):
     assert store.get_review_result(job.job_id)["result"]["verify_failed"] is True
 
 
+def test_worker_threads_rpc_cap_for_split_pass_modes(tmp_path, monkeypatch):
+    """Regression #75: experts/per_file budgets carry a divisible RPC cap;
+    single-pass keeps max_rpc_cost_usd=None (ledger limit still bounds)."""
+    from decimal import Decimal
+
+    for mode, expected_cap in (
+        ("experts", Decimal("0.30")),
+        ("per_file", Decimal("0.30")),
+        ("single", None),
+    ):
+        store = DeliveryStore(tmp_path / f"{mode}.sqlite3")
+        _job(store)
+        seen = {}
+
+        def capture_review(pr, settings, *, budget):
+            seen["budget"] = budget
+            seen["pass_mode"] = settings.pass_mode
+            return _fake_review(store)(pr, settings, budget=budget)
+
+        monkeypatch.setattr("delivery.worker.review_pr", capture_review)
+        worker = DeliveryWorker(
+            store, cast(GitHubApp, FakeGitHub()), _settings(pass_mode=mode),
+            budget_usd="0.30", max_completion_tokens=100,
+        )
+        result = worker.run_once(worker_id="test", now=time.time())
+        assert result is not None and result["status"] == "dry_run", mode
+        assert seen["budget"].max_rpc_cost_usd == expected_cap, mode
+        if expected_cap is not None:
+            assert seen["budget"].for_batch(3).max_rpc_cost_usd == Decimal("0.10")
+
+
 def test_worker_truncates_context_to_total_budget(tmp_path, monkeypatch):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     _job(store)

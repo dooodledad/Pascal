@@ -744,10 +744,17 @@ class DeliveryWorker:
             "linked_issues": self._linked_issues(claim, pull),
             "feedback_memory": self._feedback_memory(claim),
         }
+        # Split modes (per_file/experts) divide this per-RPC cap by their
+        # pass count via for_batch, isolating each pass's share of the
+        # durable total (#75); single-pass keeps the uncapped per-RPC
+        # behavior it had before (the ledger limit still bounds the sum).
         budget = ReviewBudget(
             ledger=self.store,
             job_id=claim.job_id,
             max_completion_tokens=self.max_completion_tokens,
+            max_rpc_cost_usd=(
+                self.budget_usd if resolved_mode in ("per_file", "experts") else None
+            ),
         )
         # The durably queued prompt version governs the review: settings.prompt_version
         # defaults from env, but the queue stamps PROMPT_VERSION at enqueue time.
