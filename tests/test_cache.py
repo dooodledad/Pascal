@@ -30,9 +30,9 @@ def test_prune_deletes_aged_and_overflow_oldest(tmp_path):
 
 
 def test_write_prunes_overflow(tmp_path, monkeypatch):
-    monkeypatch.setattr(cache, "CACHE_DIR", tmp_path)
-    monkeypatch.setattr(cache, "MAX_CACHE_FILES", 2)
-    monkeypatch.setattr(cache, "MAX_CACHE_AGE_S", 10**9)
+    monkeypatch.setenv("REVIEW_CACHE_DIR", str(tmp_path))
+    monkeypatch.setenv("REVIEW_CACHE_MAX_FILES", "2")
+    monkeypatch.setenv("REVIEW_CACHE_MAX_AGE_DAYS", "1000000")
     old = _write_file(tmp_path, "old.json", time.time() - 100)
     cache.write("k1", "v1")
     cache.write("k2", "v2")
@@ -40,6 +40,35 @@ def test_write_prunes_overflow(tmp_path, monkeypatch):
     assert not old.exists()
     assert cache.read("k1") == "v1"
     assert cache.read("k2") == "v2"
+
+
+def test_dotenv_values_take_effect_after_import(tmp_path, monkeypatch):
+    """Regression #107: .env loaded after import must configure the cache."""
+    from engine.config import load_dotenv
+
+    monkeypatch.chdir(tmp_path)
+    target = tmp_path / "custom-cache"
+    (tmp_path / ".env").write_text(
+        f"REVIEW_CACHE_DIR={target}\nREVIEW_CACHE_MAX_FILES=7\n"
+    )
+    # load_dotenv writes os.environ directly (monkeypatch can't undo
+    # what it didn't set), so snapshot/restore both vars by hand.
+    saved = {k: os.environ.get(k) for k in ("REVIEW_CACHE_DIR", "REVIEW_CACHE_MAX_FILES")}
+    for key in saved:
+        os.environ.pop(key, None)
+    try:
+        load_dotenv()
+        assert cache.cache_dir() == target
+        assert cache.max_cache_files() == 7
+        cache.write("k-dotenv", "v")
+        assert cache.read("k-dotenv") == "v"
+        assert (target / "k-dotenv.json").exists()
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 def test_env_int_fallbacks(monkeypatch):

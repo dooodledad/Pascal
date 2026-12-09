@@ -240,8 +240,8 @@ def test_cache_commit_failure_keeps_batch_claim_recoverable(tmp_path, monkeypatc
 
 def test_corrupt_cache_entry_is_treated_as_a_miss(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    cache.CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    (cache.CACHE_DIR / f"{KEY}.json").write_text('{"content":')
+    cache.cache_dir().mkdir(parents=True, exist_ok=True)
+    (cache.cache_dir() / f"{KEY}.json").write_text('{"content":')
 
     assert cache.read(KEY) is None
 
@@ -387,8 +387,8 @@ def test_reconcile_recovers_completed_batch_with_corrupt_cache_entry(
 ):
     monkeypatch.chdir(tmp_path)
     _claim_file(tmp_path, KEY, "b-recover")
-    cache.CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    (cache.CACHE_DIR / f"{KEY}.json").write_text('{"content":')
+    cache.cache_dir().mkdir(parents=True, exist_ok=True)
+    (cache.cache_dir() / f"{KEY}.json").write_text('{"content":')
     _install(monkeypatch, [_completed(KEY, "recovered-answer")])
 
     assert batch.reconcile(OR, "k") == [KEY]

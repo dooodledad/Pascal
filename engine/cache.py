@@ -32,10 +32,20 @@ def _env_positive_int(name: str, default: int) -> int:
 
 # Configurable like the delivery DB path (REVIEW_DELIVERY_DB): deployments
 # should be able to point the cache at their data volume explicitly
-# instead of depending on the process cwd (#56).
-CACHE_DIR = Path(os.environ.get("REVIEW_CACHE_DIR") or "data/cache")
-MAX_CACHE_FILES = _env_positive_int("REVIEW_CACHE_MAX_FILES", 1000)
-MAX_CACHE_AGE_S = _env_positive_int("REVIEW_CACHE_MAX_AGE_DAYS", 30) * 86400
+# instead of depending on the process cwd (#56). Resolved lazily at each
+# use (#107): .env values are only loaded into os.environ by load_dotenv()
+# long after this module is imported, so import-time constants would
+# freeze the defaults and ignore .env configuration entirely.
+def cache_dir() -> Path:
+    return Path(os.environ.get("REVIEW_CACHE_DIR") or "data/cache")
+
+
+def max_cache_files() -> int:
+    return _env_positive_int("REVIEW_CACHE_MAX_FILES", 1000)
+
+
+def max_cache_age_s() -> int:
+    return _env_positive_int("REVIEW_CACHE_MAX_AGE_DAYS", 30) * 86400
 
 
 def _prune_cache_dir(directory: Path, max_files: int, max_age_s: float,
@@ -70,7 +80,7 @@ def cache_key(model: str, prompt_version: str, reasoning: str | None,
 
 
 def read(key: str) -> str | None:
-    cache_file = CACHE_DIR / f"{key}.json"
+    cache_file = cache_dir() / f"{key}.json"
     try:
         payload = json.loads(cache_file.read_text())
     except FileNotFoundError:
@@ -84,9 +94,10 @@ def read(key: str) -> str | None:
 
 
 def write(key: str, content: str) -> None:
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    cache_file = CACHE_DIR / f"{key}.json"
-    fd, temp_path = tempfile.mkstemp(dir=CACHE_DIR, prefix=f".{key}.", suffix=".tmp")
+    directory = cache_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    cache_file = directory / f"{key}.json"
+    fd, temp_path = tempfile.mkstemp(dir=directory, prefix=f".{key}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as temp_file:
             temp_file.write(json.dumps({"content": content}))
@@ -94,7 +105,7 @@ def write(key: str, content: str) -> None:
             os.fsync(temp_file.fileno())
         os.replace(temp_path, cache_file)
         try:
-            _prune_cache_dir(CACHE_DIR, MAX_CACHE_FILES, MAX_CACHE_AGE_S)
+            _prune_cache_dir(directory, max_cache_files(), max_cache_age_s())
         except Exception:  # noqa: BLE001 — pruning must never break a write
             pass
     finally:
