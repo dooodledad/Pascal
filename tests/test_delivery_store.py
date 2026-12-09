@@ -240,6 +240,15 @@ def test_pre_pass_mode_db_migrates_and_allows_two_pass_modes(tmp_path):
     )
     assert again.job_id == single.job_id and again.created is False
 
+    # Reopening the migrated DB is a no-op (detection under the lock
+    # sees the already-migrated schema and changes nothing).
+    store2 = DeliveryStore(path)
+    reopened = store2.enqueue_review(
+        delivery_id="m4", payload_sha256="d" * 64, repo="owner/repo", number=17,
+        head_sha="b" * 40, installation_id=3, prompt_version="v5", pass_mode="per_file",
+    )
+    assert reopened.job_id == per_file.job_id and reopened.created is False
+
 
 def test_delivery_and_review_identity_are_idempotent(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")

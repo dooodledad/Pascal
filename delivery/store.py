@@ -279,24 +279,30 @@ class DeliveryStore:
         # remove — those tables are rebuilt. Fresh tables already
         # have the 5-column constraint and are left untouched.
         with closing(self._connect()) as conn:
-            job_columns = {
-                row[1] for row in conn.execute("PRAGMA table_info(review_jobs)")
-            }
-            table_row = conn.execute(
-                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'review_jobs'"
-            ).fetchone()
-            table_sql = table_row[0] if table_row and table_row[0] else ""
-            needs_rebuild = bool(
-                re.search(
-                    r"UNIQUE\s*\(\s*repo,\s*number,\s*head_sha,\s*prompt_version\s*\)",
-                    table_sql,
+            # Detection must happen under the write lock: two processes
+            # constructing the store concurrently on a pre-migration DB
+            # would otherwise both decide to migrate and the loser would
+            # re-run ALTER/rebuild on the already-migrated table (#47
+            # review). foreign_keys=OFF precedes BEGIN (no-op inside a
+            # transaction) and stays off only for this migration.
+            conn.execute("PRAGMA foreign_keys=OFF")
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                job_columns = {
+                    row[1] for row in conn.execute("PRAGMA table_info(review_jobs)")
+                }
+                table_row = conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'review_jobs'"
+                ).fetchone()
+                table_sql = table_row[0] if table_row and table_row[0] else ""
+                needs_rebuild = bool(
+                    re.search(
+                        r"UNIQUE\s*\(\s*repo,\s*number,\s*head_sha,\s*prompt_version\s*\)",
+                        table_sql,
+                    )
                 )
-            )
-            needs_pass_mode = "pass_mode" not in job_columns
-            if needs_pass_mode or needs_rebuild:
-                conn.execute("PRAGMA foreign_keys=OFF")
-                try:
-                    conn.execute("BEGIN IMMEDIATE")
+                needs_pass_mode = "pass_mode" not in job_columns
+                if needs_pass_mode or needs_rebuild:
                     if needs_pass_mode:
                         conn.execute(
                             "ALTER TABLE review_jobs ADD COLUMN "
@@ -352,11 +358,12 @@ class DeliveryStore:
                     if conn.execute("PRAGMA foreign_key_check").fetchall():
                         raise RuntimeError("foreign key check failed after review_jobs migration")
                     conn.commit()
-                except Exception:
-                    conn.rollback()
-                    raise
-                finally:
-                    conn.execute("PRAGMA foreign_keys=ON")
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.execute("PRAGMA foreign_keys=ON")
 
     def _connect(self) -> sqlite3.Connection:
         if self.read_only:
