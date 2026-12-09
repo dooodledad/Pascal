@@ -14,6 +14,9 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 _SHA_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
+# A job claimed this many times without finishing is dead-lettered to
+# the terminal 'failed' state instead of retrying forever (#67).
+DEFAULT_MAX_ATTEMPTS = 5
 _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 _REPO_PART_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 
@@ -522,10 +525,24 @@ class DeliveryStore:
         worker_id: str,
         now: float | None = None,
         lease_seconds: float = 1800.0,
+        max_attempts: int = DEFAULT_MAX_ATTEMPTS,
     ) -> JobClaim | None:
-        """Claim one queued/expired job under an atomic lease."""
+        """Claim one queued/expired job under an atomic lease.
+
+        Jobs whose attempt_count already reached `max_attempts` are
+        transitioned to the terminal 'failed' state instead of being
+        returned again (#67 dead-letter for poison jobs), and the
+        scan continues to the next eligible job in the same call so
+        an exhausted job never head-of-line blocks the queue.
+        """
         if not isinstance(worker_id, str) or not worker_id.strip():
             raise ValueError("worker_id is required")
+        if (
+            isinstance(max_attempts, bool)
+            or not isinstance(max_attempts, int)
+            or max_attempts <= 0
+        ):
+            raise ValueError("max_attempts must be a positive integer")
         current = time.time() if now is None else float(now)
         if (
             not math.isfinite(current)
@@ -538,40 +555,49 @@ class DeliveryStore:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                "SELECT job_id, repo, number, head_sha, installation_id, "
-                "prompt_version, pass_mode, attempt_count FROM review_jobs "
-                "WHERE state = 'queued' OR "
-                "(state = 'processing' AND lease_until <= ?) "
-                "ORDER BY created_at, job_id LIMIT 1",
-                (current,),
-            ).fetchone()
-            if row is None:
+            while True:
+                row = conn.execute(
+                    "SELECT job_id, repo, number, head_sha, installation_id, "
+                    "prompt_version, pass_mode, attempt_count FROM review_jobs "
+                    "WHERE state = 'queued' OR "
+                    "(state = 'processing' AND lease_until <= ?) "
+                    "ORDER BY created_at, job_id LIMIT 1",
+                    (current,),
+                ).fetchone()
+                if row is None:
+                    conn.commit()
+                    return None
+                if row[7] >= max_attempts:
+                    conn.execute(
+                        "UPDATE review_jobs SET state = 'failed', updated_at = ?, "
+                        "lease_owner = NULL, lease_token = NULL, lease_until = NULL "
+                        "WHERE job_id = ?",
+                        (current, row[0]),
+                    )
+                    continue
+                token = uuid.uuid4().hex
+                attempt = row[7] + 1
+                until = current + lease_seconds
+                conn.execute(
+                    "UPDATE review_jobs SET state = 'processing', updated_at = ?, "
+                    "attempt_count = ?, lease_owner = ?, lease_token = ?, lease_until = ? "
+                    "WHERE job_id = ?",
+                    (current, attempt, worker_id, token, until, row[0]),
+                )
                 conn.commit()
-                return None
-            token = uuid.uuid4().hex
-            attempt = row[7] + 1
-            until = current + lease_seconds
-            conn.execute(
-                "UPDATE review_jobs SET state = 'processing', updated_at = ?, "
-                "attempt_count = ?, lease_owner = ?, lease_token = ?, lease_until = ? "
-                "WHERE job_id = ?",
-                (current, attempt, worker_id, token, until, row[0]),
-            )
-            conn.commit()
-            return JobClaim(
-                row[0],
-                row[1],
-                row[2],
-                row[3],
-                row[4],
-                row[5],
-                attempt,
-                worker_id,
-                token,
-                until,
-                pass_mode=row[6],
-            )
+                return JobClaim(
+                    row[0],
+                    row[1],
+                    row[2],
+                    row[3],
+                    row[4],
+                    row[5],
+                    attempt,
+                    worker_id,
+                    token,
+                    until,
+                    pass_mode=row[6],
+                )
         except Exception:
             conn.rollback()
             raise

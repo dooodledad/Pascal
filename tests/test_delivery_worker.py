@@ -1347,6 +1347,37 @@ def test_worker_resume_approves_only_truly_clean_result(tmp_path, monkeypatch):
     assert events == ["APPROVE"]
 
 
+def test_worker_renews_lease_during_long_review(tmp_path, monkeypatch):
+    """Regression #67: a long review extends its lease instead of losing it."""
+    import time as _time
+
+    class CountingStore(DeliveryStore):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            self.renewals = 0
+
+        def renew_lease(self, job_id, lease_token, **kw):
+            self.renewals += 1
+            return super().renew_lease(job_id, lease_token, **kw)
+
+    store = CountingStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    real_review = _fake_review(store)
+
+    def slow_review(pr, settings, *, budget):
+        _time.sleep(0.4)
+        return real_review(pr, settings, budget=budget)
+
+    monkeypatch.setattr("delivery.worker.review_pr", slow_review)
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, FakeGitHub()), _settings(),
+        budget_usd="0.01", max_completion_tokens=100, lease_seconds=0.3,
+    )
+    result = worker.run_once(worker_id="test", now=_time.time())
+    assert result is not None and result["status"] == "dry_run"
+    assert store.renewals >= 1
+
+
 def test_worker_truncates_context_to_total_budget(tmp_path, monkeypatch):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     _job(store)

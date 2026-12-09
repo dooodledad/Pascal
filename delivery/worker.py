@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import re
+import threading
 import time
 import uuid
 from dataclasses import replace
@@ -257,6 +258,40 @@ class DeliveryWorker:
         )
         if claim is None:
             return None
+        stop_renewal = threading.Event()
+        renewal = threading.Thread(
+            target=self._renew_lease_loop, args=(claim, stop_renewal), daemon=True
+        )
+        renewal.start()
+        try:
+            return self._run_claimed(claim, current)
+        finally:
+            stop_renewal.set()
+            renewal.join(timeout=1)
+
+    def _renew_lease_loop(self, claim: JobClaim, stop: threading.Event) -> None:
+        """Extend the claim lease periodically while a review runs (#67).
+
+        A long review must not lose its lease mid-flight and be
+        double-claimed by another worker. Renewal failures (lease
+        already lost/finished) are logged and retried next tick until
+        stopped; the claim-token checks in finish() remain the guard.
+        """
+        interval = max(0.05, self.lease_seconds / 3)
+        while not stop.wait(interval):
+            try:
+                renewed = self.store.renew_lease(
+                    claim.job_id, claim.lease_token,
+                    lease_seconds=self.lease_seconds,
+                )
+            except Exception as exc:  # noqa: BLE001 — retry next tick
+                logger.debug("lease renewal for %s failed (%s)", claim.job_id, type(exc).__name__)
+                continue
+            if not renewed:
+                logger.warning("lease renewal lost for job %s", claim.job_id)
+                return
+
+    def _run_claimed(self, claim: JobClaim, current: float) -> dict:
         try:
             self.store.set_review_budget(claim.job_id, self.budget_usd)
             try:
@@ -324,6 +359,7 @@ class DeliveryWorker:
                 "review job %s deferred (%s)", claim.job_id, type(exc).__name__
             )
             return {"job_id": claim.job_id, "status": "retry_later"}
+
 
     def _drain_commands(self, *, limit: int = 5) -> None:
         """Execute queued @pascal commands (issue #17), oldest first.

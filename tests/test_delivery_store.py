@@ -290,6 +290,50 @@ def test_benchmark_experiment_registration_and_binding(tmp_path):
         store.set_review_budget(job2.job_id, "0.50", benchmark_experiment_id="ghost")
 
 
+def test_claim_next_dead_letters_after_max_attempts(tmp_path):
+    """Regression #67: a poison job is terminally failed, not retried forever."""
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    job = _enqueue(store)
+    for t in (100.0, 101.0, 102.0):
+        claim = store.claim_next(
+            worker_id="w", now=t, lease_seconds=0.1, max_attempts=3,
+        )
+        assert claim is not None and claim.job_id == job.job_id
+    # Fourth claim: exhausted -> dead-lettered, never returned again.
+    assert store.claim_next(
+        worker_id="w", now=103.0, lease_seconds=0.1, max_attempts=3,
+    ) is None
+    with sqlite3.connect(path) as conn:
+        state = conn.execute(
+            "SELECT state FROM review_jobs WHERE job_id = ?", (job.job_id,)
+        ).fetchone()[0]
+    assert state == "failed"
+    for bad in (0, -1, True, 2.5):
+        with pytest.raises(ValueError, match="max_attempts"):
+            store.claim_next(worker_id="w", max_attempts=bad)
+
+
+def test_claim_next_dead_letter_unblocks_queue(tmp_path):
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    poison = _enqueue(store, delivery_id="p1", digest="a" * 64, head_sha="a" * 40)
+    good = _enqueue(store, delivery_id="p2", digest="b" * 64, head_sha="b" * 40)
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "UPDATE review_jobs SET attempt_count = 5 WHERE job_id = ?",
+            (poison.job_id,),
+        )
+        conn.commit()
+    claim = store.claim_next(worker_id="w", now=1000.0, max_attempts=5)
+    assert claim is not None and claim.job_id == good.job_id
+    with sqlite3.connect(path) as conn:
+        state = conn.execute(
+            "SELECT state FROM review_jobs WHERE job_id = ?", (poison.job_id,)
+        ).fetchone()[0]
+    assert state == "failed"
+
+
 def test_delivery_and_review_identity_are_idempotent(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
 
