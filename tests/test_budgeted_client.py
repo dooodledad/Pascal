@@ -738,6 +738,9 @@ def test_existing_unscoped_review_cannot_join_experiment_after_spend(tmp_path):
     store.set_review_budget(job.job_id, "0.50", spend_cap_id="campaign")
     store.reserve_attempt(job.job_id, "legacy-attempt", "0.10")
     with sqlite3.connect(path) as conn:
+        # Table is auto-created by current schema (#51); drop it to
+        # recreate the legacy "experiment registered later" fixture.
+        conn.execute("DROP TABLE IF EXISTS benchmark_spend_experiments")
         conn.execute(
             "CREATE TABLE benchmark_spend_experiments "
             "(experiment_id TEXT PRIMARY KEY, scope_sha256 TEXT NOT NULL, "
