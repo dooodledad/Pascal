@@ -30,13 +30,17 @@ def test_run_check_env_is_scrubbed(tmp_path, monkeypatch):
 
 def test_run_check_timeout_is_reported(tmp_path):
     result = run_check(
-        [sys.executable, "-c", "import time; time.sleep(5)"],
+        [sys.executable, "-c",
+         "import sys, time; print('progress', flush=True); time.sleep(5)"],
         workspace=tmp_path,
-        timeout_s=0.2,
+        timeout_s=0.3,
     )
     assert result.timed_out is True
     assert result.returncode is None
     assert "timed out" in result.evidence_text()
+    # Output produced before the hang is preserved as evidence.
+    assert "progress" in result.stdout_tail
+    assert "progress" in result.evidence_text()
 
 
 def test_run_check_timeout_kills_grandchildren(tmp_path):
