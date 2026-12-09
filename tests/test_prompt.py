@@ -53,8 +53,9 @@ def test_no_shadowed_duplicate_definitions_in_prompt_and_reviewer():
     import ast
     from pathlib import Path
 
+    repo_root = Path(__file__).resolve().parents[1]
     for filename in ("engine/prompt.py", "engine/reviewer.py"):
-        tree = ast.parse(Path(filename).read_text())
+        tree = ast.parse((repo_root / filename).read_text())
         seen: dict[str, int] = {}
         for node in tree.body:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
