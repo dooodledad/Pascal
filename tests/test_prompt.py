@@ -61,7 +61,16 @@ def test_no_shadowed_duplicate_definitions_in_prompt_and_reviewer():
     repo_root = Path(__file__).resolve().parents[1]
 
     def bound_names(node, *, include_imports=True):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            # @overload stacks legitimately redefine a name (stubs bind
+            # over the runtime def by design); never flag those.
+            for decorator in node.decorator_list:
+                dec = decorator.func if isinstance(decorator, ast.Call) else decorator
+                dec_name = getattr(dec, "id", None) or getattr(dec, "attr", None)
+                if dec_name == "overload":
+                    return []
+            return [node.name]
+        if isinstance(node, ast.ClassDef):
             return [node.name]
         if isinstance(node, ast.Assign):
             names = []
@@ -75,7 +84,11 @@ def test_no_shadowed_duplicate_definitions_in_prompt_and_reviewer():
                     and isinstance(child.ctx, ast.Store)
                 )
             return names
-        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+        if (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.value is not None  # bare `x: T` declaration binds nothing
+        ):
             return [node.target.id]
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             if not include_imports:
@@ -86,27 +99,29 @@ def test_no_shadowed_duplicate_definitions_in_prompt_and_reviewer():
         return []
 
     def collect(statements, seen, filename, *, nested=False):
+        # `seen` holds unconditional bindings in this statement list.
+        # Conditional blocks are checked against a copy: duplicates
+        # within one branch (or shadowing an unconditional outer name)
+        # flag, mutually exclusive branches never flag each other, and
+        # branch-local bindings do not leak into the outer scope.
         for node in statements:
             for name in bound_names(node, include_imports=not nested):
                 assert name not in seen, (filename, name, seen.get(name), node.lineno)
                 seen[name] = node.lineno
-            # Recurse into module-level compound blocks: a duplicate def
-            # inside if/try/with/for is still a module-level binding.
-            # Imports nested in try/except fallbacks are not counted.
             if isinstance(node, ast.If):
-                collect(node.body, seen, filename, nested=True)
-                collect(node.orelse, seen, filename, nested=True)
+                collect(node.body, dict(seen), filename, nested=True)
+                collect(node.orelse, dict(seen), filename, nested=True)
             elif isinstance(node, ast.Try) or type(node).__name__ == "TryStar":
-                collect(node.body, seen, filename, nested=True)
+                collect(node.body, dict(seen), filename, nested=True)
                 for handler in node.handlers:
-                    collect(handler.body, seen, filename, nested=True)
-                collect(node.orelse, seen, filename, nested=True)
-                collect(node.finalbody, seen, filename, nested=True)
+                    collect(handler.body, dict(seen), filename, nested=True)
+                collect(node.orelse, dict(seen), filename, nested=True)
+                collect(node.finalbody, dict(seen), filename, nested=True)
             elif isinstance(node, (ast.With, ast.AsyncWith)):
-                collect(node.body, seen, filename, nested=True)
+                collect(node.body, dict(seen), filename, nested=True)
             elif isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
-                collect(node.body, seen, filename, nested=True)
-                collect(node.orelse, seen, filename, nested=True)
+                collect(node.body, dict(seen), filename, nested=True)
+                collect(node.orelse, dict(seen), filename, nested=True)
 
     for filename in ("engine/prompt.py", "engine/reviewer.py"):
         tree = ast.parse((repo_root / filename).read_text(encoding="utf-8"))
