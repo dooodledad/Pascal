@@ -105,6 +105,88 @@ def test_installation_token_is_cached_and_scoped_to_minimum_permissions(
     assert len(requests) == 2
 
 
+def test_installation_token_fetch_does_not_block_other_installation(
+    tmp_path, monkeypatch
+):
+    """Regression #59: one slow fetch must not stall other installations."""
+    import threading
+
+    path, _ = _key_file(tmp_path)
+    now = 1_800_000_000
+    monkeypatch.setattr(github.time, "time", lambda: now)
+    expires = datetime.fromtimestamp(now + 3600, tz=timezone.utc).isoformat().replace(
+        "+00:00", "Z"
+    )
+    slow_started = threading.Event()
+    release_slow = threading.Event()
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            if "/installations/1/" in request.full_url:
+                slow_started.set()
+                assert release_slow.wait(timeout=10)
+                return _Response({"token": "tok-1", "expires_at": expires})
+            return _Response({"token": "tok-2", "expires_at": expires})
+
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    app._opener = FakeOpener()
+    results: dict[int, str] = {}
+    slow = threading.Thread(
+        target=lambda: results.__setitem__(1, app.installation_token(1))
+    )
+    slow.start()
+    assert slow_started.wait(timeout=5)
+    fast = threading.Thread(
+        target=lambda: results.__setitem__(2, app.installation_token(2))
+    )
+    fast.start()
+    fast.join(timeout=5)
+    try:
+        assert not fast.is_alive(), "installation 2 blocked behind installation 1 fetch"
+        assert results[2] == "tok-2"
+    finally:
+        release_slow.set()
+        slow.join(timeout=5)
+    assert results[1] == "tok-1"
+
+
+def test_installation_token_concurrent_same_id_fetches_once(tmp_path, monkeypatch):
+    import threading
+
+    path, _ = _key_file(tmp_path)
+    now = 1_800_000_000
+    monkeypatch.setattr(github.time, "time", lambda: now)
+    expires = datetime.fromtimestamp(now + 3600, tz=timezone.utc).isoformat().replace(
+        "+00:00", "Z"
+    )
+    started = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            calls.append(request.full_url)
+            started.set()
+            assert release.wait(timeout=10)
+            return _Response({"token": "tok-1", "expires_at": expires})
+
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    app._opener = FakeOpener()
+    results: list[str] = []
+    threads = [
+        threading.Thread(target=lambda: results.append(app.installation_token(7)))
+        for _ in range(2)
+    ]
+    threads[0].start()
+    assert started.wait(timeout=5)
+    threads[1].start()
+    release.set()
+    for thread in threads:
+        thread.join(timeout=5)
+    assert results == ["tok-1", "tok-1"]
+    assert len(calls) == 1
+
+
 def test_app_api_paginates_files_and_posts_one_review(tmp_path, monkeypatch):
     path, _ = _key_file(tmp_path)
     files = [

@@ -57,6 +57,10 @@ class GitHubApp:
         self._opener = urllib.request.build_opener(_NoRedirectHandler())
         self._tokens: dict[int, tuple[str, float]] = {}
         self._lock = threading.Lock()
+        # Per-installation fetch locks (#59): refreshing one
+        # installation's token must never stall another's API calls
+        # behind a slow network fetch held under the global lock.
+        self._token_locks: dict[int, threading.Lock] = {}
 
     def _make_jwt(self) -> str:
         now = int(time.time())
@@ -78,6 +82,17 @@ class GitHubApp:
             cached = self._tokens.get(installation_id)
             if cached and cached[1] > now + _TOKEN_SKEW_S:
                 return cached[0]
+            install_lock = self._token_locks.get(installation_id)
+            if install_lock is None:
+                install_lock = threading.Lock()
+                self._token_locks[installation_id] = install_lock
+        # Fetch under only this installation's lock: same-installation
+        # callers dedup onto one fetch, other installations proceed.
+        with install_lock:
+            with self._lock:
+                cached = self._tokens.get(installation_id)
+                if cached and cached[1] > now + _TOKEN_SKEW_S:
+                    return cached[0]
             request = urllib.request.Request(
                 f"{GITHUB_API}/app/installations/{installation_id}/access_tokens",
                 data=json.dumps(
@@ -113,7 +128,8 @@ class GitHubApp:
                 raise ValueError("GitHub returned an invalid token expiry") from exc
             if expiry <= now + _TOKEN_SKEW_S:
                 raise ValueError("GitHub returned a token that is already expiring")
-            self._tokens[installation_id] = (token, expiry)
+            with self._lock:
+                self._tokens[installation_id] = (token, expiry)
             return token
 
     @staticmethod
