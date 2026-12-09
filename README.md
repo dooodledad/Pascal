@@ -271,7 +271,7 @@ max_comments = 10            # cap posted findings (blockers kept first)
 
 Plain-language rules live in `.pascal/rules/*.md` (markdown body = rule text; optional frontmatter `paths: [...]` globs + `severity:`). `AGENTS.md`, `CLAUDE.md`, and `.cursorrules` at the repo root are auto-detected as always-applicable rules. Rules are injected into the prompt as untrusted data under a total size budget (8k chars).
 
-Config and rules are read from the PR's **base** branch head, not the PR head — so a PR cannot weaken its own review by editing `.pascal/` in the same PR; changes take effect once merged.
+Config and rules are read from the PR's **base** branch head, not the PR head — so a PR cannot weaken its own review by editing `.pascal/` in the same PR; changes take effect once merged. Repeated findings in posted reviews can be mined into *draft* rules with `python -m scripts.draft_rules` (clusters same path+title across posted history; drafts are written to `./draft-rules/` for human review/import — never auto-enabled).
 
 ### Linked-issue context
 

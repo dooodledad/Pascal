@@ -2002,6 +2002,98 @@ class DeliveryStore:
             "daily": [daily[day] for day in sorted(daily)],
         }
 
+    def finding_clusters(
+        self, *, repo: str | None = None, min_occurrences: int = 3, limit: int = 20
+    ) -> list[dict]:
+        """Repeated-finding clusters from POSTED reviews, for draft rules (#26).
+
+        Groups stored comments by (repo, path, normalized title);
+        a cluster qualifies at >= min_occurrences findings across
+        posted results. Severity is the modal severity (ties resolve
+        blocker > major > minor > nit). Drafts only — nothing here
+        enables a rule; a human imports the generated files.
+        """
+        if (
+            isinstance(min_occurrences, bool)
+            or not isinstance(min_occurrences, int)
+            or min_occurrences <= 0
+        ):
+            raise ValueError("min_occurrences must be a positive integer")
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            raise ValueError("limit must be a positive integer")
+        if repo is not None:
+            self._validate_command(repo)
+        title_re = re.compile(
+            r"^\*\*\[(blocker|major|minor|nit)/[^\]]*\]\s*(.*?)\*\*\s*$"
+        )
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT j.repo, j.job_id, j.created_at, r.result_json "
+                "FROM review_results r JOIN review_jobs j ON j.job_id = r.job_id "
+                "WHERE r.state = 'posted' AND (? IS NULL OR j.repo = ?) "
+                "ORDER BY j.created_at",
+                (repo, repo),
+            ).fetchall()
+        clusters: dict[tuple[str, str, str], dict] = {}
+        severity_rank = {"blocker": 0, "major": 1, "minor": 2, "nit": 3}
+        for repo_name, job_id, created_at, result_json in rows:
+            try:
+                result = json.loads(result_json)
+            except (json.JSONDecodeError, TypeError):
+                continue
+            comments = result.get("comments") if isinstance(result, dict) else None
+            if not isinstance(comments, list):
+                continue
+            for comment in comments:
+                if not isinstance(comment, dict):
+                    continue
+                path = comment.get("path")
+                body = comment.get("body")
+                if not isinstance(path, str) or not path or not isinstance(body, str):
+                    continue
+                first_line = body.splitlines()[0] if body else ""
+                match = title_re.match(first_line)
+                if match is None:
+                    continue
+                severity, title = match.group(1), match.group(2).strip()
+                if not title:
+                    continue
+                normalized = " ".join(title.lower().split())
+                key = (repo_name, path, normalized)
+                cluster = clusters.setdefault(key, {
+                    "repo": repo_name, "path": path, "title": title,
+                    "occurrences": 0, "jobs": set(),
+                    "severities": {}, "last_seen": created_at,
+                    "last_line": comment.get("line") if isinstance(comment.get("line"), int) else 0,
+                })
+                cluster["occurrences"] += 1
+                cluster["jobs"].add(job_id)
+                cluster["severities"][severity] = cluster["severities"].get(severity, 0) + 1
+                if created_at >= cluster["last_seen"]:
+                    cluster["last_seen"] = created_at
+                    if isinstance(comment.get("line"), int):
+                        cluster["last_line"] = comment["line"]
+        ranked = []
+        for cluster in clusters.values():
+            if cluster["occurrences"] < min_occurrences:
+                continue
+            modal = min(
+                cluster["severities"].items(),
+                key=lambda item: (-item[1], severity_rank.get(item[0], 99)),
+            )[0]
+            ranked.append({
+                "repo": cluster["repo"],
+                "path": cluster["path"],
+                "title": cluster["title"],
+                "severity": modal,
+                "occurrences": cluster["occurrences"],
+                "reviews": len(cluster["jobs"]),
+                "last_seen": cluster["last_seen"],
+                "last_line": cluster["last_line"],
+            })
+        ranked.sort(key=lambda c: (-c["occurrences"], c["repo"], c["path"], c["title"]))
+        return ranked[:limit]
+
     def job_state_counts(self) -> dict[str, int]:
         """Job counts by state for the dashboard pipeline view (#76)."""
         with closing(self._connect()) as conn:
