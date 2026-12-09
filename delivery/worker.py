@@ -414,15 +414,16 @@ class DeliveryWorker:
             )
             comment_id = remote_comment.get("id")
             reactions = remote_comment.get("reactions")
+            stored_comment = wanted.get(key)
             if (
-                key not in wanted
+                stored_comment is None
                 or not isinstance(reactions, dict)
                 or isinstance(comment_id, bool)
                 or not isinstance(comment_id, int)
                 or comment_id <= 0
             ):
                 continue
-            finding_key, finding_path, finding_title = _finding_identity(wanted[key])
+            finding_key, finding_path, finding_title = _finding_identity(stored_comment)
             for sentiment, reaction in (("positive", "+1"), ("negative", "-1")):
                 count = reactions.get(reaction)
                 if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
