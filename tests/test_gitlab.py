@@ -179,6 +179,30 @@ def test_create_review_approve_uses_post():
     assert any(method == "POST" and url.endswith("/approve") for method, url in seen)
 
 
+def test_create_review_left_side_uses_old_line():
+    seen = []
+
+    def discussion(request):
+        seen.append(json.loads(request.data))
+        return {"id": "disc-1"}
+
+    def note(request):
+        return {"id": 5}
+
+    client = _client([
+        ("merge_requests/7/discussions", discussion),
+        ("merge_requests/7/notes", note),
+        ("merge_requests/7", MR),
+    ])
+    client.create_review(
+        "g/p", 7, 1, commit_id="a" * 40, body="summary",
+        comments=[{"path": "src/a.py", "line": 9, "body": "gone", "side": "LEFT"}],
+    )
+    position = seen[0]["position"]
+    assert position["old_line"] == 9
+    assert "new_line" not in position
+
+
 def test_create_status_maps_failure_and_truncates():
     seen = []
 

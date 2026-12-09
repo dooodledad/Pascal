@@ -312,29 +312,30 @@ class GitLabClient:
             for comment in comments:
                 path = comment.get("path")
                 line = comment.get("line")
+                side = comment.get("side", "RIGHT")
                 if (
                     not isinstance(path, str) or not path
                     or path.startswith("/")
                     or any(part in (".", "..") for part in path.split("/"))
                     or isinstance(line, bool) or not isinstance(line, int) or line <= 0
                     or not isinstance(comment.get("body"), str)
+                    or side not in ("RIGHT", "LEFT")
                 ):
                     raise ValueError("inline comment is invalid for GitLab discussion")
+                position = {
+                    "position_type": "text",
+                    "base_sha": base_sha,
+                    "head_sha": commit_id,
+                    "start_sha": start_sha,
+                    "old_path": path,
+                    "new_path": path,
+                }
+                # Deleted-line (LEFT) anchors reference the old version.
+                position["old_line" if side == "LEFT" else "new_line"] = line
                 self._api_json(
                     "POST",
                     f"/projects/{project}/merge_requests/{number}/discussions",
-                    {
-                        "body": comment["body"],
-                        "position": {
-                            "position_type": "text",
-                            "base_sha": base_sha,
-                            "head_sha": commit_id,
-                            "start_sha": start_sha,
-                            "old_path": path,
-                            "new_path": path,
-                            "new_line": line,
-                        },
-                    },
+                    {"body": comment["body"], "position": position},
                 )
         note = self._api_json(
             "POST",
