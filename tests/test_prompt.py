@@ -29,6 +29,21 @@ def _payload(message):
     return json.loads(body)
 
 
+def test_shared_builder_preserves_filename_only_paths():
+    """Regression #71: GitHub/CLI-shaped files carry `filename`, not `path`;
+    the shared builder must not emit empty paths for them (fixed by #45,
+    pinned here)."""
+    files = [{"filename": "src/gh.py", "patch": "+x"}]
+    for build in (
+        build_messages_v8,
+        build_messages_v9,
+        build_messages_checklist,
+        lambda t, b, f: build_messages_expert(t, b, f, "security"),
+    ):
+        payload = _payload(build("t", "b", files)[1]["content"])
+        assert [f["path"] for f in payload["files"]] == ["src/gh.py"]
+
+
 def test_every_public_builder_accepts_context_kwargs():
     """Regression #64: reviewer dispatch passes rules=/linked_issues=/
     memory= to every builder; a stale signature breaks at runtime."""
