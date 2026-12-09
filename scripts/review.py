@@ -222,7 +222,12 @@ def apply_suggestions(
     candidates = sorted(
         (
             c for c in comments
-            if c.suggestion and "\n" not in c.suggestion and c.path in allowed_paths
+            if (
+                c.suggestion
+                and "\n" not in c.suggestion
+                and "\r" not in c.suggestion
+                and c.path in allowed_paths
+            )
         ),
         key=lambda c: -c.confidence,
     )[:MAX_FIX_SUGGESTIONS_PER_ITERATION]

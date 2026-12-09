@@ -362,6 +362,24 @@ def test_apply_suggestions_preserves_crlf_bom_and_indentation():
         assert bom.read_bytes() == b"\xef\xbb\xbfONE\ntwo\n"
 
 
+def test_apply_suggestions_phantom_line_and_cr_suggestions_skipped():
+    """Regression #81: line past EOF (phantom split element) and
+    CR-bearing suggestions must not append/corrupt."""
+    import tempfile
+    from pathlib import Path as _P
+
+    with tempfile.TemporaryDirectory() as td:
+        root = _P(td)
+        (root / "a.py").write_bytes(b"one\ntwo\n")
+        phantom = _comment(path="a.py", line=3, title="phantom", suggestion="THREE")
+        cr = _comment(path="a.py", line=2, title="cr", suggestion="TWO\rTHREE")
+        applied = cli.apply_suggestions(
+            [phantom, cr], root, allowed_paths={"a.py"},
+        )
+        assert applied == []
+        assert (root / "a.py").read_bytes() == b"one\ntwo\n"
+
+
 def test_run_check_command_malformed_command_is_clean_error():
     returncode, output = cli._run_check_command("echo 'unterminated")
     assert returncode == 2
