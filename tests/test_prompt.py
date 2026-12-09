@@ -78,7 +78,7 @@ def test_no_shadowed_duplicate_definitions_in_prompt_and_reviewer():
         return []
 
     for filename in ("engine/prompt.py", "engine/reviewer.py"):
-        tree = ast.parse((repo_root / filename).read_text())
+        tree = ast.parse((repo_root / filename).read_text(encoding="utf-8"))
         seen: dict[str, int] = {}
         for node in tree.body:
             for name in bound_names(node):
