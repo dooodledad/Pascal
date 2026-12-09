@@ -103,7 +103,6 @@ def test_local_server_handles_unexpected_exception_with_500(tmp_path, monkeypatc
     """An unexpected handler exception must return 500 (GitHub retries) and
     not kill the listener or drop the request silently."""
     import delivery.server as server_module
-    from delivery.webhook import handle_webhook
 
     def boom(*args, **kwargs):
         raise RuntimeError("simulated handler failure")

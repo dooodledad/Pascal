@@ -7,7 +7,7 @@ so a Docker deploy can trust the shell wrapper without a Docker host.
 
 import http.client
 import threading
-from typing import Any, cast
+from typing import cast
 
 from delivery.github import GitHubApp
 from delivery.server import create_server

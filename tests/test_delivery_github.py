@@ -196,7 +196,6 @@ def test_get_file_contents_decodes_base64_at_pinned_ref(tmp_path, monkeypatch):
     assert app.get_file_contents("owner/repo", "src/a.py", sha, 3) == (
         "def f():\n    pass\n"
     )
-    from urllib.parse import unquote
 
     assert unquote(calls[0]).endswith(f"/repos/owner/repo/contents/src/a.py?ref={sha}")
 

@@ -1,5 +1,5 @@
 """TDD for engine.schema: construction and ordering."""
-from engine.schema import Comment, SEVERITIES
+from engine.schema import Comment
 
 
 def _c(**kw):

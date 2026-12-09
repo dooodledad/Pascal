@@ -294,7 +294,7 @@ def test_ambiguous_submit_failure_keeps_claim_forever(tmp_path, monkeypatch):
 
 def test_deadline_expiry_keeps_claim(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    fake = _install(monkeypatch, [_submitted("b-3"), _open()])
+    _install(monkeypatch, [_submitted("b-3"), _open()])
     with pytest.raises(batch.BatchPendingError, match="claim kept"):
         batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=0)
     claim = json.loads((tmp_path / "data" / "batch" / f"{KEY}.json").read_text())

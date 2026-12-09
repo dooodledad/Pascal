@@ -258,6 +258,8 @@ def test_non_openrouter_list_expands_to_ordered_fallbacks(tmp_path, monkeypatch)
     ])
     monkeypatch.setenv("NVIDIA_API_KEY", "nv")
     s = Settings.from_env()
+    assert [r.model for r in s.routes] == ["moonshotai/kimi-k3", "z-ai/glm-5.3"]
+
 
 def test_review_model_inside_group_selects_whole_route(tmp_path, monkeypatch):
     """REVIEW_MODEL promotes the route containing it to primary; the group

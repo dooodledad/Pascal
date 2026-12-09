@@ -166,7 +166,8 @@ def test_route_failure_falls_through_to_next_route(tmp_path, monkeypatch):
     assert out == "[]"
     assert calls["n"] == 7                       # 6 failures + 1 success
     # cached under the live model, not the dead one
-    import hashlib, json
+    import hashlib
+    import json
     live_key = hashlib.sha1(
         ("live-model::v1::None::" + json.dumps(msgs, sort_keys=True)).encode()).hexdigest()
     assert (tmp_path / "data" / "cache" / f"{live_key}.json").exists()

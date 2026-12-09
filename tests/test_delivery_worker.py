@@ -600,7 +600,7 @@ def test_worker_loop_polls_until_interrupted_and_one_shot_runs_once(monkeypatch)
 
 def test_worker_fetches_repo_context_when_flag_enabled(tmp_path, monkeypatch):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
-    job = _job(store)
+    _job(store)
 
     class ContextGitHub(FakeGitHub):
         def get_file_contents(self, repo, path, ref, installation_id):
@@ -631,7 +631,7 @@ def test_worker_fetches_repo_context_when_flag_enabled(tmp_path, monkeypatch):
 
 def test_worker_skips_repo_context_when_flag_disabled(tmp_path, monkeypatch):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
-    job = _job(store)
+    _job(store)
 
     class NoContextGitHub(FakeGitHub):
         def get_file_contents(self, *a, **k):
@@ -1295,7 +1295,7 @@ def test_worker_blocks_unknown_claimed_pass_mode(tmp_path, monkeypatch):
 
 def test_worker_truncates_context_to_total_budget(tmp_path, monkeypatch):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
-    job = _job(store)
+    _job(store)
     # Shrink the caps so the test exercises truncation with small strings.
     monkeypatch.setattr("delivery.worker._CONTEXT_MAX_TOTAL_CHARS", 10)
     monkeypatch.setattr("delivery.worker._CONTEXT_MAX_FILES", 2)
@@ -1329,7 +1329,7 @@ def test_worker_truncates_context_to_total_budget(tmp_path, monkeypatch):
 
 def test_worker_runs_review_with_queued_prompt_version(tmp_path, monkeypatch):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
-    job = _job(store)  # stamps PROMPT_VERSION, even if env defaults elsewhere
+    _job(store)  # stamps PROMPT_VERSION, even if env defaults elsewhere
     github = FakeGitHub()
     seen = {}
 
@@ -1354,7 +1354,7 @@ def test_worker_runs_review_with_queued_prompt_version(tmp_path, monkeypatch):
 
 def test_worker_prepends_summary_to_posted_review_body(tmp_path, monkeypatch):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
-    job = _job(store)
+    _job(store)
 
     class SummarizingGitHub(FakeGitHub):
         def create_review(
