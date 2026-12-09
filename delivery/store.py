@@ -108,6 +108,9 @@ CREATE TABLE IF NOT EXISTS comment_feedback (
     sentiment      TEXT NOT NULL CHECK (sentiment IN ('positive', 'negative')),
     reaction_count INTEGER NOT NULL DEFAULT 0 CHECK (reaction_count >= 0),
     updated_at     REAL NOT NULL,
+    finding_key    TEXT NOT NULL DEFAULT '',
+    path           TEXT NOT NULL DEFAULT '',
+    finding_title  TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (repo, number, comment_id, sentiment)
 );
 """
@@ -245,6 +248,18 @@ class DeliveryStore:
                     conn.execute(
                         "ALTER TABLE pascal_commands ADD COLUMN claim_token TEXT"
                     )
+                feedback_columns = {
+                    row[1] for row in conn.execute("PRAGMA table_info(comment_feedback)")
+                }
+                for column, ddl in (
+                    ("finding_key", "TEXT NOT NULL DEFAULT ''"),
+                    ("path", "TEXT NOT NULL DEFAULT ''"),
+                    ("finding_title", "TEXT NOT NULL DEFAULT ''"),
+                ):
+                    if column not in feedback_columns:
+                        conn.execute(
+                            f"ALTER TABLE comment_feedback ADD COLUMN {column} {ddl}"
+                        )
                 budget_columns = {
                     row[1] for row in conn.execute("PRAGMA table_info(review_budgets)")
                 }
@@ -1419,7 +1434,7 @@ class DeliveryStore:
 
     @staticmethod
     def _validate_command(
-        repo: object, number: object, installation_id: object = None
+        repo: object, number: object = None, installation_id: object = None
     ) -> None:
         parts = repo.split("/") if isinstance(repo, str) else []
         if (
@@ -1428,7 +1443,9 @@ class DeliveryStore:
             or any(not _REPO_PART_RE.fullmatch(p) for p in parts)
         ):
             raise ValueError("repo must be an owner/name pair")
-        if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
+        if number is not None and (
+            isinstance(number, bool) or not isinstance(number, int) or number <= 0
+        ):
             raise ValueError("PR number must be a positive integer")
         if installation_id is not None and (
             isinstance(installation_id, bool)
@@ -1587,9 +1604,17 @@ class DeliveryStore:
         comment_id: int,
         sentiment: str,
         reaction_count: int,
+        finding_key: str = "",
+        path: str = "",
+        finding_title: str = "",
         now: float | None = None,
     ) -> None:
-        """Upsert one comment's 👍/👎 reaction count (polled, mutable)."""
+        """Upsert one comment's 👍/👎 reaction count (polled, mutable).
+
+        `finding_key`/`path`/`finding_title` identify the finding kind
+        across PRs (issue #18) so signal aggregates per finding, not
+        just per GitHub comment.
+        """
         self._validate_command(repo, number)
         if sentiment not in {"positive", "negative"}:
             raise ValueError("sentiment must be positive or negative")
@@ -1605,17 +1630,29 @@ class DeliveryStore:
             or reaction_count < 0
         ):
             raise ValueError("reaction_count must be a non-negative integer")
+        for value, cap, name in (
+            (finding_key, 64, "finding_key"),
+            (path, 500, "path"),
+            (finding_title, 300, "finding_title"),
+        ):
+            if not isinstance(value, str) or len(value) > cap:
+                raise ValueError(f"feedback {name} is invalid")
         with closing(self._connect()) as conn:
             conn.execute(
                 "INSERT INTO comment_feedback "
-                "(repo, number, comment_id, sentiment, reaction_count, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?) "
+                "(repo, number, comment_id, sentiment, reaction_count, updated_at, "
+                "finding_key, path, finding_title) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(repo, number, comment_id, sentiment) DO UPDATE SET "
                 "reaction_count = excluded.reaction_count, "
-                "updated_at = excluded.updated_at",
+                "updated_at = excluded.updated_at, "
+                "finding_key = excluded.finding_key, "
+                "path = excluded.path, "
+                "finding_title = excluded.finding_title",
                 (
                     repo, number, comment_id, sentiment, reaction_count,
                     time.time() if now is None else float(now),
+                    finding_key, path, finding_title,
                 ),
             )
             conn.commit()
@@ -1624,10 +1661,46 @@ class DeliveryStore:
         self._validate_command(repo, number)
         with closing(self._connect()) as conn:
             rows = conn.execute(
-                "SELECT comment_id, sentiment, reaction_count, updated_at "
+                "SELECT comment_id, sentiment, reaction_count, updated_at, "
+                "finding_key, path, finding_title "
                 "FROM comment_feedback WHERE repo = ? AND number = ? "
                 "ORDER BY comment_id, sentiment",
                 (repo, number),
             ).fetchall()
-        keys = ("comment_id", "sentiment", "reaction_count", "updated_at")
+        keys = (
+            "comment_id", "sentiment", "reaction_count", "updated_at",
+            "finding_key", "path", "finding_title",
+        )
+        return [dict(zip(keys, row)) for row in rows]
+
+    def feedback_memory(
+        self, repo: str, *, min_total: int = 3, limit: int = 10
+    ) -> list[dict]:
+        """Per-finding 👍/👎 aggregates for one repo (the memory window).
+
+        Only findings with an identity (`finding_key`) and at least
+        `min_total` reactions across all PRs are returned, strongest
+        signal first. Rows without a finding identity (recorded before
+        #18) never enter the prompt.
+        """
+        self._validate_command(repo)
+        if isinstance(min_total, bool) or not isinstance(min_total, int) or min_total <= 0:
+            raise ValueError("min_total must be a positive integer")
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            raise ValueError("limit must be a positive integer")
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT finding_key, MAX(path) AS path, "
+                "MAX(finding_title) AS finding_title, "
+                "SUM(CASE WHEN sentiment = 'positive' THEN reaction_count ELSE 0 END), "
+                "SUM(CASE WHEN sentiment = 'negative' THEN reaction_count ELSE 0 END) "
+                "FROM comment_feedback "
+                "WHERE repo = ? AND finding_key != '' "
+                "GROUP BY finding_key "
+                "HAVING SUM(reaction_count) >= ? "
+                "ORDER BY SUM(reaction_count) DESC, finding_key "
+                "LIMIT ?",
+                (repo, min_total, limit),
+            ).fetchall()
+        keys = ("finding_key", "path", "finding_title", "positive", "negative")
         return [dict(zip(keys, row)) for row in rows]

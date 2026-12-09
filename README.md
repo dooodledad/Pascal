@@ -262,6 +262,8 @@ Config and rules are read from the PR's **base** branch head, not the PR head �
 
 When a PR title/body references an issue (`Closes #123`, `Fixes #1, #2`, `Refs #7`), Pascal fetches those issues (title/body/state, capped at 5 issues / 8k chars total) and injects them into the prompt as untrusted context, so findings can be checked against the stated intent. Missing or inaccessible issues are silently skipped.
 
+👍/👎 reactions on posted findings are recorded per finding (path + title) and aggregated per repo: findings reviewers repeatedly confirm or refute (≥3 reactions) re-enter later prompts as a capped feedback-memory window (`confirmed-useful` / `often-refuted`). Memory is prompt calibration only — it never changes model routing, budgets, or the precision gate.
+
 ### Local CLI (pre-push review)
 
 Review a git diff before opening a PR — same engine/gate as the worker, against your env-configured model (local models included):

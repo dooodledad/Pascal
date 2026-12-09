@@ -102,6 +102,38 @@ def test_feedback_upserts_reaction_counts(tmp_path):
                               sentiment="meh", reaction_count=1)
 
 
+def test_feedback_memory_aggregates_by_finding_key(tmp_path):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+
+    def record(number, comment_id, sentiment, count, key):
+        store.record_feedback(
+            repo="owner/repo", number=number, comment_id=comment_id,
+            sentiment=sentiment, reaction_count=count,
+            finding_key=key, path="src/a.py", finding_title="Bug",
+        )
+
+    # Same finding across two PRs/comments: 3 positive, 1 negative total.
+    record(17, 201, "positive", 2, "key-a")
+    record(19, 202, "positive", 1, "key-a")
+    record(19, 202, "negative", 1, "key-a")
+    # Below the min_total threshold: excluded.
+    record(17, 203, "positive", 1, "key-b")
+    # No finding identity (pre-#18 rows): never in the memory window.
+    store.record_feedback(repo="owner/repo", number=17, comment_id=204,
+                          sentiment="positive", reaction_count=9)
+
+    memory = store.feedback_memory("owner/repo")
+    assert memory == [{
+        "finding_key": "key-a", "path": "src/a.py", "finding_title": "Bug",
+        "positive": 3, "negative": 1,
+    }]
+    with pytest.raises(ValueError):
+        store.record_feedback(
+            repo="owner/repo", number=17, comment_id=205, sentiment="positive",
+            reaction_count=1, finding_title="x" * 301,
+        )
+
+
 def test_latest_review_comments_reads_newest_result(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     job = _enqueue(store)

@@ -1115,6 +1115,55 @@ def test_worker_linked_issue_failure_degrades_to_no_context(tmp_path, monkeypatc
     assert captured["pr"]["linked_issues"] == []
 
 
+def test_worker_poll_records_finding_identity(tmp_path, monkeypatch):
+    from delivery.worker import _finding_identity
+
+    key, path, title = _finding_identity(_STORED_FINDING)
+    assert (path, title) == ("src/a.py", "Bug")
+    assert len(key) == 16
+    # Stable across comments of the same finding kind, distinct otherwise.
+    assert _finding_identity({**_STORED_FINDING, "line": 99})[0] == key
+    assert _finding_identity({**_STORED_FINDING, "body": "**[minor] Other**\n\nx"})[0] != key
+
+
+def test_worker_feeds_feedback_memory_into_review(tmp_path, monkeypatch):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+
+    def record(comment_id, sentiment, count, key, title):
+        store.record_feedback(
+            repo="owner/repo", number=17, comment_id=comment_id,
+            sentiment=sentiment, reaction_count=count,
+            finding_key=key, path="src/a.py", finding_title=title,
+        )
+
+    record(301, "positive", 3, "key-win", "Useful check")
+    record(301, "negative", 1, "key-win", "Useful check")
+    record(302, "negative", 4, "key-lose", "Noisy check")
+    record(303, "positive", 2, "key-tie", "Tie check")
+    record(303, "negative", 2, "key-tie", "Tie check")
+
+    captured = {}
+
+    def capture_review(pr, settings, *, budget):
+        captured["pr"] = pr
+        return _fake_review(store)(pr, settings, budget=budget)
+
+    monkeypatch.setattr("delivery.worker.review_pr", capture_review)
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, FakeGitHub()), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "dry_run"
+    assert captured["pr"]["feedback_memory"] == [
+        {"path": "src/a.py", "finding_title": "Noisy check", "signal": "often-refuted",
+         "positive": 0, "negative": 4},
+        {"path": "src/a.py", "finding_title": "Useful check", "signal": "confirmed-useful",
+         "positive": 3, "negative": 1},
+    ]
+
+
 def test_worker_truncates_context_to_total_budget(tmp_path, monkeypatch):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     job = _job(store)

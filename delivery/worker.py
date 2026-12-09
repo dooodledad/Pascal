@@ -8,6 +8,7 @@ import hashlib
 import logging
 import math
 import os
+import re
 import time
 import uuid
 from dataclasses import replace
@@ -120,6 +121,26 @@ def _label_names(pull: dict) -> set[str]:
 def _path_skipped(file: dict, globs: tuple[str, ...]) -> bool:
     path = file.get("filename") or file.get("path") if isinstance(file, dict) else None
     return isinstance(path, str) and any(fnmatch.fnmatch(path, g) for g in globs)
+
+
+_TITLE_LINE_RE = re.compile(r"^\*\*\[[^\]]*\]\s*(.*?)\*\*\s*$")
+
+
+def _finding_identity(comment: dict) -> tuple[str, str, str]:
+    """Stable (finding_key, path, title) for a stored inline comment (#18).
+
+    The key hashes path + finding title (parsed from the posted body's
+    ``**[severity/category] Title**`` first line), so the same kind of
+    finding across PRs aggregates into one memory entry while distinct
+    findings stay separate.
+    """
+    path = comment.get("path") if isinstance(comment.get("path"), str) else ""
+    body = comment.get("body") if isinstance(comment.get("body"), str) else ""
+    first_line = body.splitlines()[0] if body else ""
+    match = _TITLE_LINE_RE.match(first_line)
+    title = match.group(1).strip() if match else first_line.strip()
+    key = hashlib.sha256(f"{path}\n{title}".encode("utf-8")).hexdigest()[:16]
+    return key, path[:500], title[:300]
 
 
 def compose_explain_reply(finding: dict, index: int, total: int) -> str:
@@ -364,7 +385,8 @@ class DeliveryWorker:
 
         GitHub sends no reaction webhooks, so counts are polled from the
         review-comments API when a later job for the same PR starts and
-        upserted — this is the feedback feed for a future learning loop.
+        upserted with the finding's identity — aggregated per finding,
+        this becomes the prompt memory window (#18).
         """
         list_comments = getattr(self.github, "list_review_comments", None)
         if list_comments is None:
@@ -378,7 +400,7 @@ class DeliveryWorker:
             logger.debug("reaction feedback poll skipped for %s#%s", claim.repo, claim.number)
             return
         wanted = {
-            (c.get("path"), c.get("line"), c.get("body"))
+            (c.get("path"), c.get("line"), c.get("body")): c
             for c in stored
             if isinstance(c, dict)
         }
@@ -400,6 +422,7 @@ class DeliveryWorker:
                 or comment_id <= 0
             ):
                 continue
+            finding_key, finding_path, finding_title = _finding_identity(wanted[key])
             for sentiment, reaction in (("positive", "+1"), ("negative", "-1")):
                 count = reactions.get(reaction)
                 if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
@@ -410,9 +433,57 @@ class DeliveryWorker:
                             comment_id=comment_id,
                             sentiment=sentiment,
                             reaction_count=count,
+                            finding_key=finding_key,
+                            path=finding_path,
+                            finding_title=finding_title,
                         )
                     except Exception:  # noqa: BLE001 — keep polling other comments
                         logger.debug("feedback record skipped for comment %s", comment_id)
+
+    def _feedback_memory(self, claim: JobClaim) -> list[dict]:
+        """High-signal per-finding feedback for this repo (#18).
+
+        Aggregates 👍/👎 by finding identity; only findings with a clear
+        net signal are included, under a total char budget. This is
+        prompt context only — it never changes routing, budgets, or the
+        precision gate, and a store failure degrades to no memory.
+        """
+        try:
+            rows = self.store.feedback_memory(claim.repo)
+        except Exception:  # noqa: BLE001 — memory is best-effort context
+            logger.debug("feedback memory skipped for %s", claim.repo)
+            return []
+        entries = []
+        budget = 2000
+        for row in rows:
+            positive, negative = row.get("positive"), row.get("negative")
+            if (
+                isinstance(positive, bool) or not isinstance(positive, int)
+                or isinstance(negative, bool) or not isinstance(negative, int)
+            ):
+                continue
+            if positive > negative:
+                signal = "confirmed-useful"
+            elif negative > positive:
+                signal = "often-refuted"
+            else:
+                continue
+            entry = {
+                "path": row.get("path") if isinstance(row.get("path"), str) else "",
+                "finding_title": (
+                    row.get("finding_title")
+                    if isinstance(row.get("finding_title"), str) else ""
+                ),
+                "signal": signal,
+                "positive": positive,
+                "negative": negative,
+            }
+            cost = len(entry["path"]) + len(entry["finding_title"]) + 40
+            if cost > budget:
+                continue
+            budget -= cost
+            entries.append(entry)
+        return entries
 
     def _current_pr(self, claim: JobClaim) -> dict:
         pull = self.github.get_pull_request(
@@ -533,6 +604,7 @@ class DeliveryWorker:
                 rule.as_payload() for rule in rules_for_files(repo_rules, files)
             ],
             "linked_issues": self._linked_issues(claim, pull),
+            "feedback_memory": self._feedback_memory(claim),
         }
         budget = ReviewBudget(
             ledger=self.store,

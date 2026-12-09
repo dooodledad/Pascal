@@ -79,11 +79,11 @@ def _review_files_batch(pr: dict, files: list[dict], settings: Settings, *, budg
     prompt_version = settings.prompt_version
     if prompt_version in ("v8", "v9"):
         build = build_messages_v9 if prompt_version == "v9" else build_messages_v8
-        messages = build(pr.get("title", ""), pr.get("body") or "", files, rules=pr.get("rules"), linked_issues=pr.get("linked_issues"))
+        messages = build(pr.get("title", ""), pr.get("body") or "", files, rules=pr.get("rules"), linked_issues=pr.get("linked_issues"), memory=pr.get("feedback_memory"))
     elif prompt_version == "v7":
-        messages = build_messages_v7(pr.get("title", ""), pr.get("body") or "", files, rules=pr.get("rules"), linked_issues=pr.get("linked_issues"))
+        messages = build_messages_v7(pr.get("title", ""), pr.get("body") or "", files, rules=pr.get("rules"), linked_issues=pr.get("linked_issues"), memory=pr.get("feedback_memory"))
     else:
-        messages = build_messages(pr.get("title", ""), pr.get("body") or "", files, rules=pr.get("rules"), linked_issues=pr.get("linked_issues"))
+        messages = build_messages(pr.get("title", ""), pr.get("body") or "", files, rules=pr.get("rules"), linked_issues=pr.get("linked_issues"), memory=pr.get("feedback_memory"))
     kwargs = {"budget": budget} if budget is not None else {}
     text = chat(messages, settings, prompt_version, **kwargs)
     if settings.prompt_version in ("v8", "v9"):
@@ -424,7 +424,7 @@ def review_pr(pr: dict, settings: Settings, *, budget=None) -> list[Comment]:
         build = build_messages
         parse = parse_findings_v8  # v8 parser tolerates findings without quotes
 
-    messages = build(pr.get("title", ""), pr.get("body") or "", pr.get("files", []), rules=pr.get("rules"), linked_issues=pr.get("linked_issues"))
+    messages = build(pr.get("title", ""), pr.get("body") or "", pr.get("files", []), rules=pr.get("rules"), linked_issues=pr.get("linked_issues"), memory=pr.get("feedback_memory"))
     kwargs = {"budget": budget} if budget is not None else {}
     text = chat(messages, settings, prompt_version, **kwargs)
     if prompt_version == "v15":

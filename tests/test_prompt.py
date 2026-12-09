@@ -118,6 +118,24 @@ def test_linked_issues_are_injected_as_untrusted_payload_data():
     assert "linked_issues" not in plain
 
 
+def test_feedback_memory_is_injected_as_untrusted_payload_data():
+    memory = [{"path": "src/a.py", "finding_title": "Bug", "signal": "often-refuted",
+               "positive": 1, "negative": 4}]
+    msgs = build_messages("t", "b", [{"path": "src/a.py", "patch": "+x"}], memory=memory)
+    payload = _payload(msgs[1]["content"])
+    assert payload["feedback_memory"] == memory
+    assert "often-refuted" not in msgs[0]["content"]
+    # Invalid entries dropped at the prompt boundary.
+    bad = _payload(build_messages(
+        "t", "b", [{"path": "a.py", "patch": "+x"}],
+        memory=[{"path": "a.py", "finding_title": "t", "signal": "bogus",
+                 "positive": 1, "negative": 0},
+                {"path": "a.py", "finding_title": "t", "signal": "confirmed-useful",
+                 "positive": True, "negative": 0}],
+    )[1]["content"])
+    assert "feedback_memory" not in bad
+
+
 def test_repository_context_is_bounded_and_marked_as_untrusted_source():
     context = "\n".join(f"{i}| source {i}" for i in range(800))
     msgs = build_messages(
