@@ -354,11 +354,14 @@ class DeliveryWorker:
                 ):
                     recoverable = False
             if not recoverable:
-                if not self._finish(claim, now=current, state="blocked"):
-                    return {"job_id": claim.job_id, "status": "lease_lost"}
+                # Status first: the POST is best-effort and not
+                # lease-protected, and a lease_lost return must not
+                # skip the failure status (#68 review).
                 self._post_review_status(
                     claim, "failure", "Pascal review blocked: spend attempt unsettled"
                 )
+                if not self._finish(claim, now=current, state="blocked"):
+                    return {"job_id": claim.job_id, "status": "lease_lost"}
                 return {"job_id": claim.job_id, "status": "blocked"}
             logger.warning("review job %s awaiting spend reconciliation", claim.job_id)
             return {"job_id": claim.job_id, "status": "retry_later"}
@@ -368,8 +371,6 @@ class DeliveryWorker:
                 claim.job_id,
                 type(exc).__name__,
             )
-            if not self._finish(claim, now=current, state="blocked"):
-                return {"job_id": claim.job_id, "status": "lease_lost"}
             reason = {
                 BudgetExceeded: "budget exceeded",
                 UnpriceableRoute: "unpriceable route",
@@ -377,6 +378,8 @@ class DeliveryWorker:
             self._post_review_status(
                 claim, "failure", f"Pascal review blocked: {reason}"
             )
+            if not self._finish(claim, now=current, state="blocked"):
+                return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "blocked"}
         except (
             Exception
