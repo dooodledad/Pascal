@@ -187,6 +187,37 @@ def test_installation_token_concurrent_same_id_fetches_once(tmp_path, monkeypatc
     assert len(calls) == 1
 
 
+def test_installation_token_registries_stay_bounded(tmp_path, monkeypatch):
+    """Regression #111: lock/token registries clear on overflow."""
+    path, _ = _key_file(tmp_path)
+    now = 1_800_000_000
+    monkeypatch.setattr(github.time, "time", lambda: now)
+    expires = datetime.fromtimestamp(now + 3600, tz=timezone.utc).isoformat().replace(
+        "+00:00", "Z"
+    )
+    calls = []
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            calls.append(request.full_url)
+            return _Response({"token": "tok", "expires_at": expires})
+
+    import threading
+
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    app._opener = FakeOpener()
+    cap = github._MAX_TOKEN_LOCKS
+    # Prefill both registries at capacity (as if cap distinct
+    # installations were seen), then one new installation overflows.
+    app._token_locks.update({i: threading.Lock() for i in range(1, cap + 1)})
+    app._tokens.update({i: ("stale", float(now + 3600)) for i in range(1, cap + 1)})
+    assert app.installation_token(cap + 1) == "tok"
+    assert len(app._token_locks) == 1 and len(app._tokens) == 1
+    # The new installation is cached after the clear.
+    assert app.installation_token(cap + 1) == "tok"
+    assert len(calls) == 1
+
+
 def test_app_api_paginates_files_and_posts_one_review(tmp_path, monkeypatch):
     path, _ = _key_file(tmp_path)
     files = [

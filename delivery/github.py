@@ -17,6 +17,7 @@ import jwt
 GITHUB_API = "https://api.github.com"
 GITHUB_API_VERSION = "2022-11-28"
 _TOKEN_SKEW_S = 60.0
+_MAX_TOKEN_LOCKS = 256
 _JWT_TTL_S = 540
 # Max bytes of one file's contents fetched for review source context; the
 # prompt truncates context lines anyway, this bounds the GitHub fetch.
@@ -60,6 +61,11 @@ class GitHubApp:
         # Per-installation fetch locks (#59): refreshing one
         # installation's token must never stall another's API calls
         # behind a slow network fetch held under the global lock.
+        # Bounded like every other cache (#111): on overflow both
+        # registries clear — a dropped lock held by a concurrent
+        # caller is only referenced locally by that caller, and the
+        # double-checked token cache re-validates after acquisition,
+        # so the worst case is one duplicate fetch.
         self._token_locks: dict[int, threading.Lock] = {}
 
     def _make_jwt(self) -> str:
@@ -84,6 +90,9 @@ class GitHubApp:
                 return cached[0]
             install_lock = self._token_locks.get(installation_id)
             if install_lock is None:
+                if len(self._token_locks) >= _MAX_TOKEN_LOCKS:
+                    self._token_locks.clear()
+                    self._tokens.clear()
                 install_lock = threading.Lock()
                 self._token_locks[installation_id] = install_lock
         # Fetch under only this installation's lock: same-installation
