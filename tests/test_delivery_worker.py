@@ -1441,6 +1441,39 @@ def test_lease_renewal_loop_warns_on_persistent_failure(tmp_path, monkeypatch, c
     assert "failing repeatedly" in caplog.text
 
 
+def test_worker_finish_reports_lease_lost_to_stale_worker(tmp_path, monkeypatch):
+    """Regression #68: stale worker must not report posted/complete."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _seed_ready_result(store, comments=[], rejected=[])
+    store.mark_review_posted(job.job_id, f"marker-{job.job_id}", 42)
+    stale = store.claim_next(worker_id="w1", now=1000.0, lease_seconds=0.1)
+    assert stale is not None and stale.job_id == job.job_id
+    fresh = store.claim_next(worker_id="w2", now=1001.0, lease_seconds=1800.0)
+    assert fresh is not None and fresh.lease_token != stale.lease_token
+
+    github = ConversationalGitHub()
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, github), _settings(),
+        budget_usd="0.01", max_completion_tokens=100, dry_run=False,
+    )
+    prior = store.get_review_result(job.job_id)
+    result = worker._resume(stale, prior, now=1002.0)
+    assert result == {"job_id": job.job_id, "status": "lease_lost"}
+    assert github.create_count == 0
+
+
+def test_worker_finish_helper_true_for_current_owner(tmp_path):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    claim = store.claim_next(worker_id="w1", now=1000.0, lease_seconds=1800.0)
+    assert claim is not None
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, FakeGitHub()), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    assert worker._finish(claim, now=1001.0, state="complete") is True
+
+
 def test_worker_truncates_context_to_total_budget(tmp_path, monkeypatch):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     _job(store)

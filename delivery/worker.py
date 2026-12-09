@@ -354,9 +354,8 @@ class DeliveryWorker:
                 ):
                     recoverable = False
             if not recoverable:
-                self.store.finish(
-                    claim.job_id, claim.lease_token, now=current, state="blocked"
-                )
+                if not self._finish(claim, now=current, state="blocked"):
+                    return {"job_id": claim.job_id, "status": "lease_lost"}
                 self._post_review_status(
                     claim, "failure", "Pascal review blocked: spend attempt unsettled"
                 )
@@ -369,9 +368,8 @@ class DeliveryWorker:
                 claim.job_id,
                 type(exc).__name__,
             )
-            self.store.finish(
-                claim.job_id, claim.lease_token, now=current, state="blocked"
-            )
+            if not self._finish(claim, now=current, state="blocked"):
+                return {"job_id": claim.job_id, "status": "lease_lost"}
             reason = {
                 BudgetExceeded: "budget exceeded",
                 UnpriceableRoute: "unpriceable route",
@@ -593,6 +591,22 @@ class DeliveryWorker:
             entries.append(entry)
         return entries
 
+    def _finish(self, claim: JobClaim, *, now: float, state: str = "complete") -> bool:
+        """Checked finish (#68): False means the lease was lost.
+
+        `store.finish` only updates while this worker still owns a
+        live lease; ignoring its result let a stale worker report
+        posted/complete after another worker reclaimed the job.
+        """
+        finished = self.store.finish(
+            claim.job_id, claim.lease_token, now=now, state=state
+        )
+        if not finished:
+            logger.warning(
+                "lost lease finishing job %s state=%s", claim.job_id, state
+            )
+        return finished
+
     def _current_pr(self, claim: JobClaim) -> dict:
         pull = self.github.get_pull_request(
             claim.repo, claim.number, claim.installation_id
@@ -663,14 +677,16 @@ class DeliveryWorker:
             claim.pass_mode if claim.pass_mode != "single" else self.settings.pass_mode
         )
         if resolved_mode not in _KNOWN_PASS_MODES:
-            self.store.finish(claim.job_id, claim.lease_token, now=now, state="blocked")
+            if not self._finish(claim, now=now, state="blocked"):
+                return {"job_id": claim.job_id, "status": "lease_lost"}
             return {
                 "job_id": claim.job_id,
                 "status": "blocked",
                 "reason": f"unknown pass mode {resolved_mode!r}",
             }
         if claim.prompt_version != PROMPT_VERSION:
-            self.store.finish(claim.job_id, claim.lease_token, now=now, state="blocked")
+            if not self._finish(claim, now=now, state="blocked"):
+                return {"job_id": claim.job_id, "status": "lease_lost"}
             return {
                 "job_id": claim.job_id,
                 "status": "blocked",
@@ -679,7 +695,8 @@ class DeliveryWorker:
         try:
             pull = self._current_pr(claim)
         except ValueError:
-            self.store.finish(claim.job_id, claim.lease_token, now=now, state="blocked")
+            if not self._finish(claim, now=now, state="blocked"):
+                return {"job_id": claim.job_id, "status": "lease_lost"}
             return {
                 "job_id": claim.job_id,
                 "status": "blocked",
@@ -694,9 +711,8 @@ class DeliveryWorker:
         if labels & set(repo_config.skip_labels) and not labels & set(
             repo_config.always_review_labels
         ):
-            self.store.finish(
-                claim.job_id, claim.lease_token, now=now, state="complete"
-            )
+            if not self._finish(claim, now=now, state="complete"):
+                return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "skipped"}
         self._poll_reaction_feedback(claim)
         files = self.github.list_pull_files(
@@ -711,9 +727,8 @@ class DeliveryWorker:
                 if not _path_skipped(f, repo_config.skip_paths)
             ]
         if not files:
-            self.store.finish(
-                claim.job_id, claim.lease_token, now=now, state="complete"
-            )
+            if not self._finish(claim, now=now, state="complete"):
+                return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "skipped"}
         if self.settings.repo_context:
             self._add_repo_context(claim, files)
@@ -776,16 +791,16 @@ class DeliveryWorker:
         }
         self.store.save_review_result(claim.job_id, marker, result, state=state)
         if state == "blocked":
-            self.store.finish(claim.job_id, claim.lease_token, now=now, state="blocked")
+            if not self._finish(claim, now=now, state="blocked"):
+                return {"job_id": claim.job_id, "status": "lease_lost"}
             return {
                 "job_id": claim.job_id,
                 "status": "blocked",
                 "reason": "attestation unavailable",
             }
         if self.dry_run:
-            self.store.finish(
-                claim.job_id, claim.lease_token, now=now, state="complete"
-            )
+            if not self._finish(claim, now=now, state="complete"):
+                return {"job_id": claim.job_id, "status": "lease_lost"}
             return {
                 "job_id": claim.job_id,
                 "status": "dry_run",
@@ -797,9 +812,8 @@ class DeliveryWorker:
         if not inline:
             # Findings existed but were gated/rejected: surface nothing; do
             # not APPROVE a PR the gate did not actually vet as clean.
-            self.store.finish(
-                claim.job_id, claim.lease_token, now=now, state="complete"
-            )
+            if not self._finish(claim, now=now, state="complete"):
+                return {"job_id": claim.job_id, "status": "lease_lost"}
             return {
                 "job_id": claim.job_id,
                 "status": "no_comments",
@@ -970,36 +984,35 @@ class DeliveryWorker:
     def _resume(self, claim: JobClaim, prior: dict, now: float) -> dict:
         state = prior["state"]
         if state == "posted":
-            self.store.finish(
-                claim.job_id, claim.lease_token, now=now, state="complete"
-            )
+            if not self._finish(claim, now=now, state="complete"):
+                return {"job_id": claim.job_id, "status": "lease_lost"}
             return {
                 "job_id": claim.job_id,
                 "status": "posted",
                 "review_id": prior["review_id"],
             }
         if state == "dry_run":
-            self.store.finish(
-                claim.job_id, claim.lease_token, now=now, state="complete"
-            )
+            if not self._finish(claim, now=now, state="complete"):
+                return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "dry_run"}
         if state == "blocked":
-            self.store.finish(claim.job_id, claim.lease_token, now=now, state="blocked")
+            if not self._finish(claim, now=now, state="blocked"):
+                return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "blocked"}
         if state == "ready" and self.dry_run:
             self.store.block_review_result(
                 claim.job_id, prior["marker"], "live posting disabled on recovery"
             )
-            self.store.finish(claim.job_id, claim.lease_token, now=now, state="blocked")
+            if not self._finish(claim, now=now, state="blocked"):
+                return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "blocked"}
         result = prior["result"]
         if not result.get("comments") and result.get("rejected_comments"):
             # Mirror the live path (#66): findings existed but were all
             # gated/rejected — post nothing, and never APPROVE a PR the
             # gate did not actually vet as clean.
-            self.store.finish(
-                claim.job_id, claim.lease_token, now=now, state="complete"
-            )
+            if not self._finish(claim, now=now, state="complete"):
+                return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "no_comments"}
         event = "APPROVE" if not result.get("comments") else "COMMENT"
         return self._deliver(claim, prior["marker"], result, state, now, event=event)
@@ -1016,16 +1029,16 @@ class DeliveryWorker:
     ) -> dict:
         comments = result.get("comments", [])
         if not comments and event != "APPROVE":
-            self.store.finish(
-                claim.job_id, claim.lease_token, now=now, state="complete"
-            )
+            if not self._finish(claim, now=now, state="complete"):
+                return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "no_comments"}
         if result.get("attestation", {}).get("valid") is not True:
             if state in {"ready", "posting"}:
                 self.store.block_review_result(
                     claim.job_id, marker, "required spend attestation unavailable"
                 )
-            self.store.finish(claim.job_id, claim.lease_token, now=now, state="blocked")
+            if not self._finish(claim, now=now, state="blocked"):
+                return {"job_id": claim.job_id, "status": "lease_lost"}
             return {
                 "job_id": claim.job_id,
                 "status": "blocked",
@@ -1045,7 +1058,8 @@ class DeliveryWorker:
             self.store.block_review_result(
                 claim.job_id, marker, "PR head changed before review submission"
             )
-            self.store.finish(claim.job_id, claim.lease_token, now=now, state="blocked")
+            if not self._finish(claim, now=now, state="blocked"):
+                return {"job_id": claim.job_id, "status": "lease_lost"}
             return {
                 "job_id": claim.job_id,
                 "status": "blocked",
@@ -1068,14 +1082,12 @@ class DeliveryWorker:
                 self.store.block_review_result(
                     claim.job_id, marker, "review marker is ambiguous on GitHub"
                 )
-                self.store.finish(
-                    claim.job_id, claim.lease_token, now=now, state="blocked"
-                )
+                if not self._finish(claim, now=now, state="blocked"):
+                    return {"job_id": claim.job_id, "status": "lease_lost"}
                 return {"job_id": claim.job_id, "status": "blocked"}
             self.store.mark_review_posted(claim.job_id, marker, review_id)
-            self.store.finish(
-                claim.job_id, claim.lease_token, now=now, state="complete"
-            )
+            if not self._finish(claim, now=now, state="complete"):
+                return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "posted", "review_id": review_id}
         if state == "posting":
             self.store.block_review_result(
@@ -1083,10 +1095,12 @@ class DeliveryWorker:
                 marker,
                 "previous GitHub POST outcome unresolved; not resubmitting",
             )
-            self.store.finish(claim.job_id, claim.lease_token, now=now, state="blocked")
+            if not self._finish(claim, now=now, state="blocked"):
+                return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "blocked"}
         if self.dry_run:
-            self.store.finish(claim.job_id, claim.lease_token, now=now, state="blocked")
+            if not self._finish(claim, now=now, state="blocked"):
+                return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "blocked"}
         if not self.store.begin_review_post(claim.job_id, marker):
             return {"job_id": claim.job_id, "status": "post_claim_unavailable"}
@@ -1123,7 +1137,8 @@ class DeliveryWorker:
             )
             return {"job_id": claim.job_id, "status": "post_uncertain"}
         self.store.mark_review_posted(claim.job_id, marker, review_id)
-        self.store.finish(claim.job_id, claim.lease_token, now=now, state="complete")
+        if not self._finish(claim, now=now, state="complete"):
+            return {"job_id": claim.job_id, "status": "lease_lost"}
         return {"job_id": claim.job_id, "status": "posted", "review_id": review_id}
 
 
