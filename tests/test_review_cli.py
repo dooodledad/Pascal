@@ -249,7 +249,7 @@ def test_apply_suggestions_replaces_lines_bottom_up_and_skips_unsafe():
             _comment(path="../escape.py", line=1, title="escape", suggestion="pwned"),
             _comment(path="a.py", line=99, title="range", suggestion="nope"),
         ]
-        applied = cli.apply_suggestions(comments, root)
+        applied = cli.apply_suggestions(comments, root, allowed_paths={"a.py"})
         # Bottom-up application order (line 3 before line 1).
         assert [(a["path"], a["line"]) for a in applied] == [("a.py", 3), ("a.py", 1)]
         assert (root / "a.py").read_text() == "ONE\ntwo\nTHREE\n"
@@ -294,13 +294,39 @@ def test_main_fix_respects_iteration_cap(monkeypatch, tmp_path, capsys):
     assert "applied 2 suggestion(s)" in capsys.readouterr().err
 
 
+def test_apply_suggestions_never_writes_outside_reviewed_diff():
+    import tempfile
+    from pathlib import Path as _P
+
+    with tempfile.TemporaryDirectory() as td:
+        root = _P(td)
+        (root / ".git").mkdir()
+        (root / ".git" / "config").write_text("[core]\n")
+        (root / "untracked.py").write_text("x = 1\n")
+        comments = [
+            _comment(path=".git/config", line=1, title="hook", suggestion="pwned"),
+            _comment(path="untracked.py", line=1, title="untracked", suggestion="pwned"),
+            _comment(path="a.py", line=4, title="phantom", suggestion="bogus"),
+        ]
+        (root / "a.py").write_text("one\ntwo\nthree\n")
+        applied = cli.apply_suggestions(
+            comments, root, allowed_paths={"a.py"},
+        )
+        # .git/untracked not in the reviewed diff -> never written;
+        # line 4 is one past the real line count (trailing newline).
+        assert applied == []
+        assert (root / ".git" / "config").read_text() == "[core]\n"
+        assert (root / "a.py").read_text() == "one\ntwo\nthree\n"
+
+
 def test_main_fix_check_failure_feeds_next_review(monkeypatch, tmp_path, capsys):
     import sys
 
     fixable = [_comment(path="src/a.py", line=1, title="fix me", suggestion="new")]
     calls = _fix_main_setup(monkeypatch, tmp_path, [fixable, []])
     check = f"{sys.executable} -c 'import sys; sys.exit(3)'"
-    assert cli.main(["--fix", "--check-command", check]) == 0
+    # Still failing at loop end: a failing check must not exit 0.
+    assert cli.main(["--fix", "--check-command", check]) == 1
     assert "failed its check (exit 3)" in calls["prs"][1]["body"]
 
 

@@ -202,11 +202,17 @@ MAX_FIX_SUGGESTIONS_PER_ITERATION = 20
 HARD_MAX_FIX_ITERATIONS = 5
 
 
-def apply_suggestions(comments: list[Comment], root: str | Path) -> list[dict]:
+def apply_suggestions(
+    comments: list[Comment], root: str | Path, allowed_paths
+) -> list[dict]:
     """Apply single-line suggestion blocks to working-tree files (#22).
 
     Only gated findings reach here (review_pr already applied the
-    precision gate). Highest-confidence suggestions win (cap
+    precision gate). Writable targets are restricted to
+    `allowed_paths` — the paths in the reviewed diff — so a
+    model-supplied path can never write into .git/, untracked files,
+    or anywhere the re-review's own diff would not surface the edit.
+    Highest-confidence suggestions win (cap
     MAX_FIX_SUGGESTIONS_PER_ITERATION per round; one per path+line);
     multi-line suggestions, paths escaping `root`, non-UTF-8 files,
     and out-of-range lines are skipped. Edits are applied bottom-up
@@ -214,7 +220,10 @@ def apply_suggestions(comments: list[Comment], root: str | Path) -> list[dict]:
     """
     root_path = Path(root).resolve()
     candidates = sorted(
-        (c for c in comments if c.suggestion and "\n" not in c.suggestion),
+        (
+            c for c in comments
+            if c.suggestion and "\n" not in c.suggestion and c.path in allowed_paths
+        ),
         key=lambda c: -c.confidence,
     )[:MAX_FIX_SUGGESTIONS_PER_ITERATION]
     seen: set[tuple[str, int]] = set()
@@ -236,9 +245,12 @@ def apply_suggestions(comments: list[Comment], root: str | Path) -> list[dict]:
         except (OSError, UnicodeDecodeError):
             continue
         lines = text.split("\n")
+        # split("\n") on a newline-terminated file yields a phantom
+        # trailing element; the real line count excludes it.
+        real_line_count = len(lines) - (1 if text.endswith("\n") else 0)
         file_applied = []
         for comment in sorted(by_file[path], key=lambda c: -c.line):
-            if 1 <= comment.line <= len(lines):
+            if 1 <= comment.line <= real_line_count:
                 lines[comment.line - 1] = comment.suggestion
                 file_applied.append(
                     {"path": path, "line": comment.line, "title": comment.title}
@@ -354,6 +366,7 @@ def _run_fix_loop(args, settings) -> int:
     """
     applied_total = 0
     check_context = ""
+    last_check_returncode: int | None = None
     comments: list[Comment] = []
     for iteration in range(args.max_fix_iterations + 1):
         try:
@@ -372,13 +385,17 @@ def _run_fix_loop(args, settings) -> int:
             return 1
         if iteration >= args.max_fix_iterations:
             break
-        applied = apply_suggestions(comments, Path.cwd())
+        applied = apply_suggestions(
+            comments, Path.cwd(),
+            allowed_paths={f["filename"] for f in pr["files"] if f.get("patch")},
+        )
         if not applied:
             break
         applied_total += len(applied)
         print(f"Applied {len(applied)} suggestion(s).", file=sys.stderr)
         if args.check_command:
             returncode, output = _run_check_command(args.check_command)
+            last_check_returncode = returncode
             check_context = (
                 "" if returncode == 0
                 else f"Previous fix attempt failed its check (exit {returncode}):\n{output}"
@@ -389,6 +406,8 @@ def _run_fix_loop(args, settings) -> int:
         file=sys.stderr,
     )
     print(format_findings(comments, prompt_only=args.prompt_only))
+    if last_check_returncode not in (None, 0):
+        return 1
     return 1 if _meets_fail_threshold(comments, args.fail_on) else 0
 
 
