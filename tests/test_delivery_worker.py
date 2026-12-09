@@ -1164,6 +1164,69 @@ def test_worker_feeds_feedback_memory_into_review(tmp_path, monkeypatch):
     ]
 
 
+def _stored(path, line, title):
+    return {"path": path, "line": line,
+            "body": f"**[major/correctness] {title}**\n\nbody text"}
+
+
+def test_find_addressed_matches_by_location_or_title():
+    from delivery.worker import find_addressed
+
+    prior = [
+        _stored("src/a.py", 10, "Bug"),
+        _stored("src/a.py", 50, "Gone"),
+        _stored("src/a.py", 100, "Moved"),
+    ]
+    new = [
+        _stored("src/a.py", 12, "Retitled bug"),   # location match (±3)
+        _stored("src/a.py", 80, "Moved"),          # title match, moved line
+    ]
+    assert find_addressed(prior, new, "a" * 40) == [
+        {"path": "src/a.py", "line": 50, "title": "Gone", "head_sha": "a" * 40},
+    ]
+    assert find_addressed(prior, prior, "a" * 40) == []
+
+
+def test_worker_annotates_addressed_prior_findings_in_result(tmp_path, monkeypatch):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _seed_stored_review(store, [_stored("src/a.py", 50, "Old bug")])
+    job = _job(store)
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, FakeGitHub()), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "dry_run"
+    stored = store.get_review_result(job.job_id)["result"]
+    assert stored["addressed"] == [
+        {"path": "src/a.py", "line": 50, "title": "Old bug", "head_sha": "a" * 40},
+    ]
+
+
+def test_review_body_includes_addressed_section_and_keeps_default(tmp_path):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, FakeGitHub()), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+        comment_body="Pascal at your service 🐶\n\n",
+    )
+    addressed = [{"path": "src/a.py", "line": 50, "title": "Old bug",
+                  "head_sha": "a" * 40}]
+    body = worker._review_body(
+        {"summary": "Update.", "addressed": addressed}, "COMMENT"
+    )
+    assert body == (
+        "Update.\n\nAddressed in aaaaaaa:\n- `src/a.py:50` Old bug\n\n"
+        "Pascal at your service 🐶\n\n"
+    )
+    # No addressed entries: body composition is unchanged.
+    assert worker._review_body({"summary": "Update."}, "COMMENT") == (
+        "Update.\n\nPascal at your service 🐶\n\n"
+    )
+    assert worker._review_body({}, "COMMENT") == "Pascal at your service 🐶\n\n"
+
+
 def test_worker_truncates_context_to_total_budget(tmp_path, monkeypatch):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     job = _job(store)

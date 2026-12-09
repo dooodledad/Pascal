@@ -143,6 +143,48 @@ def _finding_identity(comment: dict) -> tuple[str, str, str]:
     return key, path[:500], title[:300]
 
 
+def find_addressed(
+    prior_comments: list[dict], new_comments: list[dict], head_sha: str, *, limit: int = 20
+) -> list[dict]:
+    """Prior findings with no match in the new review are addressed (#21).
+
+    A prior finding matches a new one on the same path when the line is
+    within ±3 or the parsed title is identical — the same agreement
+    notions the gate uses — so a moved or retitled-but-present finding
+    is not falsely reported as addressed. Returns capped entries
+    sorted by path/line, each stamped with the addressing head SHA.
+    """
+    def matches(prior: dict, new: dict) -> bool:
+        if prior.get("path") != new.get("path"):
+            return False
+        pl, nl = prior.get("line"), new.get("line")
+        if (
+            isinstance(pl, int) and not isinstance(pl, bool)
+            and isinstance(nl, int) and not isinstance(nl, bool)
+            and abs(pl - nl) <= 3
+        ):
+            return True
+        prior_title = _finding_identity(prior)[2]
+        return bool(prior_title) and prior_title == _finding_identity(new)[2]
+
+    addressed = []
+    for prior in prior_comments:
+        if not isinstance(prior, dict):
+            continue
+        if any(isinstance(c, dict) and matches(prior, c) for c in new_comments):
+            continue
+        _, path, title = _finding_identity(prior)
+        line = prior.get("line")
+        addressed.append({
+            "path": path,
+            "line": line if isinstance(line, int) and not isinstance(line, bool) else 0,
+            "title": title,
+            "head_sha": head_sha,
+        })
+    addressed.sort(key=lambda e: (e["path"], e["line"], e["title"]))
+    return addressed[:limit]
+
+
 def compose_explain_reply(finding: dict, index: int, total: int) -> str:
     """Deterministic `@pascal explain` reply from a stored finding.
 
@@ -624,6 +666,7 @@ class DeliveryWorker:
         summary = pr.get("summary")
         summary = summary.strip()[:_SUMMARY_MAX_CHARS] if isinstance(summary, str) else ""
         inline, rejected = build_inline_comments(findings, files)
+        addressed = self._addressed_findings(claim, inline)
         attestation = self._attestation(claim)
         # Clean PRs use a head-stable LGTM tag as the store marker; it doubles
         # as the atomic idempotency key (queue dedups by head) so a clean PR
@@ -650,6 +693,7 @@ class DeliveryWorker:
             "rejected_comments": rejected,
             "attestation": attestation,
             "outcome": outcome,
+            "addressed": addressed,
         }
         self.store.save_review_result(claim.job_id, marker, result, state=state)
         if state == "blocked":
@@ -744,12 +788,53 @@ class DeliveryWorker:
             f["context"] = kept
             budget -= len(kept)
 
+    def _addressed_findings(self, claim: JobClaim, inline: list[dict]) -> list[dict]:
+        """Prior-head findings no longer present in this review (#21).
+
+        Best-effort annotation: any store failure degrades to no
+        addressed section rather than blocking the review itself.
+        """
+        try:
+            prior = self.store.previous_review_result(
+                claim.repo, claim.number, exclude_head_sha=claim.head_sha
+            )
+        except Exception:  # noqa: BLE001 — addressed annotation is best-effort
+            logger.debug("addressed lookup skipped for %s#%s", claim.repo, claim.number)
+            return []
+        if not prior:
+            return []
+        prior_comments = prior["result"].get("comments")
+        if not isinstance(prior_comments, list):
+            return []
+        return find_addressed(prior_comments, inline, claim.head_sha)
+
     def _review_body(self, result: dict, event: str) -> str:
         base = self.review_body if event == "APPROVE" else self.comment_body
         summary = result.get("summary")
-        if isinstance(summary, str) and summary.strip():
-            return summary.strip() + "\n\n" + base
-        return base
+        prefix = summary.strip() + "\n\n" if isinstance(summary, str) and summary.strip() else ""
+        addressed = result.get("addressed")
+        if isinstance(addressed, list) and addressed:
+            lines = []
+            head_sha = ""
+            for entry in addressed:
+                if not isinstance(entry, dict):
+                    continue
+                path, title = entry.get("path"), entry.get("title")
+                line = entry.get("line")
+                if not isinstance(path, str) or not path or not isinstance(title, str):
+                    continue
+                if isinstance(line, bool) or not isinstance(line, int):
+                    continue
+                lines.append(f"- `{path}:{line}` {title}")
+                if isinstance(entry.get("head_sha"), str) and entry["head_sha"]:
+                    head_sha = entry["head_sha"]
+            if lines:
+                heading = (
+                    f"Addressed in {head_sha[:7]}:" if head_sha
+                    else "Addressed in this update:"
+                )
+                return prefix + heading + "\n" + "\n".join(lines) + "\n\n" + base
+        return prefix + base
 
     def _attestation(self, claim: JobClaim) -> dict:
         attempts = self.store.spend_attempts(claim.job_id)

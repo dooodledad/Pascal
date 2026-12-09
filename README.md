@@ -264,7 +264,7 @@ Config and rules are read from the PR's **base** branch head, not the PR head �
 
 When a PR title/body references an issue (`Closes #123`, `Fixes #1, #2`, `Refs #7`), Pascal fetches those issues (title/body/state, capped at 5 issues / 8k chars total) and injects them into the prompt as untrusted context, so findings can be checked against the stated intent. Missing or inaccessible issues are silently skipped.
 
-👍/👎 reactions on posted findings are recorded per finding (path + title) and aggregated per repo: findings reviewers repeatedly confirm or refute (≥3 reactions) re-enter later prompts as a capped feedback-memory window (`confirmed-useful` / `often-refuted`). Memory is prompt calibration only — it never changes model routing, budgets, or the precision gate.
+👍/👎 reactions on posted findings are recorded per finding (path + title) and aggregated per repo: findings reviewers repeatedly confirm or refute (≥3 reactions) re-enter later prompts as a capped feedback-memory window (`confirmed-useful` / `often-refuted`). Memory is prompt calibration only — it never changes model routing, budgets, or the precision gate. On re-review (each push), prior findings that no longer appear in the new review are listed as "Addressed in <sha>" in the review body, so fixed findings get a visible close-out signal (full GraphQL thread resolution is a follow-on).
 
 ### Local CLI (pre-push review)
 

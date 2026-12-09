@@ -134,6 +134,24 @@ def test_feedback_memory_aggregates_by_finding_key(tmp_path):
         )
 
 
+def test_previous_review_result_excludes_current_head(tmp_path):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    old = _enqueue(store, delivery_id="d-old", digest="c" * 64, head_sha="c" * 40)
+    new = _enqueue(store, delivery_id="d-new", digest="d" * 64, head_sha="d" * 40)
+    store.save_review_result(old.job_id, "marker-old", {"comments": []}, state="dry_run")
+    store.save_review_result(new.job_id, "marker-new", {"comments": [{"path": "x"}]},
+                             state="dry_run")
+
+    prior = store.previous_review_result("owner/repo", 17, exclude_head_sha="d" * 40)
+    assert prior == {"head_sha": "c" * 40, "result": {"comments": []}}
+    assert store.previous_review_result(
+        "owner/repo", 17, exclude_head_sha="c" * 40
+    )["head_sha"] == "d" * 40
+    assert store.previous_review_result("owner/repo", 99, exclude_head_sha="d" * 40) is None
+    with pytest.raises(ValueError):
+        store.previous_review_result("owner/repo", 17, exclude_head_sha="nope")
+
+
 def test_latest_review_comments_reads_newest_result(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     job = _enqueue(store)

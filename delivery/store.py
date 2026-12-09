@@ -1596,6 +1596,32 @@ class DeliveryStore:
             return []
         return [c for c in comments if isinstance(c, dict)]
 
+    def previous_review_result(
+        self, repo: str, number: int, *, exclude_head_sha: str
+    ) -> dict | None:
+        """Newest stored result for a PR from a DIFFERENT head (#21).
+
+        Returns {"head_sha": ..., "result": {...}} or None. Used on
+        re-review to diff new findings against the prior head's.
+        """
+        self._validate_command(repo, number)
+        if not isinstance(exclude_head_sha, str) or not _SHA_RE.fullmatch(exclude_head_sha):
+            raise ValueError("exclude_head_sha must be a 40- or 64-character hex SHA")
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT r.result_json, j.head_sha FROM review_results r "
+                "JOIN review_jobs j ON j.job_id = r.job_id "
+                "WHERE j.repo = ? AND j.number = ? AND j.head_sha != ? "
+                "ORDER BY r.created_at DESC LIMIT 1",
+                (repo, number, exclude_head_sha),
+            ).fetchone()
+        if row is None:
+            return None
+        result = json.loads(row[0])
+        if not isinstance(result, dict):
+            return None
+        return {"head_sha": row[1], "result": result}
+
     def record_feedback(
         self,
         *,
