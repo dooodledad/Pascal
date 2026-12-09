@@ -38,11 +38,15 @@ SERVER_PID=$!
 # immediately and surface its exit code instead of spinning 30s (#94).
 _server_exited() {
     kill -0 "$SERVER_PID" 2>/dev/null || return 0
-    # A zombie still answers kill -0 on Linux; detect via /proc state.
+    # A zombie still answers kill -0; detect state Z (procfs on Linux,
+    # ps elsewhere — the container is Linux, local runs may lack /proc).
     if [ -r "/proc/$SERVER_PID/stat" ]; then
         read -r _stat_line < "/proc/$SERVER_PID/stat" || return 1
         _after_comm=${_stat_line##*) }
         [ "${_after_comm%% *}" = "Z" ] && return 0
+    else
+        _state=$(ps -o state= -p "$SERVER_PID" 2>/dev/null | tr -d '[:space:]')
+        [ "$_state" = "Z" ] && return 0
     fi
     return 1
 }
@@ -53,13 +57,11 @@ while ! curl -fsS http://127.0.0.1:${GITHUB_WEBHOOK_PORT:-8765}/healthz >/dev/nu
         SERVER_RC=0
         wait "$SERVER_PID" || SERVER_RC=$?
         echo "webhook server exited during startup (exit $SERVER_RC); exiting" >&2
-        # Only SIGINT (130) / SIGTERM (143) deaths are graceful shutdown;
-        # other signal deaths (SEGV/ABRT/KILL...) are crashes — surface them.
-        # A clean exit 0 before ever answering /healthz is also a failure:
-        # the server never became healthy, so don't report success.
-        if [ "$SERVER_RC" -eq 130 ] || [ "$SERVER_RC" -eq 143 ]; then
-            exit 0
-        fi
+        # Never became healthy => failure, whatever the death: graceful
+        # SIGINT/SIGTERM shutdown of the ENTRYPOINT goes through the trap
+        # (_shutdown, exit 0) and never reaches this branch; a signal to
+        # the server child alone, a crash, or a clean exit 0 pre-health
+        # are all startup failures and must exit nonzero.
         if [ "$SERVER_RC" -eq 0 ]; then
             exit 1
         fi

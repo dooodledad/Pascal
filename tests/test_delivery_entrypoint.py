@@ -151,6 +151,25 @@ def test_entrypoint_surfaces_crash_signal_not_graceful(tmp_path):
     assert "exit 139" in proc.stderr
 
 
+def test_entrypoint_server_termed_before_health_is_failure(tmp_path):
+    """Regression #94 round 3: SIGTERM to the server child alone during
+    startup is a failure (143), not a graceful 0 — only the entrypoint's
+    own trap path is graceful."""
+    fake_python = tmp_path / "python"
+    fake_python.write_text("#!/bin/sh\nkill -TERM $$\n")
+    fake_python.chmod(0o755)
+    env = dict(os.environ)
+    env["PYTHON"] = str(fake_python)
+    env["GITHUB_WEBHOOK_PORT"] = str(_free_port())
+
+    proc = subprocess.run(
+        ["sh", str(ENTRYPOINT)],
+        cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=20,
+    )
+    assert proc.returncode == 143
+    assert "exit 143" in proc.stderr
+
+
 def test_entrypoint_clean_exit_before_health_is_failure(tmp_path):
     """Regression #94 round 2: server exiting 0 pre-health must exit 1."""
     fake_python = tmp_path / "python"
