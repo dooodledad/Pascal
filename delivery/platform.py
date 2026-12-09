@@ -48,7 +48,15 @@ class DeliveryClient(Protocol):
         ...
 
     def get_issue(self, repo: str, number: int, installation_id: int) -> dict:
-        """Issue record: number, title, body, state."""
+        """Issue record: number, title, body, state.
+
+        `number` is an ISSUE number (the linked-issues fetch passes
+        numbers parsed from Closes/Fixes/Refs #N in the PR body), NOT
+        the PR/MR number — on GitHub the two share a namespace, on
+        GitLab they are independent iid sequences, so adapters must
+        query the issues namespace here while PR-scoped methods
+        (create_issue_comment, create_review, ...) take the MR number.
+        """
         ...
 
     def list_reviews(

@@ -249,6 +249,9 @@ class GitLabClient:
         ]
 
     def get_issue(self, repo: str, number: int, installation_id: int) -> dict:
+        # `number` is an ISSUE iid (linked-issue fetch), deliberately
+        # not the MR iid every PR-scoped method here takes: GitLab
+        # issues and merge requests have independent iid sequences.
         self._validate_number(number)
         result = self._api_json(
             "GET",
