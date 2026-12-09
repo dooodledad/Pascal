@@ -273,30 +273,90 @@ class DeliveryStore:
                 conn.rollback()
                 raise
 
-        # Migration: add pass_mode column to review_jobs if it doesn't exist
+        # Migration: pass_mode column + 5-column uniqueness (#47).
+        # Pre-pass_mode DBs carry uniqueness as a 4-column TABLE
+        # constraint (sqlite_autoindex), which DROP INDEX cannot
+        # remove — those tables are rebuilt. Fresh tables already
+        # have the 5-column constraint and are left untouched.
         with closing(self._connect()) as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                job_columns = {
-                    row[1] for row in conn.execute("PRAGMA table_info(review_jobs)")
-                }
-                if "pass_mode" not in job_columns:
-                    conn.execute(
-                        "ALTER TABLE review_jobs ADD COLUMN pass_mode TEXT NOT NULL DEFAULT 'single'"
-                    )
-                    # The table already has a UNIQUE constraint with the old 4 columns
-                    # We need to drop it and add the new one with pass_mode
-                    conn.execute(
-                        "DROP INDEX IF EXISTS uq_review_jobs_unique"
-                    )
-                    conn.execute(
-                        "CREATE UNIQUE INDEX uq_review_jobs_unique "
-                        "ON review_jobs(repo, number, head_sha, prompt_version, pass_mode)"
-                    )
+            job_columns = {
+                row[1] for row in conn.execute("PRAGMA table_info(review_jobs)")
+            }
+            table_row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'review_jobs'"
+            ).fetchone()
+            table_sql = table_row[0] if table_row and table_row[0] else ""
+            needs_rebuild = bool(
+                re.search(
+                    r"UNIQUE\s*\(\s*repo,\s*number,\s*head_sha,\s*prompt_version\s*\)",
+                    table_sql,
+                )
+            )
+            needs_pass_mode = "pass_mode" not in job_columns
+            if needs_pass_mode or needs_rebuild:
+                conn.execute("PRAGMA foreign_keys=OFF")
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    if needs_pass_mode:
+                        conn.execute(
+                            "ALTER TABLE review_jobs ADD COLUMN "
+                            "pass_mode TEXT NOT NULL DEFAULT 'single'"
+                        )
+                    if needs_rebuild:
+                        indexes = [
+                            row[0]
+                            for row in conn.execute(
+                                "SELECT sql FROM sqlite_master "
+                                "WHERE type = 'index' AND tbl_name = 'review_jobs' "
+                                "AND sql IS NOT NULL"
+                            )
+                        ]
+                        columns = [
+                            row[1]
+                            for row in conn.execute("PRAGMA table_info(review_jobs)")
+                        ]
+                        column_list = ", ".join(columns)
+                        conn.execute(
+                            "CREATE TABLE review_jobs_new ("
+                            "job_id TEXT PRIMARY KEY, "
+                            "repo TEXT NOT NULL, "
+                            "number INTEGER NOT NULL CHECK (number > 0), "
+                            "head_sha TEXT NOT NULL, "
+                            "installation_id INTEGER NOT NULL CHECK (installation_id > 0), "
+                            "prompt_version TEXT NOT NULL, "
+                            "pass_mode TEXT NOT NULL DEFAULT 'single', "
+                            "state TEXT NOT NULL CHECK (state IN "
+                            "('queued', 'processing', 'complete', 'blocked', 'failed')), "
+                            "created_at REAL NOT NULL, "
+                            "updated_at REAL NOT NULL, "
+                            "attempt_count INTEGER NOT NULL DEFAULT 0, "
+                            "lease_owner TEXT, "
+                            "lease_token TEXT, "
+                            "lease_until REAL, "
+                            "UNIQUE (repo, number, head_sha, prompt_version, pass_mode)"
+                            ")"
+                        )
+                        conn.execute(
+                            f"INSERT INTO review_jobs_new ({column_list}) "
+                            f"SELECT {column_list} FROM review_jobs"
+                        )
+                        conn.execute("DROP TABLE review_jobs")
+                        conn.execute("ALTER TABLE review_jobs_new RENAME TO review_jobs")
+                        for index_sql in indexes:
+                            conn.execute(index_sql)
+                    else:
+                        conn.execute(
+                            "CREATE UNIQUE INDEX IF NOT EXISTS uq_review_jobs_unique "
+                            "ON review_jobs(repo, number, head_sha, prompt_version, pass_mode)"
+                        )
+                    if conn.execute("PRAGMA foreign_key_check").fetchall():
+                        raise RuntimeError("foreign key check failed after review_jobs migration")
                     conn.commit()
-            except Exception:
-                conn.rollback()
-                raise
+                except Exception:
+                    conn.rollback()
+                    raise
+                finally:
+                    conn.execute("PRAGMA foreign_keys=ON")
 
     def _connect(self) -> sqlite3.Connection:
         if self.read_only:

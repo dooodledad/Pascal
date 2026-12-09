@@ -187,6 +187,60 @@ def test_latest_review_comments_reads_newest_result(tmp_path):
     assert store.latest_review_comments("owner/repo", 99) == []
 
 
+def test_pre_pass_mode_db_migrates_and_allows_two_pass_modes(tmp_path):
+    """Regression #47: old 4-col TABLE unique must not survive migration."""
+    path = tmp_path / "old.sqlite3"
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE review_jobs ("
+        "job_id TEXT PRIMARY KEY, repo TEXT NOT NULL, "
+        "number INTEGER NOT NULL CHECK (number > 0), head_sha TEXT NOT NULL, "
+        "installation_id INTEGER NOT NULL CHECK (installation_id > 0), "
+        "prompt_version TEXT NOT NULL, "
+        "state TEXT NOT NULL CHECK (state IN "
+        "('queued', 'processing', 'complete', 'blocked', 'failed')), "
+        "created_at REAL NOT NULL, updated_at REAL NOT NULL, "
+        "attempt_count INTEGER NOT NULL DEFAULT 0, "
+        "lease_owner TEXT, lease_token TEXT, lease_until REAL, "
+        "UNIQUE (repo, number, head_sha, prompt_version))"
+    )
+    conn.execute(
+        "CREATE INDEX idx_review_jobs_claim "
+        "ON review_jobs(state, lease_until, created_at)"
+    )
+    conn.execute(
+        "INSERT INTO review_jobs (job_id, repo, number, head_sha, "
+        "installation_id, prompt_version, state, created_at, updated_at) "
+        "VALUES ('legacy-job', 'owner/repo', 17, ?, 3, 'v5', 'queued', 1, 1)",
+        ("a" * 40,),
+    )
+    conn.commit()
+    conn.close()
+
+    store = DeliveryStore(path)
+    # Legacy row preserved, pass_mode defaulted.
+    claim = store.claim_next(worker_id="migration-check")
+    assert claim is not None and claim.job_id == "legacy-job"
+
+    # Same head+version in two pass modes now coexist (the #47 scenario).
+    single = store.enqueue_review(
+        delivery_id="m1", payload_sha256="a" * 64, repo="owner/repo", number=17,
+        head_sha="b" * 40, installation_id=3, prompt_version="v5", pass_mode="single",
+    )
+    per_file = store.enqueue_review(
+        delivery_id="m2", payload_sha256="b" * 64, repo="owner/repo", number=17,
+        head_sha="b" * 40, installation_id=3, prompt_version="v5", pass_mode="per_file",
+    )
+    assert single.created is True and per_file.created is True
+    assert single.job_id != per_file.job_id
+    # Same pass_mode again still dedups to the same job.
+    again = store.enqueue_review(
+        delivery_id="m3", payload_sha256="c" * 64, repo="owner/repo", number=17,
+        head_sha="b" * 40, installation_id=3, prompt_version="v5", pass_mode="single",
+    )
+    assert again.job_id == single.job_id and again.created is False
+
+
 def test_delivery_and_review_identity_are_idempotent(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
 
