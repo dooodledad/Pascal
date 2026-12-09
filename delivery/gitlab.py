@@ -349,7 +349,7 @@ class GitLabClient:
             # an approve failure must not lose it.
             try:
                 self._api_json(
-                    "PUT",
+                    "POST",
                     f"/projects/{project}/merge_requests/{number}/approve",
                 )
             except Exception as exc:  # noqa: BLE001 — note already posted

@@ -159,6 +159,26 @@ def test_get_issue_maps_opened_state():
     }
 
 
+def test_create_review_approve_uses_post():
+    """Regression #23 review: GitLab approve is POST-only (PUT 404s)."""
+    seen = []
+
+    def note(request):
+        seen.append((request.get_method(), request.full_url))
+        return {"id": 9}
+
+    client = _client([
+        ("merge_requests/7/approve", note),
+        ("merge_requests/7/notes", note),
+    ])
+    review_id = client.create_review(
+        "g/p", 7, 1, commit_id="a" * 40, body="lgtm", comments=[], event="APPROVE",
+    )
+    assert review_id == 9
+    assert ("POST", seen[-1][1]) in seen
+    assert any(method == "POST" and url.endswith("/approve") for method, url in seen)
+
+
 def test_create_status_maps_failure_and_truncates():
     seen = []
 
