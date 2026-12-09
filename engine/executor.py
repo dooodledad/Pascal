@@ -19,8 +19,10 @@ from __future__ import annotations
 
 import os
 import shlex
+import signal
 import subprocess
 import tempfile
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -58,8 +60,23 @@ def _scrubbed_env(workspace: Path) -> dict[str, str]:
     }
 
 
-def _tail(text: str | None, cap: int = MAX_OUTPUT_CHARS) -> str:
-    return (text or "")[-cap:]
+def _drain_stream(stream, sink: dict, key: str) -> None:
+    """Stream a pipe into sink[key], keeping only the bounded tail.
+
+    Capture is incremental (never buffers the child's whole output),
+    so a chatty command cannot OOM the worker before the timeout.
+    """
+    chunks: list[str] = []
+    total = 0
+    try:
+        for chunk in iter(lambda: stream.read(4096), ""):
+            chunks.append(chunk)
+            total += len(chunk)
+            while total > MAX_OUTPUT_CHARS * 2 and len(chunks) > 1:
+                total -= len(chunks.pop(0))
+    except (OSError, ValueError):
+        pass
+    sink[key] = "".join(chunks)[-MAX_OUTPUT_CHARS:]
 
 
 def run_check(argv: list[str], *, workspace: Path,
@@ -67,31 +84,54 @@ def run_check(argv: list[str], *, workspace: Path,
     """Run `argv` (no shell) in `workspace` with a scrubbed env.
 
     Never raises for ordinary failures: spawn errors, timeouts, and
-    non-zero exits all come back as an ExecutionResult.
+    non-zero exits all come back as an ExecutionResult. Output is
+    streamed with a bounded tail (memory stays capped), and a
+    timeout kills the child's whole process group so spawned
+    grandchildren cannot outlive the check.
     """
     if not argv or not all(isinstance(a, str) and a for a in argv):
         return ExecutionResult(tuple(argv or ()), None, "", "", False,
                                "empty or invalid argv")
     try:
-        completed = subprocess.run(
+        proc = subprocess.Popen(
             argv,
             cwd=workspace,
             env=_scrubbed_env(workspace),
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
             errors="replace",
-            timeout=timeout_s,
-            check=False,
+            start_new_session=True,
         )
-    except subprocess.TimeoutExpired:
-        return ExecutionResult(tuple(argv), None, "", "", True)
     except (OSError, ValueError) as exc:
         return ExecutionResult(tuple(argv), None, "", "", False, str(exc))
+    assert proc.stdout is not None and proc.stderr is not None
+    sink: dict[str, str] = {}
+    readers = [
+        threading.Thread(target=_drain_stream, args=(proc.stdout, sink, "out"), daemon=True),
+        threading.Thread(target=_drain_stream, args=(proc.stderr, sink, "err"), daemon=True),
+    ]
+    for reader in readers:
+        reader.start()
+    timed_out = False
+    try:
+        returncode = proc.wait(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+        returncode = proc.wait()
+    for reader in readers:
+        reader.join(timeout=5)
+    if timed_out:
+        return ExecutionResult(tuple(argv), None, "", "", True)
     return ExecutionResult(
         tuple(argv),
-        completed.returncode,
-        _tail(completed.stdout),
-        _tail(completed.stderr),
+        returncode,
+        sink.get("out", ""),
+        sink.get("err", ""),
         False,
     )
 
