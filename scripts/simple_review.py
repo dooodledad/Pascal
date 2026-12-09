@@ -32,7 +32,11 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:
         print(f"Error loading PR: {exc}", file=sys.stderr)
         return 1
-    settings = Settings.from_env()
+    try:
+        settings = Settings.from_env()
+    except Exception as exc:  # noqa: BLE001 — same clean-error pattern as _load_pr
+        print(f"Error loading settings: {exc}", file=sys.stderr)
+        return 1
     comments = review_pr(pr, settings)
     print(_serialize_comments(comments))
     return 0

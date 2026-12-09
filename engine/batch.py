@@ -45,6 +45,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -351,7 +352,11 @@ def reconcile(base_url: str, api_key: str) -> list[str]:
 
 def main() -> int:
     """``python -m engine.batch`` — reconcile every open claim once."""
-    settings = Settings.from_env()
+    try:
+        settings = Settings.from_env()
+    except Exception as exc:  # noqa: BLE001 — clean CLI error, no traceback (#93)
+        print(f"Error loading settings: {exc}", file=sys.stderr)
+        return 1
     route = next((r for r in settings.routes
                   if providers.is_openrouter(r.base_url) and r.api_key), None)
     if route is None:

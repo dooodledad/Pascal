@@ -111,6 +111,23 @@ def test_settings_reject_unknown_pass_mode_and_prompt_version(tmp_path, monkeypa
         Settings.from_env()
 
 
+@pytest.mark.parametrize(
+    "var",
+    ["REVIEW_MIN_CONFIDENCE", "REVIEW_TIMEOUT_S",
+     "REVIEW_MAX_BLENDED_RATE", "REVIEW_BATCH_WAIT_S"],
+)
+def test_numeric_env_vars_name_the_variable_on_parse_error(
+    tmp_path, monkeypatch, var
+):
+    """Regression #93: typo'd numerics name the variable, not bare float()."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("NVIDIA_API_KEY", "nv")
+    monkeypatch.setenv(var, "banana")
+    with pytest.raises(ValueError, match=rf"{var} must be a number, got 'banana'"):
+        Settings.from_env()
+
+
 def test_default_chain_is_the_keyed_hermes_routes_in_order(tmp_path, monkeypatch):
     """No pin: every keyed Hermes route, config order, first is primary."""
     _clear_route_env(monkeypatch)

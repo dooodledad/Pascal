@@ -427,3 +427,18 @@ def test_main_reconciles_with_the_first_keyed_openrouter_route(
             return _NoOR()
     monkeypatch.setattr(batch, "Settings", _NoOR)  # type: ignore[misc]
     assert batch.main() == 0 and n["reconcile"] == 1   # unchanged — nothing to do
+
+
+def test_main_settings_failure_is_clean_error(monkeypatch, capsys):
+    """Regression #93: batch CLI reports settings errors without a traceback."""
+
+    class _Boom:
+        @staticmethod
+        def from_env():
+            raise ValueError("REVIEW_TIMEOUT_S must be a number, got 'banana'")
+
+    monkeypatch.setattr(batch, "Settings", _Boom)  # type: ignore[misc]
+    assert batch.main() == 1
+    err = capsys.readouterr().err
+    assert "Error loading settings" in err
+    assert "REVIEW_TIMEOUT_S must be a number" in err

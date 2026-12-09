@@ -50,6 +50,17 @@ KNOWN_PROMPT_VERSIONS = frozenset(
 )
 
 
+def _env_float(name: str, default: float) -> float:
+    """Float env var with the variable NAMED in the error (#93)."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be a number, got {raw!r}") from None
+
+
 def _parse_expert_categories() -> tuple[str, ...]:
     """REVIEW_EXPERT_CATEGORIES: comma list filtered to known specialists.
 
@@ -412,7 +423,7 @@ class Settings:
             min_confidence=(
                 min_confidence
                 if min_confidence is not None
-                else float(os.environ.get("REVIEW_MIN_CONFIDENCE", "0.7"))
+                else _env_float("REVIEW_MIN_CONFIDENCE", 0.7)
             ),
             allow_nits=(
                 allow_nits
@@ -423,22 +434,20 @@ class Settings:
             timeout_s=(
                 timeout_s
                 if timeout_s is not None
-                else float(os.environ.get("REVIEW_TIMEOUT_S", "1200"))
+                else _env_float("REVIEW_TIMEOUT_S", 1200.0)
             ),
             routes=routes,
             max_blended_rate=(
                 max_blended_rate
                 if max_blended_rate is not None
-                else float(
-                    os.environ.get(
-                        "REVIEW_MAX_BLENDED_RATE", str(DEFAULT_MAX_BLENDED_RATE)
-                    )
+                else _env_float(
+                    "REVIEW_MAX_BLENDED_RATE", DEFAULT_MAX_BLENDED_RATE
                 )
             ),
             batch_wait_s=(
                 batch_wait_s
                 if batch_wait_s is not None
-                else float(os.environ.get("REVIEW_BATCH_WAIT_S", "1800"))
+                else _env_float("REVIEW_BATCH_WAIT_S", 1800.0)
             ),
             repo_context=os.environ.get("REVIEW_REPO_CONTEXT", "false").lower()
             == "true",
