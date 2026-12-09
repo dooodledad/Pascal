@@ -70,24 +70,50 @@ def _group_files_for_review(files: list[dict], max_files_per_call: int = 2, max_
     return batches
 
 
+def _builder_parser(prompt_version: str):
+    """Shared prompt-version dispatch (#54): (builder, parse-kind).
+
+    Both single-pass and per-file paths must select identically —
+    per-file previously dispatched only v7/v8/v9 and silently ran
+    the v6 prompt for v10/v11/v14/v15 while caching under the
+    requested version.
+    """
+    if prompt_version == "v11":
+        return build_messages_v11, "v8"
+    if prompt_version == "v10":
+        return build_messages_checklist, "v8"
+    if prompt_version == "v9":
+        return build_messages_v9, "v8"
+    if prompt_version == "v8":
+        return build_messages_v8, "v8"
+    if prompt_version == "v7":
+        return build_messages_v7, "v7"
+    if prompt_version == "v14":
+        return build_messages_v14, "v8"
+    if prompt_version == "v15":
+        return build_messages_v15, "v15"
+    return build_messages, "v8"  # v8 parser tolerates findings without quotes
+
+
+def _parse_versioned(kind: str, text: str, pr: dict) -> list[dict]:
+    if kind == "v7":
+        return parse_findings_v7(text, pr)
+    if kind == "v15":
+        summary, findings = parse_review_v15(text, pr)
+        if summary and not pr.get("summary"):
+            pr["summary"] = summary
+        return findings
+    return parse_findings_v8(text, pr)
+
+
 def _review_files_batch(pr: dict, files: list[dict], settings: Settings, *, budget=None) -> list[Comment]:
     """Review a batch of files in a single call."""
     prompt_version = settings.prompt_version
-    if prompt_version in ("v8", "v9"):
-        build = build_messages_v9 if prompt_version == "v9" else build_messages_v8
-        messages = build(pr.get("title", ""), pr.get("body") or "", files, rules=pr.get("rules"), linked_issues=pr.get("linked_issues"), memory=pr.get("feedback_memory"))
-    elif prompt_version == "v7":
-        messages = build_messages_v7(pr.get("title", ""), pr.get("body") or "", files, rules=pr.get("rules"), linked_issues=pr.get("linked_issues"), memory=pr.get("feedback_memory"))
-    else:
-        messages = build_messages(pr.get("title", ""), pr.get("body") or "", files, rules=pr.get("rules"), linked_issues=pr.get("linked_issues"), memory=pr.get("feedback_memory"))
+    build, kind = _builder_parser(prompt_version)
+    messages = build(pr.get("title", ""), pr.get("body") or "", files, rules=pr.get("rules"), linked_issues=pr.get("linked_issues"), memory=pr.get("feedback_memory"))
     kwargs = {"budget": budget} if budget is not None else {}
     text = chat(messages, settings, prompt_version, **kwargs)
-    if settings.prompt_version in ("v8", "v9"):
-        comments = [c for c in (to_comment(d) for d in parse_findings_v8(text, pr)) if c is not None]
-    elif settings.prompt_version == "v7":
-        comments = [c for c in (to_comment(d) for d in parse_findings_v7(text, pr)) if c is not None]
-    else:
-        comments = [c for c in (to_comment(d) for d in parse_findings(text)) if c is not None]
+    comments = [c for c in (to_comment(d) for d in _parse_versioned(kind, text, pr)) if c is not None]
     comments, _ = filter_added_line_comments(comments, [f for f in files if f.get("patch")])
     comments = apply_gate(comments, settings.min_confidence, settings.allow_nits, settings.category_thresholds, max_comments=getattr(settings, "max_comments", None))
     return sorted(comments, key=lambda c: c.sort_key())
@@ -336,37 +362,12 @@ def review_pr(pr: dict, settings: Settings, *, budget=None) -> list[Comment]:
         return review_pr_experts(pr, settings, budget=budget)
     
     prompt_version = settings.prompt_version
-    if prompt_version == "v11":
-        build = build_messages_v11
-        parse = parse_findings_v8
-    elif prompt_version == "v10":
-        build = build_messages_checklist
-        parse = parse_findings_v8
-    elif prompt_version in ("v8", "v9"):
-        build = build_messages_v9 if prompt_version == "v9" else build_messages_v8
-        parse = parse_findings_v8
-    elif prompt_version == "v7":
-        build = build_messages_v7
-        parse = parse_findings_v7
-    elif prompt_version == "v14":
-        build = build_messages_v14
-        parse = parse_findings_v8
-    elif prompt_version == "v15":
-        build = build_messages_v15
-        parse = parse_findings_v8  # unused on this path; envelope handled below
-    else:
-        build = build_messages
-        parse = parse_findings_v8  # v8 parser tolerates findings without quotes
+    build, kind = _builder_parser(prompt_version)
 
     messages = build(pr.get("title", ""), pr.get("body") or "", pr.get("files", []), rules=pr.get("rules"), linked_issues=pr.get("linked_issues"), memory=pr.get("feedback_memory"))
     kwargs = {"budget": budget} if budget is not None else {}
     text = chat(messages, settings, prompt_version, **kwargs)
-    if prompt_version == "v15":
-        summary, raw_findings = parse_review_v15(text, pr)
-        if summary:
-            pr["summary"] = summary
-    else:
-        raw_findings = parse(text, pr)
+    raw_findings = _parse_versioned(kind, text, pr)
     comments = [c for c in (to_comment(d) for d in raw_findings) if c is not None]
     comments, _ = filter_added_line_comments(comments, pr.get("files") or [])
     comments = sorted(

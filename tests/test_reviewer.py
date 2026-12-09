@@ -240,6 +240,49 @@ def test_prompt_version_v11_constant_matches_dispatch(monkeypatch):
     assert seen == {"system": SYSTEM_V11, "version": "v11"}
 
 
+@pytest.mark.parametrize(
+    "version,system_name",
+    [
+        ("v6", "SYSTEM"),
+        ("v7", "SYSTEM_V7"),
+        ("v8", "SYSTEM_V8"),
+        ("v9", "SYSTEM_V9"),
+        ("v10", "SYSTEM_V10"),
+        ("v11", "SYSTEM_V11"),
+        ("v14", "SYSTEM_V14"),
+        ("v15", "SYSTEM_V15"),
+    ],
+)
+@pytest.mark.parametrize("pass_mode", ["single", "per_file"])
+def test_prompt_version_dispatch_matches_pass_mode(
+    monkeypatch, version, system_name, pass_mode
+):
+    """Regression #54: per-file must dispatch like single-pass."""
+    from engine import prompt as prompt_mod
+
+    seen = {}
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        seen["system"] = messages[0]["content"]
+        return "[]"
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    reviewer.review_pr(
+        _pr(), _settings(prompt_version=version, pass_mode=pass_mode)
+    )
+    assert seen["system"] == getattr(prompt_mod, system_name)
+
+
+def test_per_file_v15_envelope_threads_summary(monkeypatch):
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        return '{"summary": "Batch summary.", "findings": []}'
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    pr = _pr()
+    reviewer.review_pr(pr, _settings(prompt_version="v15", pass_mode="per_file"))
+    assert pr["summary"] == "Batch summary."
+
+
 def test_review_pr_passes_optional_budget_to_client(monkeypatch):
     seen = {}
     budget = object()
