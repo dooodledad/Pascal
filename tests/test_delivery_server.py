@@ -160,14 +160,19 @@ def test_dashboard_backup_model_persists_to_env(tmp_path):
         status, body = post("model-b")
         assert status == 200 and body["restart_required"] is True
         assert env_path.read_text() == "OTHER=keep\nREVIEW_MODEL=model-b\n"
-        # Every active duplicate (incl. export-prefixed) is rewritten.
+        # Every active duplicate (incl. export-prefixed) is rewritten,
+        # and the file's permissions survive the atomic replace.
         env_path.write_text(
             "REVIEW_MODEL=model-a\nexport REVIEW_MODEL=model-a\nOTHER=keep\n"
         )
+        env_path.chmod(0o644)
         assert post("model-b")[0] == 200
         assert env_path.read_text() == (
             "REVIEW_MODEL=model-b\nREVIEW_MODEL=model-b\nOTHER=keep\n"
         )
+        import stat as _stat
+
+        assert _stat.S_IMODE(env_path.stat().st_mode) == 0o644
     finally:
         server.server_close()
 

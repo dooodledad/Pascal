@@ -6,6 +6,7 @@ import hmac
 import json
 import logging
 import os
+import stat
 import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -82,10 +83,15 @@ def _set_env_model(env_path: str | Path, model: str) -> None:
     if not replaced:
         out.append(f"REVIEW_MODEL={model}")
     path.parent.mkdir(parents=True, exist_ok=True)
+    # mkstemp creates 0600; preserve the existing file's mode so other
+    # principals that read .env (e.g. the worker) keep working (#76 review).
+    existing_mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else None
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".env.", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write("\n".join(out) + "\n")
+        if existing_mode is not None:
+            os.chmod(tmp, existing_mode)
         os.replace(tmp, path)
     except BaseException:
         try:
