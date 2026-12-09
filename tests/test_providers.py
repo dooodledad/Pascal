@@ -981,3 +981,27 @@ def test_openai_usage_cost_upper_bound_uses_actual_context_tier():
         Decimal("0.20") / Decimal("1000000") * 272_001
         + Decimal("0.75") / Decimal("1000000") * 100
     )
+
+
+def test_bounded_cache_put_clears_on_overflow():
+    """Regression #56: catalog caches are size-bounded."""
+    cache_dict: dict = {}
+    for i in range(providers._MAX_CATALOG_CACHE_ENTRIES):
+        providers._bounded_cache_put(
+            cache_dict, ("u", f"m{i}"), (0.0, []),
+            providers._MAX_CATALOG_CACHE_ENTRIES,
+        )
+    assert len(cache_dict) == providers._MAX_CATALOG_CACHE_ENTRIES
+    # Next new key clears rather than growing past the bound.
+    providers._bounded_cache_put(
+        cache_dict, ("u", "overflow"), (0.0, []),
+        providers._MAX_CATALOG_CACHE_ENTRIES,
+    )
+    assert len(cache_dict) == 1
+    assert ("u", "overflow") in cache_dict
+    # Updating an existing key never clears.
+    providers._bounded_cache_put(
+        cache_dict, ("u", "overflow"), (1.0, []),
+        providers._MAX_CATALOG_CACHE_ENTRIES,
+    )
+    assert cache_dict[("u", "overflow")] == (1.0, [])

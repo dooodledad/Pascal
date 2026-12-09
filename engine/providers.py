@@ -80,6 +80,7 @@ import json
 import logging
 import math
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -109,6 +110,28 @@ _CHARS_PER_TOKEN = 3
 # contract changes, not on a clock; an hour bounds staleness cheaply.
 CATALOG_TTL_S = 3600.0
 
+# In-memory catalog caches are bounded and lock-guarded (#56): the
+# lock covers only dict check/insert (never the network fetch, so the
+# parallel cold burst in _catalogs stays parallel — concurrent misses
+# for the same key may duplicate one fetch, bounded by the parallel
+# cap), and overflow clears the cache rather than growing forever.
+_CATALOG_CACHE_LOCK = threading.Lock()
+_MAX_CATALOG_CACHE_ENTRIES = 64
+_MAX_SLUG_CACHE_ENTRIES = 256
+
+
+def _bounded_cache_get(cache: dict, key):
+    with _CATALOG_CACHE_LOCK:
+        return cache.get(key)
+
+
+def _bounded_cache_put(cache: dict, key, value, max_entries: int) -> None:
+    with _CATALOG_CACHE_LOCK:
+        if len(cache) >= max_entries and key not in cache:
+            cache.clear()
+        cache[key] = value
+
+
 # Canonical-slug resolution: OpenRouter serves the dated snapshot
 # under a stable alias (z-ai/glm-5.3-flash -> ...-20260826) and
 # reports the canonical slug in generation records. Cached for the
@@ -130,7 +153,7 @@ def canonical_model_slug(base_url: str, model: str, api_key: str) -> str | None:
         return None
     key = (base_url, model)
     now = time.monotonic()
-    cached = _canonical_slug_cache.get(key)
+    cached = _bounded_cache_get(_canonical_slug_cache, key)
     if cached is not None and now - cached[0] < CATALOG_TTL_S:
         return cached[1]
     slug: str | None = None
@@ -151,7 +174,10 @@ def canonical_model_slug(base_url: str, model: str, api_key: str) -> str | None:
         # Only successful resolution is cached; a transient lookup
         # failure must not pin None for the whole TTL window, or
         # every attestation in that window would fail closed.
-        _canonical_slug_cache[key] = (time.monotonic(), slug)
+        _bounded_cache_put(
+            _canonical_slug_cache, key,
+            (time.monotonic(), slug), _MAX_SLUG_CACHE_ENTRIES,
+        )
     return slug
 
 _FETCH_TIMEOUT_S = 30.0
@@ -572,7 +598,7 @@ def _catalogs(base_url: str, models: list[str], api_key: str) -> dict[str, list[
     now = time.monotonic()
     catalogs, cold = {}, []
     for m in models:
-        cached = _catalog_cache.get((base_url, m))
+        cached = _bounded_cache_get(_catalog_cache, (base_url, m))
         if cached is not None and now - cached[0] < CATALOG_TTL_S:
             catalogs[m] = cached[1]
         else:
@@ -583,7 +609,10 @@ def _catalogs(base_url: str, models: list[str], api_key: str) -> dict[str, list[
             fetched = list(ex.map(
                 lambda m: (m, fetch_endpoints(base_url, m, api_key)), cold))
         for m, endpoints in fetched:
-            _catalog_cache[(base_url, m)] = (time.monotonic(), endpoints)
+            _bounded_cache_put(
+                _catalog_cache, (base_url, m),
+                (time.monotonic(), endpoints), _MAX_CATALOG_CACHE_ENTRIES,
+            )
             catalogs[m] = endpoints
     return catalogs
 
@@ -643,12 +672,14 @@ def provider_pin(base_url: str, model: str, api_key: str,
         return None
     key = (base_url, model)
     now = time.monotonic()
-    cached = _catalog_cache.get(key)
+    cached = _bounded_cache_get(_catalog_cache, key)
     if cached is not None and now - cached[0] < CATALOG_TTL_S:
         endpoints = cached[1]
     else:
         endpoints = fetch_endpoints(base_url, model, api_key)
-        _catalog_cache[key] = (now, endpoints)
+        _bounded_cache_put(
+            _catalog_cache, key, (now, endpoints), _MAX_CATALOG_CACHE_ENTRIES,
+        )
     slug = cheapest_provider_slug(endpoints, est_prompt_tokens,
                                   allowed_providers, max_rate)
     if slug is None:
@@ -702,12 +733,15 @@ def provider_cost_bounds(
 
     key = (base_url, model)
     now = time.monotonic()
-    cached = _catalog_cache.get(key)
+    cached = _bounded_cache_get(_catalog_cache, key)
     if cached is not None and now - cached[0] < CATALOG_TTL_S:
         endpoints = cached[1]
     else:
         endpoints = fetch_endpoints(base_url, model, api_key)
-        _catalog_cache[key] = (time.monotonic(), endpoints)
+        _bounded_cache_put(
+            _catalog_cache, key, (time.monotonic(), endpoints),
+            _MAX_CATALOG_CACHE_ENTRIES,
+        )
 
     possible = []
     served_names: set[str] = set()

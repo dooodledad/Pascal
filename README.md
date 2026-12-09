@@ -241,6 +241,9 @@ RouteSpec("nvidia",    "https://integrate.api.nvidia.com/v1", "z-ai/glm-5.3-flas
 | `GITHUB_WEBHOOK_HOST` | 127.0.0.1 | Webhook bind address |
 | `GITHUB_WEBHOOK_PORT` | 8765 | Webhook port |
 | `REVIEW_DELIVERY_DB` | data/delivery.sqlite3 | SQLite ledger path |
+| `REVIEW_CACHE_DIR` | data/cache | On-disk response cache directory |
+| `REVIEW_CACHE_MAX_FILES` | 1000 | Response-cache prune cap (oldest evicted on write) |
+| `REVIEW_CACHE_MAX_AGE_DAYS` | 30 | Response-cache prune age (entries older than this are deleted on write) |
 
 ### Per-repo config & rules (`.pascal/`)
 
