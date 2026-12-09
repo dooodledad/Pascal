@@ -899,8 +899,9 @@ def _seed_stored_review(store, comments):
     claim = store.claim_next(worker_id="seed")
     assert claim is not None and claim.job_id == seed.job_id
     store.save_review_result(
-        claim.job_id, "seed-marker", {"comments": comments}, state="dry_run"
+        claim.job_id, "seed-marker", {"comments": comments}, state="ready"
     )
+    store.mark_review_posted(claim.job_id, "seed-marker", 42)
     store.finish(claim.job_id, claim.lease_token, now=time.time(), state="complete")
 
 

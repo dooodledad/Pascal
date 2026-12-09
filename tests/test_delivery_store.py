@@ -134,13 +134,17 @@ def test_feedback_memory_aggregates_by_finding_key(tmp_path):
         )
 
 
+def _save_posted(store, job, marker, result):
+    store.save_review_result(job.job_id, marker, result, state="ready")
+    store.mark_review_posted(job.job_id, marker, 42)
+
+
 def test_previous_review_result_excludes_current_head(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     old = _enqueue(store, delivery_id="d-old", digest="c" * 64, head_sha="c" * 40)
     new = _enqueue(store, delivery_id="d-new", digest="d" * 64, head_sha="d" * 40)
-    store.save_review_result(old.job_id, "marker-old", {"comments": []}, state="dry_run")
-    store.save_review_result(new.job_id, "marker-new", {"comments": [{"path": "x"}]},
-                             state="dry_run")
+    _save_posted(store, old, "marker-old", {"comments": []})
+    _save_posted(store, new, "marker-new", {"comments": [{"path": "x"}]})
 
     prior = store.previous_review_result("owner/repo", 17, exclude_head_sha="d" * 40)
     assert prior == {"head_sha": "c" * 40, "result": {"comments": []}}
@@ -150,6 +154,28 @@ def test_previous_review_result_excludes_current_head(tmp_path):
     assert store.previous_review_result("owner/repo", 99, exclude_head_sha="d" * 40) is None
     with pytest.raises(ValueError):
         store.previous_review_result("owner/repo", 17, exclude_head_sha="nope")
+
+
+def test_previous_review_result_skips_blocked_and_dry_run(tmp_path):
+    """Regression #79: undelivered results are not the prior review."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    posted = _enqueue(store, delivery_id="d-posted", digest="b" * 64, head_sha="b" * 40)
+    dry = _enqueue(store, delivery_id="d-dry", digest="c" * 64, head_sha="c" * 40)
+    blocked = _enqueue(store, delivery_id="d-blocked", digest="d" * 64, head_sha="d" * 40)
+    _save_posted(store, posted, "marker-posted", {"comments": [{"path": "real"}]})
+    store.save_review_result(dry.job_id, "marker-dry", {"comments": [{"path": "dry"}]},
+                             state="dry_run")
+    store.save_review_result(blocked.job_id, "marker-blocked",
+                             {"comments": [{"path": "blocked"}]}, state="blocked")
+
+    # Newest different-head rows are blocked/dry-run: both skipped in
+    # favor of the older posted review.
+    prior = store.previous_review_result("owner/repo", 17, exclude_head_sha="d" * 40)
+    assert prior == {"head_sha": "b" * 40, "result": {"comments": [{"path": "real"}]}}
+    # Excluding the posted head too: nothing posted remains.
+    assert store.previous_review_result(
+        "owner/repo", 17, exclude_head_sha="b" * 40
+    ) is None
 
 
 def test_latest_review_comments_reads_newest_result(tmp_path):

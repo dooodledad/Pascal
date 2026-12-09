@@ -1599,10 +1599,14 @@ class DeliveryStore:
     def previous_review_result(
         self, repo: str, number: int, *, exclude_head_sha: str
     ) -> dict | None:
-        """Newest stored result for a PR from a DIFFERENT head (#21).
+        """Newest POSTED stored result for a PR from a DIFFERENT head (#21).
 
         Returns {"head_sha": ..., "result": {...}} or None. Used on
         re-review to diff new findings against the prior head's.
+        Only `posted` rows qualify: blocked/dry-run results were never
+        delivered, so treating them as the prior review would invent
+        phantom "addressed" findings for reviews nobody saw (#79) —
+        and would shadow the last review that actually posted.
         """
         self._validate_command(repo, number)
         if not isinstance(exclude_head_sha, str) or not _SHA_RE.fullmatch(exclude_head_sha):
@@ -1612,6 +1616,7 @@ class DeliveryStore:
                 "SELECT r.result_json, j.head_sha FROM review_results r "
                 "JOIN review_jobs j ON j.job_id = r.job_id "
                 "WHERE j.repo = ? AND j.number = ? AND j.head_sha != ? "
+                "AND r.state = 'posted' "
                 "ORDER BY r.created_at DESC LIMIT 1",
                 (repo, number, exclude_head_sha),
             ).fetchone()
