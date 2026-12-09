@@ -791,6 +791,7 @@ class DeliveryWorker:
             "attestation": attestation,
             "outcome": outcome,
             "addressed": addressed,
+            "verify_failed": bool(pr.get("verify_failed")),
         }
         self.store.save_review_result(claim.job_id, marker, result, state=state)
         if state == "blocked":

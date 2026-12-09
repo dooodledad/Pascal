@@ -305,49 +305,51 @@ def _apply_verification(
     ]
     pr_for_verify = {"title": pr.get("title") or "", "files": pr.get("files", [])}
     messages = build_verify_messages(pr_for_verify, findings)
+
+    def fail(reason: str) -> list[Comment]:
+        # Surfaced (#69): flag it for the caller's result record and log
+        # loudly — silently returning unverified findings hid a broken
+        # verifier indefinitely.
+        pr["verify_failed"] = True
+        logger.warning(
+            "verification failed (%s); returning unverified findings", reason
+        )
+        return comments
+
     try:
         text = chat(messages, settings, VERIFY_PROMPT_VERSION, budget=budget)
     except Exception:
-        pr["verify_failed"] = True
-        return comments
+        return fail("verify chat failed")
     start, end = text.find("["), text.rfind("]")
     if start == -1 or end <= start:
-        pr["verify_failed"] = True
-        return comments
+        return fail("unparseable verify output")
     try:
         data = json.loads(text[start : end + 1])
     except json.JSONDecodeError:
-        pr["verify_failed"] = True
-        return comments
+        return fail("invalid JSON in verify output")
     if not isinstance(data, list):
-        pr["verify_failed"] = True
-        return comments
+        return fail("verify verdicts not a list")
     verdicts = {}
     for item in data:
         if not isinstance(item, dict):
-            pr["verify_failed"] = True
-            return comments
+            return fail("malformed verdict item")
         idx = item.get("index")
         if isinstance(idx, bool) or not isinstance(idx, int):
-            pr["verify_failed"] = True
-            return comments
+            return fail("malformed verdict index")
         v = item.get("verdict")
         ev = item.get("evidence")
         if v not in ("confirmed", "refuted") or not isinstance(ev, str) or not ev.strip():
-            pr["verify_failed"] = True
-            return comments
+            return fail("malformed verdict")
         verdicts[idx] = (v, ev)
     if set(verdicts.keys()) != set(range(len(comments))):
-        pr["verify_failed"] = True
-        return comments
+        return fail("verdict index mismatch")
     kept = []
     for i, c in enumerate(comments):
         v, ev = verdicts[i]
         if v == "confirmed":
             kept.append(c)
     if not kept:
-        pr["verify_failed"] = True
-        return comments
+        return fail("all findings refuted")
     return kept
 
 

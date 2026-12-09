@@ -283,6 +283,29 @@ def test_per_file_v15_envelope_threads_summary(monkeypatch):
     assert pr["summary"] == "Batch summary."
 
 
+def test_verify_failure_warns_flags_and_returns_unverified(monkeypatch, caplog):
+    """Regression #69: verify failure is logged + flagged, not silent."""
+    import logging
+
+    payload = (
+        '[{"path": "a.py", "line": 10, "severity": "major",'
+        ' "category": "correctness", "title": "Bug", "body": "b",'
+        ' "confidence": 0.9}]'
+    )
+    responses = iter([payload, "not json at all"])
+    monkeypatch.setattr(
+        reviewer, "chat", lambda *a, **k: next(responses)
+    )
+    pr = _pr()
+    with caplog.at_level(logging.WARNING, logger="engine.reviewer"):
+        out = reviewer.review_pr(
+            pr, _settings(verify=True), budget=object()
+        )
+    assert [c.title for c in out] == ["Bug"]  # unverified findings returned
+    assert pr["verify_failed"] is True
+    assert "verification failed (unparseable verify output)" in caplog.text
+
+
 def test_review_pr_passes_optional_budget_to_client(monkeypatch):
     seen = {}
     budget = object()

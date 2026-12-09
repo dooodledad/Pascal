@@ -1474,6 +1474,25 @@ def test_worker_finish_helper_true_for_current_owner(tmp_path):
     assert worker._finish(claim, now=1001.0, state="complete") is True
 
 
+def test_worker_records_verify_failed_in_result(tmp_path, monkeypatch):
+    """Regression #69: the saved result carries the verify flag for audit."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+
+    def flagging_review(pr, settings, *, budget):
+        pr["verify_failed"] = True
+        return _fake_review(store)(pr, settings, budget=budget)
+
+    monkeypatch.setattr("delivery.worker.review_pr", flagging_review)
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, FakeGitHub()), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "dry_run"
+    assert store.get_review_result(job.job_id)["result"]["verify_failed"] is True
+
+
 def test_worker_truncates_context_to_total_budget(tmp_path, monkeypatch):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     _job(store)
