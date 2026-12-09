@@ -55,8 +55,13 @@ while ! curl -fsS http://127.0.0.1:${GITHUB_WEBHOOK_PORT:-8765}/healthz >/dev/nu
         echo "webhook server exited during startup (exit $SERVER_RC); exiting" >&2
         # Only SIGINT (130) / SIGTERM (143) deaths are graceful shutdown;
         # other signal deaths (SEGV/ABRT/KILL...) are crashes — surface them.
+        # A clean exit 0 before ever answering /healthz is also a failure:
+        # the server never became healthy, so don't report success.
         if [ "$SERVER_RC" -eq 130 ] || [ "$SERVER_RC" -eq 143 ]; then
             exit 0
+        fi
+        if [ "$SERVER_RC" -eq 0 ]; then
+            exit 1
         fi
         exit "$SERVER_RC"
     fi
