@@ -334,6 +334,19 @@ def test_claim_next_dead_letter_unblocks_queue(tmp_path):
     assert state == "failed"
 
 
+def test_enqueue_rejects_unknown_pass_mode(tmp_path):
+    """Regression #70: bogus modes raise instead of silently downgrading."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    for bad in ("garbage", "", None, 42):
+        with pytest.raises(ValueError, match="unknown pass_mode"):
+            store.enqueue_review(
+                delivery_id=f"bad-{bad}",
+                payload_sha256="a" * 64, repo="owner/repo", number=17,
+                head_sha="a" * 40, installation_id=3, prompt_version="v5",
+                pass_mode=bad,
+            )
+
+
 def test_delivery_and_review_identity_are_idempotent(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
 

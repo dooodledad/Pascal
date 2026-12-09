@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
+from engine.config import KNOWN_PASS_MODES
+
 _SHA_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
 # A job claimed this many times without finishing is dead-lettered to
 # the terminal 'failed' state instead of retrying forever (#67).
@@ -447,6 +449,11 @@ class DeliveryStore:
         received_at: float | None = None,
     ) -> EnqueueResult:
         """Persist a webhook delivery and one job per PR head/prompt version."""
+        if pass_mode not in KNOWN_PASS_MODES:
+            raise ValueError(
+                f"unknown pass_mode {pass_mode!r}: expected one of "
+                f"{sorted(KNOWN_PASS_MODES)}"
+            )
         self._validate(
             delivery_id,
             payload_sha256,

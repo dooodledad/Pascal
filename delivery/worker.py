@@ -18,7 +18,7 @@ from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
 from urllib.error import HTTPError
 
-from engine.config import Settings, load_dotenv
+from engine.config import KNOWN_PASS_MODES, Settings, load_dotenv
 from engine.prompt import PROMPT_VERSION
 from engine.reviewer import review_pr
 from engine.linked_issues import fetch_linked_issues, parse_linked_issue_numbers
@@ -34,7 +34,6 @@ logger = logging.getLogger(__name__)
 # Floor for the total lease-age cap in _renew_lease_loop: renewal never
 # extends a claim beyond max(4 * lease_seconds, this) total (#67 review).
 _MAX_TOTAL_LEASE_S = 3600.0
-_KNOWN_PASS_MODES = frozenset({"single", "per_file", "checklist", "experts"})
 _DEFAULT_LEASE_S = 1800.0
 # Repo-context fetch caps (best-effort; the prompt truncates context lines
 # anyway, these bound the GitHub API work and prompt payload size).
@@ -679,7 +678,7 @@ class DeliveryWorker:
         resolved_mode = (
             claim.pass_mode if claim.pass_mode != "single" else self.settings.pass_mode
         )
-        if resolved_mode not in _KNOWN_PASS_MODES:
+        if resolved_mode not in KNOWN_PASS_MODES:
             if not self._finish(claim, now=now, state="blocked"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {

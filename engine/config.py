@@ -37,6 +37,11 @@ def _parse_category_thresholds() -> dict | None:
 
 _DEFAULT_EXPERT_CATEGORIES = ("correctness", "security", "performance")
 
+# Single source of truth for valid pass modes: Settings validation
+# (#73), store enqueue validation (#70), and the worker's claimed-mode
+# resolution all share this set.
+KNOWN_PASS_MODES = frozenset({"single", "per_file", "checklist", "experts"})
+
 
 def _parse_expert_categories() -> tuple[str, ...]:
     """REVIEW_EXPERT_CATEGORIES: comma list filtered to known specialists.

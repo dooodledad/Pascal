@@ -1278,8 +1278,13 @@ def test_worker_single_claim_falls_back_to_env_pass_mode(tmp_path, monkeypatch):
 
 
 def test_worker_blocks_unknown_claimed_pass_mode(tmp_path, monkeypatch):
+    import sqlite3
+
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
-    _enqueue_mode(store, "bogus-mode")
+    _enqueue_mode(store, "single")
+    # Simulate a legacy row enqueued before enqueue-side validation (#70).
+    with sqlite3.connect(tmp_path / "delivery.sqlite3") as conn:
+        conn.execute("UPDATE review_jobs SET pass_mode = 'bogus-mode'")
 
     def fail_review(pr, settings, *, budget):
         raise AssertionError("unknown pass mode must not be reviewed")
