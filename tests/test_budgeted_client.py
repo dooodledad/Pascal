@@ -144,6 +144,32 @@ def _openrouter_harness(monkeypatch, tmp_path, *, generation_stats, response=Non
     return store, job, budget, settings, sent
 
 
+@pytest.mark.parametrize("bad", [0, -1, 2.0, True, "3"])
+def test_for_batch_and_ensemble_reject_non_positive_divisors(bad):
+    """Regression #61: clear ValueError naming the parameter, not DivisionByZero."""
+    budget = ReviewBudget(
+        ledger=object(), job_id="job-1", max_completion_tokens=100,
+        max_rpc_cost_usd=Decimal("1.00"),
+    )
+    with pytest.raises(ValueError, match="num_batches must be a positive integer"):
+        budget.for_batch(bad)
+    with pytest.raises(ValueError, match="num_models must be a positive integer"):
+        budget.for_ensemble(bad)
+
+
+def test_for_batch_and_ensemble_split_rpc_cap():
+    budget = ReviewBudget(
+        ledger=object(), job_id="job-1", max_completion_tokens=100,
+        max_rpc_cost_usd=Decimal("1.00"),
+    )
+    assert budget.for_batch(4).max_rpc_cost_usd == Decimal("0.25")
+    assert budget.for_ensemble(2).max_rpc_cost_usd == Decimal("0.50")
+    # Validation applies even without an RPC cap to divide.
+    uncapped = ReviewBudget(ledger=object(), job_id="job-1", max_completion_tokens=100)
+    with pytest.raises(ValueError, match="num_batches"):
+        uncapped.for_batch(0)
+
+
 def test_budgeted_chat_settles_from_the_response_when_the_record_is_not_visible(
     tmp_path, monkeypatch
 ):

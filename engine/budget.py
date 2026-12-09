@@ -76,6 +76,12 @@ class RpcBudgetExceeded(RuntimeError):
     """The conservative reservation for one physical RPC exceeds its cap."""
 
 
+def _require_positive_int(value: int, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
 @dataclass(frozen=True)
 class ReviewBudget:
     ledger: SpendLedger
@@ -179,7 +185,7 @@ class ReviewBudget:
 
         The total budget is divided equally among batches.
         """
-        from decimal import Decimal
+        _require_positive_int(num_batches, "num_batches")
         batch_rpc_cost = None
         if self.max_rpc_cost_usd is not None:
             batch_rpc_cost = self.max_rpc_cost_usd / Decimal(str(num_batches))
@@ -198,7 +204,7 @@ class ReviewBudget:
         equally among the models.  The completion-token cap is *not* split,
         because each model independently needs the full token budget.
         """
-        from decimal import Decimal
+        _require_positive_int(num_models, "num_models")
         model_rpc_cost = None
         if self.max_rpc_cost_usd is not None:
             model_rpc_cost = self.max_rpc_cost_usd / Decimal(str(num_models))
