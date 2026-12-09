@@ -351,14 +351,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.fix and not 1 <= args.max_fix_iterations <= HARD_MAX_FIX_ITERATIONS:
         parser.error(f"--max-fix-iterations must be 1..{HARD_MAX_FIX_ITERATIONS}")
 
-    try:
-        settings = Settings.from_env()
-    except Exception as exc:  # noqa: BLE001 — CLI surface: report, exit nonzero
-        print(f"Error loading settings: {exc}", file=sys.stderr)
-        return 1
-
     if args.fix:
-        return _run_fix_loop(args, settings)
+        return _run_fix_loop(args)
 
     try:
         diff = fetch_diff(staged=args.staged, base=args.base)
@@ -372,6 +366,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     try:
+        settings = Settings.from_env()
         comments = review_pr(pr, settings)
     except Exception as exc:  # noqa: BLE001 — CLI surface: report, exit nonzero
         print(f"Error reviewing diff: {exc}", file=sys.stderr)
@@ -381,7 +376,7 @@ def main(argv: list[str] | None = None) -> int:
     return 1 if _meets_fail_threshold(comments, args.fail_on) else 0
 
 
-def _run_fix_loop(args, settings) -> int:
+def _run_fix_loop(args) -> int:
     """Bounded apply→(check)→re-review loop over the working tree (#22).
 
     Each round reviews `git diff HEAD`, applies up to
@@ -396,6 +391,9 @@ def _run_fix_loop(args, settings) -> int:
     last_check_returncode: int | None = None
     last_check_output = ""
     comments: list[Comment] = []
+    # Settings resolve lazily on the first non-empty diff: an empty
+    # tree must not require model keys to report "no changes".
+    settings = None
     for iteration in range(args.max_fix_iterations + 1):
         try:
             diff = fetch_diff()
@@ -409,6 +407,8 @@ def _run_fix_loop(args, settings) -> int:
             # first round comments is already [].
             break
         try:
+            if settings is None:
+                settings = Settings.from_env()
             comments = review_pr(pr, settings)
         except Exception as exc:  # noqa: BLE001 — CLI surface: report, exit nonzero
             print(f"Error reviewing diff: {exc}", file=sys.stderr)
