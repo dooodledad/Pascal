@@ -15,9 +15,15 @@ def test_load_dotenv_reads_file_without_overriding_env(tmp_path, monkeypatch):
         "# comment\nREVIEW_BASE_URL=https://example.invalid/v1\nREVIEW_MODEL=from-dotenv\n"
     )
     monkeypatch.setenv("REVIEW_MODEL", "from-real-env")
+    monkeypatch.setenv("REVIEW_BASE_URL", "https://real-env.example/v1")
+    load_dotenv()
+    # Regression #50: real env wins for REVIEW_BASE_URL too, not just .env.
+    assert os.environ["REVIEW_BASE_URL"] == "https://real-env.example/v1"
+    assert os.environ["REVIEW_MODEL"] == "from-real-env"  # real env wins
+    # Without a real-env value, the .env value still fills in.
+    monkeypatch.delenv("REVIEW_BASE_URL")
     load_dotenv()
     assert os.environ["REVIEW_BASE_URL"] == "https://example.invalid/v1"
-    assert os.environ["REVIEW_MODEL"] == "from-real-env"  # real env wins
 
 
 def test_load_dotenv_missing_file_is_noop(tmp_path, monkeypatch):
