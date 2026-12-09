@@ -115,8 +115,9 @@ ROUTES: list[RouteSpec] = [
         [
             "deepseek/deepseek-v4.1-flash-1017",
             "baidu/ernie-5.5-flash-preview:free",
-            # Non-batch ref: also the budgeted-mode fallback (budgeted
-            # selection filters out :batch refs like the one below).
+            # Non-batch ref (budgeted selection filters out :batch refs
+            # like anthropic/...:batch below, so this entry remains
+            # eligible there; selection then ranks by priced cost).
             "z-ai/glm-5.3-flash",
             "meta/muse-spark-1.3-contributor",
             "anthropic/claude-haiku-5.5:batch",
