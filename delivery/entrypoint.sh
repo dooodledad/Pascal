@@ -53,7 +53,9 @@ while ! curl -fsS http://127.0.0.1:${GITHUB_WEBHOOK_PORT:-8765}/healthz >/dev/nu
         SERVER_RC=0
         wait "$SERVER_PID" || SERVER_RC=$?
         echo "webhook server exited during startup (exit $SERVER_RC); exiting" >&2
-        if [ "$SERVER_RC" -gt 128 ] && [ $((SERVER_RC - 128)) -le 15 ]; then
+        # Only SIGINT (130) / SIGTERM (143) deaths are graceful shutdown;
+        # other signal deaths (SEGV/ABRT/KILL...) are crashes — surface them.
+        if [ "$SERVER_RC" -eq 130 ] || [ "$SERVER_RC" -eq 143 ]; then
             exit 0
         fi
         exit "$SERVER_RC"
@@ -78,9 +80,10 @@ wait "$WORKER_PID"
 W_RC=$?
 kill "$SERVER_PID" 2>/dev/null || true
 wait "$SERVER_PID" 2>/dev/null || true
-# A SIGTERM/SIGINT shutdown (our trap) is a clean stop; map the signal exit
-# (128+15) back to 0 so orchestrators see a graceful container exit.
-if [ "$W_RC" -gt 128 ] && [ $((W_RC - 128)) -le 15 ]; then
+# A SIGTERM/SIGINT shutdown (our trap) is a clean stop; map only those
+# signal exits (143/130) back to 0 so orchestrators see a graceful
+# container exit — crash signals keep their code.
+if [ "$W_RC" -eq 130 ] || [ "$W_RC" -eq 143 ]; then
     exit 0
 fi
 exit "$W_RC"
