@@ -561,7 +561,7 @@ class DeliveryStore:
                 worker_id,
                 token,
                 until,
-                row[6],
+                pass_mode=row[6],
             )
         except Exception:
             conn.rollback()

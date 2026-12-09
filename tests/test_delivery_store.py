@@ -21,7 +21,8 @@ def _enqueue(
     number=17,
     head_sha="a" * 40,
     installation_id=3,
-    prompt_version="v5"
+    prompt_version="v5",
+    pass_mode="single"
 ):
     return store.enqueue_review(
         delivery_id=delivery_id,
@@ -31,6 +32,7 @@ def _enqueue(
         head_sha=head_sha,
         installation_id=installation_id,
         prompt_version=prompt_version,
+        pass_mode=pass_mode,
     )
 
 
@@ -248,6 +250,16 @@ def test_pre_pass_mode_db_migrates_and_allows_two_pass_modes(tmp_path):
         head_sha="b" * 40, installation_id=3, prompt_version="v5", pass_mode="per_file",
     )
     assert reopened.job_id == per_file.job_id and reopened.created is False
+
+
+def test_claim_next_carries_pass_mode(tmp_path):
+    """Regression #48: the claim must surface the enqueued pass_mode."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _enqueue(store, pass_mode="per_file")
+    claim = store.claim_next(worker_id="test")
+    assert claim is not None
+    assert claim.pass_mode == "per_file"
+    assert claim.prompt_version == "v5"
 
 
 def test_delivery_and_review_identity_are_idempotent(tmp_path):
