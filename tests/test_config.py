@@ -9,6 +9,15 @@ from engine import config
 from engine.config import RouteSpec, Settings, load_dotenv
 
 
+def test_routes_model_lists_have_no_duplicate_entries():
+    """Regression #63: a duplicated candidate is dead weight that
+    misleads promotion/selection edits (the OpenRouter glm entry)."""
+    for spec in config.ROUTES:
+        models = spec.model if isinstance(spec.model, list) else [spec.model]
+        cleaned = [str(m).strip() for m in models if str(m or "").strip()]
+        assert len(cleaned) == len(set(cleaned)), (spec.provider, cleaned)
+
+
 def test_load_dotenv_reads_file_without_overriding_env(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / ".env").write_text(

@@ -115,11 +115,11 @@ ROUTES: list[RouteSpec] = [
         [
             "deepseek/deepseek-v4.1-flash-1017",
             "baidu/ernie-5.5-flash-preview:free",
+            # Non-batch ref: also the budgeted-mode fallback (budgeted
+            # selection filters out :batch refs like the one below).
             "z-ai/glm-5.3-flash",
             "meta/muse-spark-1.3-contributor",
             "anthropic/claude-haiku-5.5:batch",
-            # Non-batch fallback for budgeted mode (which filters out :batch)
-            "z-ai/glm-5.3-flash",
         ],
         "OPENROUTER_API_KEY",
         (),  # all OpenRouter providers eligible; blended-rate cap picks the cheapest
