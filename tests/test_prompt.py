@@ -29,6 +29,45 @@ def _payload(message):
     return json.loads(body)
 
 
+def test_every_public_builder_accepts_context_kwargs():
+    """Regression #64: reviewer dispatch passes rules=/linked_issues=/
+    memory= to every builder; a stale signature breaks at runtime."""
+    import inspect
+
+    from engine import prompt as prompt_mod
+
+    builders = [
+        "build_messages", "build_messages_v7", "build_messages_v8",
+        "build_messages_v9", "build_messages_checklist",
+        "build_messages_v11", "build_messages_v12", "build_messages_v14",
+        "build_messages_v15", "build_messages_expert",
+    ]
+    for name in builders:
+        params = inspect.signature(getattr(prompt_mod, name)).parameters
+        for param in ("title", "body", "files", "rules", "linked_issues", "memory"):
+            assert param in params, (name, param)
+
+
+def test_no_shadowed_duplicate_definitions_in_prompt_and_reviewer():
+    """Regression #49/#64: module-level names are defined exactly once."""
+    import ast
+    from pathlib import Path
+
+    for filename in ("engine/prompt.py", "engine/reviewer.py"):
+        tree = ast.parse(Path(filename).read_text())
+        seen: dict[str, int] = {}
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                name = node.name
+            elif isinstance(node, ast.Assign) and len(node.targets) == 1 \
+                    and isinstance(node.targets[0], ast.Name):
+                name = node.targets[0].id
+            else:
+                continue
+            assert name not in seen, (filename, name, seen.get(name), node.lineno)
+            seen[name] = node.lineno
+
+
 def test_messages_shape():
     msgs = build_messages("Add feature", "because reasons",
                           [{"path": "a.py", "patch": "+x = 1"}])
