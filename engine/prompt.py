@@ -969,19 +969,26 @@ def _build_messages_with_system(
     linked_issues: list | None = None,
     memory: list | None = None,
 ) -> list[dict]:
-    """Shared message construction for v9/v10/v11/v12-style prompts."""
+    """Shared message construction for v9/v10/v11/v12-style prompts.
+
+    Payload shaping intentionally mirrors build_messages exactly
+    (patch-less files filtered, _compute_caps/_truncate patch caps,
+    _compute_context_caps context caps) so every prompt version —
+    v7-v14, checklist, experts — enforces the same token budget;
+    only the system prompt differs (#45).
+    """
+    with_patch = [f for f in files if f.get("patch")]
+    with_context = [f for f in with_patch if f.get("context")]
+    context_caps = iter(_compute_context_caps(with_context))
     payload_files = []
-    for f in files:
-        entry = {
-            "path": f.get("path", ""),
-            "patch": f.get("patch", ""),
-        }
-        context = f.get("context")
-        if context:
-            context_cap = 25
-            entry["source_context"] = "\n".join(
-                context.splitlines()[:context_cap]
-            )
+    for f, cap in zip(with_patch, _compute_caps(with_patch)):
+        entry = {"path": f.get("path") or f.get("filename"), "patch": _truncate(f["patch"], cap)}
+        if f.get("context"):
+            context_cap = next(context_caps)
+            if context_cap:
+                entry["source_context"] = "\n".join(
+                    f["context"].splitlines()[:context_cap]
+                )
         payload_files.append(entry)
     payload = {"title": title or "", "description": body or "", "files": payload_files}
     review_rules = _rules_payload(rules)
@@ -1428,19 +1435,26 @@ def _build_messages_with_system(
     linked_issues: list | None = None,
     memory: list | None = None,
 ) -> list[dict]:
-    """Shared message construction for v9/v10/v11/v12-style prompts."""
+    """Shared message construction for v9/v10/v11/v12-style prompts.
+
+    Payload shaping intentionally mirrors build_messages exactly
+    (patch-less files filtered, _compute_caps/_truncate patch caps,
+    _compute_context_caps context caps) so every prompt version —
+    v7-v14, checklist, experts — enforces the same token budget;
+    only the system prompt differs (#45).
+    """
+    with_patch = [f for f in files if f.get("patch")]
+    with_context = [f for f in with_patch if f.get("context")]
+    context_caps = iter(_compute_context_caps(with_context))
     payload_files = []
-    for f in files:
-        entry = {
-            "path": f.get("path", ""),
-            "patch": f.get("patch", ""),
-        }
-        context = f.get("context")
-        if context:
-            context_cap = 25
-            entry["source_context"] = "\n".join(
-                context.splitlines()[:context_cap]
-            )
+    for f, cap in zip(with_patch, _compute_caps(with_patch)):
+        entry = {"path": f.get("path") or f.get("filename"), "patch": _truncate(f["patch"], cap)}
+        if f.get("context"):
+            context_cap = next(context_caps)
+            if context_cap:
+                entry["source_context"] = "\n".join(
+                    f["context"].splitlines()[:context_cap]
+                )
         payload_files.append(entry)
     payload = {"title": title or "", "description": body or "", "files": payload_files}
     review_rules = _rules_payload(rules)

@@ -2,12 +2,21 @@
 import json
 
 from engine.prompt import (
+    MAX_CONTEXT_LINES,
     MAX_TOTAL_LINES,
     PROMPT_VERSION,
     SYSTEM_V15,
     _compute_caps,
     build_messages,
+    build_messages_checklist,
+    build_messages_expert,
+    build_messages_v11,
+    build_messages_v12,
+    build_messages_v14,
     build_messages_v15,
+    build_messages_v7,
+    build_messages_v8,
+    build_messages_v9,
 )
 
 
@@ -38,6 +47,34 @@ def test_empty_patch_and_body_handled():
                                     {"path": "b.py", "patch": "+y"}])
     payload = _payload(msgs[1]["content"])
     assert [f["path"] for f in payload["files"]] == ["b.py"]
+
+
+def test_every_builder_enforces_total_caps():
+    """Regression #45: v7-v14/checklist/expert builders share the caps.
+
+    Two 5000-line patches + 2000-line contexts must come out bounded
+    by MAX_TOTAL_LINES patches (+1 truncation notice per file) and
+    MAX_CONTEXT_LINES context lines, whichever builder is used.
+    """
+    files = [{
+        "path": f"f{i}.py",
+        "patch": "\n".join("+x" for _ in range(5000)),
+        "context": "\n".join(f"c{j}" for j in range(2000)),
+    } for i in range(2)]
+    builders = [
+        build_messages, build_messages_v7, build_messages_v8,
+        build_messages_v9, build_messages_checklist, build_messages_v11,
+        build_messages_v12, build_messages_v14, build_messages_v15,
+        lambda t, b, f: build_messages_expert(t, b, f, "security"),
+    ]
+    for build in builders:
+        payload = _payload(build("t", "b", files)[1]["content"])
+        patch_lines = sum(len(f["patch"].splitlines()) for f in payload["files"])
+        ctx_lines = sum(
+            len(f.get("source_context", "").splitlines()) for f in payload["files"]
+        )
+        assert patch_lines <= MAX_TOTAL_LINES + len(files), build
+        assert ctx_lines <= MAX_CONTEXT_LINES, build
 
 
 def test_long_patch_truncated():
