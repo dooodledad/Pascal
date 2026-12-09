@@ -179,6 +179,19 @@ def test_create_review_posts_discussions_then_note():
     assert position["new_path"] == "src/a.py" and position["new_line"] == 3
 
 
+def test_search_code_maps_blob_hits():
+    client = _client([("/search", [
+        {"path": "src/caller.py", "data": "helper() called"},
+        {"path": "src/nope.py"},
+    ])])
+    assert client.search_code("g/p", "helper", 1) == [
+        {"path": "src/caller.py", "snippet": "helper() called"},
+        {"path": "src/nope.py", "snippet": ""},
+    ]
+    request = client._opener.requests[0]
+    assert "scope=blobs" in request.full_url
+
+
 def test_get_issue_maps_opened_state():
     client = _client([("/issues/3", {
         "iid": 3, "title": "Bug", "description": "details", "state": "opened",

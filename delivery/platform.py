@@ -78,6 +78,12 @@ class DeliveryClient(Protocol):
         """Post a conversation comment on the PR/MR; return its id."""
         ...
 
+    def search_code(
+        self, repo: str, query: str, installation_id: int
+    ) -> list[dict]:
+        """Code-search hits for `query` in `repo`: [{path, snippet}] (#30)."""
+        ...
+
     def list_review_comments(
         self, repo: str, number: int, installation_id: int
     ) -> list[dict]:

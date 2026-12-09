@@ -191,6 +191,31 @@ def find_addressed(
     return addressed[:limit]
 
 
+_DEF_LINE_RE = re.compile(r"^\+\s*(async\s+)?(def|class)\s+([A-Za-z_][A-Za-z0-9_]*)")
+
+
+def _changed_symbols(files: list[dict], *, cap: int = 10) -> list[str]:
+    """Symbol names defined by added lines in the diff (#30 v1).
+
+    Regex-scoped to added def/class lines (the changed definitions);
+    deduped in first-seen order, capped.
+    """
+    symbols: list[str] = []
+    seen: set[str] = set()
+    for f in files:
+        patch = f.get("patch") if isinstance(f, dict) else None
+        if not isinstance(patch, str):
+            continue
+        for line in patch.splitlines():
+            match = _DEF_LINE_RE.match(line)
+            if match and match.group(3) not in seen:
+                seen.add(match.group(3))
+                symbols.append(match.group(3))
+                if len(symbols) >= cap:
+                    return symbols
+    return symbols
+
+
 def compose_explain_reply(finding: dict, index: int, total: int) -> str:
     """Deterministic `@pascal explain` reply from a stored finding.
 
@@ -745,7 +770,10 @@ class DeliveryWorker:
             ],
             "linked_issues": self._linked_issues(claim, pull),
             "feedback_memory": self._feedback_memory(claim),
-            "contracts": repo_contracts,
+            "contracts": [
+                *repo_contracts,
+                *self._cross_repo_context(claim, files, repo_config),
+            ],
         }
         # Split modes (per_file/experts) divide this per-RPC cap by their
         # pass count via for_batch, isolating each pass's share of the
@@ -842,6 +870,46 @@ class DeliveryWorker:
         return fetch_repo_rules(
             self.github, claim.repo, base_sha, claim.installation_id
         )
+
+    def _cross_repo_context(self, claim: JobClaim, files: list[dict], config) -> list[dict]:
+        """Call-site context from config-linked sibling repos (#30 v1).
+
+        Symbols defined by the diff are searched in each linked repo;
+        hits ride the contracts channel as untrusted context under a
+        separate 4000-char budget. Best-effort per repo/symbol: a
+        client without search_code, or any search failure, degrades
+        to less context, never a blocked review. No symbol index is
+        built — code search is the v1 index.
+        """
+        if not getattr(config, "linked_repos", ()):
+            return []
+        search_code = getattr(self.github, "search_code", None)
+        if search_code is None:
+            return []
+        entries: list[dict] = []
+        budget = 4000
+        for symbol in _changed_symbols(files):
+            for linked_repo in config.linked_repos:
+                if budget <= 0:
+                    return entries
+                try:
+                    hits = search_code(linked_repo, symbol, claim.installation_id)
+                except Exception:  # noqa: BLE001 — cross-repo context is best-effort
+                    logger.debug("cross-repo search skipped for %s %s", linked_repo, symbol)
+                    continue
+                if not isinstance(hits, list):
+                    continue
+                for hit in hits[:3]:
+                    if not isinstance(hit, dict):
+                        continue
+                    path = hit.get("path") if isinstance(hit.get("path"), str) else ""
+                    snippet = hit.get("snippet") if isinstance(hit.get("snippet"), str) else ""
+                    text = f"# {symbol} referenced in {linked_repo}:\n{path}: {snippet}"
+                    if len(text) > budget:
+                        continue
+                    budget -= len(text)
+                    entries.append({"source": f"{linked_repo}:{path}", "text": text})
+        return entries
 
     def _linked_issues(self, claim: JobClaim, pull: dict) -> list[dict]:
         """Fetch context for issues linked from the PR title/body (#19).

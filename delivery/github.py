@@ -312,6 +312,45 @@ class GitHubApp:
             raise ValueError("GitHub returned an invalid issue record")
         return result
 
+    def search_code(
+        self, repo: str, query: str, installation_id: int
+    ) -> list[dict]:
+        """Search code in a repo (GitHub code search API) for #30 context.
+
+        Returns [{path, snippet}] from text_matches fragments, capped
+        by the caller. Transport/shape errors propagate ValueError for
+        malformed payloads; HTTP errors propagate for the caller to
+        treat as best-effort.
+        """
+        if not isinstance(query, str) or not query.strip():
+            raise ValueError("search query is required")
+        search_query = f"{query.strip()} repo:{repo}"
+        result = self._api_json(
+            "GET",
+            "/search/code?" + urlencode({"q": search_query, "per_page": 10}),
+            installation_id,
+        )
+        if not isinstance(result, dict):
+            raise ValueError("GitHub returned an invalid code-search record")
+        items = result.get("items")
+        if not isinstance(items, list):
+            return []
+        hits = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            path = item.get("path")
+            snippet = ""
+            matches = item.get("text_matches")
+            if isinstance(matches, list) and matches and isinstance(matches[0], dict):
+                fragment = matches[0].get("fragment")
+                snippet = fragment if isinstance(fragment, str) else ""
+            hits.append({
+                "path": path if isinstance(path, str) else "",
+                "snippet": snippet[:500],
+            })
+        return hits
+
     def list_reviews(self, repo: str, number: int, installation_id: int) -> list[dict]:
         """List all reviews for idempotent recovery after an uncertain POST."""
         self._validate_pr_number(number)

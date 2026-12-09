@@ -424,6 +424,30 @@ def test_get_issue_fetches_issue_record(tmp_path, monkeypatch):
         app.get_issue("owner/repo", 0, 3)
 
 
+def test_search_code_maps_items_and_fragments(tmp_path, monkeypatch):
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    calls = []
+
+    def fake_api(method, api_path, installation_id, payload=None):
+        calls.append((method, api_path, installation_id))
+        return {"items": [
+            {"path": "src/caller.py",
+             "text_matches": [{"fragment": "helper() called here"}]},
+            {"path": "src/other.py"},
+            "not-a-dict",
+        ]}
+
+    monkeypatch.setattr(app, "_api_json", fake_api)
+    hits = app.search_code("owner/sibling", "helper", 3)
+    assert hits == [
+        {"path": "src/caller.py", "snippet": "helper() called here"},
+        {"path": "src/other.py", "snippet": ""},
+    ]
+    assert calls[0][0] == "GET"
+    assert "helper" in calls[0][1] and "owner%2Fsibling" in calls[0][1]
+
+
 def test_get_file_contents_validates_path_and_ref(tmp_path):
     path, _ = _key_file(tmp_path)
     app = GitHubApp(app_id="12345", private_key_path=path)

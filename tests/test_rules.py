@@ -67,6 +67,15 @@ def test_fetch_repo_rules_fetches_contracts_capped(tmp_path):
     assert all(ref == BASE_SHA for ref in github.refs)
 
 
+def test_parse_repo_config_linked_repos_validated():
+    config = parse_repo_config(
+        """
+        linked_repos = ["owner/sibling", "bad repo", "noslash", "../escape", "owner/sibling"]
+        """
+    )
+    assert config.linked_repos == ("owner/sibling",)
+
+
 def test_parse_repo_config_defaults_on_missing_or_invalid_toml():
     assert parse_repo_config(None) == RepoConfig()
     assert parse_repo_config("") == RepoConfig()

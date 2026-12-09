@@ -1573,6 +1573,42 @@ def test_review_body_renders_walkthrough_extras(tmp_path):
     assert body == "**Merge risk:** low\n\nPascal at your service 🐶\n\n"
 
 
+class CrossRepoGitHub(RepoRulesGitHub):
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.searches = []
+
+    def search_code(self, repo, query, installation_id):
+        self.searches.append((repo, query))
+        return [{"path": "src/caller.py", "snippet": "helper() called"}]
+
+
+def test_worker_fetches_cross_repo_call_sites(tmp_path, monkeypatch):
+    """#30: symbols defined in the diff are searched in linked repos."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    github = CrossRepoGitHub(
+        files={
+            ".pascal/review.toml": 'linked_repos = ["owner/sibling"]\n',
+            "openapi.yaml": "unused\n",
+        },
+        pull_files=[
+            {
+                "filename": "src/a.py",
+                "patch": "@@ -1 +1,3 @@\n x = 1\n+def helper():\n+    return 1\n",
+            },
+        ],
+    )
+    captured = {}
+    worker = _repo_rules_worker(store, github, monkeypatch, captured)
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "dry_run"
+    assert github.searches == [("owner/sibling", "helper")]
+    contracts = captured["pr"]["contracts"]
+    assert contracts and contracts[-1]["source"] == "owner/sibling:src/caller.py"
+    assert "helper() called" in contracts[-1]["text"]
+
+
 def test_worker_truncates_context_to_total_budget(tmp_path, monkeypatch):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     _job(store)

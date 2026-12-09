@@ -268,6 +268,7 @@ skip_labels = ["skip-review"]              # PRs with this label are not reviewe
 always_review_labels = ["must-review"]     # ...unless this label is also present (wins)
 max_comments = 10            # cap posted findings (blockers kept first)
 context_files = ["@file:openapi.yaml"]  # in-repo contract files fetched at the base SHA as untrusted prompt context (8k chars total; no external network)
+linked_repos = ["owner/sibling"]       # also search these repos for call sites of symbols this diff defines (code-search context, capped)
 ```
 
 Plain-language rules live in `.pascal/rules/*.md` (markdown body = rule text; optional frontmatter `paths: [...]` globs + `severity:`). `AGENTS.md`, `CLAUDE.md`, and `.cursorrules` at the repo root are auto-detected as always-applicable rules. Rules are injected into the prompt as untrusted data under a total size budget (8k chars).
