@@ -242,12 +242,33 @@ def _call_route(
                 logger.warning("batch reconcile failed (%s) — continuing", e)
 
         last_transient: SpendAttemptUnsettled | None = None
-        for route_index, route in enumerate(routes):
+        # Start at the caller's route: chat() iterates routes itself and
+        # calls us once per route, so re-walking earlier routes would
+        # re-attempt (and re-reserve against) targets already failed.
+        for route_index, route in enumerate(routes[route_index:], start=route_index):
+            # Re-resolve THIS route's model/slug: the enclosing call's
+            # model/slug belong to the first route and must never be
+            # sent to a fallback route's base_url (#46).
+            try:
+                route_model, route_slug, route_rate = _resolve_target(
+                    route, messages, budget
+                )
+                providers.check_rate(
+                    route_rate, settings.max_blended_rate / 1_000_000
+                )
+            except providers.UnpriceableRoute:
+                if route_index < len(routes) - 1:
+                    logger.warning(
+                        "route %s@%s unpriceable — trying next route",
+                        route.model, route.provider,
+                    )
+                    continue
+                raise
             for retry in range(MAX_ATTEMPTS):
                 try:
                     return _call_budgeted_route(
-                        route, messages, settings, model, slug, prompt_version,
-                        budget, route_index,
+                        route, messages, settings, route_model, route_slug,
+                        prompt_version, budget, route_index,
                     )
                 except SpendAttemptUnsettled as exc:
                     if (
