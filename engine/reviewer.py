@@ -483,6 +483,10 @@ def review_pr_experts(pr: dict, settings: Settings, *, budget=None) -> list[Comm
     if not files:
         return []
     categories = _expert_categories(settings)
+    if len(categories) < 2:
+        # Degenerate config (bypassing Settings validation): fail
+        # clearly here rather than misfiring the quorum raise below.
+        raise RuntimeError("experts mode needs at least 2 specialist passes")
     batch_budget = budget.for_batch(len(categories)) if budget is not None else None
 
     union: list[Comment] = []
@@ -509,7 +513,11 @@ def review_pr_experts(pr: dict, settings: Settings, *, budget=None) -> list[Comm
     if len(categories) - len(failures) < 2:
         # Below the agreement quorum every attributed finding would be
         # dropped anyway — surface the failure instead of a false-clean.
-        raise failures[0]
+        # failures is non-empty here (categories >= 2 checked above),
+        # but guard anyway so this path can never raise IndexError.
+        if failures:
+            raise failures[0]
+        raise RuntimeError("experts mode needs at least 2 specialist passes")
 
     comments, _ = filter_added_line_comments(union, files)
     comments = filter_expert_agreement(comments, min_experts=2)

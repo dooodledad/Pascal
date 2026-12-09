@@ -211,6 +211,18 @@ def test_review_pr_experts_all_failures_propagate(monkeypatch):
         reviewer.review_pr(_expert_pr(), _settings(pass_mode="experts"))
 
 
+def test_review_pr_experts_degenerate_categories_raise_clear_error(monkeypatch):
+    import pytest
+
+    monkeypatch.setattr(reviewer, "chat", lambda *a, **k: _finding(10, "x", 0.9))
+    for categories in (["correctness"], []):
+        monkeypatch.setattr(
+            reviewer, "_expert_categories", lambda settings, c=categories: list(c)
+        )
+        with pytest.raises(RuntimeError, match="at least 2 specialist passes"):
+            reviewer.review_pr_experts(_expert_pr(), _settings(pass_mode="experts"))
+
+
 def test_review_pr_passes_optional_budget_to_client(monkeypatch):
     seen = {}
     budget = object()
