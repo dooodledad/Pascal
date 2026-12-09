@@ -306,6 +306,28 @@ def test_verify_failure_warns_flags_and_returns_unverified(monkeypatch, caplog):
     assert "verification failed (unparseable verify output)" in caplog.text
 
 
+def test_checklist_pass_mode_dispatches_checklist_prompt(monkeypatch):
+    """Regression #72: pass_mode=checklist must run the checklist prompt."""
+    from engine.prompt import PROMPT_VERSION_CHECKLIST, SYSTEM_V10
+
+    seen = {}
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        seen["system"] = messages[0]["content"]
+        seen["version"] = prompt_version
+        return "[]"
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    # Default version (v6): checklist mode alone must select the prompt.
+    reviewer.review_pr(_pr(), _settings(pass_mode="checklist"))
+    assert seen == {"system": SYSTEM_V10, "version": PROMPT_VERSION_CHECKLIST}
+    # Mode wins over a conflicting version knob, coherently (v10).
+    reviewer.review_pr(
+        _pr(), _settings(pass_mode="checklist", prompt_version="v15")
+    )
+    assert seen == {"system": SYSTEM_V10, "version": PROMPT_VERSION_CHECKLIST}
+
+
 def test_review_pr_passes_optional_budget_to_client(monkeypatch):
     seen = {}
     budget = object()

@@ -10,7 +10,7 @@ from .budget import SpendAttemptUnsettled
 from .client import chat
 from .config import Settings
 from .gate import apply_gate, filter_added_line_comments, filter_expert_agreement
-from .prompt import EXPERT_SYSTEMS, build_messages, build_messages_expert, build_messages_v7, build_messages_v8, build_messages_v9, build_messages_v11, build_messages_v14, build_messages_v15, build_messages_checklist
+from .prompt import EXPERT_SYSTEMS, PROMPT_VERSION_CHECKLIST, build_messages, build_messages_expert, build_messages_v7, build_messages_v8, build_messages_v9, build_messages_v11, build_messages_v14, build_messages_v15, build_messages_checklist
 from .schema import Comment
 from .verify import VERIFY_PROMPT_VERSION, build_verify_messages
 
@@ -365,10 +365,19 @@ def review_pr(pr: dict, settings: Settings, *, budget=None) -> list[Comment]:
     
     prompt_version = settings.prompt_version
     build, kind = _builder_parser(prompt_version)
+    chat_version = prompt_version
+    if pass_mode == "checklist":
+        # The checklist prompt IS v10: pass_mode wins over the version
+        # knob so cache keys/fingerprints attribute checklist runs to
+        # v10 rather than silently running v6 under a checklist label
+        # (#72). prompt_version="v10" reaches the same builder via the
+        # table above, so both knobs agree there.
+        build, kind = build_messages_checklist, "v8"
+        chat_version = PROMPT_VERSION_CHECKLIST
 
     messages = build(pr.get("title", ""), pr.get("body") or "", pr.get("files", []), rules=pr.get("rules"), linked_issues=pr.get("linked_issues"), memory=pr.get("feedback_memory"))
     kwargs = {"budget": budget} if budget is not None else {}
-    text = chat(messages, settings, prompt_version, **kwargs)
+    text = chat(messages, settings, chat_version, **kwargs)
     raw_findings = _parse_versioned(kind, text, pr)
     comments = [c for c in (to_comment(d) for d in raw_findings) if c is not None]
     comments, _ = filter_added_line_comments(comments, pr.get("files") or [])
