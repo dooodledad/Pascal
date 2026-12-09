@@ -60,7 +60,8 @@ def _env_port() -> int:
 def _set_env_model(env_path: str | Path, model: str) -> None:
     """Persist REVIEW_MODEL=<model> in the .env file (backup selection, #76).
 
-    Replaces the first active REVIEW_MODEL line, preserving every other
+    Rewrites every active REVIEW_MODEL line (including `export ` prefixed
+    ones, so no stale duplicate can win on reload), preserving every other
     line byte-for-byte; appends one when absent. Atomic via temp+replace.
     A running worker/server picks the change up on restart (settings are
     resolved at process start) — callers surface that honestly.
@@ -70,7 +71,10 @@ def _set_env_model(env_path: str | Path, model: str) -> None:
     out: list[str] = []
     replaced = False
     for line in lines:
-        if not replaced and line.strip().startswith("REVIEW_MODEL="):
+        stripped = line.strip()
+        if stripped.startswith("export "):
+            stripped = stripped[len("export "):].lstrip()
+        if stripped.startswith("REVIEW_MODEL="):
             out.append(f"REVIEW_MODEL={model}")
             replaced = True
         else:
@@ -312,6 +316,7 @@ def create_server(
                     jobs = store.recent_jobs(limit=limit)
                     for job in jobs:
                         job["comments"] = job["comments"][:10]
+                        job["comments_count"] = len(job["comments"])
                     self._send(200, {"jobs": jobs})
             else:
                 self._send(404, {"status": "not_found"})

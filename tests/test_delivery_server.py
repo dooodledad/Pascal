@@ -93,7 +93,10 @@ def test_dashboard_status_and_history_require_secret_and_serialize(tmp_path):
     )
     store.save_review_result(
         job.job_id, "marker-1",
-        {"comments": [{"path": "src/a.py", "line": 1, "body": "found it"}]},
+        {"comments": [
+            {"path": "src/a.py", "line": i, "body": f"finding {i}"}
+            for i in range(15)
+        ]},
         state="dry_run",
     )
     server, _thread = _serve(store, SECRET, settings=_dashboard_settings())
@@ -115,7 +118,10 @@ def test_dashboard_status_and_history_require_secret_and_serialize(tmp_path):
         assert response.status == 200
         jobs = json.loads(body)["jobs"]
         assert jobs[0]["repo"] == "owner/repo" and jobs[0]["number"] == 17
-        assert jobs[0]["comments"][0]["body"] == "found it"
+        assert jobs[0]["comments"][0]["body"] == "finding 0"
+        # Capped at 10 with a consistent count (not the full total).
+        assert len(jobs[0]["comments"]) == 10
+        assert jobs[0]["comments_count"] == 10
 
         response, body = _get(server, "/")
         assert response.status == 200
@@ -154,6 +160,14 @@ def test_dashboard_backup_model_persists_to_env(tmp_path):
         status, body = post("model-b")
         assert status == 200 and body["restart_required"] is True
         assert env_path.read_text() == "OTHER=keep\nREVIEW_MODEL=model-b\n"
+        # Every active duplicate (incl. export-prefixed) is rewritten.
+        env_path.write_text(
+            "REVIEW_MODEL=model-a\nexport REVIEW_MODEL=model-a\nOTHER=keep\n"
+        )
+        assert post("model-b")[0] == 200
+        assert env_path.read_text() == (
+            "REVIEW_MODEL=model-b\nREVIEW_MODEL=model-b\nOTHER=keep\n"
+        )
     finally:
         server.server_close()
 
