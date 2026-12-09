@@ -2,3 +2,6 @@
 -r requirements.txt
 pytest>=8.0
 ruff==0.12.9
+# Test-only HTTP fakes (MockTransport); production uses classic httpx
+# transitively via openai (#112).
+httpx2>=2.13,<3

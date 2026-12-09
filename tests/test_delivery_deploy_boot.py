@@ -45,6 +45,9 @@ def test_dockerfile_runs_nonroot_with_deps_split():
     )
     assert "pytest" not in Path("requirements.txt").read_text()
     assert "pytest" in Path("requirements-dev.txt").read_text()
+    # httpx2 is likewise test-only (#112): fakes in test_budgeted_client.
+    assert "httpx2" not in Path("requirements.txt").read_text()
+    assert "httpx2" in Path("requirements-dev.txt").read_text()
 
 
 def test_healthz_ok(tmp_path):
