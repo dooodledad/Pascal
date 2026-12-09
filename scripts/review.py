@@ -399,7 +399,9 @@ def _run_fix_loop(args, settings) -> int:
             return 1
         pr = build_pr_from_diff(diff, title=args.title, body=check_context)
         if not any(f["patch"] for f in pr["files"]):
-            comments = []
+            # Keep the last review's findings: an empty final diff must
+            # not clobber them into a false-clean exit 0 (#80). On the
+            # first round comments is already [].
             break
         try:
             comments = review_pr(pr, settings)

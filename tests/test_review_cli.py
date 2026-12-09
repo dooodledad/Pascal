@@ -391,6 +391,24 @@ def test_main_fix_rejects_staged_and_out_of_range_iterations(monkeypatch, tmp_pa
     assert capped.value.code == 2
 
 
+def test_main_fix_final_empty_diff_keeps_prior_findings(monkeypatch, tmp_path, capsys):
+    """Regression #80: final empty diff must not discard prior findings."""
+    diffs = iter([SAMPLE_DIFF, ""])
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "src").mkdir(exist_ok=True)
+    (tmp_path / "src" / "a.py").write_text("old\nkeep\n")
+    monkeypatch.setattr(cli, "fetch_diff", lambda **kw: next(diffs))
+    monkeypatch.setattr(Settings, "from_env", classmethod(lambda cls: object()))
+    blocker = _comment(path="src/a.py", line=1, severity="blocker",
+                       title="still broken", suggestion="new")
+    monkeypatch.setattr(cli, "review_pr", lambda pr, settings: [blocker])
+
+    assert cli.main(["--fix", "--fail-on", "major"]) == 1
+    out = capsys.readouterr().out
+    assert "still broken" in out
+    assert (tmp_path / "src" / "a.py").read_text() == "new\nkeep\n"
+
+
 def test_main_real_git_subprocess_default_runner(tmp_path):
     """fetch_diff with the real subprocess runner in a real repo."""
     def git(*args):
