@@ -262,6 +262,34 @@ def test_claim_next_carries_pass_mode(tmp_path):
     assert claim.prompt_version == "v5"
 
 
+def test_benchmark_experiment_registration_and_binding(tmp_path):
+    """Regression #51: register+bind against a store-created DB, no fixtures."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    store.register_spend_cap("campaign", "1.00")
+    assert store.register_benchmark_experiment(
+        "exp-1", "a" * 64, spend_cap_id="campaign"
+    ) is True
+    # Idempotent re-register; conflicting scope is immutable.
+    assert store.register_benchmark_experiment(
+        "exp-1", "a" * 64, spend_cap_id="campaign"
+    ) is False
+    with pytest.raises(SpendSettlementConflict):
+        store.register_benchmark_experiment("exp-1", "b" * 64)
+    with pytest.raises(KeyError):
+        store.register_benchmark_experiment("exp-2", "a" * 64, spend_cap_id="nope")
+
+    job = _enqueue(store)
+    assert store.set_review_budget(
+        job.job_id, "0.50", spend_cap_id="campaign", benchmark_experiment_id="exp-1"
+    ) is True
+    store.reserve_attempt(job.job_id, "attempt-1", "0.10")
+
+    # Unregistered experiment fails closed with the precise error.
+    job2 = _enqueue(store, delivery_id="d2", digest="b" * 64, head_sha="b" * 40)
+    with pytest.raises(BudgetExceeded, match="not registered"):
+        store.set_review_budget(job2.job_id, "0.50", benchmark_experiment_id="ghost")
+
+
 def test_delivery_and_review_identity_are_idempotent(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
 
@@ -495,6 +523,10 @@ def test_unbound_legacy_budget_cannot_reserve_on_benchmark_cap(tmp_path):
     store.set_review_budget(job.job_id, "0.50", spend_cap_id="campaign")
     with sqlite3.connect(path) as conn:
         conn.execute("ALTER TABLE review_budgets DROP COLUMN benchmark_experiment_id")
+        # Tables are auto-created by current schema (#51); drop them to
+        # recreate the legacy-shaped fixture this test simulates.
+        conn.execute("DROP TABLE IF EXISTS benchmark_spend_experiment_caps")
+        conn.execute("DROP TABLE IF EXISTS benchmark_spend_experiments")
         conn.execute(
             "CREATE TABLE benchmark_spend_experiments "
             "(experiment_id TEXT PRIMARY KEY, scope_sha256 TEXT NOT NULL, "

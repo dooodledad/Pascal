@@ -83,6 +83,15 @@ CREATE TABLE IF NOT EXISTS review_results (
     created_at   REAL NOT NULL,
     updated_at   REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS benchmark_spend_experiments (
+    experiment_id TEXT PRIMARY KEY,
+    scope_sha256  TEXT NOT NULL,
+    status        TEXT NOT NULL DEFAULT 'open'
+);
+CREATE TABLE IF NOT EXISTS benchmark_spend_experiment_caps (
+    experiment_id TEXT PRIMARY KEY REFERENCES benchmark_spend_experiments(experiment_id),
+    spend_cap_id  TEXT NOT NULL REFERENCES spend_caps(cap_id)
+);
 CREATE TABLE IF NOT EXISTS pascal_commands (
     command_id       TEXT PRIMARY KEY,
     repo             TEXT NOT NULL,
@@ -644,6 +653,89 @@ class DeliveryStore:
             )
             conn.commit()
             return True
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def register_benchmark_experiment(
+        self,
+        experiment_id: str,
+        scope_sha256: str,
+        *,
+        spend_cap_id: str | None = None,
+    ) -> bool:
+        """Register one immutable benchmark experiment (#51 seed path).
+
+        The experiment's scope digest is immutable once registered; an
+        optional shared spend cap may be bound exactly once. Returns
+        True when the experiment is newly registered.
+        """
+        if (
+            not isinstance(experiment_id, str)
+            or not experiment_id.strip()
+            or len(experiment_id) > 128
+        ):
+            raise ValueError(
+                "benchmark experiment id must be a non-empty string of at most 128 chars"
+            )
+        if not isinstance(scope_sha256, str) or not _DIGEST_RE.fullmatch(scope_sha256):
+            raise ValueError("benchmark scope_sha256 must be a lowercase SHA-256 hex digest")
+        if spend_cap_id is not None and (
+            not isinstance(spend_cap_id, str)
+            or not spend_cap_id.strip()
+            or len(spend_cap_id) > 128
+        ):
+            raise ValueError("spend cap id must be a non-empty string of at most 128 chars")
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            prior = conn.execute(
+                "SELECT scope_sha256, status FROM benchmark_spend_experiments "
+                "WHERE experiment_id = ?",
+                (experiment_id,),
+            ).fetchone()
+            if prior is not None:
+                if prior[0] != scope_sha256:
+                    raise SpendSettlementConflict(
+                        "benchmark experiment scope is immutable"
+                    )
+                if prior[1] != "open":
+                    raise SpendSettlementConflict("benchmark experiment is closed")
+                created = False
+            else:
+                conn.execute(
+                    "INSERT INTO benchmark_spend_experiments "
+                    "(experiment_id, scope_sha256, status) VALUES (?, ?, 'open')",
+                    (experiment_id, scope_sha256),
+                )
+                created = True
+            if spend_cap_id is not None:
+                cap = conn.execute(
+                    "SELECT status FROM spend_caps WHERE cap_id = ?", (spend_cap_id,)
+                ).fetchone()
+                if cap is None:
+                    raise KeyError(f"unknown shared spend cap {spend_cap_id!r}")
+                if cap[0] != "open":
+                    raise BudgetExceeded("shared spend cap is closed")
+                binding = conn.execute(
+                    "SELECT spend_cap_id FROM benchmark_spend_experiment_caps "
+                    "WHERE experiment_id = ?",
+                    (experiment_id,),
+                ).fetchone()
+                if binding is not None and binding[0] != spend_cap_id:
+                    raise SpendSettlementConflict(
+                        "benchmark experiment spend cap binding is immutable"
+                    )
+                if binding is None:
+                    conn.execute(
+                        "INSERT INTO benchmark_spend_experiment_caps "
+                        "(experiment_id, spend_cap_id) VALUES (?, ?)",
+                        (experiment_id, spend_cap_id),
+                    )
+            conn.commit()
+            return created
         except Exception:
             conn.rollback()
             raise
