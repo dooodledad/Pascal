@@ -475,8 +475,9 @@ def review_pr_experts(pr: dict, settings: Settings, *, budget=None) -> list[Comm
     One specialist failing (route down, transport error, its own budget
     share exhausted) does not sink the review: the remaining passes
     still run through agreement. Spend-integrity failures propagate
-    immediately, and if every pass fails the first failure propagates
-    instead of silently returning nothing.
+    immediately, and if fewer passes succeed than the two-expert
+    agreement quorum, the first failure propagates instead of
+    silently returning a false-clean empty review.
     """
     files = [f for f in pr.get("files", []) if f.get("patch")]
     if not files:
@@ -505,7 +506,9 @@ def review_pr_experts(pr: dict, settings: Settings, *, budget=None) -> list[Comm
             comment = to_comment(finding)
             if comment is not None:
                 union.append(replace(comment, expert_origin=category))
-    if len(failures) == len(categories):
+    if len(categories) - len(failures) < 2:
+        # Below the agreement quorum every attributed finding would be
+        # dropped anyway — surface the failure instead of a false-clean.
         raise failures[0]
 
     comments, _ = filter_added_line_comments(union, files)

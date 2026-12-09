@@ -180,6 +180,19 @@ def test_review_pr_experts_partial_failure_on_clean_diff_completes(monkeypatch):
     assert reviewer.review_pr(_expert_pr(), _settings(pass_mode="experts")) == []
 
 
+def test_review_pr_experts_below_quorum_success_propagates_failure(monkeypatch):
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        if "specializing in CORRECTNESS" in messages[0]["content"]:
+            return _finding(10, "lone finding", 0.9)
+        raise RuntimeError("route down")
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    # Only one pass succeeded — below the 2-expert quorum — so the lone
+    # finding must not be silently dropped into a false-clean [].
+    with __import__("pytest").raises(RuntimeError, match="route down"):
+        reviewer.review_pr(_expert_pr(), _settings(pass_mode="experts"))
+
+
 def test_review_pr_experts_all_failures_propagate(monkeypatch):
     from delivery.store import BudgetExceeded
 
