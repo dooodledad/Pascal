@@ -505,7 +505,7 @@ def review_pr_experts(pr: dict, settings: Settings, *, budget=None) -> list[Comm
             comment = to_comment(finding)
             if comment is not None:
                 union.append(replace(comment, expert_origin=category))
-    if failures and not union:
+    if len(failures) == len(categories):
         raise failures[0]
 
     comments, _ = filter_added_line_comments(union, files)

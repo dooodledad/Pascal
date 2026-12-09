@@ -169,6 +169,17 @@ def test_review_pr_experts_one_failure_does_not_sink_review(monkeypatch):
     assert [c.title for c in out] == ["same bug"]
 
 
+def test_review_pr_experts_partial_failure_on_clean_diff_completes(monkeypatch):
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        if "specializing in SECURITY" in messages[0]["content"]:
+            raise RuntimeError("route down")
+        return "[]"
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    # Remaining passes ran and found nothing: a clean review, not a raise.
+    assert reviewer.review_pr(_expert_pr(), _settings(pass_mode="experts")) == []
+
+
 def test_review_pr_experts_all_failures_propagate(monkeypatch):
     from delivery.store import BudgetExceeded
 
