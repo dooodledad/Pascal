@@ -447,10 +447,12 @@ class GitLabClient:
         }
         if state not in state_map:
             raise ValueError("status state must be pending, success, error, or failure")
-        # GitLab's statuses API names the label `name`, not GitHub's `context`.
+        # GitLab's statuses API label param is `name` or `context` (aliases
+        # per the API docs); send both with the same value.
         payload: dict = {
             "state": state_map[state],
             "name": context,
+            "context": context,
             "description": str(description)[:140],
         }
         if target_url:

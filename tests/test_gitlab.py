@@ -289,7 +289,8 @@ def test_create_status_maps_failure_and_truncates():
     client = _client([("/statuses/", record)])
     client.create_status("g/p", "a" * 40, 1, "failure", "x" * 200)
     assert seen == [{
-        "state": "failed", "name": "pascal/review", "description": "x" * 140,
+        "state": "failed", "name": "pascal/review",
+        "context": "pascal/review", "description": "x" * 140,
     }]
 
 
