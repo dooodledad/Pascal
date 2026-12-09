@@ -535,7 +535,11 @@ Output ONLY a JSON array — no prose, no markdown fences:
 # vocabulary, or GitHub suggestion blocks — the class of issues the
 # gt_composition.py classifier identifies as "finding" (26.3% of human
 # comments on the v13 cohort, 6.4% recall baseline).
-PROMPT_VERSION_V11 = "v13"
+# NOTE: "v13" in the comments above names the ground-truth cohort this
+# prompt was tuned against, not this prompt's version. The version
+# string must match the reviewer dispatch key ("v11") used for cache
+# keys, budget fingerprints, and eval attribution (#52).
+PROMPT_VERSION_V11 = "v11"
 
 SYSTEM_V11 = """You are a senior code reviewer preparing a PR for merge. You review one
 pull request's diff and report the issues that require a fix before merge.

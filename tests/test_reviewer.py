@@ -223,6 +223,23 @@ def test_review_pr_experts_degenerate_categories_raise_clear_error(monkeypatch):
             reviewer.review_pr_experts(_expert_pr(), _settings(pass_mode="experts"))
 
 
+def test_prompt_version_v11_constant_matches_dispatch(monkeypatch):
+    """Regression #52: the constant must equal the dispatch key it names."""
+    from engine.prompt import PROMPT_VERSION_V11, SYSTEM_V11
+
+    assert PROMPT_VERSION_V11 == "v11"
+    seen = {}
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        seen["system"] = messages[0]["content"]
+        seen["version"] = prompt_version
+        return "[]"
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    reviewer.review_pr(_pr(), _settings(prompt_version=PROMPT_VERSION_V11))
+    assert seen == {"system": SYSTEM_V11, "version": "v11"}
+
+
 def test_review_pr_passes_optional_budget_to_client(monkeypatch):
     seen = {}
     budget = object()
