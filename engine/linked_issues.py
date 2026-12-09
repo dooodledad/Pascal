@@ -28,7 +28,7 @@ _KEYWORD_RE = re.compile(
     # GitHub's full closing-keyword list (close/closed, fix/fixed,
     # resolve/resolved) plus refs/references — singular and past-tense
     # forms link issues on GitHub too, so they count here.
-    r"\b(?:clos(?:es|ed)?|fix(?:es|ed)?|resolv(?:es|ed)?|refs|references)\b",
+    r"\b(?:clos(?:e|es|ed)|fix(?:es|ed)?|resolv(?:e|es|ed)|refs|references)\b",
     re.IGNORECASE,
 )
 _NUMBER_LIST_RE = re.compile(r"(?:\s*#(\d+)\s*(?:,|\band\b)?)+", re.IGNORECASE)
