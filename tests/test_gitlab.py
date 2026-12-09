@@ -142,12 +142,13 @@ def test_create_review_posts_discussions_then_note():
         comments=comments,
     )
     assert review_id == 77
-    position = seen[0][1]["position"]
+    # Marker note lands FIRST, then discussions.
+    assert seen[0] == ("note", {"body": "summary <!-- marker -->"})
+    position = seen[1][1]["position"]
     assert position["position_type"] == "text"
     assert position["base_sha"] == "b" * 40 and position["start_sha"] == "c" * 40
     assert position["head_sha"] == "a" * 40
     assert position["new_path"] == "src/a.py" and position["new_line"] == 3
-    assert seen[1][1] == {"body": "summary <!-- marker -->"}
 
 
 def test_get_issue_maps_opened_state():
@@ -220,6 +221,34 @@ def test_create_review_summary_only_and_request_changes_post_note():
         comments=[], event="REQUEST_CHANGES",
     ) == 11
     assert seen == [{"body": "summary only"}, {"body": "please fix"}]
+
+
+def test_create_review_discussion_failure_still_lands_marker_note():
+    """One bad discussion must not lose the review or duplicate on retry."""
+    import urllib.error as _urlerror
+
+    seen = []
+
+    def failing_discussion(request):
+        seen.append("discussion")
+        req = urllib.request.Request(request.full_url)
+        raise _urlerror.HTTPError(req.full_url, 422, "bad position", {}, None)
+
+    def note(request):
+        seen.append("note")
+        return {"id": 55}
+
+    client = _client([
+        ("merge_requests/7/discussions", failing_discussion),
+        ("merge_requests/7/notes", note),
+        ("merge_requests/7", MR),
+    ])
+    review_id = client.create_review(
+        "g/p", 7, 1, commit_id="a" * 40, body="summary",
+        comments=[{"path": "src/a.py", "line": 3, "body": "x", "side": "RIGHT"}],
+    )
+    assert review_id == 55
+    assert seen == ["note", "discussion"]  # marker first, failure tolerated
 
 
 def test_create_status_maps_failure_and_truncates():

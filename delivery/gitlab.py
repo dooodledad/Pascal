@@ -15,10 +15,10 @@ Known v1 limits (follow-ons, not silent gaps):
   for now; GitLab MR intake covers the lifecycle events.
 - Reaction summaries aren't in discussion payloads (separate award
   endpoint), so feedback polling records nothing on GitLab yet.
-- `create_review` is not atomic: discussions post one by one before
-  the summary note; a mid-loop failure surfaces as post-uncertain
-  and recovery re-checks notes for the marker (discussions may
-  duplicate in that narrow crash window).
+- `create_review` posts the marker summary note first, then
+  discussions best-effort one by one: a failed discussion never
+  loses the marker record (recovery finds it via notes), at the
+  cost of that one comment potentially missing until re-review.
 """
 
 from __future__ import annotations
@@ -305,6 +305,9 @@ class GitLabClient:
         # carries the idempotency marker, so post it regardless. GitLab
         # has no request-changes event — that maps to a plain note too.
         project = self._project_path(repo)
+        # Validate every comment (and fetch diff refs) BEFORE posting
+        # anything, so a malformed payload fails clean with no partials.
+        positions: list[dict] = []
         if comments:
             diff_refs = self._get_mr(repo, number).get("diff_refs") or {}
             base_sha = diff_refs.get("base_sha")
@@ -334,11 +337,10 @@ class GitLabClient:
                 }
                 # Deleted-line (LEFT) anchors reference the old version.
                 position["old_line" if side == "LEFT" else "new_line"] = line
-                self._api_json(
-                    "POST",
-                    f"/projects/{project}/merge_requests/{number}/discussions",
-                    {"body": comment["body"], "position": position},
-                )
+                positions.append({"body": comment["body"], "position": position})
+        # Marker note FIRST (#23 review): recovery detects partial posts
+        # via this note, so one failed discussion can never orphan the
+        # already-posted ones without a marker or duplicate on retry.
         note = self._api_json(
             "POST",
             f"/projects/{project}/merge_requests/{number}/notes",
@@ -347,6 +349,18 @@ class GitLabClient:
         if not isinstance(note, dict) or not isinstance(note.get("id"), int) \
                 or isinstance(note.get("id"), bool):
             raise ValueError("GitLab note response has no valid id")
+        for payload in positions:
+            try:
+                self._api_json(
+                    "POST",
+                    f"/projects/{project}/merge_requests/{number}/discussions",
+                    payload,
+                )
+            except Exception as exc:  # noqa: BLE001 — best-effort per comment
+                logger.warning(
+                    "GitLab discussion post failed (%s); continuing",
+                    type(exc).__name__,
+                )
         if event == "APPROVE":
             # Best-effort: the summary note (with marker) is the record;
             # an approve failure must not lose it.
