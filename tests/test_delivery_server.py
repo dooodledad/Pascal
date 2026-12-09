@@ -100,6 +100,9 @@ def test_dashboard_status_and_history_require_secret_and_serialize(tmp_path):
     try:
         response, _ = _get(server, "/api/status")
         assert response.status == 401
+        # Non-ASCII header bytes must 401, not crash the handler.
+        response, _ = _get(server, "/api/status", "sécret-non-ascii")
+        assert response.status == 401
 
         response, body = _get(server, "/api/status", SECRET)
         assert response.status == 200
@@ -144,6 +147,10 @@ def test_dashboard_backup_model_persists_to_env(tmp_path):
 
         assert post("model-b", secret_header="wrong")[0] == 401
         assert post("not-a-route-model")[0] == 400
+        # Non-UTF-8 .env: structured 500, not a dropped connection.
+        env_path.write_bytes(b"# caf\xe9\nREVIEW_MODEL=model-a\n")
+        assert post("model-b") == (500, {"status": "env_write_failed"})
+        env_path.write_text("OTHER=keep\nREVIEW_MODEL=model-a\n")
         status, body = post("model-b")
         assert status == 200 and body["restart_required"] is True
         assert env_path.read_text() == "OTHER=keep\nREVIEW_MODEL=model-b\n"

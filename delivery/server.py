@@ -281,7 +281,14 @@ def create_server(
 
         def _authorized(self) -> bool:
             provided = self.headers.get("X-Pascal-Secret", "")
-            return hmac.compare_digest(provided, secret)
+            # Compare as bytes: str compare_digest raises TypeError on
+            # non-ASCII headers (latin-1 decoded by http.server).
+            try:
+                return hmac.compare_digest(
+                    provided.encode("latin-1"), secret.encode("utf-8")
+                )
+            except (UnicodeEncodeError, TypeError):
+                return False
 
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
@@ -335,7 +342,8 @@ def create_server(
                 return
             try:
                 _set_env_model(env_path, model)
-            except OSError:
+            except (OSError, ValueError):
+                # ValueError covers UnicodeDecodeError from a non-UTF-8 .env.
                 logger.exception("backup model env write failed")
                 self._send(500, {"status": "env_write_failed"})
                 return
