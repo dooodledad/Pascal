@@ -347,6 +347,43 @@ def test_checklist_pass_mode_dispatches_checklist_prompt(monkeypatch):
     assert seen == {"system": SYSTEM_V10, "version": PROMPT_VERSION_CHECKLIST}
 
 
+def test_verification_includes_executed_check_evidence(monkeypatch):
+    """#25: operator check command runs in an ephemeral workspace and its
+    output reaches the verify prompt as evidence (never auto-approving)."""
+    import sys as _sys
+
+    seen = {}
+    finding = (
+        '[{"path": "a.py", "line": 10, "severity": "major",'
+        ' "category": "correctness", "title": "Bug", "body": "b",'
+        ' "confidence": 0.9}]'
+    )
+    responses = iter([
+        finding,
+        '[{"index": 0, "verdict": "confirmed", "evidence": "saw it"}]',
+    ])
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        seen["user"] = messages[1]["content"]
+        return next(responses)
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    pr = _pr()
+    pr["files"] = [{
+        "path": "a.py", "patch": "@@ -9 +10 @@\n+x",
+        "context": "x = sum(range(10))\n",
+    }]
+    command = f"{_sys.executable} -c \"print(sum(range(10)))\""
+    out = reviewer.review_pr(
+        pr,
+        _settings(verify=True, verify_exec_cmd=command),
+        budget=object(),
+    )
+    assert [c.title for c in out] == ["Bug"]
+    assert "Executed check evidence" in seen["user"]
+    assert "45" in seen["user"]
+
+
 def test_review_pr_passes_optional_budget_to_client(monkeypatch):
     seen = {}
     budget = object()

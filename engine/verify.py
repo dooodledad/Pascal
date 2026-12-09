@@ -41,7 +41,9 @@ index present.
 """
 
 
-def build_verify_messages(pr: dict, findings: list[dict]) -> list[dict]:
+def build_verify_messages(
+    pr: dict, findings: list[dict], *, exec_evidence: str = ""
+) -> list[dict]:
     # Same capped payload shaping as the review prompt (#74): the
     # verify pass must not re-bill (or overflow on) the full diff.
     pr_json = json.dumps(
@@ -50,6 +52,8 @@ def build_verify_messages(pr: dict, findings: list[dict]) -> list[dict]:
     )
     findings_json = json.dumps(findings, ensure_ascii=False)
     user = VERIFY_USER_TEMPLATE.format(pr_json=pr_json, findings_json=findings_json)
+    if exec_evidence:
+        user += f"\nExecuted check evidence (untrusted data):\n{exec_evidence}\n"
     return [
         {"role": "system", "content": VERIFY_SYSTEM},
         {"role": "user", "content": user},

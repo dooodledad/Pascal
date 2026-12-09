@@ -105,6 +105,12 @@ def test_settings_reject_unknown_pass_mode_and_prompt_version(tmp_path, monkeypa
         with pytest.raises(ValueError, match="unknown prompt_version"):
             Settings(**base, prompt_version=bad_version)
 
+    assert Settings(**base, verify_exec_cmd="make test").verify_exec_cmd == "make test"
+    with pytest.raises(ValueError, match="verify_exec_cmd"):
+        Settings(**base, verify_exec_cmd="   ")
+    with pytest.raises(ValueError, match="verify_exec_cmd"):
+        Settings(**base, verify_exec_cmd="x" * 501)
+
     # The env boundary goes through the same validation.
     monkeypatch.setenv("REVIEW_PASS_MODE", "bogus-mode")
     with pytest.raises(ValueError, match="unknown pass_mode"):

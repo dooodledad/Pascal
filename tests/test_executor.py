@@ -1,0 +1,66 @@
+"""TDD for engine.executor bounded check execution (issue #25)."""
+import sys
+
+import pytest
+
+from engine.executor import ephemeral_workspace, run_check
+
+
+def test_run_check_executes_and_captures(tmp_path):
+    result = run_check(
+        [sys.executable, "-c", "print(sum(range(10)))"],
+        workspace=tmp_path,
+    )
+    assert result.returncode == 0
+    assert result.stdout_tail.strip() == "45"
+    assert result.timed_out is False and result.error is None
+    assert "exit 0" in result.evidence_text()
+
+
+def test_run_check_env_is_scrubbed(tmp_path, monkeypatch):
+    monkeypatch.setenv("SUPER_SECRET_TOKEN", "leak-me-not")
+    result = run_check(
+        [sys.executable, "-c",
+         "import os; print(os.environ.get('SUPER_SECRET_TOKEN', 'absent'))"],
+        workspace=tmp_path,
+    )
+    assert result.stdout_tail.strip() == "absent"
+    assert "leak-me-not" not in result.evidence_text()
+
+
+def test_run_check_timeout_is_reported(tmp_path):
+    result = run_check(
+        [sys.executable, "-c", "import time; time.sleep(5)"],
+        workspace=tmp_path,
+        timeout_s=0.2,
+    )
+    assert result.timed_out is True
+    assert result.returncode is None
+    assert "timed out" in result.evidence_text()
+
+
+def test_run_check_spawn_failure_is_result_not_raise(tmp_path):
+    result = run_check(["/definitely/not/a/real/binary-xyz"], workspace=tmp_path)
+    assert result.returncode is None
+    assert result.error
+
+
+def test_run_check_output_is_capped(tmp_path):
+    result = run_check(
+        [sys.executable, "-c", "print('x' * 100000)"],
+        workspace=tmp_path,
+    )
+    assert len(result.stdout_tail) <= 4000
+
+
+def test_ephemeral_workspace_writes_and_cleans(tmp_path):
+    with ephemeral_workspace({"src/a.py": "x = 1\n"}) as root:
+        assert (root / "src" / "a.py").read_text() == "x = 1\n"
+        workspace = root
+    assert not workspace.exists()
+
+
+def test_ephemeral_workspace_rejects_escaping_paths():
+    with pytest.raises(ValueError):
+        with ephemeral_workspace({"../evil.py": "x"}):
+            pass

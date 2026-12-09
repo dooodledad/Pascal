@@ -350,6 +350,9 @@ class Settings:
     batch_wait_s: float = 1800.0
     repo_context: bool = False
     verify: bool = False
+    # Operator-configured check command for the verification pass (#25);
+    # env-only by design (never repo config). None disables execution.
+    verify_exec_cmd: str | None = None
     prompt_version: str = "v6"
     pass_mode: str = "single"  # "single" | "per_file" | "checklist" | "experts"
     expert_categories: tuple[str, ...] = _DEFAULT_EXPERT_CATEGORIES
@@ -384,6 +387,14 @@ class Settings:
         if len(deduped) < 2:
             raise ValueError("expert_categories must name at least two specialists")
         object.__setattr__(self, "expert_categories", deduped)
+        if self.verify_exec_cmd is not None and (
+            not isinstance(self.verify_exec_cmd, str)
+            or not self.verify_exec_cmd.strip()
+            or len(self.verify_exec_cmd) > 500
+        ):
+            raise ValueError(
+                "verify_exec_cmd must be a non-empty string of at most 500 chars or None"
+            )
         if not isinstance(self.pass_mode, str) or self.pass_mode not in KNOWN_PASS_MODES:
             raise ValueError(
                 f"unknown pass_mode {self.pass_mode!r}: expected one of "
@@ -452,6 +463,9 @@ class Settings:
             repo_context=os.environ.get("REVIEW_REPO_CONTEXT", "false").lower()
             == "true",
             verify=os.environ.get("REVIEW_VERIFY", "false").lower() == "true",
+            verify_exec_cmd=(
+                os.environ.get("REVIEW_VERIFY_EXEC_CMD", "").strip() or None
+            ),
             prompt_version=os.environ.get("REVIEW_PROMPT_VERSION") or "v6",
             pass_mode=os.environ.get("REVIEW_PASS_MODE") or "single",
             expert_categories=_parse_expert_categories(),

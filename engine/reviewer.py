@@ -12,6 +12,7 @@ from .config import Settings
 from .gate import apply_gate, filter_added_line_comments, filter_expert_agreement
 from .prompt import EXPERT_SYSTEMS, PROMPT_VERSION_CHECKLIST, build_messages, build_messages_expert, build_messages_v7, build_messages_v8, build_messages_v9, build_messages_v11, build_messages_v12, build_messages_v14, build_messages_v15, build_messages_checklist
 from .schema import Comment
+from .executor import ephemeral_workspace, parse_check_command, run_check
 from .verify import VERIFY_PROMPT_VERSION, build_verify_messages
 
 logger = logging.getLogger(__name__)
@@ -292,6 +293,40 @@ def to_comment(d: dict) -> Comment | None:
     )
 
 
+def _exec_evidence(pr: dict, settings: Settings) -> str:
+    """Optional executed-check evidence for the verify prompt (#25).
+
+    Runs the OPERATOR-configured check command (env only, never repo
+    config) as a separate scrubbed subprocess in an ephemeral
+    workspace of fetched head contents. Returns evidence text or ""
+    when disabled/unavailable; execution can never approve by itself.
+    """
+    command = getattr(settings, "verify_exec_cmd", None)
+    if not command:
+        return ""
+    try:
+        argv = parse_check_command(command)
+    except ValueError as exc:
+        logger.warning("verify exec command unparseable (%s); skipping", exc)
+        return ""
+    files = {}
+    for f in pr.get("files", []):
+        path = f.get("path") or f.get("filename")
+        context = f.get("context")
+        if isinstance(path, str) and path and isinstance(context, str) and context:
+            files[path] = context
+    if not files:
+        logger.info("verify exec skipped: no fetched file contents available")
+        return ""
+    try:
+        with ephemeral_workspace(files) as workspace:
+            result = run_check(argv, workspace=workspace)
+    except (OSError, ValueError) as exc:
+        logger.warning("verify exec workspace failed (%s); skipping", type(exc).__name__)
+        return ""
+    return result.evidence_text()
+
+
 def _apply_verification(
     comments: list[Comment], pr: dict, settings: Settings, budget
 ) -> list[Comment]:
@@ -306,7 +341,9 @@ def _apply_verification(
         for i, c in enumerate(comments)
     ]
     pr_for_verify = {"title": pr.get("title") or "", "files": pr.get("files", [])}
-    messages = build_verify_messages(pr_for_verify, findings)
+    messages = build_verify_messages(
+        pr_for_verify, findings, exec_evidence=_exec_evidence(pr, settings)
+    )
 
     def fail(reason: str) -> list[Comment]:
         # Surfaced (#69): flag it for the caller's result record and log
