@@ -31,6 +31,9 @@ from .review_payload import build_inline_comments
 from .store import BudgetExceeded, DeliveryStore, JobClaim
 
 logger = logging.getLogger(__name__)
+# Floor for the total lease-age cap in _renew_lease_loop: renewal never
+# extends a claim beyond max(4 * lease_seconds, this) total (#67 review).
+_MAX_TOTAL_LEASE_S = 3600.0
 _KNOWN_PASS_MODES = frozenset({"single", "per_file", "checklist", "experts"})
 _DEFAULT_LEASE_S = 1800.0
 # Repo-context fetch caps (best-effort; the prompt truncates context lines
@@ -276,9 +279,19 @@ class DeliveryWorker:
         double-claimed by another worker. Renewal failures (lease
         already lost/finished) are logged and retried next tick until
         stopped; the claim-token checks in finish() remain the guard.
+        Renewal is bounded by a total lease-age cap so a hung review
+        cannot hold its lease forever past the dead-letter path.
         """
         interval = max(0.05, self.lease_seconds / 3)
+        deadline = time.monotonic() + max(4 * self.lease_seconds, _MAX_TOTAL_LEASE_S)
         while not stop.wait(interval):
+            if time.monotonic() >= deadline:
+                logger.warning(
+                    "lease renewal giving up for job %s after max lease age; "
+                    "letting it expire for reclaim",
+                    claim.job_id,
+                )
+                return
             try:
                 renewed = self.store.renew_lease(
                     claim.job_id, claim.lease_token,

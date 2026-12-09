@@ -1378,6 +1378,37 @@ def test_worker_renews_lease_during_long_review(tmp_path, monkeypatch):
     assert store.renewals >= 1
 
 
+def test_lease_renewal_loop_stops_at_max_total_age(tmp_path, monkeypatch):
+    """Regression #67 review: hung reviews must let the lease expire."""
+    import threading
+    import types as _types
+
+    import delivery.worker as worker_mod
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    renewals = {"n": 0}
+
+    def counting_renew(job_id, lease_token, **kw):
+        renewals["n"] += 1
+        return True
+
+    store.renew_lease = counting_renew  # instance attr: called unbound
+    monkeypatch.setattr(worker_mod, "_MAX_TOTAL_LEASE_S", 0.05)
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, FakeGitHub()), _settings(),
+        budget_usd="0.01", max_completion_tokens=100, lease_seconds=0.06,
+    )
+    claim = _types.SimpleNamespace(job_id="job-x", lease_token="tok")
+    stop = threading.Event()
+    thread = threading.Thread(
+        target=worker._renew_lease_loop, args=(claim, stop), daemon=True
+    )
+    thread.start()
+    thread.join(timeout=5)
+    assert not thread.is_alive()  # gave up on its own, no stop signal
+    assert 1 <= renewals["n"] < 50
+
+
 def test_worker_truncates_context_to_total_budget(tmp_path, monkeypatch):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     _job(store)
