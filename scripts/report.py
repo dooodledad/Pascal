@@ -1,0 +1,101 @@
+"""Delivery metrics report over the SQLite ledger (issue #24).
+
+Read-only aggregation (`DeliveryStore.review_metrics`): per-repo
+review counts, findings by severity, settled cost, and a daily
+series. The smallest first slice of the metrics dashboard — JSON
+for tooling, CSV for spreadsheets:
+
+    python -m scripts.report                       # JSON, all time
+    python -m scripts.report --format csv          # per-repo CSV rows
+    python -m scripts.report --since-days 30       # last 30 days (UTC)
+    python -m scripts.report --db path/to.sqlite3  # explicit ledger
+
+The store is opened read-only: reporting never creates or migrates
+a database, and a missing ledger is a clean error (exit 1).
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import os
+import sys
+import time
+
+from delivery.store import DeliveryStore
+
+
+def _csv_rows(metrics: dict) -> list[dict]:
+    return [
+        {
+            "repo": repo["repo"],
+            "jobs": repo["jobs"],
+            "completed": repo["completed"],
+            "posted_reviews": repo["posted_reviews"],
+            "findings_total": repo["findings_total"],
+            "blocker": repo["findings_by_severity"]["blocker"],
+            "major": repo["findings_by_severity"]["major"],
+            "minor": repo["findings_by_severity"]["minor"],
+            "nit": repo["findings_by_severity"]["nit"],
+            "unknown": repo["findings_by_severity"]["unknown"],
+            "cost_usd": repo["cost_usd"],
+        }
+        for repo in metrics["repos"]
+    ]
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="report",
+        description="Delivery metrics from the review ledger (read-only).",
+    )
+    parser.add_argument(
+        "--format", choices=("json", "csv"), default="json",
+        help="output format (default: json)",
+    )
+    parser.add_argument(
+        "--since-days", type=int, default=None,
+        help="only include jobs created within the last N days (UTC)",
+    )
+    parser.add_argument(
+        "--db", default=None,
+        help="ledger path (default: $REVIEW_DELIVERY_DB or data/delivery.sqlite3)",
+    )
+    args = parser.parse_args(argv)
+    if args.since_days is not None and args.since_days < 0:
+        parser.error("--since-days must be >= 0")
+
+    db_path = args.db or os.environ.get("REVIEW_DELIVERY_DB", "data/delivery.sqlite3")
+    try:
+        store = DeliveryStore(db_path, read_only=True)
+    except (FileNotFoundError, OSError) as exc:
+        print(f"Error opening delivery ledger {db_path}: {exc}", file=sys.stderr)
+        return 1
+
+    since = None
+    if args.since_days is not None:
+        since = time.time() - args.since_days * 86400
+    metrics = store.review_metrics(since=since)
+
+    if args.format == "csv":
+        writer = csv.DictWriter(
+            sys.stdout,
+            fieldnames=[
+                "repo", "jobs", "completed", "posted_reviews",
+                "findings_total", "blocker", "major", "minor", "nit",
+                "unknown", "cost_usd",
+            ],
+        )
+        writer.writeheader()
+        writer.writerows(_csv_rows(metrics))
+    else:
+        metrics["generated_at"] = time.time()
+        if since is not None:
+            metrics["since"] = since
+        print(json.dumps(metrics, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

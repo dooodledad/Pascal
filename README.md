@@ -247,7 +247,7 @@ RouteSpec("nvidia",    "https://integrate.api.nvidia.com/v1", "z-ai/glm-5.3-flas
 
 ### Dashboard UI
 
-The delivery server serves a small dashboard at `http://127.0.0.1:8765/` showing the job pipeline (queued/processing/failed counts), the active model/provider route chain, and recent review history with comments. Data APIs (`/api/status`, `/api/history`) require the `X-Pascal-Secret` header with your `GITHUB_WEBHOOK_SECRET` (the page's secret field). The backup-model picker persists `REVIEW_MODEL` to `.env` — restart the server/worker to apply it (settings resolve at process start; a real process env var still wins over `.env`).
+The delivery server serves a small dashboard at `http://127.0.0.1:8765/` showing the job pipeline (queued/processing/failed counts), the active model/provider route chain, and recent review history with comments. Data APIs (`/api/status`, `/api/history`) require the `X-Pascal-Secret` header with your `GITHUB_WEBHOOK_SECRET` (the page's secret field). The backup-model picker persists `REVIEW_MODEL` to `.env` — restart the server/worker to apply it (settings resolve at process start; a real process env var still wins over `.env`). For aggregate delivery metrics (per-repo reviews/findings-by-severity/cost over time), run `python -m scripts.report` (JSON by default, `--format csv`, `--since-days N`) — a read-only report over the ledger, no dashboard numbers are stored separately.
 
 ### GitLab mode (experimental)
 
