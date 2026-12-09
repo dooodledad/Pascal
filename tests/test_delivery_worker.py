@@ -1293,6 +1293,60 @@ def test_worker_blocks_unknown_claimed_pass_mode(tmp_path, monkeypatch):
     assert result is not None and result["status"] == "blocked"
 
 
+def _seed_ready_result(store, *, comments, rejected):
+    job = _job(store)
+    result = {
+        "repo": "owner/repo", "number": 17, "head_sha": "a" * 40,
+        "prompt_version": PROMPT_VERSION, "summary": "",
+        "comments": comments, "rejected_comments": rejected,
+        "attestation": {"valid": True}, "outcome": "ready",
+    }
+    store.save_review_result(job.job_id, f"marker-{job.job_id}", result, state="ready")
+    return job
+
+
+def test_worker_resume_never_approves_when_findings_were_rejected(
+    tmp_path, monkeypatch
+):
+    """Regression #66: crash recovery must mirror the live no-approve path."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _seed_ready_result(
+        store, comments=[], rejected=[{"title": "noise", "reason": "line_not_added"}]
+    )
+    github = ConversationalGitHub()
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, github), _settings(),
+        budget_usd="0.01", max_completion_tokens=100, dry_run=False,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "no_comments"
+    assert github.create_count == 0  # nothing posted, certainly no APPROVE
+
+
+def test_worker_resume_approves_only_truly_clean_result(tmp_path, monkeypatch):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _seed_ready_result(store, comments=[], rejected=[])
+    events = []
+
+    class RecordingGitHub(ConversationalGitHub):
+        def create_review(self, repo, number, installation_id, *, commit_id,
+                          body, comments, event="COMMENT"):
+            events.append(event)
+            return super().create_review(
+                repo, number, installation_id, commit_id=commit_id,
+                body=body, comments=comments, event=event,
+            )
+
+    github = RecordingGitHub()
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, github), _settings(),
+        budget_usd="0.01", max_completion_tokens=100, dry_run=False,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "posted"
+    assert events == ["APPROVE"]
+
+
 def test_worker_truncates_context_to_total_budget(tmp_path, monkeypatch):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     _job(store)

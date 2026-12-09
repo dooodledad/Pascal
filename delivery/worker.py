@@ -928,12 +928,17 @@ class DeliveryWorker:
             )
             self.store.finish(claim.job_id, claim.lease_token, now=now, state="blocked")
             return {"job_id": claim.job_id, "status": "blocked"}
-        event = (
-            "APPROVE"
-            if not prior["result"].get("comments")
-            else "COMMENT"
-        )
-        return self._deliver(claim, prior["marker"], prior["result"], state, now, event=event)
+        result = prior["result"]
+        if not result.get("comments") and result.get("rejected_comments"):
+            # Mirror the live path (#66): findings existed but were all
+            # gated/rejected — post nothing, and never APPROVE a PR the
+            # gate did not actually vet as clean.
+            self.store.finish(
+                claim.job_id, claim.lease_token, now=now, state="complete"
+            )
+            return {"job_id": claim.job_id, "status": "no_comments"}
+        event = "APPROVE" if not result.get("comments") else "COMMENT"
+        return self._deliver(claim, prior["marker"], result, state, now, event=event)
 
     def _deliver(
         self,
