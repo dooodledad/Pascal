@@ -300,7 +300,7 @@ class DeliveryWorker:
                 )
             except Exception as exc:  # noqa: BLE001 — retry next tick
                 consecutive_failures += 1
-                if consecutive_failures == 3:
+                if consecutive_failures >= 3:
                     # Persistent (not transient) failure: the lease will
                     # expire unrenewed — surface it loudly, keep trying.
                     logger.warning(
