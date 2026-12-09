@@ -169,7 +169,7 @@ def test_create_status_maps_failure_and_truncates():
     client = _client([("/statuses/", record)])
     client.create_status("g/p", "a" * 40, 1, "failure", "x" * 200)
     assert seen == [{
-        "state": "failed", "context": "pascal/review", "description": "x" * 140,
+        "state": "failed", "name": "pascal/review", "description": "x" * 140,
     }]
 
 
@@ -212,6 +212,29 @@ def test_gitlab_webhook_token_auth_and_enqueue(tmp_path):
     assert claim is not None and claim.repo == "group/proj"
     assert claim.number == 7 and claim.head_sha == "a" * 40
     assert claim.installation_id == 42
+
+
+def test_gitlab_webhook_update_same_head_dedups_new_head_enqueues(tmp_path):
+    """Metadata-only updates (same head) dedup in the store; pushes queue."""
+    store = DeliveryStore(tmp_path / "s.sqlite3")
+
+    def send(payload, uuid):
+        headers = {"X-Gitlab-Token": "secret", "X-Gitlab-Event-UUID": uuid}
+        return handle_gitlab_webhook(
+            headers, json.dumps(payload).encode(), "secret", store
+        )
+
+    assert send(_mr_payload(), "e1") == (202, {"status": "queued"})
+    # Label/title edit: same head SHA -> existing job, no fresh spend.
+    assert send(_mr_payload(action="update"), "e2") == (202, {"status": "duplicate"})
+    # Push: new head SHA -> queued.
+    pushed = _mr_payload(action="update")
+    pushed["object_attributes"]["diff_refs"] = {"head_sha": "e" * 40}
+    assert send(pushed, "e3") == (202, {"status": "queued"})
+    claim = store.claim_next(worker_id="w")
+    assert claim.head_sha == "a" * 40
+    claim2 = store.claim_next(worker_id="w")
+    assert claim2.head_sha == "e" * 40
 
 
 def test_gitlab_webhook_ignores_draft_and_non_mr(tmp_path):
