@@ -83,6 +83,34 @@ def test_expert_categories_env_parsing_and_settings_validation(tmp_path, monkeyp
     assert deduped.expert_categories == ("security", "performance")
 
 
+def test_settings_reject_unknown_pass_mode_and_prompt_version(tmp_path, monkeypatch):
+    """Regression #73: typos must fail fast, not silently downgrade."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("NVIDIA_API_KEY", "nv")
+    route = Settings.from_env().routes[0]
+    base = dict(base_url=route.base_url, api_key=route.api_key, model=route.model,
+                min_confidence=0.7, allow_nits=False, routes=(route,))
+
+    for mode in ("single", "per_file", "checklist", "experts"):
+        assert Settings(**base, pass_mode=mode).pass_mode == mode
+    for version in ("v6", "v7", "v8", "v9", "v10", "v11", "v14", "v15"):
+        assert Settings(**base, prompt_version=version).prompt_version == version
+
+    with pytest.raises(ValueError, match="unknown pass_mode"):
+        Settings(**base, pass_mode="bogus-mode")
+    with pytest.raises(ValueError, match="unknown pass_mode"):
+        Settings(**base, pass_mode=None)
+    for bad_version in ("v12", "v13", "v999", "", None):
+        with pytest.raises(ValueError, match="unknown prompt_version"):
+            Settings(**base, prompt_version=bad_version)
+
+    # The env boundary goes through the same validation.
+    monkeypatch.setenv("REVIEW_PASS_MODE", "bogus-mode")
+    with pytest.raises(ValueError, match="unknown pass_mode"):
+        Settings.from_env()
+
+
 def test_default_chain_is_the_keyed_hermes_routes_in_order(tmp_path, monkeypatch):
     """No pin: every keyed Hermes route, config order, first is primary."""
     _clear_route_env(monkeypatch)

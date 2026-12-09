@@ -42,6 +42,13 @@ _DEFAULT_EXPERT_CATEGORIES = ("correctness", "security", "performance")
 # resolution all share this set.
 KNOWN_PASS_MODES = frozenset({"single", "per_file", "checklist", "experts"})
 
+# Prompt versions reviewer dispatch actually implements (see
+# reviewer._builder_parser): v6 is the default builder; v12/v13 have no
+# dispatch and must not silently fall through to it (#73).
+KNOWN_PROMPT_VERSIONS = frozenset(
+    {"v6", "v7", "v8", "v9", "v10", "v11", "v14", "v15"}
+)
+
 
 def _parse_expert_categories() -> tuple[str, ...]:
     """REVIEW_EXPERT_CATEGORIES: comma list filtered to known specialists.
@@ -366,6 +373,19 @@ class Settings:
         if len(deduped) < 2:
             raise ValueError("expert_categories must name at least two specialists")
         object.__setattr__(self, "expert_categories", deduped)
+        if not isinstance(self.pass_mode, str) or self.pass_mode not in KNOWN_PASS_MODES:
+            raise ValueError(
+                f"unknown pass_mode {self.pass_mode!r}: expected one of "
+                f"{sorted(KNOWN_PASS_MODES)}"
+            )
+        if (
+            not isinstance(self.prompt_version, str)
+            or self.prompt_version not in KNOWN_PROMPT_VERSIONS
+        ):
+            raise ValueError(
+                f"unknown prompt_version {self.prompt_version!r}: expected one of "
+                f"{sorted(KNOWN_PROMPT_VERSIONS, key=lambda v: int(v[1:]))}"
+            )
 
     @classmethod
     def from_env(
