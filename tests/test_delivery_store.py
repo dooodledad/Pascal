@@ -180,13 +180,30 @@ def test_previous_review_result_skips_blocked_and_dry_run(tmp_path):
     ) is None
 
 
-def test_latest_review_comments_reads_newest_result(tmp_path):
+def test_latest_review_comments_reads_newest_posted_result(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     job = _enqueue(store)
     comments = [{"path": "src/a.py", "line": 1, "body": "**[major] Bug**\n\nIt breaks."}]
-    store.save_review_result(job.job_id, "marker-1", {"comments": comments}, state="dry_run")
+    _save_posted(store, job, "marker-1", {"comments": comments})
     assert store.latest_review_comments("owner/repo", 17) == comments
     assert store.latest_review_comments("owner/repo", 99) == []
+
+
+def test_latest_review_comments_skips_dry_run_and_blocked(tmp_path):
+    """Regression #91: undelivered rows never shadow the posted review."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    posted = _enqueue(store, delivery_id="p1", digest="b" * 64, head_sha="b" * 40)
+    dry = _enqueue(store, delivery_id="p2", digest="c" * 64, head_sha="c" * 40)
+    blocked = _enqueue(store, delivery_id="p3", digest="d" * 64, head_sha="d" * 40)
+    _save_posted(store, posted, "marker-posted", {"comments": [{"body": "posted"}]})
+    store.save_review_result(
+        dry.job_id, "marker-dry", {"comments": [{"body": "dry"}]}, state="dry_run"
+    )
+    store.save_review_result(
+        blocked.job_id, "marker-blocked", {"comments": [{"body": "blocked"}]},
+        state="blocked",
+    )
+    assert store.latest_review_comments("owner/repo", 17) == [{"body": "posted"}]
 
 
 def test_pre_pass_mode_db_migrates_and_allows_two_pass_modes(tmp_path):

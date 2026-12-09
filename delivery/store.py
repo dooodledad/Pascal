@@ -1772,13 +1772,19 @@ class DeliveryStore:
             return cursor.rowcount > 0
 
     def latest_review_comments(self, repo: str, number: int) -> list[dict]:
-        """Inline comments of the newest stored review result for a PR."""
+        """Inline comments of the newest POSTED review result for a PR.
+
+        Mirrors previous_review_result (#79): dry-run/blocked results
+        were never delivered, so explaining or polling reactions
+        against them would shadow the last review users actually saw
+        (#91).
+        """
         self._validate_command(repo, number)
         with closing(self._connect()) as conn:
             row = conn.execute(
                 "SELECT r.result_json FROM review_results r "
                 "JOIN review_jobs j ON j.job_id = r.job_id "
-                "WHERE j.repo = ? AND j.number = ? "
+                "WHERE j.repo = ? AND j.number = ? AND r.state = 'posted' "
                 "ORDER BY r.created_at DESC LIMIT 1",
                 (repo, number),
             ).fetchone()
