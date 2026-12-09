@@ -21,7 +21,8 @@ def _serialize_comments(comments: list[Comment]) -> str:
     return json.dumps([c.__dict__ for c in comments], ensure_ascii=False, indent=2)
 
 def main(argv: list[str] | None = None) -> int:
-    argv = argv or sys.argv[1:]
+    # Explicit [] means "no args" (usage error), not "read sys.argv" (#62).
+    argv = sys.argv[1:] if argv is None else argv
     if not argv:
         print("Usage: python -m scripts.simple_review <pr_jsonl>", file=sys.stderr)
         return 2
