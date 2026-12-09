@@ -101,16 +101,27 @@ class GitLabClient:
 
     def _paged_dicts(self, path: str, params: dict) -> list[dict]:
         results: list[dict] = []
-        for page in range(1, _MAX_PAGES + 1):
+
+        def fetch(page: int) -> list[dict]:
             query = urlencode({**params, "per_page": 100, "page": page})
             result = self._api_json("GET", f"{path}?{query}")
             if not isinstance(result, list) or any(
                 not isinstance(item, dict) for item in result
             ):
                 raise ValueError("GitLab returned an invalid list response")
+            return result
+
+        for page in range(1, _MAX_PAGES + 1):
+            result = fetch(page)
             results.extend(result)
             if len(result) < 100:
                 return results
+        # Exactly _MAX_PAGES full pages: one probe page distinguishes
+        # "exactly at the bound" (success) from "exceeds it" (raise).
+        result = fetch(_MAX_PAGES + 1)
+        if len(result) < 100:
+            results.extend(result)
+            return results
         raise ValueError("GitLab response exceeds the supported page bound")
 
     def _get_mr(self, repo: str, number: int) -> dict:

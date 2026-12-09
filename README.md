@@ -251,7 +251,7 @@ The delivery server serves a small dashboard at `http://127.0.0.1:8765/` showing
 
 ### GitLab mode (experimental)
 
-Set `PASCAL_PLATFORM=gitlab` on both the server and the worker to run the same pipeline against GitLab instead of GitHub: merge-request webhook intake (`X-Gitlab-Token` must equal `GITHUB_WEBHOOK_SECRET`), MR diffs as changed files, discussions as inline comments, commit statuses via the GitLab statuses API. Auth is a single API token (`GITLAB_TOKEN`, `PRIVATE-TOKEN` header) against `GITLAB_API_URL` (default `https://gitlab.com/api/v4`). v1 limits: `@pascal` comment commands and reaction-feedback polling are not yet wired for GitLab events, and review posting is discussions-then-note (not atomic).
+Set `PASCAL_PLATFORM=gitlab` on both the server and the worker to run the same pipeline against GitLab instead of GitHub: merge-request webhook intake (`X-Gitlab-Token` must equal `GITHUB_WEBHOOK_SECRET`), MR diffs as changed files, discussions as inline comments, commit statuses via the GitLab statuses API. Auth is a single API token (`GITLAB_TOKEN`, `PRIVATE-TOKEN` header) against `GITLAB_API_URL` (default `https://gitlab.com/api/v4`). v1 limits: `@pascal` comment commands and reaction-feedback polling are not yet wired for GitLab events, and review posting is marker-note-first then best-effort discussions (a failed discussion is logged and skipped; the marker note drives crash recovery).
 
 ### Per-repo config & rules (`.pascal/`)
 

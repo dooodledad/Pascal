@@ -81,6 +81,34 @@ def test_both_clients_satisfy_delivery_protocol(tmp_path):
             assert callable(getattr(client, method)), (type(client).__name__, method)
 
 
+def test_paged_dicts_exactly_at_page_bound_succeeds():
+    """Regression #23 review: exactly _MAX_PAGES*100 items is not overflow."""
+    from urllib.parse import parse_qs, urlsplit
+
+    def responder(total):
+        def respond(request):
+            page = int(parse_qs(urlsplit(request.full_url).query)["page"][0])
+            start = (page - 1) * 100
+            return [
+                {"new_path": f"f{i}.py", "old_path": f"f{i}.py", "diff": ""}
+                for i in range(start, min(start + 100, total))
+            ]
+
+        return respond
+
+    for total, should_raise in ((3000, False), (3100, True)):
+        client = _client([("/diffs", responder(total))])
+        if should_raise:
+            try:
+                client.list_pull_files("g/p", 7, 1)
+            except ValueError as exc:
+                assert "page bound" in str(exc)
+            else:
+                raise AssertionError("expected page-bound ValueError")
+        else:
+            assert len(client.list_pull_files("g/p", 7, 1)) == 3000
+
+
 def test_get_pull_request_maps_merge_request():
     client = _client([("/merge_requests/7", MR)])
     pr = client.get_pull_request("group/sub/proj", 7, 99)
