@@ -13,6 +13,9 @@ def test_parse_linked_issue_numbers_keywords_and_lists():
     assert parse_linked_issue_numbers("Refs #42") == [42]
     assert parse_linked_issue_numbers("references #7") == [7]
     assert parse_linked_issue_numbers("RESOLVES #9") == [9]
+    # GitHub's singular/past-tense closing keywords link too.
+    assert parse_linked_issue_numbers("fix #5") == [5]
+    assert parse_linked_issue_numbers("Fixed #6, closed #7, resolve #8") == [6, 7, 8]
     assert parse_linked_issue_numbers("Closes #1 and fixes #1 again") == [1]
 
 

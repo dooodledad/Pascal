@@ -25,7 +25,11 @@ MAX_ISSUE_BODY_CHARS = 4000
 MAX_LINKED_TOTAL_CHARS = 8000
 
 _KEYWORD_RE = re.compile(
-    r"\b(?:closes|fixes|resolves|refs|references)\b", re.IGNORECASE
+    # GitHub's full closing-keyword list (close/closed, fix/fixed,
+    # resolve/resolved) plus refs/references — singular and past-tense
+    # forms link issues on GitHub too, so they count here.
+    r"\b(?:clos(?:es|ed)?|fix(?:es|ed)?|resolv(?:es|ed)?|refs|references)\b",
+    re.IGNORECASE,
 )
 _NUMBER_LIST_RE = re.compile(r"(?:\s*#(\d+)\s*(?:,|\band\b)?)+", re.IGNORECASE)
 
