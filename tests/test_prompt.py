@@ -54,19 +54,32 @@ def test_no_shadowed_duplicate_definitions_in_prompt_and_reviewer():
     from pathlib import Path
 
     repo_root = Path(__file__).resolve().parents[1]
+    def bound_names(node):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            return [node.name]
+        if isinstance(node, ast.Assign):
+            names = []
+            for target in node.targets:
+                names.extend(
+                    child.id for child in ast.walk(target)
+                    if isinstance(child, ast.Name)
+                )
+            return names
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            return [node.target.id]
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            return [
+                alias.asname or alias.name.split(".")[0] for alias in node.names
+            ]
+        return []
+
     for filename in ("engine/prompt.py", "engine/reviewer.py"):
         tree = ast.parse((repo_root / filename).read_text())
         seen: dict[str, int] = {}
         for node in tree.body:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                name = node.name
-            elif isinstance(node, ast.Assign) and len(node.targets) == 1 \
-                    and isinstance(node.targets[0], ast.Name):
-                name = node.targets[0].id
-            else:
-                continue
-            assert name not in seen, (filename, name, seen.get(name), node.lineno)
-            seen[name] = node.lineno
+            for name in bound_names(node):
+                assert name not in seen, (filename, name, seen.get(name), node.lineno)
+                seen[name] = node.lineno
 
 
 def test_messages_shape():
