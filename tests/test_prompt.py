@@ -99,6 +99,25 @@ def test_review_rules_are_injected_as_untrusted_payload_data():
     assert "review_rules" not in plain
 
 
+def test_linked_issues_are_injected_as_untrusted_payload_data():
+    issues = [{"number": 42, "title": "Crash on save", "body": "Stack trace...",
+               "state": "open"}]
+    msgs = build_messages("t", "Closes #42", [{"path": "a.py", "patch": "+x"}],
+                          linked_issues=issues)
+    payload = _payload(msgs[1]["content"])
+    assert payload["linked_issues"] == issues
+    assert "Stack trace" not in msgs[0]["content"]
+    # Invalid entries are dropped at the prompt boundary.
+    bad = _payload(build_messages(
+        "t", "b", [{"path": "a.py", "patch": "+x"}],
+        linked_issues=[{"number": "x", "title": "t"}, {"number": 1, "title": "ok"}],
+    )[1]["content"])
+    assert bad["linked_issues"] == [{"number": 1, "title": "ok", "body": ""}]
+    # Absent context: payload shape is unchanged.
+    plain = _payload(build_messages("t", "b", [{"path": "a.py", "patch": "+x"}])[1]["content"])
+    assert "linked_issues" not in plain
+
+
 def test_repository_context_is_bounded_and_marked_as_untrusted_source():
     context = "\n".join(f"{i}| source {i}" for i in range(800))
     msgs = build_messages(

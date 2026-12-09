@@ -19,6 +19,7 @@ from urllib.error import HTTPError
 from engine.config import Settings, load_dotenv
 from engine.prompt import PROMPT_VERSION
 from engine.reviewer import review_pr
+from engine.linked_issues import fetch_linked_issues, parse_linked_issue_numbers
 from engine.rules import effective_settings, fetch_repo_rules, rules_for_files
 
 from engine.budget import ReviewBudget, SpendAttemptUnsettled
@@ -531,6 +532,7 @@ class DeliveryWorker:
             "rules": [
                 rule.as_payload() for rule in rules_for_files(repo_rules, files)
             ],
+            "linked_issues": self._linked_issues(claim, pull),
         }
         budget = ReviewBudget(
             ledger=self.store,
@@ -615,6 +617,25 @@ class DeliveryWorker:
         return fetch_repo_rules(
             self.github, claim.repo, base_sha, claim.installation_id
         )
+
+    def _linked_issues(self, claim: JobClaim, pull: dict) -> list[dict]:
+        """Fetch context for issues linked from the PR title/body (#19).
+
+        Best-effort: unparsable references, missing issues, or a client
+        without get_issue degrade to no context, never a blocked review.
+        """
+        title = pull.get("title") if isinstance(pull.get("title"), str) else ""
+        body = pull.get("body") if isinstance(pull.get("body"), str) else ""
+        numbers = parse_linked_issue_numbers(f"{title}\n{body}")
+        if not numbers:
+            return []
+        try:
+            return fetch_linked_issues(
+                self.github, claim.repo, numbers, claim.installation_id
+            )
+        except Exception:  # noqa: BLE001 — linked context is best-effort
+            logger.debug("linked issue fetch skipped for %s#%s", claim.repo, claim.number)
+            return []
 
     def _add_repo_context(self, claim: JobClaim, files: list[dict]) -> None:
         """Fetch surrounding file text at the queued head SHA for the prompt.

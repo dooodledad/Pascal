@@ -1050,6 +1050,71 @@ def test_worker_polls_reaction_feedback_for_stored_findings(tmp_path, monkeypatc
     ]
 
 
+class LinkedIssueGitHub(FakeGitHub):
+    def __init__(self, *, body="Closes #42", issue=None, fail=False):
+        super().__init__()
+        self._body = body
+        self._issue = issue
+        self._fail = fail
+        self.issue_calls = []
+
+    def get_pull_request(self, repo, number, installation_id):
+        pull = super().get_pull_request(repo, number, installation_id)
+        pull["body"] = self._body
+        return pull
+
+    def get_issue(self, repo, number, installation_id):
+        self.issue_calls.append((repo, number, installation_id))
+        if self._fail:
+            raise RuntimeError("404 Not Found")
+        return self._issue
+
+
+def test_worker_fetches_linked_issue_context_from_pr_body(tmp_path, monkeypatch):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    github = LinkedIssueGitHub(issue={
+        "number": 42, "title": "Crash on save", "body": "It crashes.", "state": "open",
+    })
+    captured = {}
+
+    def capture_review(pr, settings, *, budget):
+        captured["pr"] = pr
+        return _fake_review(store)(pr, settings, budget=budget)
+
+    monkeypatch.setattr("delivery.worker.review_pr", capture_review)
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, github), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "dry_run"
+    assert github.issue_calls == [("owner/repo", 42, 3)]
+    assert captured["pr"]["linked_issues"] == [
+        {"number": 42, "title": "Crash on save", "body": "It crashes.", "state": "open"},
+    ]
+
+
+def test_worker_linked_issue_failure_degrades_to_no_context(tmp_path, monkeypatch):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    github = LinkedIssueGitHub(fail=True)
+    captured = {}
+
+    def capture_review(pr, settings, *, budget):
+        captured["pr"] = pr
+        return _fake_review(store)(pr, settings, budget=budget)
+
+    monkeypatch.setattr("delivery.worker.review_pr", capture_review)
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, github), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "dry_run"
+    assert captured["pr"]["linked_issues"] == []
+
+
 def test_worker_truncates_context_to_total_budget(tmp_path, monkeypatch):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     job = _job(store)

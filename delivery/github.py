@@ -273,6 +273,19 @@ class GitHubApp:
             and "/" not in entry["name"]
             and entry["name"] not in (".", "..")
         ]
+    def get_issue(self, repo: str, number: int, installation_id: int) -> dict:
+        """Fetch one issue (for linked-issue context, issue #19).
+
+        Transport errors (e.g. 404 for a missing issue) propagate; the
+        caller treats linked context as best-effort.
+        """
+        self._validate_pr_number(number)
+        result = self._api_json(
+            "GET", f"{self._repo_path(repo)}/issues/{number}", installation_id
+        )
+        if not isinstance(result, dict):
+            raise ValueError("GitHub returned an invalid issue record")
+        return result
 
     def list_reviews(self, repo: str, number: int, installation_id: int) -> list[dict]:
         """List all reviews for idempotent recovery after an uncertain POST."""

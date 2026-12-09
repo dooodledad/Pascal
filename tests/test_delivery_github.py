@@ -296,6 +296,22 @@ def test_create_issue_comment_and_list_review_comments(tmp_path, monkeypatch):
         app.create_issue_comment("owner/repo", 17, 3, "  ")
 
 
+def test_get_issue_fetches_issue_record(tmp_path, monkeypatch):
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    calls = []
+
+    def fake_api(method, api_path, installation_id, payload=None):
+        calls.append((method, api_path, installation_id))
+        return {"number": 42, "title": "Crash"}
+
+    monkeypatch.setattr(app, "_api_json", fake_api)
+    assert app.get_issue("owner/repo", 42, 3) == {"number": 42, "title": "Crash"}
+    assert calls == [("GET", "/repos/owner/repo/issues/42", 3)]
+    with pytest.raises(ValueError, match="positive integer"):
+        app.get_issue("owner/repo", 0, 3)
+
+
 def test_get_file_contents_validates_path_and_ref(tmp_path):
     path, _ = _key_file(tmp_path)
     app = GitHubApp(app_id="12345", private_key_path=path)
