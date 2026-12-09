@@ -241,9 +241,15 @@ def apply_suggestions(
         if not target.is_relative_to(root_path) or not target.is_file():
             continue
         try:
-            text = target.read_text(encoding="utf-8")
+            # newline="" keeps CRLF endings intact so untouched bytes
+            # survive the round-trip (no whole-file diff rewrite).
+            with target.open("r", encoding="utf-8", newline="") as fh:
+                text = fh.read()
         except (OSError, UnicodeDecodeError):
             continue
+        has_bom = text.startswith("\ufeff")
+        if has_bom:
+            text = text[1:]
         lines = text.split("\n")
         # split("\n") on a newline-terminated file yields a phantom
         # trailing element; the real line count excludes it.
@@ -251,13 +257,23 @@ def apply_suggestions(
         file_applied = []
         for comment in sorted(by_file[path], key=lambda c: -c.line):
             if 1 <= comment.line <= real_line_count:
-                lines[comment.line - 1] = comment.suggestion
+                original = lines[comment.line - 1]
+                had_cr = original.endswith("\r")
+                core = original[:-1] if had_cr else original
+                replacement = comment.suggestion
+                if replacement and replacement[0] not in " \t" and core.strip():
+                    # Preserve the replaced line's indentation when the
+                    # suggestion omits it (else broken syntax).
+                    indent = core[: len(core) - len(core.lstrip(" \t"))]
+                    replacement = indent + replacement
+                lines[comment.line - 1] = replacement + ("\r" if had_cr else "")
                 file_applied.append(
                     {"path": path, "line": comment.line, "title": comment.title}
                 )
         if file_applied:
             try:
-                target.write_text("\n".join(lines), encoding="utf-8")
+                data = ("\ufeff" if has_bom else "") + "\n".join(lines)
+                target.write_bytes(data.encode("utf-8"))
             except OSError:
                 continue  # unwritable target: skip like the read path
             applied.extend(file_applied)

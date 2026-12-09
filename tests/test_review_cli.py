@@ -1,5 +1,6 @@
 """TDD for scripts/review.py: the local pre-push CLI (issue #16)."""
 import json
+import os
 import subprocess
 
 import pytest
@@ -319,6 +320,10 @@ def test_apply_suggestions_never_writes_outside_reviewed_diff():
         assert (root / "a.py").read_text() == "one\ntwo\nthree\n"
 
 
+@pytest.mark.skipif(
+    getattr(os, "geteuid", lambda: -1)() == 0,
+    reason="root ignores read-only file permissions",
+)
 def test_apply_suggestions_skips_unwritable_file():
     import tempfile
     from pathlib import Path as _P
@@ -333,6 +338,28 @@ def test_apply_suggestions_skips_unwritable_file():
             assert cli.apply_suggestions(comments, root, allowed_paths={"ro.py"}) == []
         finally:
             target.chmod(0o644)
+
+
+def test_apply_suggestions_preserves_crlf_bom_and_indentation():
+    import tempfile
+    from pathlib import Path as _P
+
+    with tempfile.TemporaryDirectory() as td:
+        root = _P(td)
+        crlf = root / "crlf.py"
+        crlf.write_bytes(b"one\r\n    two\r\nthree\r\n")
+        bom = root / "bom.py"
+        bom.write_bytes(b"\xef\xbb\xbfone\ntwo\n")
+        comments = [
+            _comment(path="crlf.py", line=2, title="indent", suggestion="TWO"),
+            _comment(path="bom.py", line=1, title="bom", suggestion="ONE"),
+        ]
+        applied = cli.apply_suggestions(
+            comments, root, allowed_paths={"crlf.py", "bom.py"},
+        )
+        assert len(applied) == 2
+        assert crlf.read_bytes() == b"one\r\n    TWO\r\nthree\r\n"
+        assert bom.read_bytes() == b"\xef\xbb\xbfONE\ntwo\n"
 
 
 def test_run_check_command_malformed_command_is_clean_error():
