@@ -801,6 +801,8 @@ class DeliveryWorker:
             "outcome": outcome,
             "addressed": addressed,
             "verify_failed": bool(pr.get("verify_failed")),
+            "effort": pr.get("effort"),
+            "merge_risk": pr.get("merge_risk"),
         }
         self.store.save_review_result(claim.job_id, marker, result, state=state)
         if state == "blocked":
@@ -916,8 +918,21 @@ class DeliveryWorker:
 
     def _review_body(self, result: dict, event: str) -> str:
         base = self.review_body if event == "APPROVE" else self.comment_body
+        segments: list[str] = []
         summary = result.get("summary")
-        prefix = summary.strip() + "\n\n" if isinstance(summary, str) and summary.strip() else ""
+        if isinstance(summary, str) and summary.strip():
+            segments.append(summary.strip())
+        # Walkthrough extras (#28): validated again at render time so
+        # legacy/hand-edited stored results cannot inject free text.
+        walk_parts = []
+        effort = result.get("effort")
+        if isinstance(effort, int) and not isinstance(effort, bool) and 1 <= effort <= 5:
+            walk_parts.append(f"**Review effort:** {effort}/5")
+        risk = result.get("merge_risk")
+        if isinstance(risk, str) and risk.strip().lower() in ("low", "medium", "high"):
+            walk_parts.append(f"**Merge risk:** {risk.strip().lower()}")
+        if walk_parts:
+            segments.append(" · ".join(walk_parts))
         addressed = result.get("addressed")
         if isinstance(addressed, list) and addressed:
             lines = []
@@ -939,8 +954,9 @@ class DeliveryWorker:
                     f"Addressed in {head_sha[:7]}:" if head_sha
                     else "Addressed in this update:"
                 )
-                return prefix + heading + "\n" + "\n".join(lines) + "\n\n" + base
-        return prefix + base
+                segments.append(heading + "\n" + "\n".join(lines))
+        segments.append(base)
+        return "\n\n".join(segments)
 
     def _attestation(self, claim: JobClaim) -> dict:
         attempts = self.store.spend_attempts(claim.job_id)

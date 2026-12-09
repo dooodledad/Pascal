@@ -1547,6 +1547,32 @@ def test_worker_fetches_contract_context_from_base_sha(tmp_path, monkeypatch):
     assert github.refs and all(ref == RepoRulesGitHub.BASE_SHA for ref in github.refs)
 
 
+def test_review_body_renders_walkthrough_extras(tmp_path):
+    """#28: effort/merge_risk render above findings; bogus values ignored."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, FakeGitHub()), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+        comment_body="Pascal at your service 🐶\n\n",
+    )
+    body = worker._review_body(
+        {"summary": "Update.", "effort": 3, "merge_risk": "HIGH"}, "COMMENT"
+    )
+    assert body == (
+        "Update.\n\n**Review effort:** 3/5 · **Merge risk:** high\n\n"
+        "Pascal at your service 🐶\n\n"
+    )
+    # Invalid stored values never render.
+    body = worker._review_body(
+        {"summary": "Update.", "effort": 9, "merge_risk": "scary"}, "COMMENT"
+    )
+    assert body == "Update.\n\nPascal at your service 🐶\n\n"
+    body = worker._review_body(
+        {"effort": True, "merge_risk": "low"}, "COMMENT"
+    )
+    assert body == "**Merge risk:** low\n\nPascal at your service 🐶\n\n"
+
+
 def test_worker_truncates_context_to_total_budget(tmp_path, monkeypatch):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     _job(store)

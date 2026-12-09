@@ -102,9 +102,12 @@ def _parse_versioned(kind: str, text: str, pr: dict) -> list[dict]:
     if kind == "v7":
         return parse_findings_v7(text, pr)
     if kind == "v15":
-        summary, findings = parse_review_v15(text, pr)
+        summary, findings, extras = parse_review_v15(text, pr)
         if summary and not pr.get("summary"):
             pr["summary"] = summary
+        for key in ("effort", "merge_risk"):
+            if key in extras and key not in pr:
+                pr[key] = extras[key]
         return findings
     return parse_findings_v8(text, pr)
 
@@ -226,11 +229,14 @@ def parse_findings_v8(text: str, pr: dict) -> list[dict]:
     return valid
 
 
-def parse_review_v15(text: str, pr: dict) -> tuple[str, list[dict]]:
-    """v15: object envelope {"summary": str, "findings": [...]}.
+def parse_review_v15(text: str, pr: dict) -> tuple[str, list[dict], dict]:
+    """v15: object envelope {"summary", "effort"?, "merge_risk"?, "findings"}.
 
-    Tolerant: an object that parses is preferred; anything else falls back
-    to the v8 array parser with an empty summary, so a model that emits a
+    Returns (summary, findings, extras) where extras carries validated
+    walkthrough fields (effort int 1-5, merge_risk low|medium|high) —
+    invalid/absent fields are omitted, never guessed. Tolerant: an
+    object that parses is preferred; anything else falls back to the
+    v8 array parser with empty summary/extras, so a model that emits a
     bare array (or garbage) still yields findings.
     """
     start, end = text.find("{"), text.rfind("}")
@@ -243,11 +249,22 @@ def parse_review_v15(text: str, pr: dict) -> tuple[str, list[dict]]:
             raw = data.get("findings")
             if isinstance(raw, list):
                 summary = data.get("summary")
+                extras: dict = {}
+                effort = data.get("effort")
+                if isinstance(effort, int) and not isinstance(effort, bool) \
+                        and 1 <= effort <= 5:
+                    extras["effort"] = effort
+                risk = data.get("merge_risk")
+                if isinstance(risk, str) and risk.strip().lower() in (
+                    "low", "medium", "high",
+                ):
+                    extras["merge_risk"] = risk.strip().lower()
                 return (
                     summary if isinstance(summary, str) else "",
                     [d for d in raw if isinstance(d, dict)],
+                    extras,
                 )
-    return "", parse_findings_v8(text, pr)
+    return "", parse_findings_v8(text, pr), {}
 
 
 def to_comment(d: dict) -> Comment | None:

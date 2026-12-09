@@ -399,16 +399,32 @@ def test_review_pr_passes_optional_budget_to_client(monkeypatch):
 
 def test_parse_review_v15_object_envelope():
     text = '{"summary": "Adds refund flow.", "findings": [{"path": "a.py", "line": 1, "confidence": 0.9}]}'
-    summary, raw = reviewer.parse_review_v15(text, _pr())
+    summary, raw, extras = reviewer.parse_review_v15(text, _pr())
     assert summary == "Adds refund flow."
     assert raw == [{"path": "a.py", "line": 1, "confidence": 0.9}]
+    assert extras == {}
 
 
 def test_parse_review_v15_falls_back_to_array_on_bare_array():
     text = '[{"path": "a.py", "line": 1, "confidence": 0.9}]'
-    summary, raw = reviewer.parse_review_v15(text, _pr())
+    summary, raw, extras = reviewer.parse_review_v15(text, _pr())
     assert summary == ""
     assert raw == [{"path": "a.py", "line": 1, "confidence": 0.9}]
+    assert extras == {}
+
+
+def test_parse_review_v15_walkthrough_extras_validated():
+    text = (
+        '{"summary": "s", "effort": 3, "merge_risk": "HIGH", "findings": []}'
+    )
+    _summary, _raw, extras = reviewer.parse_review_v15(text, _pr())
+    assert extras == {"effort": 3, "merge_risk": "high"}
+    bad = '{"summary": "s", "effort": 9, "merge_risk": "scary", "findings": []}'
+    _summary, _raw, extras = reviewer.parse_review_v15(bad, _pr())
+    assert extras == {}
+    bool_effort = '{"summary": "s", "effort": true, "findings": []}'
+    _summary, _raw, extras = reviewer.parse_review_v15(bool_effort, _pr())
+    assert extras == {}
 
 
 def test_review_pr_v15_threads_summary_and_findings(monkeypatch):

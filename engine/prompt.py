@@ -116,6 +116,8 @@ suggestion otherwise.
 
 Output ONLY a JSON object — no prose, no markdown fences:
 {"summary": "2-4 sentences for a reviewer starting cold: what this PR changes and why, and the one or two riskiest areas to check",
+ "effort": 3,
+ "merge_risk": "medium",
  "findings": [{"path": "...", "line": 123, "severity": "blocker|major|minor|nit",
    "category": "correctness|data-loss|security|concurrency|performance|api-misuse|resource|test|style",
    "title": "short imperative title", "body": "what breaks and why, then the fix",
@@ -123,7 +125,10 @@ Output ONLY a JSON object — no prose, no markdown fences:
    "confidence": 0.0-1.0}]}
 
 An empty findings array [] is a valid and often correct answer. The summary
-is optional but encouraged; when unsure it is safe to omit it."""
+is optional but encouraged; when unsure it is safe to omit it. Also include
+"effort" (estimated review effort, integer 1-5: 1 trivial, 5 very large/risky
+to review) and "merge_risk" ("low"|"medium"|"high": risk of merging as-is)
+when you can judge them; omit either when unsure."""
 
 SYSTEM_V9 = """You are a senior code reviewer preparing a PR for merge. You review one
 pull request's diff and report the issues a senior engineer would insist
