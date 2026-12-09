@@ -110,6 +110,30 @@ def _wait_until(predicate, timeout_s: float = 10.0) -> bool:
     return predicate()
 
 
+def test_entrypoint_exits_promptly_with_dead_server_code(tmp_path):
+    """Regression #94: a server dying at startup ends the wait at once."""
+    fake_python = tmp_path / "python"
+    fake_python.write_text("#!/bin/sh\nexit 42\n")
+    fake_python.chmod(0o755)
+    env = dict(os.environ)
+    env["PYTHON"] = str(fake_python)
+    env["GITHUB_WEBHOOK_PORT"] = str(_free_port())
+
+    started = time.time()
+    proc = subprocess.run(
+        ["sh", str(ENTRYPOINT)],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    elapsed = time.time() - started
+    assert proc.returncode == 42
+    assert elapsed < 10, f"waited {elapsed:.1f}s for a dead server"
+    assert "webhook server exited during startup (exit 42)" in proc.stderr
+
+
 def test_entrypoint_boots_and_reaps_children(_boot_env):
     env, port = _boot_env
     proc = subprocess.Popen(

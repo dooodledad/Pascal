@@ -34,8 +34,30 @@ trap '_shutdown' TERM INT
 SERVER_PID=$!
 
 # Wait for the server to be ready before starting the worker.
+# A server that died at startup can never answer /healthz: stop waiting
+# immediately and surface its exit code instead of spinning 30s (#94).
+_server_exited() {
+    kill -0 "$SERVER_PID" 2>/dev/null || return 0
+    # A zombie still answers kill -0 on Linux; detect via /proc state.
+    if [ -r "/proc/$SERVER_PID/stat" ]; then
+        read -r _stat_line < "/proc/$SERVER_PID/stat" || return 1
+        _after_comm=${_stat_line##*) }
+        [ "${_after_comm%% *}" = "Z" ] && return 0
+    fi
+    return 1
+}
+
 i=0
 while ! curl -fsS http://127.0.0.1:${GITHUB_WEBHOOK_PORT:-8765}/healthz >/dev/null 2>&1; do
+    if _server_exited; then
+        SERVER_RC=0
+        wait "$SERVER_PID" || SERVER_RC=$?
+        echo "webhook server exited during startup (exit $SERVER_RC); exiting" >&2
+        if [ "$SERVER_RC" -gt 128 ] && [ $((SERVER_RC - 128)) -le 15 ]; then
+            exit 0
+        fi
+        exit "$SERVER_RC"
+    fi
     i=$((i + 1))
     if [ "$i" -ge 30 ]; then
         echo "webhook server did not become healthy; exiting" >&2
