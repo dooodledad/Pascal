@@ -284,6 +284,7 @@ class DeliveryWorker:
         """
         interval = max(0.05, self.lease_seconds / 3)
         deadline = time.monotonic() + max(4 * self.lease_seconds, _MAX_TOTAL_LEASE_S)
+        consecutive_failures = 0
         while not stop.wait(interval):
             if time.monotonic() >= deadline:
                 logger.warning(
@@ -298,8 +299,22 @@ class DeliveryWorker:
                     lease_seconds=self.lease_seconds,
                 )
             except Exception as exc:  # noqa: BLE001 — retry next tick
-                logger.debug("lease renewal for %s failed (%s)", claim.job_id, type(exc).__name__)
+                consecutive_failures += 1
+                if consecutive_failures == 3:
+                    # Persistent (not transient) failure: the lease will
+                    # expire unrenewed — surface it loudly, keep trying.
+                    logger.warning(
+                        "lease renewal for job %s failing repeatedly (%s); "
+                        "lease may expire and be reclaimed",
+                        claim.job_id, type(exc).__name__,
+                    )
+                else:
+                    logger.debug(
+                        "lease renewal for %s failed (%s)",
+                        claim.job_id, type(exc).__name__,
+                    )
                 continue
+            consecutive_failures = 0
             if not renewed:
                 logger.warning("lease renewal lost for job %s", claim.job_id)
                 return

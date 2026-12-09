@@ -1357,8 +1357,10 @@ def test_worker_renews_lease_during_long_review(tmp_path, monkeypatch):
             self.renewals = 0
 
         def renew_lease(self, job_id, lease_token, **kw):
-            self.renewals += 1
-            return super().renew_lease(job_id, lease_token, **kw)
+            renewed = super().renew_lease(job_id, lease_token, **kw)
+            if renewed:
+                self.renewals += 1
+            return renewed
 
     store = CountingStore(tmp_path / "delivery.sqlite3")
     _job(store)
@@ -1407,6 +1409,36 @@ def test_lease_renewal_loop_stops_at_max_total_age(tmp_path, monkeypatch):
     thread.join(timeout=5)
     assert not thread.is_alive()  # gave up on its own, no stop signal
     assert 1 <= renewals["n"] < 50
+
+
+def test_lease_renewal_loop_warns_on_persistent_failure(tmp_path, monkeypatch, caplog):
+    import logging
+    import threading
+    import types as _types
+
+    import delivery.worker as worker_mod
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+
+    def always_fail(job_id, lease_token, **kw):
+        raise RuntimeError("db gone")
+
+    store.renew_lease = always_fail
+    monkeypatch.setattr(worker_mod, "_MAX_TOTAL_LEASE_S", 0.05)
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, FakeGitHub()), _settings(),
+        budget_usd="0.01", max_completion_tokens=100, lease_seconds=0.06,
+    )
+    claim = _types.SimpleNamespace(job_id="job-x", lease_token="tok")
+    stop = threading.Event()
+    thread = threading.Thread(
+        target=worker._renew_lease_loop, args=(claim, stop), daemon=True
+    )
+    with caplog.at_level(logging.WARNING, logger="delivery.worker"):
+        thread.start()
+        thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert "failing repeatedly" in caplog.text
 
 
 def test_worker_truncates_context_to_total_budget(tmp_path, monkeypatch):
