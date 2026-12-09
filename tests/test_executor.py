@@ -58,6 +58,27 @@ def test_run_check_timeout_kills_grandchildren(tmp_path):
     assert not marker.exists()
 
 
+def test_run_check_success_kills_lingering_grandchildren(tmp_path):
+    """Regression #25 review: descendants must not outlive a successful check."""
+    import time
+
+    marker = tmp_path / "lingered.txt"
+    script = (
+        "import subprocess, sys\n"
+        "subprocess.Popen([sys.executable, '-c', "
+        f"\"import time; time.sleep(1.5); open({str(marker)!r}, 'w').write('x')\"])\n"
+        "print('done')\n"
+    )
+    started = time.time()
+    result = run_check([sys.executable, "-c", script], workspace=tmp_path, timeout_s=10)
+    elapsed = time.time() - started
+    assert result.returncode == 0
+    assert "done" in result.stdout_tail  # captured output not dropped
+    assert elapsed < 5
+    time.sleep(2.0)
+    assert not marker.exists()
+
+
 def test_run_check_spawn_failure_is_result_not_raise(tmp_path):
     result = run_check(["/definitely/not/a/real/binary-xyz"], workspace=tmp_path)
     assert result.returncode is None

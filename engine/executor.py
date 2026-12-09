@@ -123,6 +123,13 @@ def run_check(argv: list[str], *, workspace: Path,
         except (ProcessLookupError, PermissionError, OSError):
             pass
         returncode = proc.wait()
+    # Kill the group on BOTH paths: a child that exits while leaving a
+    # background descendant holding the pipes would otherwise block the
+    # readers forever and leak the descendant past the check.
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
     for reader in readers:
         reader.join(timeout=5)
     if timed_out:
