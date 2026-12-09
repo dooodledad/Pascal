@@ -298,10 +298,12 @@ class GitLabClient:
             raise ValueError("commit_id must be a 40- or 64-character hex SHA")
         if not isinstance(body, str) or not body.strip():
             raise ValueError("review body is required for the idempotency marker")
-        if event not in ("COMMENT", "APPROVE"):
-            raise ValueError("review event must be COMMENT or APPROVE")
-        if not comments and event != "APPROVE":
-            raise ValueError("a COMMENT review requires at least one inline comment")
+        if event not in ("COMMENT", "APPROVE", "REQUEST_CHANGES"):
+            raise ValueError("review event must be COMMENT, APPROVE, or REQUEST_CHANGES")
+        # Zero inline comments is a legitimate summary-only review (e.g.
+        # every diff degraded to an empty patch): the summary note alone
+        # carries the idempotency marker, so post it regardless. GitLab
+        # has no request-changes event — that maps to a plain note too.
         project = self._project_path(repo)
         if comments:
             diff_refs = self._get_mr(repo, number).get("diff_refs") or {}

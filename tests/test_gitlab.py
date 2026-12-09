@@ -203,6 +203,25 @@ def test_create_review_left_side_uses_old_line():
     assert "new_line" not in position
 
 
+def test_create_review_summary_only_and_request_changes_post_note():
+    seen = []
+
+    def note(request):
+        seen.append(json.loads(request.data))
+        return {"id": 11}
+
+    client = _client([("merge_requests/7/notes", note)])
+    assert client.create_review(
+        "g/p", 7, 1, commit_id="a" * 40, body="summary only",
+        comments=[], event="COMMENT",
+    ) == 11
+    assert client.create_review(
+        "g/p", 7, 1, commit_id="a" * 40, body="please fix",
+        comments=[], event="REQUEST_CHANGES",
+    ) == 11
+    assert seen == [{"body": "summary only"}, {"body": "please fix"}]
+
+
 def test_create_status_maps_failure_and_truncates():
     seen = []
 
