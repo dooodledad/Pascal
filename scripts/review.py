@@ -256,14 +256,20 @@ def apply_suggestions(
                     {"path": path, "line": comment.line, "title": comment.title}
                 )
         if file_applied:
-            target.write_text("\n".join(lines), encoding="utf-8")
+            try:
+                target.write_text("\n".join(lines), encoding="utf-8")
+            except OSError:
+                continue  # unwritable target: skip like the read path
             applied.extend(file_applied)
     return applied
 
 
 def _run_check_command(command: str) -> tuple[int, str]:
     """Run the user's check command (no shell); return (exit, output tail)."""
-    argv = shlex.split(command)
+    try:
+        argv = shlex.split(command)
+    except ValueError as exc:
+        return 2, f"invalid check command: {exc}"
     if not argv:
         return 2, "empty check command"
     try:
@@ -367,6 +373,7 @@ def _run_fix_loop(args, settings) -> int:
     applied_total = 0
     check_context = ""
     last_check_returncode: int | None = None
+    last_check_output = ""
     comments: list[Comment] = []
     for iteration in range(args.max_fix_iterations + 1):
         try:
@@ -396,6 +403,7 @@ def _run_fix_loop(args, settings) -> int:
         if args.check_command:
             returncode, output = _run_check_command(args.check_command)
             last_check_returncode = returncode
+            last_check_output = output
             check_context = (
                 "" if returncode == 0
                 else f"Previous fix attempt failed its check (exit {returncode}):\n{output}"
@@ -407,6 +415,10 @@ def _run_fix_loop(args, settings) -> int:
     )
     print(format_findings(comments, prompt_only=args.prompt_only))
     if last_check_returncode not in (None, 0):
+        print(
+            f"Check command failed (exit {last_check_returncode}):\n{last_check_output}",
+            file=sys.stderr,
+        )
         return 1
     return 1 if _meets_fail_threshold(comments, args.fail_on) else 0
 

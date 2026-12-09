@@ -319,15 +319,39 @@ def test_apply_suggestions_never_writes_outside_reviewed_diff():
         assert (root / "a.py").read_text() == "one\ntwo\nthree\n"
 
 
+def test_apply_suggestions_skips_unwritable_file():
+    import tempfile
+    from pathlib import Path as _P
+
+    with tempfile.TemporaryDirectory() as td:
+        root = _P(td)
+        target = root / "ro.py"
+        target.write_text("old\n")
+        target.chmod(0o444)
+        comments = [_comment(path="ro.py", line=1, title="x", suggestion="new")]
+        try:
+            assert cli.apply_suggestions(comments, root, allowed_paths={"ro.py"}) == []
+        finally:
+            target.chmod(0o644)
+
+
+def test_run_check_command_malformed_command_is_clean_error():
+    returncode, output = cli._run_check_command("echo 'unterminated")
+    assert returncode == 2
+    assert "invalid check command" in output
+
+
 def test_main_fix_check_failure_feeds_next_review(monkeypatch, tmp_path, capsys):
     import sys
 
     fixable = [_comment(path="src/a.py", line=1, title="fix me", suggestion="new")]
     calls = _fix_main_setup(monkeypatch, tmp_path, [fixable, []])
     check = f"{sys.executable} -c 'import sys; sys.exit(3)'"
-    # Still failing at loop end: a failing check must not exit 0.
+    # Still failing at loop end: a failing check must not exit 0,
+    # and the failure is shown on stderr (not just fed to the model).
     assert cli.main(["--fix", "--check-command", check]) == 1
     assert "failed its check (exit 3)" in calls["prs"][1]["body"]
+    assert "Check command failed (exit 3)" in capsys.readouterr().err
 
 
 def test_main_fix_rejects_staged_and_out_of_range_iterations(monkeypatch, tmp_path):
