@@ -13,6 +13,16 @@ Flags:
                         (blocker|major|minor|nit) — CI-gateable
   --prompt-only         compact single-line JSON findings for agent loops
   --title <text>        PR title handed to the model (default: empty)
+  --fix                 apply gated suggestion blocks to the working
+                        tree and re-review, bounded (issue #22)
+  --max-fix-iterations  --fix loop cap (default 2, hard max 5)
+  --check-command <cmd> with --fix: run cmd after each apply round;
+                        its failure output feeds the next review
+
+--fix is deliberately local-only: it edits your working tree and
+re-reviews, never pushes, branches, or merges. A worker-side
+auto-fix-PR (with CI iteration) needs bounded write access this
+CLI surface does not have — see issue #22.
 
 Runs entirely against the same env-configured model route as the
 worker (local model included — see README "Local Model Setup").
@@ -23,8 +33,10 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shlex
 import subprocess
 import sys
+from pathlib import Path
 
 from engine.config import Settings
 from engine.reviewer import review_pr
@@ -186,6 +198,73 @@ def format_findings(comments: list[Comment], *, prompt_only: bool) -> str:
     return "\n".join(lines)
 
 
+MAX_FIX_SUGGESTIONS_PER_ITERATION = 20
+HARD_MAX_FIX_ITERATIONS = 5
+
+
+def apply_suggestions(comments: list[Comment], root: str | Path) -> list[dict]:
+    """Apply single-line suggestion blocks to working-tree files (#22).
+
+    Only gated findings reach here (review_pr already applied the
+    precision gate). Highest-confidence suggestions win (cap
+    MAX_FIX_SUGGESTIONS_PER_ITERATION per round; one per path+line);
+    multi-line suggestions, paths escaping `root`, non-UTF-8 files,
+    and out-of-range lines are skipped. Edits are applied bottom-up
+    per file so line numbers stay valid. Returns applied entries.
+    """
+    root_path = Path(root).resolve()
+    candidates = sorted(
+        (c for c in comments if c.suggestion and "\n" not in c.suggestion),
+        key=lambda c: -c.confidence,
+    )[:MAX_FIX_SUGGESTIONS_PER_ITERATION]
+    seen: set[tuple[str, int]] = set()
+    by_file: dict[str, list[Comment]] = {}
+    for comment in candidates:
+        key = (comment.path, comment.line)
+        if key in seen:
+            continue
+        seen.add(key)
+        by_file.setdefault(comment.path, []).append(comment)
+
+    applied: list[dict] = []
+    for path in sorted(by_file):
+        target = (root_path / path).resolve()
+        if not target.is_relative_to(root_path) or not target.is_file():
+            continue
+        try:
+            text = target.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        lines = text.split("\n")
+        file_applied = []
+        for comment in sorted(by_file[path], key=lambda c: -c.line):
+            if 1 <= comment.line <= len(lines):
+                lines[comment.line - 1] = comment.suggestion
+                file_applied.append(
+                    {"path": path, "line": comment.line, "title": comment.title}
+                )
+        if file_applied:
+            target.write_text("\n".join(lines), encoding="utf-8")
+            applied.extend(file_applied)
+    return applied
+
+
+def _run_check_command(command: str) -> tuple[int, str]:
+    """Run the user's check command (no shell); return (exit, output tail)."""
+    argv = shlex.split(command)
+    if not argv:
+        return 2, "empty check command"
+    try:
+        result = subprocess.run(
+            argv, capture_output=True, text=True, errors="replace",
+            timeout=600, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return 127, str(exc)
+    output = ((result.stdout or "") + (result.stderr or ""))[-2000:]
+    return result.returncode, output
+
+
 def _meets_fail_threshold(comments: list[Comment], fail_on: str | None) -> bool:
     if fail_on is None:
         return False
@@ -214,7 +293,33 @@ def main(argv: list[str] | None = None) -> int:
         help="emit compact single-line JSON findings (for agent fix loops)",
     )
     parser.add_argument("--title", default="", help="title handed to the model")
+    parser.add_argument(
+        "--fix", action="store_true",
+        help="apply gated suggestions to the working tree and re-review (bounded loop)",
+    )
+    parser.add_argument(
+        "--max-fix-iterations", type=int, default=2,
+        help="--fix apply/re-review rounds, 1..5 (default 2)",
+    )
+    parser.add_argument(
+        "--check-command", default="",
+        help="with --fix: command run after each apply round; failure output feeds the next review",
+    )
     args = parser.parse_args(argv)
+
+    if args.fix and (args.staged or args.base):
+        parser.error("--fix requires the default working-tree diff (cannot combine with --staged/--base)")
+    if args.fix and not 1 <= args.max_fix_iterations <= HARD_MAX_FIX_ITERATIONS:
+        parser.error(f"--max-fix-iterations must be 1..{HARD_MAX_FIX_ITERATIONS}")
+
+    try:
+        settings = Settings.from_env()
+    except Exception as exc:  # noqa: BLE001 — CLI surface: report, exit nonzero
+        print(f"Error loading settings: {exc}", file=sys.stderr)
+        return 1
+
+    if args.fix:
+        return _run_fix_loop(args, settings)
 
     try:
         diff = fetch_diff(staged=args.staged, base=args.base)
@@ -228,12 +333,61 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     try:
-        settings = Settings.from_env()
         comments = review_pr(pr, settings)
     except Exception as exc:  # noqa: BLE001 — CLI surface: report, exit nonzero
         print(f"Error reviewing diff: {exc}", file=sys.stderr)
         return 1
 
+    print(format_findings(comments, prompt_only=args.prompt_only))
+    return 1 if _meets_fail_threshold(comments, args.fail_on) else 0
+
+
+def _run_fix_loop(args, settings) -> int:
+    """Bounded apply→(check)→re-review loop over the working tree (#22).
+
+    Each round reviews `git diff HEAD`, applies up to
+    MAX_FIX_SUGGESTIONS_PER_ITERATION gated suggestion blocks, and
+    optionally runs the check command (its failure tail becomes the
+    next round's PR-body context). At most `max_fix_iterations`
+    apply rounds run, followed by one final review whose findings
+    drive output/exit code.
+    """
+    applied_total = 0
+    check_context = ""
+    comments: list[Comment] = []
+    for iteration in range(args.max_fix_iterations + 1):
+        try:
+            diff = fetch_diff()
+        except (RuntimeError, OSError) as exc:
+            print(f"Error running git diff: {exc}", file=sys.stderr)
+            return 1
+        pr = build_pr_from_diff(diff, title=args.title, body=check_context)
+        if not any(f["patch"] for f in pr["files"]):
+            comments = []
+            break
+        try:
+            comments = review_pr(pr, settings)
+        except Exception as exc:  # noqa: BLE001 — CLI surface: report, exit nonzero
+            print(f"Error reviewing diff: {exc}", file=sys.stderr)
+            return 1
+        if iteration >= args.max_fix_iterations:
+            break
+        applied = apply_suggestions(comments, Path.cwd())
+        if not applied:
+            break
+        applied_total += len(applied)
+        print(f"Applied {len(applied)} suggestion(s).", file=sys.stderr)
+        if args.check_command:
+            returncode, output = _run_check_command(args.check_command)
+            check_context = (
+                "" if returncode == 0
+                else f"Previous fix attempt failed its check (exit {returncode}):\n{output}"
+            )
+    print(
+        f"--fix: applied {applied_total} suggestion(s) "
+        f"within {args.max_fix_iterations} iteration(s).",
+        file=sys.stderr,
+    )
     print(format_findings(comments, prompt_only=args.prompt_only))
     return 1 if _meets_fail_threshold(comments, args.fail_on) else 0
 

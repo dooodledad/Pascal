@@ -235,6 +235,85 @@ def test_main_no_findings_message(monkeypatch, capsys):
     assert capsys.readouterr().out.strip() == "No findings."
 
 
+def test_apply_suggestions_replaces_lines_bottom_up_and_skips_unsafe():
+    import tempfile
+    from pathlib import Path as _P
+
+    with tempfile.TemporaryDirectory() as td:
+        root = _P(td)
+        (root / "a.py").write_text("one\ntwo\nthree\n")
+        comments = [
+            _comment(path="a.py", line=1, title="first", suggestion="ONE"),
+            _comment(path="a.py", line=3, title="third", suggestion="THREE"),
+            _comment(path="a.py", line=2, title="multi", suggestion="TWO\nlines"),
+            _comment(path="../escape.py", line=1, title="escape", suggestion="pwned"),
+            _comment(path="a.py", line=99, title="range", suggestion="nope"),
+        ]
+        applied = cli.apply_suggestions(comments, root)
+        # Bottom-up application order (line 3 before line 1).
+        assert [(a["path"], a["line"]) for a in applied] == [("a.py", 3), ("a.py", 1)]
+        assert (root / "a.py").read_text() == "ONE\ntwo\nTHREE\n"
+        assert not (root.parent / "escape.py").exists()
+
+
+def _fix_main_setup(monkeypatch, tmp_path, review_sequence):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "src").mkdir(exist_ok=True)
+    (tmp_path / "src" / "a.py").write_text("old\nkeep\n")
+    monkeypatch.setattr(cli, "fetch_diff", lambda **kw: SAMPLE_DIFF)
+    monkeypatch.setattr(Settings, "from_env", classmethod(lambda cls: object()))
+    calls = {"prs": []}
+
+    def fake_review(pr, settings):
+        calls["prs"].append(pr)
+        return review_sequence.pop(0)
+
+    monkeypatch.setattr(cli, "review_pr", fake_review)
+    return calls
+
+
+def test_main_fix_applies_suggestions_and_rereviews(monkeypatch, tmp_path, capsys):
+    fixable = [_comment(path="src/a.py", line=1, title="fix me", suggestion="new")]
+    calls = _fix_main_setup(monkeypatch, tmp_path, [fixable, []])
+    assert cli.main(["--fix"]) == 0
+    assert (tmp_path / "src" / "a.py").read_text() == "new\nkeep\n"
+    assert len(calls["prs"]) == 2  # initial review + confirmation review
+    err = capsys.readouterr().err
+    assert "applied 1 suggestion(s)" in err
+
+
+def test_main_fix_respects_iteration_cap(monkeypatch, tmp_path, capsys):
+    def always_fixable():
+        return [_comment(path="src/a.py", line=1, title="again", suggestion="v")]
+
+    calls = _fix_main_setup(
+        monkeypatch, tmp_path, [always_fixable(), always_fixable(), always_fixable()]
+    )
+    assert cli.main(["--fix", "--max-fix-iterations", "2"]) == 0
+    assert len(calls["prs"]) == 3  # 2 apply rounds + final review
+    assert "applied 2 suggestion(s)" in capsys.readouterr().err
+
+
+def test_main_fix_check_failure_feeds_next_review(monkeypatch, tmp_path, capsys):
+    import sys
+
+    fixable = [_comment(path="src/a.py", line=1, title="fix me", suggestion="new")]
+    calls = _fix_main_setup(monkeypatch, tmp_path, [fixable, []])
+    check = f"{sys.executable} -c 'import sys; sys.exit(3)'"
+    assert cli.main(["--fix", "--check-command", check]) == 0
+    assert "failed its check (exit 3)" in calls["prs"][1]["body"]
+
+
+def test_main_fix_rejects_staged_and_out_of_range_iterations(monkeypatch, tmp_path):
+    _fix_main_setup(monkeypatch, tmp_path, [])
+    with pytest.raises(SystemExit) as staged:
+        cli.main(["--fix", "--staged"])
+    assert staged.value.code == 2
+    with pytest.raises(SystemExit) as capped:
+        cli.main(["--fix", "--max-fix-iterations", "9"])
+    assert capped.value.code == 2
+
+
 def test_main_real_git_subprocess_default_runner(tmp_path):
     """fetch_diff with the real subprocess runner in a real repo."""
     def git(*args):

@@ -276,7 +276,10 @@ python -m scripts.review --staged         # staged changes only
 python -m scripts.review --base main      # main...HEAD (this branch's commits)
 python -m scripts.review --fail-on major  # exit 1 on major/blocker findings (CI-gateable)
 python -m scripts.review --prompt-only    # compact one-line JSON for agent fix loops
+python -m scripts.review --fix            # apply suggestion blocks locally + re-review (bounded: --max-fix-iterations, default 2, hard max 5; optional --check-command feeds failures into the next round)
 ```
+
+`--fix` is local-only: it edits your working tree, never pushes or merges — commit the result yourself when the loop converges.
 
 ## Local Model Setup
 
