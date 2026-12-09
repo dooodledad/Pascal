@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 
+from engine.prompt import build_payload_files
+
 VERIFY_PROMPT_VERSION = "verify-v1"
 
 VERIFY_SYSTEM = """You are an adversarial code reviewer verifying findings one by one.
@@ -40,8 +42,10 @@ index present.
 
 
 def build_verify_messages(pr: dict, findings: list[dict]) -> list[dict]:
+    # Same capped payload shaping as the review prompt (#74): the
+    # verify pass must not re-bill (or overflow on) the full diff.
     pr_json = json.dumps(
-        {"title": pr.get("title") or "", "files": pr.get("files", [])},
+        {"title": pr.get("title") or "", "files": build_payload_files(pr.get("files", []))},
         ensure_ascii=False,
     )
     findings_json = json.dumps(findings, ensure_ascii=False)

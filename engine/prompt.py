@@ -781,15 +781,14 @@ Output ONLY a JSON array — no prose, no markdown fences:
 
 
 
-def build_messages(
-    title: str,
-    body: str,
-    files: list[dict],
-    rules: list | None = None,
-    linked_issues: list | None = None,
-    memory: list | None = None,
-) -> list[dict]:
-    """files: [{"path": ..., "patch": ...}] as stored by the ingest step."""
+def build_payload_files(files: list[dict]) -> list[dict]:
+    """Capped payload shaping shared by review + verify prompts (#74).
+
+    Patch-less files are dropped; patches are truncated by
+    `_compute_caps` (total ≤ MAX_TOTAL_LINES) and source context by
+    `_compute_context_caps` (total ≤ MAX_CONTEXT_LINES), with paths
+    resolved from either `path` or GitHub's `filename` key.
+    """
     with_patch = [f for f in files if f.get("patch")]
     with_context = [f for f in with_patch if f.get("context")]
     context_caps = iter(_compute_context_caps(with_context))
@@ -803,6 +802,19 @@ def build_messages(
                     f["context"].splitlines()[:context_cap]
                 )
         payload_files.append(entry)
+    return payload_files
+
+
+def build_messages(
+    title: str,
+    body: str,
+    files: list[dict],
+    rules: list | None = None,
+    linked_issues: list | None = None,
+    memory: list | None = None,
+) -> list[dict]:
+    """files: [{"path": ..., "patch": ...}] as stored by the ingest step."""
+    payload_files = build_payload_files(files)
     payload = {"title": title or "", "description": body or "", "files": payload_files}
     review_rules = _rules_payload(rules)
     if review_rules:
@@ -1181,25 +1193,12 @@ def _build_messages_with_system(
 ) -> list[dict]:
     """Shared message construction for v9/v10/v11/v12-style prompts.
 
-    Payload shaping intentionally mirrors build_messages exactly
-    (patch-less files filtered, _compute_caps/_truncate patch caps,
-    _compute_context_caps context caps) so every prompt version —
-    v7-v14, checklist, experts — enforces the same token budget;
-    only the system prompt differs (#45).
+    Payload shaping is build_payload_files, shared with build_messages
+    and the verify pass, so every prompt version — v7-v14, checklist,
+    experts — enforces the same token budget (#45); only the system
+    prompt differs.
     """
-    with_patch = [f for f in files if f.get("patch")]
-    with_context = [f for f in with_patch if f.get("context")]
-    context_caps = iter(_compute_context_caps(with_context))
-    payload_files = []
-    for f, cap in zip(with_patch, _compute_caps(with_patch)):
-        entry = {"path": f.get("path") or f.get("filename"), "patch": _truncate(f["patch"], cap)}
-        if f.get("context"):
-            context_cap = next(context_caps)
-            if context_cap:
-                entry["source_context"] = "\n".join(
-                    f["context"].splitlines()[:context_cap]
-                )
-        payload_files.append(entry)
+    payload_files = build_payload_files(files)
     payload = {"title": title or "", "description": body or "", "files": payload_files}
     review_rules = _rules_payload(rules)
     if review_rules:
