@@ -10,7 +10,7 @@ from .budget import SpendAttemptUnsettled
 from .client import chat
 from .config import Settings
 from .gate import apply_gate, filter_added_line_comments, filter_expert_agreement
-from .prompt import EXPERT_SYSTEMS, PROMPT_VERSION, PROMPT_VERSION_V7, PROMPT_VERSION_V8, PROMPT_VERSION_V11, PROMPT_VERSION_CHECKLIST, build_messages, build_messages_expert, build_messages_v7, build_messages_v8, build_messages_v9, build_messages_v11, build_messages_v14, build_messages_v15, build_messages_checklist, SYSTEM_V7, SYSTEM_V8, SYSTEM_V9, SYSTEM_V10, SYSTEM_V11
+from .prompt import EXPERT_SYSTEMS, build_messages, build_messages_expert, build_messages_v7, build_messages_v8, build_messages_v9, build_messages_v11, build_messages_v14, build_messages_v15, build_messages_checklist
 from .schema import Comment
 from .verify import VERIFY_PROMPT_VERSION, build_verify_messages
 
@@ -19,15 +19,6 @@ logger = logging.getLogger(__name__)
 VALID_SEVERITIES = ("blocker", "major", "minor", "nit")
 
 
-def _dedupe_comments(comments: list[Comment]) -> list[Comment]:
-    """Union of findings, deduped by (path, line) keeping highest confidence."""
-    seen: dict[tuple[str, int], Comment] = {}
-    for c in comments:
-        key = (c.path, c.line)
-        existing = seen.get(key)
-        if existing is None or c.confidence > existing.confidence:
-            seen[key] = c
-    return sorted(seen.values(), key=lambda c: c.sort_key())
 
 
 def _group_files_for_review(files: list[dict], max_files_per_call: int = 2, max_tokens_per_call: int = 8000) -> list[list[dict]]:
@@ -113,68 +104,6 @@ def _dedupe_comments(comments: list[Comment]) -> list[Comment]:
     return sorted(seen.values(), key=lambda c: c.sort_key())
 
 
-def _apply_verification(
-    comments: list[Comment], pr: dict, settings: Settings, budget
-) -> list[Comment]:
-    findings = [
-        {
-            "index": i,
-            "path": c.path,
-            "line": c.line,
-            "title": c.title,
-            "body": c.body,
-        }
-        for i, c in enumerate(comments)
-    ]
-    pr_for_verify = {"title": pr.get("title") or "", "files": pr.get("files", [])}
-    messages = build_verify_messages(pr_for_verify, findings)
-    try:
-        text = chat(messages, settings, VERIFY_PROMPT_VERSION, budget=budget)
-    except Exception:
-        pr["verify_failed"] = True
-        return comments
-    start, end = text.find("["), text.rfind("]")
-    if start == -1 or end <= start:
-        pr["verify_failed"] = True
-        return comments
-    try:
-        data = json.loads(text[start : end + 1])
-    except json.JSONDecodeError:
-        pr["verify_failed"] = True
-        return comments
-    if not isinstance(data, list):
-        pr["verify_failed"] = True
-        return comments
-    verdicts = {}
-    source_blobs = " ".join(
-        [(f.get("context") or "") + "\n" + (f.get("patch") or "") for f in pr.get("files", [])]
-    )
-    for item in data:
-        if not isinstance(item, dict):
-            pr["verify_failed"] = True
-            return comments
-        idx = item.get("index")
-        if isinstance(idx, bool) or not isinstance(idx, int):
-            pr["verify_failed"] = True
-            return comments
-        v = item.get("verdict")
-        ev = item.get("evidence")
-        if v not in ("confirmed", "refuted") or not isinstance(ev, str) or not ev.strip():
-            pr["verify_failed"] = True
-            return comments
-        verdicts[idx] = (v, ev)
-    if set(verdicts.keys()) != set(range(len(comments))):
-        pr["verify_failed"] = True
-        return comments
-    kept = []
-    for i, c in enumerate(comments):
-        v, ev = verdicts[i]
-        if v == "confirmed":
-            kept.append(c)
-    if not kept:
-        pr["verify_failed"] = True
-        return comments
-    return kept
 
 
 def parse_findings(text: str) -> list[dict]:
@@ -368,9 +297,6 @@ def _apply_verification(
         pr["verify_failed"] = True
         return comments
     verdicts = {}
-    source_blobs = " ".join(
-        [(f.get("context") or "") + "\n" + (f.get("patch") or "") for f in pr.get("files", [])]
-    )
     for item in data:
         if not isinstance(item, dict):
             pr["verify_failed"] = True
