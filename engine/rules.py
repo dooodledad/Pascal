@@ -147,14 +147,27 @@ _MAX_LINKED_REPOS = 3
 
 
 def _clean_linked_repos(value: object) -> tuple[str, ...]:
-    """Validated owner/repo strings for cross-repo symbol search (#30)."""
-    return tuple(
-        dict.fromkeys(
-            repo for repo in _clean_str_list(value, _MAX_LINKED_REPOS)
-            if _LINKED_REPO_RE.fullmatch(repo)
+    """Validated owner/repo strings for cross-repo symbol search (#30).
+
+    Invalid entries are filtered BEFORE the cap so malformed values
+    cannot evict valid repos from the bounded list.
+    """
+    if not isinstance(value, list):
+        return ()
+    valid: list[str] = []
+    for raw in value:
+        if not isinstance(raw, str):
+            continue
+        repo = raw.strip()
+        if (
+            _LINKED_REPO_RE.fullmatch(repo)
             and not any(part in (".", "..") for part in repo.split("/"))
-        )
-    )
+            and repo not in valid
+        ):
+            valid.append(repo)
+            if len(valid) >= _MAX_LINKED_REPOS:
+                break
+    return tuple(valid)
 
 
 def _clean_context_files(value: object) -> tuple[str, ...]:

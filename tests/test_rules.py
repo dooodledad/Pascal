@@ -74,6 +74,13 @@ def test_parse_repo_config_linked_repos_validated():
         """
     )
     assert config.linked_repos == ("owner/sibling",)
+    # Invalid entries must not evict valid ones from the cap.
+    config = parse_repo_config(
+        """
+        linked_repos = ["bad repo", "noslash", "../escape", "owner/a", "owner/b", "owner/c", "owner/d"]
+        """
+    )
+    assert config.linked_repos == ("owner/a", "owner/b", "owner/c")
 
 
 def test_parse_repo_config_defaults_on_missing_or_invalid_toml():

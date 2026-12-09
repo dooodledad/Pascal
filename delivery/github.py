@@ -163,6 +163,7 @@ class GitHubApp:
         path: str,
         installation_id: int,
         payload: dict | None = None,
+        accept: str = "application/vnd.github+json",
     ):
         token = self.installation_token(installation_id)
         body = json.dumps(payload).encode("utf-8") if payload is not None else None
@@ -171,7 +172,7 @@ class GitHubApp:
             data=body,
             method=method,
             headers={
-                "Accept": "application/vnd.github+json",
+                "Accept": accept,
                 "Authorization": f"Bearer {token}",
                 "X-GitHub-Api-Version": GITHUB_API_VERSION,
                 **({"Content-Type": "application/json"} if body is not None else {}),
@@ -325,10 +326,12 @@ class GitHubApp:
         if not isinstance(query, str) or not query.strip():
             raise ValueError("search query is required")
         search_query = f"{query.strip()} repo:{repo}"
+        # text_matches fragments are only returned with this media type.
         result = self._api_json(
             "GET",
             "/search/code?" + urlencode({"q": search_query, "per_page": 10}),
             installation_id,
+            accept="application/vnd.github.text-match+json",
         )
         if not isinstance(result, dict):
             raise ValueError("GitHub returned an invalid code-search record")

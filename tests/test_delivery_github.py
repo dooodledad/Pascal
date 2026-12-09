@@ -429,8 +429,8 @@ def test_search_code_maps_items_and_fragments(tmp_path, monkeypatch):
     app = GitHubApp(app_id="12345", private_key_path=path)
     calls = []
 
-    def fake_api(method, api_path, installation_id, payload=None):
-        calls.append((method, api_path, installation_id))
+    def fake_api(method, api_path, installation_id, payload=None, **kw):
+        calls.append((method, api_path, installation_id, kw.get("accept")))
         return {"items": [
             {"path": "src/caller.py",
              "text_matches": [{"fragment": "helper() called here"}]},
@@ -446,6 +446,7 @@ def test_search_code_maps_items_and_fragments(tmp_path, monkeypatch):
     ]
     assert calls[0][0] == "GET"
     assert "helper" in calls[0][1] and "owner%2Fsibling" in calls[0][1]
+    assert calls[0][3] == "application/vnd.github.text-match+json"
 
 
 def test_get_file_contents_validates_path_and_ref(tmp_path):

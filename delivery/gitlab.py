@@ -394,10 +394,18 @@ class GitLabClient:
         """
         if not isinstance(query, str) or not query.strip():
             raise ValueError("search query is required")
-        results = self._paged_dicts(
-            f"/projects/{self._project_path(repo)}/search",
-            {"scope": "blobs", "search": query.strip()},
+        # Single capped page (like the GitHub adapter's per_page=10):
+        # blob search over a large repo must not paginate unboundedly
+        # per symbol before the worker slices hits.
+        query_string = urlencode(
+            {"scope": "blobs", "search": query.strip(), "per_page": 10}
         )
+        results = self._api_json(
+            "GET",
+            f"/projects/{self._project_path(repo)}/search?{query_string}",
+        )
+        if not isinstance(results, list):
+            raise ValueError("GitLab returned an invalid search response")
         return [
             {
                 "path": entry.get("path") if isinstance(entry.get("path"), str) else "",
