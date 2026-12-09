@@ -93,12 +93,16 @@ def test_get_pull_request_maps_merge_request():
 
 def test_list_pull_files_maps_diffs():
     client = _client([("/diffs", [
-        {"new_path": "src/a.py", "old_path": "src/a.py", "diff": "@@ -1 +1 @@\n+x"},
+        {
+            "new_path": "src/a.py", "old_path": "src/a.py",
+            # Real GitLab shape: file headers precede the hunks.
+            "diff": "--- a/src/a.py\n+++ b/src/a.py\n@@ -1 +1 @@\n+x\n",
+        },
         {"new_path": "big.py", "old_path": "big.py", "diff": None, "too_large": True},
     ])])
     files = client.list_pull_files("g/p", 7, 1)
     assert files == [
-        {"filename": "src/a.py", "patch": "@@ -1 +1 @@\n+x"},
+        {"filename": "src/a.py", "patch": "@@ -1 +1 @@\n+x\n"},
         {"filename": "big.py", "patch": ""},
     ]
 
@@ -139,10 +143,20 @@ def test_create_review_posts_discussions_then_note():
     )
     assert review_id == 77
     position = seen[0][1]["position"]
+    assert position["position_type"] == "text"
     assert position["base_sha"] == "b" * 40 and position["start_sha"] == "c" * 40
     assert position["head_sha"] == "a" * 40
     assert position["new_path"] == "src/a.py" and position["new_line"] == 3
     assert seen[1][1] == {"body": "summary <!-- marker -->"}
+
+
+def test_get_issue_maps_opened_state():
+    client = _client([("/issues/3", {
+        "iid": 3, "title": "Bug", "description": "details", "state": "opened",
+    })])
+    assert client.get_issue("g/p", 3, 1) == {
+        "number": 3, "title": "Bug", "body": "details", "state": "open",
+    }
 
 
 def test_create_status_maps_failure_and_truncates():

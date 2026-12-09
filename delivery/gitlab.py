@@ -158,10 +158,19 @@ class GitLabClient:
         for diff in diffs:
             filename = diff.get("new_path") or diff.get("old_path") or ""
             patch = diff.get("diff")
-            files.append({
-                "filename": filename,
-                "patch": patch if isinstance(patch, str) else "",
-            })
+            if isinstance(patch, str):
+                # GitLab diffs include ---/+++ file headers; the protocol
+                # (and the gate's patch parser) expects GitHub-shaped
+                # patches starting at the first hunk header.
+                lines = patch.splitlines(keepends=True)
+                first_hunk = next(
+                    (i for i, line in enumerate(lines) if line.startswith("@@ ")),
+                    None,
+                )
+                patch = "".join(lines[first_hunk:]) if first_hunk is not None else ""
+            else:
+                patch = ""
+            files.append({"filename": filename, "patch": patch})
         return files
 
     def get_file_contents(
@@ -254,7 +263,9 @@ class GitLabClient:
                 result.get("description")
                 if isinstance(result.get("description"), str) else ""
             ),
-            "state": result.get("state") if isinstance(result.get("state"), str) else "",
+            "state": {"opened": "open"}.get(
+                result.get("state"), result.get("state")
+            ) if isinstance(result.get("state"), str) else "",
         }
 
     def _mr_notes(self, repo: str, number: int) -> list[dict]:
@@ -312,6 +323,7 @@ class GitLabClient:
                     {
                         "body": comment["body"],
                         "position": {
+                            "position_type": "text",
                             "base_sha": base_sha,
                             "head_sha": commit_id,
                             "start_sha": start_sha,
