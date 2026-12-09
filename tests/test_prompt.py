@@ -60,9 +60,13 @@ def test_no_shadowed_duplicate_definitions_in_prompt_and_reviewer():
         if isinstance(node, ast.Assign):
             names = []
             for target in node.targets:
+                # Store-context names only: a subscript/attribute target
+                # (`_REGISTRY["v7"] = ...`) loads its container, it does
+                # not rebind it.
                 names.extend(
                     child.id for child in ast.walk(target)
                     if isinstance(child, ast.Name)
+                    and isinstance(child.ctx, ast.Store)
                 )
             return names
         if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
