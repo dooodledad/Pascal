@@ -43,10 +43,10 @@ _DEFAULT_EXPERT_CATEGORIES = ("correctness", "security", "performance")
 KNOWN_PASS_MODES = frozenset({"single", "per_file", "checklist", "experts"})
 
 # Prompt versions reviewer dispatch actually implements (see
-# reviewer._builder_parser): v6 is the default builder; v12/v13 have no
-# dispatch and must not silently fall through to it (#73).
+# reviewer._builder_parser): v6 is the default builder; every other
+# known version has its own dispatch arm (#73/#106).
 KNOWN_PROMPT_VERSIONS = frozenset(
-    {"v6", "v7", "v8", "v9", "v10", "v11", "v14", "v15"}
+    {"v6", "v7", "v8", "v9", "v10", "v11", "v12", "v14", "v15"}
 )
 
 

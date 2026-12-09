@@ -94,14 +94,14 @@ def test_settings_reject_unknown_pass_mode_and_prompt_version(tmp_path, monkeypa
 
     for mode in ("single", "per_file", "checklist", "experts"):
         assert Settings(**base, pass_mode=mode).pass_mode == mode
-    for version in ("v6", "v7", "v8", "v9", "v10", "v11", "v14", "v15"):
+    for version in ("v6", "v7", "v8", "v9", "v10", "v11", "v12", "v14", "v15"):
         assert Settings(**base, prompt_version=version).prompt_version == version
 
     with pytest.raises(ValueError, match="unknown pass_mode"):
         Settings(**base, pass_mode="bogus-mode")
     with pytest.raises(ValueError, match="unknown pass_mode"):
         Settings(**base, pass_mode=None)
-    for bad_version in ("v12", "v13", "v999", "", None):
+    for bad_version in ("v13", "v999", "", None):
         with pytest.raises(ValueError, match="unknown prompt_version"):
             Settings(**base, prompt_version=bad_version)
 

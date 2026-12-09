@@ -10,7 +10,7 @@ from .budget import SpendAttemptUnsettled
 from .client import chat
 from .config import Settings
 from .gate import apply_gate, filter_added_line_comments, filter_expert_agreement
-from .prompt import EXPERT_SYSTEMS, PROMPT_VERSION_CHECKLIST, build_messages, build_messages_expert, build_messages_v7, build_messages_v8, build_messages_v9, build_messages_v11, build_messages_v14, build_messages_v15, build_messages_checklist
+from .prompt import EXPERT_SYSTEMS, PROMPT_VERSION_CHECKLIST, build_messages, build_messages_expert, build_messages_v7, build_messages_v8, build_messages_v9, build_messages_v11, build_messages_v12, build_messages_v14, build_messages_v15, build_messages_checklist
 from .schema import Comment
 from .verify import VERIFY_PROMPT_VERSION, build_verify_messages
 
@@ -88,6 +88,8 @@ def _builder_parser(prompt_version: str):
         return build_messages_v8, "v8"
     if prompt_version == "v7":
         return build_messages_v7, "v7"
+    if prompt_version == "v12":
+        return build_messages_v12, "v8"
     if prompt_version == "v14":
         return build_messages_v14, "v8"
     if prompt_version == "v15":

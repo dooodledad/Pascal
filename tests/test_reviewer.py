@@ -223,6 +223,24 @@ def test_review_pr_experts_degenerate_categories_raise_clear_error(monkeypatch):
             reviewer.review_pr_experts(_expert_pr(), _settings(pass_mode="experts"))
 
 
+def test_every_versioned_builder_is_reachable_via_dispatch():
+    """Regression #106: a builder added to prompt.py without a dispatch
+    arm would silently fall through to the v6 builder."""
+    from engine import prompt as prompt_mod
+    from engine.config import KNOWN_PROMPT_VERSIONS
+
+    reachable = {
+        reviewer._builder_parser(version)[0] for version in KNOWN_PROMPT_VERSIONS
+    }
+    versioned = {
+        getattr(prompt_mod, name)
+        for name in dir(prompt_mod)
+        if name.startswith("build_messages_") and name != "build_messages_expert"
+    }
+    assert versioned <= reachable
+    assert reviewer._builder_parser("v12")[0] is prompt_mod.build_messages_v12
+
+
 def test_prompt_version_v11_constant_matches_dispatch(monkeypatch):
     """Regression #52: the constant must equal the dispatch key it names."""
     from engine.prompt import PROMPT_VERSION_V11, SYSTEM_V11
@@ -249,6 +267,7 @@ def test_prompt_version_v11_constant_matches_dispatch(monkeypatch):
         ("v9", "SYSTEM_V9"),
         ("v10", "SYSTEM_V10"),
         ("v11", "SYSTEM_V11"),
+        ("v12", "SYSTEM_V12"),
         ("v14", "SYSTEM_V14"),
         ("v15", "SYSTEM_V15"),
     ],
