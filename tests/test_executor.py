@@ -79,6 +79,18 @@ def test_run_check_success_kills_lingering_grandchildren(tmp_path):
     assert not marker.exists()
 
 
+def test_run_check_stdin_is_devnull(tmp_path):
+    """A stdin-reading check gets EOF immediately, not the worker's stdin."""
+    result = run_check(
+        [sys.executable, "-c",
+         "import sys; print(repr(sys.stdin.read()))"],
+        workspace=tmp_path, timeout_s=10,
+    )
+    assert result.returncode == 0
+    assert result.stdout_tail.strip() == "''"
+    assert result.timed_out is False
+
+
 def test_run_check_spawn_failure_is_result_not_raise(tmp_path):
     result = run_check(["/definitely/not/a/real/binary-xyz"], workspace=tmp_path)
     assert result.returncode is None
