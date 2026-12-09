@@ -64,12 +64,18 @@ def main(argv: list[str] | None = None) -> int:
         help="directory to write draft rule files into (default: draft-rules)",
     )
     parser.add_argument(
+        "--limit", type=int, default=20,
+        help="max draft rules to write, strongest clusters first (default 20)",
+    )
+    parser.add_argument(
         "--db", default=None,
         help="ledger path (default: $REVIEW_DELIVERY_DB or data/delivery.sqlite3)",
     )
     args = parser.parse_args(argv)
     if args.min_occurrences < 1:
         parser.error("--min-occurrences must be >= 1")
+    if args.limit < 1:
+        parser.error("--limit must be >= 1")
 
     db_path = args.db or os.environ.get("REVIEW_DELIVERY_DB", "data/delivery.sqlite3")
     try:
@@ -78,12 +84,16 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error opening delivery ledger {db_path}: {exc}", file=sys.stderr)
         return 1
     try:
-        clusters = store.finding_clusters(
-            repo=args.repo, min_occurrences=args.min_occurrences
+        # Fetch one past the limit so truncation is reported, not silent.
+        fetched = store.finding_clusters(
+            repo=args.repo, min_occurrences=args.min_occurrences,
+            limit=args.limit + 1,
         )
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
+    clusters = fetched[:args.limit]
+    truncated = len(fetched) > args.limit
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -91,11 +101,13 @@ def main(argv: list[str] | None = None) -> int:
         target = out_dir / _slug(cluster)
         target.write_text(draft_rule_text(cluster), encoding="utf-8")
         print(target)
-    print(
+    summary = (
         f"wrote {len(clusters)} draft rule(s) to {out_dir} "
-        "(review and move under .pascal/rules/ to enable; never auto-enabled)",
-        file=sys.stderr,
+        "(review and move under .pascal/rules/ to enable; never auto-enabled)"
     )
+    if truncated:
+        summary += " — more qualifying clusters omitted; raise --limit"
+    print(summary, file=sys.stderr)
     return 0
 
 

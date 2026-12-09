@@ -83,6 +83,20 @@ def test_draft_rules_cli_writes_draft_files(tmp_path, capsys):
     assert str(files[0]) in capsys.readouterr().out
 
 
+def test_draft_rules_cli_limit_truncation_is_reported(tmp_path, capsys):
+    db_path = _seed(tmp_path)
+    out_dir = tmp_path / "drafts"
+    # --limit 0 is invalid; --limit 1 with 1 qualifying cluster is exact,
+    # so use min-occurrences 1 (3 clusters qualify) truncated to 1.
+    rc = draft_rules.main([
+        "--db", str(db_path), "--repo", "owner/repo",
+        "--min-occurrences", "1", "--limit", "1", "--out-dir", str(out_dir),
+    ])
+    assert rc == 0
+    assert len(list(out_dir.glob("*.md"))) == 1
+    assert "more qualifying clusters omitted" in capsys.readouterr().err
+
+
 def test_draft_rules_cli_missing_db_is_clean_error(tmp_path, capsys):
     assert draft_rules.main(["--db", str(tmp_path / "nope.sqlite3")]) == 1
     assert "Error opening delivery ledger" in capsys.readouterr().err
