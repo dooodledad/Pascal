@@ -183,6 +183,7 @@ def test_search_code_maps_blob_hits():
     client = _client([("/search", [
         {"path": "src/caller.py", "data": "helper() called"},
         {"path": "src/nope.py"},
+        "not-a-dict",
     ])])
     assert client.search_code("g/p", "helper", 1) == [
         {"path": "src/caller.py", "snippet": "helper() called"},

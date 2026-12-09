@@ -414,6 +414,7 @@ class GitLabClient:
                 ),
             }
             for entry in results
+            if isinstance(entry, dict)
         ]
 
     def create_issue_comment(
