@@ -1529,6 +1529,24 @@ def test_worker_threads_rpc_cap_for_split_pass_modes(tmp_path, monkeypatch):
             assert seen["budget"].for_batch(3).max_rpc_cost_usd == Decimal("0.10")
 
 
+def test_worker_fetches_contract_context_from_base_sha(tmp_path, monkeypatch):
+    """#27: config-named in-repo contracts ride along as prompt context."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    github = RepoRulesGitHub(files={
+        ".pascal/review.toml": 'context_files = ["@file:openapi.yaml"]\n',
+        "openapi.yaml": "openapi: 3.0.0\n",
+    })
+    captured = {}
+    worker = _repo_rules_worker(store, github, monkeypatch, captured)
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "dry_run"
+    assert captured["pr"]["contracts"] == [
+        {"source": "openapi.yaml", "text": "openapi: 3.0.0\n"},
+    ]
+    assert github.refs and all(ref == RepoRulesGitHub.BASE_SHA for ref in github.refs)
+
+
 def test_worker_truncates_context_to_total_budget(tmp_path, monkeypatch):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     _job(store)

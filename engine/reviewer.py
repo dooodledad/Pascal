@@ -113,7 +113,7 @@ def _review_files_batch(pr: dict, files: list[dict], settings: Settings, *, budg
     """Review a batch of files in a single call."""
     prompt_version = settings.prompt_version
     build, kind = _builder_parser(prompt_version)
-    messages = build(pr.get("title", ""), pr.get("body") or "", files, rules=pr.get("rules"), linked_issues=pr.get("linked_issues"), memory=pr.get("feedback_memory"))
+    messages = build(pr.get("title", ""), pr.get("body") or "", files, rules=pr.get("rules"), linked_issues=pr.get("linked_issues"), memory=pr.get("feedback_memory"), contracts=pr.get("contracts"))
     kwargs = {"budget": budget} if budget is not None else {}
     text = chat(messages, settings, prompt_version, **kwargs)
     comments = [c for c in (to_comment(d) for d in _parse_versioned(kind, text, pr)) if c is not None]
@@ -416,7 +416,7 @@ def review_pr(pr: dict, settings: Settings, *, budget=None) -> list[Comment]:
         build, kind = build_messages_checklist, "v8"
         chat_version = PROMPT_VERSION_CHECKLIST
 
-    messages = build(pr.get("title", ""), pr.get("body") or "", pr.get("files", []), rules=pr.get("rules"), linked_issues=pr.get("linked_issues"), memory=pr.get("feedback_memory"))
+    messages = build(pr.get("title", ""), pr.get("body") or "", pr.get("files", []), rules=pr.get("rules"), linked_issues=pr.get("linked_issues"), memory=pr.get("feedback_memory"), contracts=pr.get("contracts"))
     kwargs = {"budget": budget} if budget is not None else {}
     text = chat(messages, settings, chat_version, **kwargs)
     raw_findings = _parse_versioned(kind, text, pr)
@@ -474,7 +474,7 @@ def review_pr_experts(pr: dict, settings: Settings, *, budget=None) -> list[Comm
         messages = build_messages_expert(
             pr.get("title", ""), pr.get("body") or "", files, category,
             rules=pr.get("rules"), linked_issues=pr.get("linked_issues"),
-            memory=pr.get("feedback_memory"),
+            memory=pr.get("feedback_memory"), contracts=pr.get("contracts"),
         )
         kwargs = {"budget": batch_budget} if budget is not None else {}
         try:

@@ -709,7 +709,7 @@ class DeliveryWorker:
         # Per-repo config/rules come from the PR's base SHA: a PR author
         # must not be able to weaken their own review (or inject rules)
         # by editing .pascal/ files in the same PR. Best-effort inside.
-        repo_config, repo_rules = self._repo_config_and_rules(claim, pull)
+        repo_config, repo_rules, repo_contracts = self._repo_config_and_rules(claim, pull)
         labels = _label_names(pull)
         # always_review wins over skip when both match.
         if labels & set(repo_config.skip_labels) and not labels & set(
@@ -745,6 +745,7 @@ class DeliveryWorker:
             ],
             "linked_issues": self._linked_issues(claim, pull),
             "feedback_memory": self._feedback_memory(claim),
+            "contracts": repo_contracts,
         }
         # Split modes (per_file/experts) divide this per-RPC cap by their
         # pass count via for_batch, isolating each pass's share of the

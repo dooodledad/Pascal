@@ -43,6 +43,30 @@ def test_parse_repo_config_reads_all_fields():
     )
 
 
+def test_parse_repo_config_context_files_normalized_and_filtered():
+    config = parse_repo_config(
+        """
+        context_files = ["@file:openapi.yaml", "docs/api.md", "../escape.yaml", "/abs.yaml", "openapi.yaml"]
+        """
+    )
+    assert config.context_files == ("openapi.yaml", "docs/api.md")
+
+
+def test_fetch_repo_rules_fetches_contracts_capped(tmp_path):
+    from engine.rules import MAX_CONTRACT_CHARS, fetch_repo_rules
+
+    github = FakeRulesGitHub(files={
+        ".pascal/review.toml": 'context_files = ["@file:openapi.yaml", "big.yaml", "missing.yaml"]\n',
+        "openapi.yaml": "openapi: 3.0\n",
+        "big.yaml": "x" * (MAX_CONTRACT_CHARS + 100),
+    })
+    _config, _rules, contracts = fetch_repo_rules(github, "owner/repo", BASE_SHA, 3)
+    assert contracts[0] == {"source": "openapi.yaml", "text": "openapi: 3.0\n"}
+    assert len(contracts[1]["text"]) == MAX_CONTRACT_CHARS - len("openapi: 3.0\n")
+    assert sum(len(c["text"]) for c in contracts) <= MAX_CONTRACT_CHARS
+    assert all(ref == BASE_SHA for ref in github.refs)
+
+
 def test_parse_repo_config_defaults_on_missing_or_invalid_toml():
     assert parse_repo_config(None) == RepoConfig()
     assert parse_repo_config("") == RepoConfig()
@@ -166,7 +190,7 @@ def test_fetch_repo_rules_reads_config_rules_and_auto_detected_files():
         },
         listing=["b.md", "a.md", "notes.txt", "subdir"],
     )
-    config, rules = fetch_repo_rules(github, "owner/repo", BASE_SHA, 3)
+    config, rules, _contracts = fetch_repo_rules(github, "owner/repo", BASE_SHA, 3)
     assert config.max_comments == 7
     assert [(r.source, r.text) for r in rules] == [
         (".pascal/rules/a.md", "First rule."),
@@ -179,12 +203,12 @@ def test_fetch_repo_rules_reads_config_rules_and_auto_detected_files():
 
 def test_fetch_repo_rules_is_best_effort_and_ref_gated():
     github = FakeRulesGitHub(files={}, fail_paths={".pascal/review.toml", "AGENTS.md"})
-    config, rules = fetch_repo_rules(github, "owner/repo", BASE_SHA, 3)
+    config, rules, _contracts = fetch_repo_rules(github, "owner/repo", BASE_SHA, 3)
     assert config == RepoConfig()
     assert rules == []
 
     recording = FakeRulesGitHub(files={".pascal/review.toml": "min_confidence = 0.1\n"})
-    config, rules = fetch_repo_rules(recording, "owner/repo", "not-a-sha", 3)
+    config, rules, _contracts = fetch_repo_rules(recording, "owner/repo", "not-a-sha", 3)
     assert config == RepoConfig() and rules == []
     assert recording.refs == []  # invalid ref: no fetch attempted at all
 
@@ -195,5 +219,5 @@ def test_fetch_repo_rules_caps_total_rule_text():
         files={".pascal/rules/big.md": big, "AGENTS.md": "after"},
         listing=["big.md"],
     )
-    _, rules = fetch_repo_rules(github, "owner/repo", BASE_SHA, 3)
+    _, rules, _contracts = fetch_repo_rules(github, "owner/repo", BASE_SHA, 3)
     assert sum(len(r.text) for r in rules) <= MAX_RULES_TOTAL_CHARS

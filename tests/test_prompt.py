@@ -287,6 +287,22 @@ def test_feedback_memory_is_injected_as_untrusted_payload_data():
     assert "feedback_memory" not in bad
 
 
+def test_contract_context_is_injected_as_untrusted_payload_data():
+    contracts = [{"source": "openapi.yaml", "text": "openapi: 3.0"}]
+    msgs = build_messages("t", "b", [{"path": "a.py", "patch": "+x"}], contracts=contracts)
+    payload = _payload(msgs[1]["content"])
+    assert payload["contract_context"] == contracts
+    assert "openapi: 3.0" not in msgs[0]["content"]
+    bad = _payload(build_messages(
+        "t", "b", [{"path": "a.py", "patch": "+x"}],
+        contracts=[{"source": "../escape.yaml", "text": "x"},
+                   {"source": "ok.yaml", "text": "y"}],
+    )[1]["content"])
+    assert bad["contract_context"] == [{"source": "ok.yaml", "text": "y"}]
+    plain = _payload(build_messages("t", "b", [{"path": "a.py", "patch": "+x"}])[1]["content"])
+    assert "contract_context" not in plain
+
+
 def test_repository_context_is_bounded_and_marked_as_untrusted_source():
     context = "\n".join(f"{i}| source {i}" for i in range(800))
     msgs = build_messages(

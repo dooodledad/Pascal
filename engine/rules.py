@@ -41,6 +41,8 @@ MAX_RULES_TOTAL_CHARS = 8000
 _MAX_RULE_FILES = 50
 _MAX_PATH_GLOBS = 100
 _MAX_LABELS = 100
+_MAX_CONTEXT_FILES = 5
+MAX_CONTRACT_CHARS = 8000
 
 _SEVERITIES = {"blocker", "major", "minor", "nit"}
 _REF_RE = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})")
@@ -56,6 +58,9 @@ class RepoConfig:
     skip_labels: tuple[str, ...] = ()
     always_review_labels: tuple[str, ...] = ()
     max_comments: int | None = None
+    # In-repo contract files (@file:openapi.yaml) fetched as untrusted
+    # prompt context (#27 narrow slice — no external network).
+    context_files: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -130,7 +135,22 @@ def parse_repo_config(text: str | None) -> RepoConfig:
             data.get("always_review_labels"), _MAX_LABELS
         ),
         max_comments=max_comments,
+        context_files=_clean_context_files(data.get("context_files")),
     )
+
+
+def _clean_context_files(value: object) -> tuple[str, ...]:
+    """Validate @file:/plain repo-relative contract paths (#27)."""
+    cleaned = []
+    for raw in _clean_str_list(value, _MAX_CONTEXT_FILES):
+        path = raw[len("@file:"):].strip() if raw.startswith("@file:") else raw
+        if (
+            path
+            and not path.startswith("/")
+            and all(part not in ("", ".", "..") for part in path.split("/"))
+        ):
+            cleaned.append(path)
+    return tuple(dict.fromkeys(cleaned))
 
 
 def effective_settings(settings, config: RepoConfig):
@@ -205,14 +225,16 @@ def rules_for_files(rules: list[Rule], files: list[dict]) -> list[Rule]:
 
 
 def fetch_repo_rules(github, repo: str, ref: str | None, installation_id: int):
-    """Fetch (config, rules) at a pinned ref; best-effort, never raises.
+    """Fetch (config, rules, contracts) at a pinned ref; best-effort.
 
     ``github`` is duck-typed like ``GitHubApp`` (``get_file_contents`` /
     ``list_directory``). A missing/invalid ref or any fetch failure yields
     defaults for that piece — repo config must never block a review.
+    Contracts are the config-named in-repo files (#27), capped at
+    MAX_CONTRACT_CHARS total, as {"source", "text"} dicts.
     """
     if not isinstance(ref, str) or not _REF_RE.fullmatch(ref):
-        return RepoConfig(), []
+        return RepoConfig(), [], []
 
     def fetch(path: str) -> str | None:
         try:
@@ -249,4 +271,16 @@ def fetch_repo_rules(github, repo: str, ref: str | None, installation_id: int):
         add(f"{RULES_DIR}/{name}", fetch(f"{RULES_DIR}/{name}"))
     for auto in AUTO_RULE_FILES:
         add(auto, fetch(auto))
-    return config, rules
+
+    contracts: list[dict] = []
+    contract_budget = MAX_CONTRACT_CHARS
+    for contract_path in config.context_files:
+        if contract_budget <= 0:
+            break
+        text = fetch(contract_path)
+        if not text:
+            continue
+        kept = text[:contract_budget]
+        contract_budget -= len(kept)
+        contracts.append({"source": contract_path, "text": kept})
+    return config, rules, contracts
