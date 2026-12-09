@@ -46,6 +46,11 @@ def test_every_public_builder_accepts_context_kwargs():
         params = inspect.signature(getattr(prompt_mod, name)).parameters
         for param in ("title", "body", "files", "rules", "linked_issues", "memory"):
             assert param in params, (name, param)
+            # Dispatch passes the context kwargs BY KEYWORD: a
+            # positional-only declaration would pass `in` yet TypeError.
+            assert params[param].kind is not inspect.Parameter.POSITIONAL_ONLY, (
+                name, param,
+            )
 
 
 def test_no_shadowed_duplicate_definitions_in_prompt_and_reviewer():
@@ -54,7 +59,8 @@ def test_no_shadowed_duplicate_definitions_in_prompt_and_reviewer():
     from pathlib import Path
 
     repo_root = Path(__file__).resolve().parents[1]
-    def bound_names(node):
+
+    def bound_names(node, *, include_imports=True):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             return [node.name]
         if isinstance(node, ast.Assign):
@@ -72,18 +78,39 @@ def test_no_shadowed_duplicate_definitions_in_prompt_and_reviewer():
         if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
             return [node.target.id]
         if isinstance(node, (ast.Import, ast.ImportFrom)):
+            if not include_imports:
+                return []
             return [
                 alias.asname or alias.name.split(".")[0] for alias in node.names
             ]
         return []
 
-    for filename in ("engine/prompt.py", "engine/reviewer.py"):
-        tree = ast.parse((repo_root / filename).read_text(encoding="utf-8"))
-        seen: dict[str, int] = {}
-        for node in tree.body:
-            for name in bound_names(node):
+    def collect(statements, seen, filename, *, nested=False):
+        for node in statements:
+            for name in bound_names(node, include_imports=not nested):
                 assert name not in seen, (filename, name, seen.get(name), node.lineno)
                 seen[name] = node.lineno
+            # Recurse into module-level compound blocks: a duplicate def
+            # inside if/try/with/for is still a module-level binding.
+            # Imports nested in try/except fallbacks are not counted.
+            if isinstance(node, ast.If):
+                collect(node.body, seen, filename, nested=True)
+                collect(node.orelse, seen, filename, nested=True)
+            elif isinstance(node, ast.Try) or type(node).__name__ == "TryStar":
+                collect(node.body, seen, filename, nested=True)
+                for handler in node.handlers:
+                    collect(handler.body, seen, filename, nested=True)
+                collect(node.orelse, seen, filename, nested=True)
+                collect(node.finalbody, seen, filename, nested=True)
+            elif isinstance(node, (ast.With, ast.AsyncWith)):
+                collect(node.body, seen, filename, nested=True)
+            elif isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
+                collect(node.body, seen, filename, nested=True)
+                collect(node.orelse, seen, filename, nested=True)
+
+    for filename in ("engine/prompt.py", "engine/reviewer.py"):
+        tree = ast.parse((repo_root / filename).read_text(encoding="utf-8"))
+        collect(tree.body, {}, filename)
 
 
 def test_messages_shape():
