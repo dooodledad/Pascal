@@ -56,12 +56,10 @@ def filter_added_line_comments(
 ) -> tuple[list[Comment], list[dict[str, str]]]:
     """Keep comments on added lines in changed, repository-relative paths.
 
-    Stricter than before: a comment is kept only if its line falls inside
-    a changed hunk (contiguous range of added lines), not just on any
-    added line anywhere in the file.
+    A comment is kept only if its line is an added line (derived from
+    the patch hunks by `changed_right_lines`) in a changed file.
     """
     added_by_path = {}
-    hunk_ranges_by_path = {}
     for file in files:
         if not isinstance(file, dict):
             continue
@@ -70,7 +68,6 @@ def filter_added_line_comments(
             patch = file.get("patch")
             if patch:
                 added_by_path[path] = changed_right_lines(patch)
-                hunk_ranges_by_path[path] = _hunk_ranges(patch)
 
     valid = []
     rejected = []
@@ -86,49 +83,11 @@ def filter_added_line_comments(
                 reason = "file_not_changed"
             elif comment.line not in added_by_path[path]:
                 reason = "line_not_added"
-            elif hunk_ranges_by_path.get(path):
-                # Stricter check: line must be inside a changed hunk range
-                if not _line_in_hunk(comment.line, hunk_ranges_by_path[path]):
-                    reason = "line_not_in_hunk"
-                else:
-                    valid.append(comment)
-                    continue
             else:
                 valid.append(comment)
                 continue
         rejected.append({"title": comment.title, "reason": reason})
     return valid, rejected
-
-
-def _hunk_ranges(patch: str) -> list[tuple[int, int]]:
-    """Extract (start_line, end_line) ranges for each hunk in a unified diff.
-
-    Returns a list of (start, end) inclusive line ranges on the NEW file side.
-    """
-    import re
-    ranges = []
-    # Match hunk headers: @@ -old_start,old_len +new_start,new_len @@
-    hunk_re = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
-    lines = patch.splitlines()
-    i = 0
-    while i < len(lines):
-        line = lines[i]
-        m = hunk_re.match(line)
-        if m:
-            new_start = int(m.group(1))
-            new_len = int(m.group(2)) if m.group(2) else 1
-            if new_len > 0:
-                ranges.append((new_start, new_start + new_len - 1))
-        i += 1
-    return ranges
-
-
-def _line_in_hunk(line: int, ranges: list[tuple[int, int]]) -> bool:
-    """Check if a line falls within any hunk range."""
-    for start, end in ranges:
-        if start <= line <= end:
-            return True
-    return False
 
 
 def passes_gate(
