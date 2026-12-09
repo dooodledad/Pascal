@@ -30,6 +30,7 @@ from .review_payload import build_inline_comments
 from .store import BudgetExceeded, DeliveryStore, JobClaim
 
 logger = logging.getLogger(__name__)
+_KNOWN_PASS_MODES = frozenset({"single", "per_file", "checklist", "experts"})
 _DEFAULT_LEASE_S = 1800.0
 # Repo-context fetch caps (best-effort; the prompt truncates context lines
 # anyway, these bound the GitHub API work and prompt payload size).
@@ -591,6 +592,19 @@ class DeliveryWorker:
             self._post_review_status(claim, "success", "Pascal review posted")
 
     def _review(self, claim: JobClaim, now: float) -> dict:
+        # The queued pass mode governs execution (#48), with one
+        # back-compat exception: webhook-enqueued jobs are stamped
+        # "single", so for those the worker's configured mode applies.
+        resolved_mode = (
+            claim.pass_mode if claim.pass_mode != "single" else self.settings.pass_mode
+        )
+        if resolved_mode not in _KNOWN_PASS_MODES:
+            self.store.finish(claim.job_id, claim.lease_token, now=now, state="blocked")
+            return {
+                "job_id": claim.job_id,
+                "status": "blocked",
+                "reason": f"unknown pass mode {resolved_mode!r}",
+            }
         if claim.prompt_version != PROMPT_VERSION:
             self.store.finish(claim.job_id, claim.lease_token, now=now, state="blocked")
             return {
@@ -661,6 +675,7 @@ class DeliveryWorker:
         run_settings = replace(
             effective_settings(self.settings, repo_config),
             prompt_version=claim.prompt_version,
+            pass_mode=resolved_mode,
         )
         findings = review_pr(pr, run_settings, budget=budget)
         summary = pr.get("summary")

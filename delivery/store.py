@@ -162,6 +162,7 @@ class JobClaim:
     lease_owner: str
     lease_token: str
     lease_until: float
+    pass_mode: str = "single"
 
 
 class DeliveryConflict(ValueError):
@@ -530,7 +531,7 @@ class DeliveryStore:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT job_id, repo, number, head_sha, installation_id, "
-                "prompt_version, attempt_count FROM review_jobs "
+                "prompt_version, pass_mode, attempt_count FROM review_jobs "
                 "WHERE state = 'queued' OR "
                 "(state = 'processing' AND lease_until <= ?) "
                 "ORDER BY created_at, job_id LIMIT 1",
@@ -540,7 +541,7 @@ class DeliveryStore:
                 conn.commit()
                 return None
             token = uuid.uuid4().hex
-            attempt = row[6] + 1
+            attempt = row[7] + 1
             until = current + lease_seconds
             conn.execute(
                 "UPDATE review_jobs SET state = 'processing', updated_at = ?, "
@@ -560,6 +561,7 @@ class DeliveryStore:
                 worker_id,
                 token,
                 until,
+                row[6],
             )
         except Exception:
             conn.rollback()

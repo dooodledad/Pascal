@@ -1228,6 +1228,71 @@ def test_review_body_includes_addressed_section_and_keeps_default(tmp_path):
     assert worker._review_body({}, "COMMENT") == "Pascal at your service 🐶\n\n"
 
 
+def _enqueue_mode(store, pass_mode):
+    return store.enqueue_review(
+        delivery_id=f"delivery-{pass_mode}",
+        payload_sha256="a" * 64,
+        repo="owner/repo", number=17, head_sha="a" * 40,
+        installation_id=3, prompt_version=PROMPT_VERSION, pass_mode=pass_mode,
+    )
+
+
+def test_worker_executes_claimed_pass_mode(tmp_path, monkeypatch):
+    """Regression #48: enqueued pass_mode reaches review_pr via settings."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _enqueue_mode(store, "per_file")
+    seen = {}
+
+    def capture_review(pr, settings, *, budget):
+        seen["pass_mode"] = settings.pass_mode
+        return _fake_review(store)(pr, settings, budget=budget)
+
+    monkeypatch.setattr("delivery.worker.review_pr", capture_review)
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, FakeGitHub()), _settings(pass_mode="single"),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "dry_run"
+    assert seen["pass_mode"] == "per_file"
+
+
+def test_worker_single_claim_falls_back_to_env_pass_mode(tmp_path, monkeypatch):
+    """Webhook-stamped 'single' jobs keep the env-configured mode."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)  # pass_mode defaults to 'single' at enqueue
+    seen = {}
+
+    def capture_review(pr, settings, *, budget):
+        seen["pass_mode"] = settings.pass_mode
+        return _fake_review(store)(pr, settings, budget=budget)
+
+    monkeypatch.setattr("delivery.worker.review_pr", capture_review)
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, FakeGitHub()), _settings(pass_mode="experts"),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "dry_run"
+    assert seen["pass_mode"] == "experts"
+
+
+def test_worker_blocks_unknown_claimed_pass_mode(tmp_path, monkeypatch):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _enqueue_mode(store, "bogus-mode")
+
+    def fail_review(pr, settings, *, budget):
+        raise AssertionError("unknown pass mode must not be reviewed")
+
+    monkeypatch.setattr("delivery.worker.review_pr", fail_review)
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, FakeGitHub()), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "blocked"
+
+
 def test_worker_truncates_context_to_total_budget(tmp_path, monkeypatch):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     job = _job(store)
