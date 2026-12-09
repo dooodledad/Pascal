@@ -41,6 +41,25 @@ def _serve(store, secret):
     return server, thread
 
 
+def test_default_webhook_port_is_8765_everywhere(monkeypatch):
+    """Regression #53: main() default must match create_server/entrypoint."""
+    import inspect
+
+    import pytest
+
+    from delivery.server import DEFAULT_WEBHOOK_PORT, _env_port, create_server
+
+    assert DEFAULT_WEBHOOK_PORT == 8765
+    assert inspect.signature(create_server).parameters["port"].default == 8765
+    monkeypatch.delenv("GITHUB_WEBHOOK_PORT", raising=False)
+    assert _env_port() == 8765
+    monkeypatch.setenv("GITHUB_WEBHOOK_PORT", "9999")
+    assert _env_port() == 9999
+    monkeypatch.setenv("GITHUB_WEBHOOK_PORT", "not-a-port")
+    with pytest.raises(ValueError):
+        _env_port()
+
+
 def test_local_server_queues_signed_webhook_and_rejects_bad_signature(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     server, thread = _serve(store, SECRET)

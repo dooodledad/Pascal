@@ -43,12 +43,22 @@ class _DeliveryHTTPServer(ThreadingHTTPServer):
             self._request_slots.release()
 
 
+# Single source for the webhook port default: entrypoint.sh's readiness
+# wait, the Dockerfile EXPOSE/HEALTHCHECK, README, and .env.example all
+# assume 8765, so main() must default to the same value (#53).
+DEFAULT_WEBHOOK_PORT = 8765
+
+
+def _env_port() -> int:
+    return int(os.environ.get("GITHUB_WEBHOOK_PORT", str(DEFAULT_WEBHOOK_PORT)))
+
+
 def create_server(
     *,
     store: DeliveryStore,
     secret: str,
     host: str = "127.0.0.1",
-    port: int = 8765,
+    port: int = DEFAULT_WEBHOOK_PORT,
 ) -> ThreadingHTTPServer:
     """Create an HTTP listener; loopback-only by default, TLS belongs upstream."""
     if not secret:
@@ -135,7 +145,7 @@ def main() -> int:
         raise SystemExit("GITHUB_WEBHOOK_SECRET is required")
     host = os.environ.get("GITHUB_WEBHOOK_HOST", "127.0.0.1")
     try:
-        port = int(os.environ.get("GITHUB_WEBHOOK_PORT", "8000"))
+        port = _env_port()
     except ValueError as exc:
         raise SystemExit("GITHUB_WEBHOOK_PORT must be an integer") from exc
     store = DeliveryStore(os.environ.get("REVIEW_DELIVERY_DB", "data/delivery.sqlite3"))
