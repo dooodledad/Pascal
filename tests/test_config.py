@@ -46,6 +46,26 @@ def _clear_route_env(monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-or-key")
 
 
+def test_expert_categories_env_parsing_and_settings_validation(tmp_path, monkeypatch):
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("REVIEW_EXPERT_CATEGORIES", "security,performance,bogus,security")
+    assert Settings.from_env().expert_categories == ("security", "performance")
+
+    monkeypatch.setenv("REVIEW_EXPERT_CATEGORIES", "bogus-only")
+    assert Settings.from_env().expert_categories == (
+        "correctness", "security", "performance",
+    )
+
+    route = Settings.from_env().routes[0]
+    base = dict(base_url=route.base_url, api_key=route.api_key, model=route.model,
+                min_confidence=0.7, allow_nits=False, routes=(route,))
+    with pytest.raises(ValueError):
+        Settings(**base, expert_categories=("correctness",))
+    deduped = Settings(**base, expert_categories=["security", "security", "performance"])
+    assert deduped.expert_categories == ("security", "performance")
+
+
 def test_default_chain_is_the_keyed_hermes_routes_in_order(tmp_path, monkeypatch):
     """No pin: every keyed Hermes route, config order, first is primary."""
     _clear_route_env(monkeypatch)

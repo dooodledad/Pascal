@@ -35,6 +35,26 @@ def _parse_category_thresholds() -> dict | None:
     except (json.JSONDecodeError, ValueError):
         return None
 
+_DEFAULT_EXPERT_CATEGORIES = ("correctness", "security", "performance")
+
+
+def _parse_expert_categories() -> tuple[str, ...]:
+    """REVIEW_EXPERT_CATEGORIES: comma list filtered to known specialists.
+
+    Unknown/duplicate entries are dropped; fewer than two valid entries
+    falls back to the core correctness/security/performance trio (the
+    agreement gate needs at least two specialists to ever pass).
+    """
+    raw = os.environ.get("REVIEW_EXPERT_CATEGORIES", "")
+    if not raw.strip():
+        return _DEFAULT_EXPERT_CATEGORIES
+    from .prompt import EXPERT_CATEGORIES  # local: config stays importable without it
+
+    requested = [part.strip().lower() for part in raw.split(",")]
+    known = tuple(dict.fromkeys(c for c in requested if c in EXPERT_CATEGORIES))
+    return known if len(known) >= 2 else _DEFAULT_EXPERT_CATEGORIES
+
+
 class RouteSpec(NamedTuple):
     """One ROUTES table entry: where to call, which model(s), which key.
 
@@ -308,7 +328,8 @@ class Settings:
     repo_context: bool = False
     verify: bool = False
     prompt_version: str = "v6"
-    pass_mode: str = "single"  # "single" | "per_file" | "checklist"
+    pass_mode: str = "single"  # "single" | "per_file" | "checklist" | "experts"
+    expert_categories: tuple[str, ...] = _DEFAULT_EXPERT_CATEGORIES
     category_thresholds: dict | None = None
     max_comments: int | None = None  # per-repo cap from .pascal/review.toml; None = uncapped
 
@@ -331,6 +352,15 @@ class Settings:
             or self.max_comments <= 0
         ):
             raise ValueError("max_comments must be a positive integer or None")
+        # Experts mode needs >= 2 distinct specialists for the agreement
+        # gate to ever pass an attributed finding.
+        deduped = tuple(dict.fromkeys(
+            c.strip() for c in self.expert_categories
+            if isinstance(c, str) and c.strip()
+        )) if isinstance(self.expert_categories, (tuple, list)) else ()
+        if len(deduped) < 2:
+            raise ValueError("expert_categories must name at least two specialists")
+        object.__setattr__(self, "expert_categories", deduped)
 
     @classmethod
     def from_env(
@@ -390,5 +420,6 @@ class Settings:
             verify=os.environ.get("REVIEW_VERIFY", "false").lower() == "true",
             prompt_version=os.environ.get("REVIEW_PROMPT_VERSION") or "v6",
             pass_mode=os.environ.get("REVIEW_PASS_MODE") or "single",
+            expert_categories=_parse_expert_categories(),
             category_thresholds=_parse_category_thresholds(),
         )

@@ -88,6 +88,105 @@ def test_review_pr_applies_max_comments_and_threads_rules(monkeypatch):
     assert user["review_rules"] == [{"source": "AGENTS.md", "text": "Always add tests."}]
 
 
+def _expert_pr():
+    pr = _pr()
+    pr["files"] = [{"path": "a.py", "patch": "@@ -9 +10 @@\n+x\n@@ -19 +20 @@\n+y\n@@ -29 +30 @@\n+z"}]
+    return pr
+
+
+def _finding(line, title, confidence=0.9, severity="major"):
+    import json as _json
+
+    return _json.dumps([{
+        "path": "a.py", "line": line, "severity": severity,
+        "category": "correctness", "title": title, "body": "b",
+        "confidence": confidence,
+    }])
+
+
+def _findings(*specs):
+    import json as _json
+
+    merged = []
+    for line, title, confidence in specs:
+        merged.extend(_json.loads(_finding(line, title, confidence)))
+    return _json.dumps(merged)
+
+
+def test_review_pr_experts_mode_unions_and_requires_agreement(monkeypatch):
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        system = messages[0]["content"]
+        if "specializing in CORRECTNESS" in system:
+            return _findings((10, "same bug", 0.9), (20, "only correctness", 0.95))
+        if "specializing in SECURITY" in system:
+            return _finding(10, "same bug", 0.8)
+        return _finding(30, "only performance", 0.99)
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    out = reviewer.review_pr(
+        _expert_pr(), _settings(pass_mode="experts", min_confidence=0.7)
+    )
+    # Only the agreed finding survives (performance's lone and
+    # correctness-only findings are dropped by the agreement gate),
+    # deduped to the most confident expert's version.
+    assert [(c.title, c.expert_origin) for c in out] == [("same bug", "correctness")]
+
+
+def test_review_pr_experts_budget_is_split_once(monkeypatch):
+    seen = {}
+
+    class FakeBudget:
+        def for_batch(self, n):
+            seen["for_batch"] = n
+            return "batch-budget"
+
+    budgets = []
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        budgets.append(kwargs.get("budget"))
+        return "[]"
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    out = reviewer.review_pr(
+        _expert_pr(), _settings(pass_mode="experts"), budget=FakeBudget()
+    )
+    assert out == []
+    assert seen["for_batch"] == 3  # core trio by default
+    assert budgets == ["batch-budget"] * 3
+
+
+def test_review_pr_experts_one_failure_does_not_sink_review(monkeypatch):
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        system = messages[0]["content"]
+        if "specializing in PERFORMANCE" in system:
+            raise RuntimeError("route down")
+        if "specializing in CORRECTNESS" in system:
+            return _finding(10, "same bug", 0.9)
+        return _finding(10, "same bug", 0.85)
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    out = reviewer.review_pr(_expert_pr(), _settings(pass_mode="experts"))
+    assert [c.title for c in out] == ["same bug"]
+
+
+def test_review_pr_experts_all_failures_propagate(monkeypatch):
+    from delivery.store import BudgetExceeded
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        raise RuntimeError("all routes down")
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    with __import__("pytest").raises(RuntimeError, match="all routes down"):
+        reviewer.review_pr(_expert_pr(), _settings(pass_mode="experts"))
+
+    def budget_chat(messages, settings, prompt_version, **kwargs):
+        raise BudgetExceeded("cap")
+
+    monkeypatch.setattr(reviewer, "chat", budget_chat)
+    with __import__("pytest").raises(BudgetExceeded):
+        reviewer.review_pr(_expert_pr(), _settings(pass_mode="experts"))
+
+
 def test_review_pr_passes_optional_budget_to_client(monkeypatch):
     seen = {}
     budget = object()

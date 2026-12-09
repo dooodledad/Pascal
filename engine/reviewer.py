@@ -2,14 +2,19 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
+from dataclasses import replace
 
+from .budget import SpendAttemptUnsettled
 from .client import chat
 from .config import Settings
-from .gate import apply_gate, filter_added_line_comments
-from .prompt import PROMPT_VERSION, PROMPT_VERSION_V7, PROMPT_VERSION_V8, PROMPT_VERSION_V11, PROMPT_VERSION_CHECKLIST, build_messages, build_messages_v7, build_messages_v8, build_messages_v9, build_messages_v11, build_messages_v14, build_messages_v15, build_messages_checklist, SYSTEM_V7, SYSTEM_V8, SYSTEM_V9, SYSTEM_V10, SYSTEM_V11
+from .gate import apply_gate, filter_added_line_comments, filter_expert_agreement
+from .prompt import EXPERT_SYSTEMS, PROMPT_VERSION, PROMPT_VERSION_V7, PROMPT_VERSION_V8, PROMPT_VERSION_V11, PROMPT_VERSION_CHECKLIST, build_messages, build_messages_expert, build_messages_v7, build_messages_v8, build_messages_v9, build_messages_v11, build_messages_v14, build_messages_v15, build_messages_checklist, SYSTEM_V7, SYSTEM_V8, SYSTEM_V9, SYSTEM_V10, SYSTEM_V11
 from .schema import Comment
 from .verify import VERIFY_PROMPT_VERSION, build_verify_messages
+
+logger = logging.getLogger(__name__)
 
 VALID_SEVERITIES = ("blocker", "major", "minor", "nit")
 
@@ -400,6 +405,9 @@ def review_pr(pr: dict, settings: Settings, *, budget=None) -> list[Comment]:
     
     if pass_mode == "per_file":
         return review_pr_per_file(pr, settings, budget=budget)
+
+    if pass_mode == "experts":
+        return review_pr_experts(pr, settings, budget=budget)
     
     prompt_version = settings.prompt_version
     if prompt_version == "v11":
@@ -437,6 +445,77 @@ def review_pr(pr: dict, settings: Settings, *, budget=None) -> list[Comment]:
     comments, _ = filter_added_line_comments(comments, pr.get("files") or [])
     comments = sorted(
         apply_gate(comments, settings.min_confidence, settings.allow_nits, settings.category_thresholds, max_comments=getattr(settings, "max_comments", None)),
+        key=lambda c: c.sort_key(),
+    )
+    if getattr(settings, "verify", False) and comments and budget is not None:
+        comments = _apply_verification(comments, pr, settings, budget)
+    return comments
+
+
+def _expert_categories(settings: Settings) -> list[str]:
+    """Configured specialists ∩ known systems, core trio as fallback."""
+    known = [
+        c for c in getattr(settings, "expert_categories", ())
+        if isinstance(c, str) and c in EXPERT_SYSTEMS
+    ]
+    return known if len(known) >= 2 else ["correctness", "security", "performance"]
+
+
+def review_pr_experts(pr: dict, settings: Settings, *, budget=None) -> list[Comment]:
+    """Deep mode (issue #20): specialist passes + agreement gate.
+
+    Each configured specialist reviews the same diff under its own
+    system prompt and a `for_batch`-split share of the review budget,
+    so the per-review cost cap still holds across passes. Findings are
+    tagged with `expert_origin`, unioned through
+    `filter_expert_agreement` (≥2 distinct experts must directly agree),
+    then the normal precision gate. That trades recall for precision —
+    a finding only one specialist saw does not post.
+
+    One specialist failing (route down, transport error, its own budget
+    share exhausted) does not sink the review: the remaining passes
+    still run through agreement. Spend-integrity failures propagate
+    immediately, and if every pass fails the first failure propagates
+    instead of silently returning nothing.
+    """
+    files = [f for f in pr.get("files", []) if f.get("patch")]
+    if not files:
+        return []
+    categories = _expert_categories(settings)
+    batch_budget = budget.for_batch(len(categories)) if budget is not None else None
+
+    union: list[Comment] = []
+    failures: list[Exception] = []
+    for category in categories:
+        messages = build_messages_expert(
+            pr.get("title", ""), pr.get("body") or "", files, category,
+            rules=pr.get("rules"), linked_issues=pr.get("linked_issues"),
+            memory=pr.get("feedback_memory"),
+        )
+        kwargs = {"budget": batch_budget} if budget is not None else {}
+        try:
+            text = chat(messages, settings, settings.prompt_version, **kwargs)
+        except SpendAttemptUnsettled:
+            raise
+        except Exception as exc:  # noqa: BLE001 — one specialist down ≠ review down
+            logger.warning("expert pass %s failed (%s)", category, type(exc).__name__)
+            failures.append(exc)
+            continue
+        for finding in parse_findings_v8(text, pr):
+            comment = to_comment(finding)
+            if comment is not None:
+                union.append(replace(comment, expert_origin=category))
+    if failures and not union:
+        raise failures[0]
+
+    comments, _ = filter_added_line_comments(union, files)
+    comments = filter_expert_agreement(comments, min_experts=2)
+    comments = sorted(
+        apply_gate(
+            comments, settings.min_confidence, settings.allow_nits,
+            settings.category_thresholds,
+            max_comments=getattr(settings, "max_comments", None),
+        ),
         key=lambda c: c.sort_key(),
     )
     if getattr(settings, "verify", False) and comments and budget is not None:
