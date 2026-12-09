@@ -42,8 +42,31 @@ def _install_fake_openai(monkeypatch, store):
             self.chat = types.SimpleNamespace(
                 completions=_FakeCompletions(store))
 
+        def close(self):
+            store["closed"] = store.get("closed", 0) + 1
+
     fake_openai.OpenAI = _FakeClient
     monkeypatch.setitem(sys.modules, "openai", fake_openai)
+
+
+def test_legacy_client_closed_on_success_and_on_exhausted_retries(
+    tmp_path, monkeypatch
+):
+    """Regression #60: the legacy OpenAI client must always be closed."""
+    monkeypatch.chdir(tmp_path)
+    calls = {"n": 0}
+    _install_fake_openai(monkeypatch, calls)
+    msgs = [{"role": "user", "content": "hi"}]
+    assert client_mod.chat(msgs, _settings(), "v1") == "[]"
+    assert calls["closed"] == 1
+
+    failing = {"n": 0}
+    _install_failing_openai(monkeypatch, failing, fail_n=99)
+    with pytest.raises(Exception):
+        client_mod.chat(
+            [{"role": "user", "content": "other"}], _settings(), "v1"
+        )
+    assert failing["closed"] == 1
 
 
 def test_cache_hit_skips_api(tmp_path, monkeypatch):
@@ -143,6 +166,9 @@ def _install_failing_openai(monkeypatch, store, fail_n):
         def __init__(self, **kwargs):
             self.chat = types.SimpleNamespace(
                 completions=_FailingCompletions(store, fail_n))
+
+        def close(self):
+            store["closed"] = store.get("closed", 0) + 1
 
     fake_openai.OpenAI = _FakeClient
     monkeypatch.setitem(sys.modules, "openai", fake_openai)

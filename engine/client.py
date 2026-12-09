@@ -299,53 +299,58 @@ def _call_route(
                 raise last_transient if last_transient else RuntimeError("all routes exhausted retries")
         raise last_transient if last_transient else RuntimeError("no routes configured")
 
-    client = OpenAI(base_url=route.base_url, api_key=route.api_key or "missing-key")
-    is_direct_openai = (
-        route.provider == "openai"
-        and route.base_url == "https://api.openai.com/v1"
-    )
-    temperature = providers.chat_temperature_for_request(
-        route.provider, route.base_url, model, settings.reasoning
-    )
-    kwargs = {"model": model, "messages": messages}
-    if temperature is not None:
-        kwargs["temperature"] = temperature
-    extra_body: dict = {}
-    if settings.reasoning:
-        if is_direct_openai:
-            kwargs["reasoning_effort"] = settings.reasoning
-        else:
-            # OpenRouter unified reasoning param; unsupported models ignore it.
-            extra_body["reasoning"] = {"effort": settings.reasoning}
-    if slug is not None and not model.endswith(":free"):
-        # Group winner: pin the provider it was priced on. ``:free``
-        # winners stay unpinned — already zero-rated, and a pin would
-        # strand the request if that provider drops the model.
-        extra_body["provider"] = {"only": [slug], "allow_fallbacks": False}
-    elif providers.is_openrouter(route.base_url):
-        # Pin the cheapest provider from the live catalog; None = run
-        # unpinned (see providers.provider_pin failure policy).
-        pin = providers.provider_pin(
-            route.base_url, model, route.api_key or "",
-            providers.estimate_prompt_tokens(messages),
-            allowed_providers=route.allowed_providers,
-            max_rate=settings.max_blended_rate / 1_000_000)
-        if pin is not None:
-            extra_body.update(pin)
-    if extra_body:
-        kwargs["extra_body"] = extra_body
+    client = None
+    try:
+        client = OpenAI(base_url=route.base_url, api_key=route.api_key or "missing-key")
+        is_direct_openai = (
+            route.provider == "openai"
+            and route.base_url == "https://api.openai.com/v1"
+        )
+        temperature = providers.chat_temperature_for_request(
+            route.provider, route.base_url, model, settings.reasoning
+        )
+        kwargs = {"model": model, "messages": messages}
+        if temperature is not None:
+            kwargs["temperature"] = temperature
+        extra_body: dict = {}
+        if settings.reasoning:
+            if is_direct_openai:
+                kwargs["reasoning_effort"] = settings.reasoning
+            else:
+                # OpenRouter unified reasoning param; unsupported models ignore it.
+                extra_body["reasoning"] = {"effort": settings.reasoning}
+        if slug is not None and not model.endswith(":free"):
+            # Group winner: pin the provider it was priced on. ``:free``
+            # winners stay unpinned — already zero-rated, and a pin would
+            # strand the request if that provider drops the model.
+            extra_body["provider"] = {"only": [slug], "allow_fallbacks": False}
+        elif providers.is_openrouter(route.base_url):
+            # Pin the cheapest provider from the live catalog; None = run
+            # unpinned (see providers.provider_pin failure policy).
+            pin = providers.provider_pin(
+                route.base_url, model, route.api_key or "",
+                providers.estimate_prompt_tokens(messages),
+                allowed_providers=route.allowed_providers,
+                max_rate=settings.max_blended_rate / 1_000_000)
+            if pin is not None:
+                extra_body.update(pin)
+        if extra_body:
+            kwargs["extra_body"] = extra_body
 
-    last_err: Exception | None = None
-    for attempt in range(MAX_ATTEMPTS):
-        try:
-            resp = client.chat.completions.create(**kwargs, timeout=settings.timeout_s)
-            return resp.choices[0].message.content or ""
-        except Exception as e:  # noqa: BLE001 — transient provider errors, retried
-            last_err = e
-            if attempt == MAX_ATTEMPTS - 1:
-                raise
-            time.sleep(min(2 ** attempt, 30) + random.random())
-    raise last_err if last_err else RuntimeError("retry loop exited without a response")
+        last_err: Exception | None = None
+        for attempt in range(MAX_ATTEMPTS):
+            try:
+                resp = client.chat.completions.create(**kwargs, timeout=settings.timeout_s)
+                return resp.choices[0].message.content or ""
+            except Exception as e:  # noqa: BLE001 — transient provider errors, retried
+                last_err = e
+                if attempt == MAX_ATTEMPTS - 1:
+                    raise
+                time.sleep(min(2 ** attempt, 30) + random.random())
+        raise last_err if last_err else RuntimeError("retry loop exited without a response")
+    finally:
+        if client is not None:
+            client.close()
 
 
 def _spend_details(
