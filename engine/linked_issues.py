@@ -31,7 +31,9 @@ _KEYWORD_RE = re.compile(
     r"\b(?:clos(?:e|es|ed)|fix(?:es|ed)?|resolv(?:e|es|ed)|refs|references)\b",
     re.IGNORECASE,
 )
-_NUMBER_LIST_RE = re.compile(r"(?:\s*#(\d+)\s*(?:,|\band\b)?)+", re.IGNORECASE)
+# Same-line only: [ \t] (not \s) so a bare #N on a following line is
+# not swept into the previous keyword's list as a continuation.
+_NUMBER_LIST_RE = re.compile(r"(?:[ \t]*#(\d+)[ \t]*(?:,|\band\b)?)+", re.IGNORECASE)
 
 
 def parse_linked_issue_numbers(text: str) -> list[int]:

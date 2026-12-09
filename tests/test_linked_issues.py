@@ -26,6 +26,12 @@ def test_parse_linked_issue_numbers_ignores_bare_mentions():
     assert parse_linked_issue_numbers(None) == []
 
 
+def test_parse_linked_issue_numbers_list_stays_on_keyword_line():
+    # Bare mentions on later lines are not continuations of the list.
+    assert parse_linked_issue_numbers("Closes #12\n\n#34 is a duplicate") == [12]
+    assert parse_linked_issue_numbers("Closes #12 #34") == [12, 34]
+
+
 def test_parse_linked_issue_numbers_caps_at_fetch_limit():
     text = " ".join(f"Closes #{i}" for i in range(1, 20))
     assert parse_linked_issue_numbers(text) == [1, 2, 3, 4, 5]
