@@ -1,0 +1,85 @@
+"""Delivery-platform boundary (issue #23).
+
+The worker and webhook intake were written against `GitHubApp`
+directly. This protocol names the surface they actually use, in
+GitHub-normalized shapes (a "pull request" is a merge request on
+GitLab, a "review comment" is a discussion note, ...), so a second
+platform adapter (`delivery/gitlab.py`) can serve the same queue,
+worker, and commands without the worker knowing which host it is
+talking to.
+
+`GitHubApp` satisfies this protocol structurally (verified by a
+conformance test); `GitLabClient` implements it over the GitLab API.
+Optional capabilities the worker probes with `getattr` (status posts,
+review-comment listing, issue fetch, directory listing) are part of
+the protocol but adapters may degrade them (e.g. GitLab reaction
+summaries are not available in discussion payloads).
+"""
+
+from __future__ import annotations
+
+from typing import Protocol
+
+
+class DeliveryClient(Protocol):
+    """Normalized pull-request operations used by worker/webhook paths."""
+
+    def get_pull_request(self, repo: str, number: int, installation_id: int) -> dict:
+        """PR/MR record: number, title, body, state ("open"/...), draft (bool),
+        head {sha}, base {sha, ref}, labels [{name}]."""
+        ...
+
+    def list_pull_files(
+        self, repo: str, number: int, installation_id: int
+    ) -> list[dict]:
+        """Changed files as {"filename": ..., "patch": ...} dicts."""
+        ...
+
+    def get_file_contents(
+        self, repo: str, path: str, ref: str, installation_id: int
+    ) -> str | None:
+        """File text at a pinned ref, or None when unusable/missing."""
+        ...
+
+    def list_directory(
+        self, repo: str, path: str, ref: str, installation_id: int
+    ) -> list[str]:
+        """Plain file names directly under a directory at a ref."""
+        ...
+
+    def get_issue(self, repo: str, number: int, installation_id: int) -> dict:
+        """Issue record: number, title, body, state."""
+        ...
+
+    def list_reviews(
+        self, repo: str, number: int, installation_id: int
+    ) -> list[dict]:
+        """Posted review/summary records ({id, body}) for idempotency checks."""
+        ...
+
+    def create_review(
+        self, repo: str, number: int, installation_id: int, *,
+        commit_id: str, body: str, comments: list[dict], event: str = "COMMENT",
+    ) -> int:
+        """Post inline comments + summary body; return the review/note id."""
+        ...
+
+    def create_issue_comment(
+        self, repo: str, number: int, installation_id: int, body: str
+    ) -> int:
+        """Post a conversation comment on the PR/MR; return its id."""
+        ...
+
+    def list_review_comments(
+        self, repo: str, number: int, installation_id: int
+    ) -> list[dict]:
+        """Inline review comments ({id, path, line, body, reactions})."""
+        ...
+
+    def create_status(
+        self, repo: str, sha: str, installation_id: int, state: str,
+        description: str, *, context: str = "pascal/review",
+        target_url: str | None = None,
+    ) -> None:
+        """Post a commit status for the head SHA."""
+        ...

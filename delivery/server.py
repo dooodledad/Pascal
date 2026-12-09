@@ -259,6 +259,7 @@ def create_server(
     port: int = DEFAULT_WEBHOOK_PORT,
     settings: Settings | None = None,
     env_path: str | Path = ".env",
+    platform: str = "github",
 ) -> ThreadingHTTPServer:
     """Create an HTTP listener; loopback-only by default, TLS belongs upstream."""
     if not secret:
@@ -393,15 +394,27 @@ def create_server(
                     "X-GitHub-Event",
                     "X-GitHub-Delivery",
                     "X-Hub-Signature-256",
+                    "X-Gitlab-Token",
+                    "X-Gitlab-Event-UUID",
+                    "X-Gitlab-Event",
                 )
             }
             try:
-                status, value = handle_webhook(headers, body, secret, store)
+                if platform == "gitlab":
+                    from .gitlab import handle_gitlab_webhook
+
+                    status, value = handle_gitlab_webhook(headers, body, secret, store)
+                else:
+                    status, value = handle_webhook(headers, body, secret, store)
             except Exception:
                 # Never let one delivery kill the listener or drop the request
                 # silently: return a 500 so GitHub knows to retry alerts, and
                 # log the traceback so the failure is actually debuggable.
-                delivery = headers.get("X-GitHub-Delivery", "unknown")
+                delivery = (
+                    headers.get("X-GitHub-Delivery")
+                    or headers.get("X-Gitlab-Event-UUID")
+                    or "unknown"
+                )
                 logger.exception("webhook %s handler raised", delivery)
                 status, value = 500, {"status": "handler_error"}
             self._send(status, value)
@@ -427,6 +440,9 @@ def main() -> int:
         port = _env_port()
     except ValueError as exc:
         raise SystemExit("GITHUB_WEBHOOK_PORT must be an integer") from exc
+    platform = os.environ.get("PASCAL_PLATFORM", "github").lower()
+    if platform not in ("github", "gitlab"):
+        raise SystemExit("PASCAL_PLATFORM must be 'github' or 'gitlab'")
     store = DeliveryStore(os.environ.get("REVIEW_DELIVERY_DB", "data/delivery.sqlite3"))
     # Dashboard model display (#76) is best-effort: a keyless/misconfigured
     # environment must not stop webhook intake.
@@ -437,7 +453,7 @@ def main() -> int:
         dashboard_settings = None
     server = create_server(
         store=store, secret=secret, host=host, port=port,
-        settings=dashboard_settings,
+        settings=dashboard_settings, platform=platform,
     )
     logger.info("webhook server listening at http://%s:%s%s", host, port, WEBHOOK_PATH)
     try:

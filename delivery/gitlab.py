@@ -1,0 +1,500 @@
+"""GitLab delivery adapter (issue #23).
+
+Implements the normalized `DeliveryClient` protocol over the GitLab
+REST API: merge requests map to pull requests, MR diffs to changed
+files, discussions to inline review comments, and the summary note
+carries the idempotency marker exactly like a GitHub review body.
+
+Auth is a single API token (`PRIVATE-TOKEN` header) for the whole
+instance — GitLab has no installation/JWT dance, so the
+`installation_id` parameter (the queue's tenancy key, populated from
+the webhook's project id) is accepted and ignored here.
+
+Known v1 limits (follow-ons, not silent gaps):
+- `@pascal review/explain` comment commands are GitHub-webhook only
+  for now; GitLab MR intake covers the lifecycle events.
+- Reaction summaries aren't in discussion payloads (separate award
+  endpoint), so feedback polling records nothing on GitLab yet.
+- `create_review` is not atomic: discussions post one by one before
+  the summary note; a mid-loop failure surfaces as post-uncertain
+  and recovery re-checks notes for the marker (discussions may
+  duplicate in that narrow crash window).
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import logging
+import re
+import sqlite3
+import urllib.error
+import urllib.request
+from urllib.parse import quote, urlencode
+
+from engine.prompt import PROMPT_VERSION
+
+from .github import MAX_CONTENT_BYTES, _NoRedirectHandler
+from .store import DeliveryConflict
+from .webhook import MAX_BODY_BYTES
+
+logger = logging.getLogger(__name__)
+
+GITLAB_API_VERSION_PATH = "/api/v4"
+_MAX_PAGES = 30
+_SHA_RE = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})")
+_PROJECT_PART_RE = re.compile(r"[A-Za-z0-9_.-]+")
+
+
+class GitLabClient:
+    """GitLab REST client satisfying the DeliveryClient protocol."""
+
+    def __init__(
+        self,
+        token: str,
+        *,
+        base_url: str = "https://gitlab.com/api/v4",
+        timeout_s: float = 10.0,
+    ):
+        if not isinstance(token, str) or not token.strip():
+            raise ValueError("GitLab token is required")
+        self._token = token
+        self._base = base_url.rstrip("/")
+        self._timeout_s = float(timeout_s)
+        self._opener = urllib.request.build_opener(_NoRedirectHandler())
+
+    # ── HTTP plumbing ──────────────────────────────────────────────────
+
+    def _api_json(self, method: str, path: str, payload: dict | None = None):
+        request = urllib.request.Request(
+            f"{self._base}{path}",
+            data=json.dumps(payload).encode("utf-8") if payload is not None else None,
+            method=method,
+            headers={
+                "Accept": "application/json",
+                "PRIVATE-TOKEN": self._token,
+                **({"Content-Type": "application/json"} if payload is not None else {}),
+            },
+        )
+        with self._opener.open(request, timeout=self._timeout_s) as response:
+            raw = response.read()
+        if not raw:
+            return None
+        return json.loads(raw)
+
+    @staticmethod
+    def _project_path(repo: str) -> str:
+        parts = repo.split("/") if isinstance(repo, str) else []
+        if len(parts) < 2 or any(
+            p in (".", "..") or not p or not _PROJECT_PART_RE.fullmatch(p)
+            for p in parts
+        ):
+            raise ValueError("repo must be a group/project path")
+        return quote(repo, safe="")
+
+    @staticmethod
+    def _validate_number(number: int) -> None:
+        if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
+            raise ValueError("PR number must be a positive integer")
+
+    def _paged_dicts(self, path: str, params: dict) -> list[dict]:
+        results: list[dict] = []
+        for page in range(1, _MAX_PAGES + 1):
+            query = urlencode({**params, "per_page": 100, "page": page})
+            result = self._api_json("GET", f"{path}?{query}")
+            if not isinstance(result, list) or any(
+                not isinstance(item, dict) for item in result
+            ):
+                raise ValueError("GitLab returned an invalid list response")
+            results.extend(result)
+            if len(result) < 100:
+                return results
+        raise ValueError("GitLab response exceeds the supported page bound")
+
+    def _get_mr(self, repo: str, number: int) -> dict:
+        self._validate_number(number)
+        result = self._api_json(
+            "GET",
+            f"/projects/{self._project_path(repo)}/merge_requests/{number}",
+        )
+        if not isinstance(result, dict):
+            raise ValueError("GitLab returned an invalid merge request record")
+        return result
+
+    # ── DeliveryClient protocol ────────────────────────────────────────
+
+    def get_pull_request(self, repo: str, number: int, installation_id: int) -> dict:
+        mr = self._get_mr(repo, number)
+        diff_refs = mr.get("diff_refs") if isinstance(mr.get("diff_refs"), dict) else {}
+        labels = mr.get("labels") if isinstance(mr.get("labels"), list) else []
+        state = mr.get("state") if isinstance(mr.get("state"), str) else ""
+        return {
+            "number": mr.get("iid"),
+            "title": mr.get("title") if isinstance(mr.get("title"), str) else "",
+            "body": mr.get("description") if isinstance(mr.get("description"), str) else "",
+            "state": {"opened": "open"}.get(state, state),
+            "draft": bool(mr.get("draft", mr.get("work_in_progress", False))),
+            "head": {"sha": diff_refs.get("head_sha") or mr.get("sha") or ""},
+            "base": {
+                "sha": diff_refs.get("base_sha") or "",
+                "ref": mr.get("target_branch") or "",
+            },
+            "labels": [
+                {"name": label} for label in labels if isinstance(label, str)
+            ],
+        }
+
+    def list_pull_files(
+        self, repo: str, number: int, installation_id: int
+    ) -> list[dict]:
+        self._validate_number(number)
+        diffs = self._paged_dicts(
+            f"/projects/{self._project_path(repo)}/merge_requests/{number}/diffs",
+            {},
+        )
+        files = []
+        for diff in diffs:
+            filename = diff.get("new_path") or diff.get("old_path") or ""
+            patch = diff.get("diff")
+            files.append({
+                "filename": filename,
+                "patch": patch if isinstance(patch, str) else "",
+            })
+        return files
+
+    def get_file_contents(
+        self, repo: str, path: str, ref: str, installation_id: int
+    ) -> str | None:
+        if (
+            not isinstance(path, str)
+            or not path
+            or path.startswith("/")
+            or any(part in (".", "..") for part in path.split("/"))
+        ):
+            raise ValueError("contents path must be repository-relative")
+        if not isinstance(ref, str) or not _SHA_RE.fullmatch(ref):
+            raise ValueError("contents ref must be a 40- or 64-character hex SHA")
+        try:
+            result = self._api_json(
+                "GET",
+                f"/projects/{self._project_path(repo)}/repository/files/"
+                f"{quote(path, safe='')}"
+                + "?" + urlencode({"ref": ref}),
+            )
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return None
+            raise
+        if not isinstance(result, dict):
+            return None
+        size = result.get("size")
+        if isinstance(size, int) and not isinstance(size, bool) and size > MAX_CONTENT_BYTES:
+            return None
+        if result.get("encoding") != "base64":
+            return None
+        content = result.get("content")
+        if not isinstance(content, str):
+            return None
+        try:
+            raw = base64.b64decode(content)
+        except (ValueError, TypeError):
+            return None
+        if len(raw) > MAX_CONTENT_BYTES or b"\x00" in raw:
+            return None
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+
+    def list_directory(
+        self, repo: str, path: str, ref: str, installation_id: int
+    ) -> list[str]:
+        if (
+            not isinstance(path, str)
+            or not path
+            or path.startswith("/")
+            or any(part in (".", "..") for part in path.split("/"))
+        ):
+            raise ValueError("contents path must be repository-relative")
+        if not isinstance(ref, str) or not _SHA_RE.fullmatch(ref):
+            raise ValueError("contents ref must be a 40- or 64-character hex SHA")
+        try:
+            entries = self._paged_dicts(
+                f"/projects/{self._project_path(repo)}/repository/tree",
+                {"path": path, "ref": ref},
+            )
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return []
+            raise
+        return [
+            entry["name"]
+            for entry in entries
+            if entry.get("type") == "blob"
+            and isinstance(entry.get("name"), str)
+            and entry["name"]
+            and "/" not in entry["name"]
+            and entry["name"] not in (".", "..")
+        ]
+
+    def get_issue(self, repo: str, number: int, installation_id: int) -> dict:
+        self._validate_number(number)
+        result = self._api_json(
+            "GET",
+            f"/projects/{self._project_path(repo)}/issues/{number}",
+        )
+        if not isinstance(result, dict):
+            raise ValueError("GitLab returned an invalid issue record")
+        return {
+            "number": result.get("iid"),
+            "title": result.get("title") if isinstance(result.get("title"), str) else "",
+            "body": (
+                result.get("description")
+                if isinstance(result.get("description"), str) else ""
+            ),
+            "state": result.get("state") if isinstance(result.get("state"), str) else "",
+        }
+
+    def _mr_notes(self, repo: str, number: int) -> list[dict]:
+        return self._paged_dicts(
+            f"/projects/{self._project_path(repo)}/merge_requests/{number}/notes",
+            {"sort": "asc", "order_by": "created_at"},
+        )
+
+    def list_reviews(
+        self, repo: str, number: int, installation_id: int
+    ) -> list[dict]:
+        self._validate_number(number)
+        return [
+            {"id": note.get("id"), "body": note.get("body") or ""}
+            for note in self._mr_notes(repo, number)
+            if not note.get("system")
+            and isinstance(note.get("id"), int)
+            and not isinstance(note.get("id"), bool)
+        ]
+
+    def create_review(
+        self, repo: str, number: int, installation_id: int, *,
+        commit_id: str, body: str, comments: list[dict], event: str = "COMMENT",
+    ) -> int:
+        self._validate_number(number)
+        if not isinstance(commit_id, str) or not _SHA_RE.fullmatch(commit_id):
+            raise ValueError("commit_id must be a 40- or 64-character hex SHA")
+        if not isinstance(body, str) or not body.strip():
+            raise ValueError("review body is required for the idempotency marker")
+        if event not in ("COMMENT", "APPROVE"):
+            raise ValueError("review event must be COMMENT or APPROVE")
+        if not comments and event != "APPROVE":
+            raise ValueError("a COMMENT review requires at least one inline comment")
+        project = self._project_path(repo)
+        if comments:
+            diff_refs = self._get_mr(repo, number).get("diff_refs") or {}
+            base_sha = diff_refs.get("base_sha")
+            start_sha = diff_refs.get("start_sha")
+            if not (isinstance(base_sha, str) and isinstance(start_sha, str)):
+                raise ValueError("GitLab merge request has no diff refs for positions")
+            for comment in comments:
+                path = comment.get("path")
+                line = comment.get("line")
+                if (
+                    not isinstance(path, str) or not path
+                    or path.startswith("/")
+                    or any(part in (".", "..") for part in path.split("/"))
+                    or isinstance(line, bool) or not isinstance(line, int) or line <= 0
+                    or not isinstance(comment.get("body"), str)
+                ):
+                    raise ValueError("inline comment is invalid for GitLab discussion")
+                self._api_json(
+                    "POST",
+                    f"/projects/{project}/merge_requests/{number}/discussions",
+                    {
+                        "body": comment["body"],
+                        "position": {
+                            "base_sha": base_sha,
+                            "head_sha": commit_id,
+                            "start_sha": start_sha,
+                            "old_path": path,
+                            "new_path": path,
+                            "new_line": line,
+                        },
+                    },
+                )
+        note = self._api_json(
+            "POST",
+            f"/projects/{project}/merge_requests/{number}/notes",
+            {"body": body},
+        )
+        if not isinstance(note, dict) or not isinstance(note.get("id"), int) \
+                or isinstance(note.get("id"), bool):
+            raise ValueError("GitLab note response has no valid id")
+        if event == "APPROVE":
+            # Best-effort: the summary note (with marker) is the record;
+            # an approve failure must not lose it.
+            try:
+                self._api_json(
+                    "PUT",
+                    f"/projects/{project}/merge_requests/{number}/approve",
+                )
+            except Exception as exc:  # noqa: BLE001 — note already posted
+                logger.warning("GitLab MR approve failed (%s)", type(exc).__name__)
+        return note["id"]
+
+    def create_issue_comment(
+        self, repo: str, number: int, installation_id: int, body: str
+    ) -> int:
+        self._validate_number(number)
+        if not isinstance(body, str) or not body.strip():
+            raise ValueError("comment body is required")
+        result = self._api_json(
+            "POST",
+            f"/projects/{self._project_path(repo)}/merge_requests/{number}/notes",
+            {"body": body},
+        )
+        if not isinstance(result, dict) or not isinstance(result.get("id"), int) \
+                or isinstance(result.get("id"), bool):
+            raise ValueError("GitLab note response has no valid id")
+        return result["id"]
+
+    def list_review_comments(
+        self, repo: str, number: int, installation_id: int
+    ) -> list[dict]:
+        self._validate_number(number)
+        discussions = self._paged_dicts(
+            f"/projects/{self._project_path(repo)}/merge_requests/{number}/discussions",
+            {},
+        )
+        comments = []
+        for discussion in discussions:
+            notes = discussion.get("notes") if isinstance(discussion.get("notes"), list) else []
+            for note in notes:
+                if not isinstance(note, dict) or note.get("system"):
+                    continue
+                position = note.get("position")
+                if not isinstance(position, dict):
+                    continue
+                path, line = position.get("new_path"), position.get("new_line")
+                if not isinstance(path, str) or isinstance(line, bool) \
+                        or not isinstance(line, int):
+                    continue
+                comments.append({
+                    "id": note.get("id"),
+                    "path": path,
+                    "line": line,
+                    "body": note.get("body") or "",
+                    # GitLab reaction summaries live behind a separate
+                    # award endpoint; v1 polls no reactions (see module doc).
+                    "reactions": {},
+                })
+        return comments
+
+    def create_status(
+        self, repo: str, sha: str, installation_id: int, state: str,
+        description: str, *, context: str = "pascal/review",
+        target_url: str | None = None,
+    ) -> None:
+        if not isinstance(sha, str) or not _SHA_RE.fullmatch(sha):
+            raise ValueError("status sha must be a 40- or 64-character hex SHA")
+        state_map = {
+            "pending": "pending",
+            "success": "success",
+            "failure": "failed",
+            "error": "failed",
+        }
+        if state not in state_map:
+            raise ValueError("status state must be pending, success, error, or failure")
+        payload: dict = {
+            "state": state_map[state],
+            "context": context,
+            "description": str(description)[:140],
+        }
+        if target_url:
+            payload["target_url"] = target_url
+        self._api_json(
+            "POST",
+            f"/projects/{self._project_path(repo)}/statuses/{sha}",
+            payload,
+        )
+
+
+# ── Webhook intake ─────────────────────────────────────────────────────
+
+_GITLAB_ACTIONS = {"open": "opened", "reopen": "reopened", "update": "synchronize"}
+
+
+def handle_gitlab_webhook(headers, body: bytes, secret: str, store) -> tuple[int, dict]:
+    """Verify and queue one GitLab merge-request event (#23).
+
+    Auth is the shared-secret token header (`X-Gitlab-Token`, constant-
+    time compared as bytes), mirroring the GitHub HMAC boundary: no
+    payload field is trusted before the check. Lifecycle actions map
+    onto the same queue the GitHub path uses, with the GitLab project
+    id as the tenancy key (`installation_id` — the GitLab client
+    ignores it; the token is instance-wide).
+    """
+    if not isinstance(secret, str) or not secret:
+        raise ValueError("GitLab webhook secret is required")
+    if not isinstance(body, bytes):
+        return 400, {"status": "invalid_body"}
+    if len(body) > MAX_BODY_BYTES:
+        return 413, {"status": "body_too_large"}
+    normalized = {str(k).lower(): str(v) for k, v in headers.items()}
+    provided = normalized.get("x-gitlab-token", "")
+    try:
+        authorized = hmac.compare_digest(
+            provided.encode("latin-1"), secret.encode("utf-8")
+        )
+    except (UnicodeEncodeError, TypeError):
+        authorized = False
+    if not authorized:
+        logger.warning("gitlab webhook rejected: invalid_token")
+        return 401, {"status": "invalid_token"}
+    delivery_id = normalized.get("x-gitlab-event-uuid", "") or "unknown"
+    if delivery_id == "unknown":
+        return 400, {"status": "missing_delivery_id"}
+    try:
+        payload = json.loads(body)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return 400, {"status": "invalid_json"}
+    if not isinstance(payload, dict) or payload.get("object_kind") != "merge_request":
+        return 202, {"status": "ignored"}
+    attrs = payload.get("object_attributes")
+    if not isinstance(attrs, dict) or _GITLAB_ACTIONS.get(attrs.get("action")) is None:
+        return 202, {"status": "ignored"}
+    if attrs.get("draft") is True or attrs.get("work_in_progress") is True:
+        return 202, {"status": "ignored"}
+    project = payload.get("project")
+    diff_refs = attrs.get("diff_refs") if isinstance(attrs.get("diff_refs"), dict) else {}
+    repo = project.get("path_with_namespace") if isinstance(project, dict) else None
+    number = attrs.get("iid")
+    head_sha = diff_refs.get("head_sha")
+    project_id = project.get("id") if isinstance(project, dict) else None
+    if (
+        not isinstance(repo, str)
+        or isinstance(number, bool) or not isinstance(number, int) or number <= 0
+        or not isinstance(head_sha, str)
+        or isinstance(project_id, bool) or not isinstance(project_id, int) or project_id <= 0
+    ):
+        return 400, {"status": "invalid_payload"}
+    try:
+        result = store.enqueue_review(
+            delivery_id=delivery_id,
+            payload_sha256=hashlib.sha256(body).hexdigest(),
+            repo=repo,
+            number=number,
+            head_sha=head_sha,
+            installation_id=project_id,
+            prompt_version=PROMPT_VERSION,
+            pass_mode="single",
+        )
+    except DeliveryConflict:
+        return 409, {"status": "delivery_conflict"}
+    except ValueError:
+        return 400, {"status": "invalid_payload"}
+    except sqlite3.Error:
+        logger.error("gitlab webhook queue_unavailable", exc_info=True)
+        return 503, {"status": "queue_unavailable"}
+    if result.duplicate_delivery or not result.created:
+        return 202, {"status": "duplicate"}
+    return 202, {"status": "queued"}

@@ -249,6 +249,10 @@ RouteSpec("nvidia",    "https://integrate.api.nvidia.com/v1", "z-ai/glm-5.3-flas
 
 The delivery server serves a small dashboard at `http://127.0.0.1:8765/` showing the job pipeline (queued/processing/failed counts), the active model/provider route chain, and recent review history with comments. Data APIs (`/api/status`, `/api/history`) require the `X-Pascal-Secret` header with your `GITHUB_WEBHOOK_SECRET` (the page's secret field). The backup-model picker persists `REVIEW_MODEL` to `.env` — restart the server/worker to apply it (settings resolve at process start; a real process env var still wins over `.env`).
 
+### GitLab mode (experimental)
+
+Set `PASCAL_PLATFORM=gitlab` on both the server and the worker to run the same pipeline against GitLab instead of GitHub: merge-request webhook intake (`X-Gitlab-Token` must equal `GITHUB_WEBHOOK_SECRET`), MR diffs as changed files, discussions as inline comments, commit statuses via the GitLab statuses API. Auth is a single API token (`GITLAB_TOKEN`, `PRIVATE-TOKEN` header) against `GITLAB_API_URL` (default `https://gitlab.com/api/v4`). v1 limits: `@pascal` comment commands and reaction-feedback polling are not yet wired for GitLab events, and review posting is discussions-then-note (not atomic).
+
 ### Per-repo config & rules (`.pascal/`)
 
 A repository can override review behavior without touching the server env:

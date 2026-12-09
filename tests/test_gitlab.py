@@ -1,0 +1,213 @@
+"""TDD for delivery/gitlab.py + platform protocol (issue #23)."""
+import base64
+import json
+import urllib.error
+
+from delivery.gitlab import GitLabClient, handle_gitlab_webhook
+from delivery.store import DeliveryStore
+
+
+class _Response:
+    def __init__(self, body):
+        self.body = body if isinstance(body, bytes) else json.dumps(body).encode()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def read(self):
+        return self.body
+
+
+class FakeOpener:
+    """Scripted opener: routes are (substring, body-or-callable) pairs."""
+
+    def __init__(self, routes):
+        self.routes = routes
+        self.requests = []
+
+    def open(self, request, timeout):
+        url = request.full_url
+        self.requests.append(request)
+        for needle, body in self.routes:
+            if needle in url:
+                if isinstance(body, Exception):
+                    raise body
+                if callable(body):
+                    return _Response(body(request))
+                return _Response(body)
+        raise AssertionError(f"unmatched URL {url}")
+
+
+def _client(routes):
+    client = GitLabClient("tok")
+    client._opener = FakeOpener(routes)
+    return client
+
+
+MR = {
+    "iid": 7,
+    "title": "Add thing",
+    "description": "Closes #3",
+    "state": "opened",
+    "draft": False,
+    "labels": ["bug"],
+    "target_branch": "main",
+    "diff_refs": {"base_sha": "b" * 40, "head_sha": "a" * 40, "start_sha": "c" * 40},
+}
+
+
+def test_both_clients_satisfy_delivery_protocol(tmp_path):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    from delivery.github import GitHubApp
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    key_path = tmp_path / "app.pem"
+    key_path.write_bytes(key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ))
+    for client in (GitHubApp(app_id="1", private_key_path=key_path), GitLabClient("t")):
+        for method in (
+            "get_pull_request", "list_pull_files", "get_file_contents",
+            "list_directory", "get_issue", "list_reviews", "create_review",
+            "create_issue_comment", "list_review_comments", "create_status",
+        ):
+            assert callable(getattr(client, method)), (type(client).__name__, method)
+
+
+def test_get_pull_request_maps_merge_request():
+    client = _client([("/merge_requests/7", MR)])
+    pr = client.get_pull_request("group/sub/proj", 7, 99)
+    assert pr["number"] == 7 and pr["state"] == "open" and pr["draft"] is False
+    assert pr["head"]["sha"] == "a" * 40 and pr["base"]["ref"] == "main"
+    assert pr["labels"] == [{"name": "bug"}]
+    # Project path is URL-encoded as one segment.
+    assert "group%2Fsub%2Fproj" in client._opener.requests[0].full_url
+
+
+def test_list_pull_files_maps_diffs():
+    client = _client([("/diffs", [
+        {"new_path": "src/a.py", "old_path": "src/a.py", "diff": "@@ -1 +1 @@\n+x"},
+        {"new_path": "big.py", "old_path": "big.py", "diff": None, "too_large": True},
+    ])])
+    files = client.list_pull_files("g/p", 7, 1)
+    assert files == [
+        {"filename": "src/a.py", "patch": "@@ -1 +1 @@\n+x"},
+        {"filename": "big.py", "patch": ""},
+    ]
+
+
+def test_get_file_contents_decodes_and_404_is_none():
+    body = {
+        "encoding": "base64",
+        "content": base64.b64encode(b"hello\n").decode(),
+        "size": 6,
+    }
+    req = urllib.request.Request("https://gitlab.com/api/v4/x")
+    not_found = urllib.error.HTTPError(req.full_url, 404, "nf", {}, None)
+    client = _client([("missing.py", not_found), ("repository/files", body)])
+    assert client.get_file_contents("g/p", "src/a.py", "a" * 40, 1) == "hello\n"
+    assert client.get_file_contents("g/p", "missing.py", "a" * 40, 1) is None
+
+
+def test_create_review_posts_discussions_then_note():
+    seen = []
+
+    def discussion(request):
+        seen.append(("discussion", json.loads(request.data)))
+        return {"id": "disc-1"}
+
+    def note(request):
+        seen.append(("note", json.loads(request.data)))
+        return {"id": 77}
+
+    client = _client([
+        ("merge_requests/7/discussions", discussion),
+        ("merge_requests/7/notes", note),
+        ("merge_requests/7", MR),
+    ])
+    comments = [{"path": "src/a.py", "line": 3, "body": "look here", "side": "RIGHT"}]
+    review_id = client.create_review(
+        "g/p", 7, 1, commit_id="a" * 40, body="summary <!-- marker -->",
+        comments=comments,
+    )
+    assert review_id == 77
+    position = seen[0][1]["position"]
+    assert position["base_sha"] == "b" * 40 and position["start_sha"] == "c" * 40
+    assert position["head_sha"] == "a" * 40
+    assert position["new_path"] == "src/a.py" and position["new_line"] == 3
+    assert seen[1][1] == {"body": "summary <!-- marker -->"}
+
+
+def test_create_status_maps_failure_and_truncates():
+    seen = []
+
+    def record(request):
+        seen.append(json.loads(request.data))
+        return {}
+
+    client = _client([("/statuses/", record)])
+    client.create_status("g/p", "a" * 40, 1, "failure", "x" * 200)
+    assert seen == [{
+        "state": "failed", "context": "pascal/review", "description": "x" * 140,
+    }]
+
+
+def _mr_payload(action="open", draft=False):
+    return {
+        "object_kind": "merge_request",
+        "project": {"id": 42, "path_with_namespace": "group/proj"},
+        "object_attributes": {
+            "iid": 7,
+            "action": action,
+            "draft": draft,
+            "work_in_progress": draft,
+            "diff_refs": {"head_sha": "a" * 40, "base_sha": "b" * 40},
+        },
+    }
+
+
+def _gitlab_request(payload, token="secret"):
+    body = json.dumps(payload).encode()
+    return (
+        {"X-Gitlab-Token": token, "X-Gitlab-Event-UUID": "evt-1"},
+        body,
+    )
+
+
+def test_gitlab_webhook_token_auth_and_enqueue(tmp_path):
+    store = DeliveryStore(tmp_path / "s.sqlite3")
+    headers, body = _gitlab_request(_mr_payload(), token="wrong")
+    assert handle_gitlab_webhook(headers, body, "secret", store) == (
+        401, {"status": "invalid_token"},
+    )
+    headers, body = _gitlab_request(_mr_payload())
+    assert handle_gitlab_webhook(headers, body, "secret", store) == (
+        202, {"status": "queued"},
+    )
+    assert handle_gitlab_webhook(headers, body, "secret", store) == (
+        202, {"status": "duplicate"},
+    )
+    claim = store.claim_next(worker_id="w")
+    assert claim is not None and claim.repo == "group/proj"
+    assert claim.number == 7 and claim.head_sha == "a" * 40
+    assert claim.installation_id == 42
+
+
+def test_gitlab_webhook_ignores_draft_and_non_mr(tmp_path):
+    store = DeliveryStore(tmp_path / "s.sqlite3")
+    headers, body = _gitlab_request(_mr_payload(draft=True))
+    assert handle_gitlab_webhook(headers, body, "secret", store) == (
+        202, {"status": "ignored"},
+    )
+    headers, body = _gitlab_request({"object_kind": "push"})
+    assert handle_gitlab_webhook(headers, body, "secret", store) == (
+        202, {"status": "ignored"},
+    )
+    assert store.claim_next(worker_id="w") is None

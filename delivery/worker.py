@@ -26,6 +26,8 @@ from engine.rules import effective_settings, fetch_repo_rules, rules_for_files
 
 from engine.budget import ReviewBudget, SpendAttemptUnsettled
 from .github import GitHubApp
+from .gitlab import GitLabClient
+from .platform import DeliveryClient
 from engine.providers import UnpriceableRoute
 from .review_payload import build_inline_comments
 from .store import BudgetExceeded, DeliveryStore, JobClaim
@@ -212,7 +214,7 @@ class DeliveryWorker:
     def __init__(
         self,
         store: DeliveryStore,
-        github: GitHubApp,
+        github: DeliveryClient,
         settings: Settings,
         *,
         budget_usd,
@@ -1199,11 +1201,21 @@ def main() -> int:
     if not math.isfinite(args.poll_seconds) or args.poll_seconds <= 0:
         parser.error("--poll-seconds must be finite and positive")
     load_dotenv()
+    platform = os.environ.get("PASCAL_PLATFORM", "github").lower()
+    if platform not in ("github", "gitlab"):
+        raise SystemExit("PASCAL_PLATFORM must be 'github' or 'gitlab'")
     app_id = os.environ.get("GITHUB_APP_ID", "")
     key_path = os.environ.get("GITHUB_APP_PRIVATE_KEY_PATH", "")
+    gitlab_token = os.environ.get("GITLAB_TOKEN", "")
     budget = os.environ.get("REVIEW_MAX_REVIEW_COST_USD", "")
     max_tokens = os.environ.get("REVIEW_MAX_COMPLETION_TOKENS", "")
-    if not app_id or not key_path or not budget or not max_tokens:
+    if platform == "gitlab":
+        if not gitlab_token or not budget or not max_tokens:
+            raise SystemExit(
+                "GITLAB_TOKEN, REVIEW_MAX_REVIEW_COST_USD, "
+                "and REVIEW_MAX_COMPLETION_TOKENS are required for PASCAL_PLATFORM=gitlab"
+            )
+    elif not app_id or not key_path or not budget or not max_tokens:
         raise SystemExit(
             "GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY_PATH, "
             "REVIEW_MAX_REVIEW_COST_USD, and REVIEW_MAX_COMPLETION_TOKENS are required"
@@ -1214,7 +1226,13 @@ def main() -> int:
     except (ValueError, TypeError) as exc:
         raise SystemExit(str(exc)) from exc
     store = DeliveryStore(os.environ.get("REVIEW_DELIVERY_DB", "data/delivery.sqlite3"))
-    app = GitHubApp(app_id=app_id, private_key_path=key_path)
+    if platform == "gitlab":
+        app: DeliveryClient = GitLabClient(
+            gitlab_token,
+            base_url=os.environ.get("GITLAB_API_URL", "https://gitlab.com/api/v4"),
+        )
+    else:
+        app = GitHubApp(app_id=app_id, private_key_path=key_path)
     # Live posting is the default; set REVIEW_DRY_RUN=true to run in
     # dry-run mode (fetch + review + store, but never post to GitHub).
     dry_run = os.environ.get("REVIEW_DRY_RUN", "false").lower() == "true"
