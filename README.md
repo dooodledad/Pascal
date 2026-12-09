@@ -297,6 +297,10 @@ Set `LOCAL_API_KEY` in `.env` (any non-empty string) and `REVIEW_MODEL=auto`. In
 ## Development
 
 ```bash
+# Install dev deps (pytest/ruff live in requirements-dev.txt; the
+# runtime image installs requirements.txt only)
+pip install -r requirements-dev.txt
+
 # Run tests
 unset PYTHONPATH
 .venv/bin/python -m pytest -q

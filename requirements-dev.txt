@@ -1,3 +1,4 @@
 # Development-only dependencies (tests + lint), not needed at runtime.
 -r requirements.txt
+pytest>=8.0
 ruff==0.12.9

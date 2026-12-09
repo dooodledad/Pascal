@@ -6,3 +6,10 @@ data/
 .env
 .git/
 *.sqlite3
+# Runtime image copies only engine/ delivery/ scripts/ explicitly;
+# keep dev/eval/local artifacts out of the build context regardless.
+tests/
+eval/
+.hermes/
+.freebuff/
+*.egg-info/

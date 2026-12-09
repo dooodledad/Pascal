@@ -25,6 +25,28 @@ def _serve(store):
     return server, thread
 
 
+def test_dockerfile_runs_nonroot_with_deps_split():
+    """Regression #58: selective COPY, non-root USER, no pytest in image."""
+    from pathlib import Path
+
+    dockerfile = Path("Dockerfile").read_text()
+    assert not any(
+        line.strip().startswith("COPY . .")
+        for line in dockerfile.splitlines()
+    )
+    for needed in ("COPY --chown=pascal:pascal engine/ engine/",
+                   "COPY --chown=pascal:pascal delivery/ delivery/",
+                   "COPY --chown=pascal:pascal scripts/ scripts/"):
+        assert needed in dockerfile
+    lines = [line.strip() for line in dockerfile.splitlines()]
+    assert "USER pascal" in lines
+    assert lines.index("USER pascal") < lines.index(
+        'ENTRYPOINT ["sh", "delivery/entrypoint.sh"]'
+    )
+    assert "pytest" not in Path("requirements.txt").read_text()
+    assert "pytest" in Path("requirements-dev.txt").read_text()
+
+
 def test_healthz_ok(tmp_path):
     """The health endpoint the entrypoint waits on returns 200."""
     store = DeliveryStore(str(tmp_path / "delivery.sqlite3"))
