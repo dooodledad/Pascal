@@ -19,6 +19,38 @@ jobs:
         # Rule set lives in ruff.toml (repo root).
         run: ruff check engine delivery scripts tests
 
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build delivery image
+        run: docker build -t pascal-delivery:test .
+      - name: Boot image as non-root until healthy
+        # Smoke the selective COPY + USER pascal contract (#58): the
+        # entrypoint must reach /healthz as the unprivileged user.
+        # Dummy key/env keep the worker loop alive on an empty queue.
+        run: |
+          openssl genpkey -algorithm RSA -out "$RUNNER_TEMP/gh-key.pem" -pkeyopt rsa_keygen_bits:2048 2>/dev/null
+          cid=$(docker run -d --name pascal-smoke -p 8765:8765 \
+            -v "$RUNNER_TEMP/gh-key.pem:/run/secrets/gh-key.pem:ro" \
+            -e GITHUB_WEBHOOK_SECRET=smoke-secret \
+            -e GITHUB_APP_ID=12345 \
+            -e GITHUB_APP_PRIVATE_KEY_PATH=/run/secrets/gh-key.pem \
+            -e REVIEW_MAX_REVIEW_COST_USD=0.50 \
+            -e REVIEW_MAX_COMPLETION_TOKENS=2048 \
+            -e OPENROUTER_API_KEY=smoke-dummy \
+            pascal-delivery:test)
+          trap "docker logs $cid; docker rm -f $cid" EXIT
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8765/healthz >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          test "$(docker inspect -f '{{.Config.User}}' "$cid")" = "pascal"
+          curl -fsS http://127.0.0.1:8765/healthz
+
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 20
