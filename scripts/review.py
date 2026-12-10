@@ -377,8 +377,6 @@ def _run_check_command(command: str) -> tuple[int, str]:
     _active_check_proc.proc = proc  # type: ignore[attr-defined]
     previous_handlers: dict[int, object] = {}
     for signum in (signal.SIGHUP, signal.SIGTERM):
-        if not hasattr(signal, f"SIG_{signum.name[3:]}"):
-            continue
         try:
             previous_handlers[signum] = signal.getsignal(signum)
             signal.signal(signum, _signal_cleanup_handler)
@@ -436,7 +434,7 @@ def _signal_cleanup_handler(signum, _frame) -> None:
     instead of swallowing it — handlers run on the main thread, so
     the re-sent signal terminates immediately.
     """
-    proc = _active_check_proc.get()
+    proc = getattr(_active_check_proc, "proc", None)
     if proc is not None:
         _kill_group(proc)
     signal.signal(signum, signal.SIG_DFL)

@@ -446,6 +446,38 @@ def test_run_check_command_timeout_kills_and_returns_124(monkeypatch):
     assert elapsed < 10
 
 
+def test_signal_cleanup_handlers_installed_during_check(monkeypatch):
+    """SIGHUP/SIGTERM cleanup handlers are installed while checking.
+
+    Catches the malformed hasattr guard ("SIG_HUP" never exists,
+    so no handler was ever installed). The spy records every
+    signal.signal call; the restore path legitimately re-installs
+    SIG_DFL afterwards, so we only assert the cleanup handler
+    appears at least once per signal. Note: the naive version of
+    this test (dict[signum] = last handler) overwrote the install
+    with the restore and asserted SIG_DFL — record history, not
+    last-wins. A child-process probe cannot work either: the child
+    reads its own handlers, not the parent CLI's.
+    """
+    import signal
+    import sys
+
+    calls: list = []
+    real_signal = signal.signal
+
+    def spy(signum, handler):
+        calls.append((signum, handler))
+        return real_signal(signum, handler)
+
+    monkeypatch.setattr(signal, "signal", spy)
+    rc, _out = cli._run_check_command(
+        f"{shlex.quote(sys.executable)} -c 'import sys; sys.exit(0)'"
+    )
+    assert rc == 0
+    for signum in (signal.SIGHUP, signal.SIGTERM):
+        assert (signum, cli._signal_cleanup_handler) in calls
+
+
 def test_run_check_command_missing_binary_is_127():
     # (works on Windows too: Popen raises FileNotFoundError there)
     returncode, output = cli._run_check_command("pascal-no-such-binary-xyz --check")
