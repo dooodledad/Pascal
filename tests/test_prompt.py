@@ -3,6 +3,8 @@ import json
 
 from engine.prompt import (
     MAX_CONTEXT_LINES,
+    MAX_CONTRACT_ENTRY_CHARS,
+    MAX_CONTRACTS_TOTAL_CHARS,
     MAX_TOTAL_LINES,
     PROMPT_VERSION,
     SYSTEM_V15,
@@ -301,6 +303,53 @@ def test_contract_context_is_injected_as_untrusted_payload_data():
     assert bad["contract_context"] == [{"source": "ok.yaml", "text": "y"}]
     plain = _payload(build_messages("t", "b", [{"path": "a.py", "patch": "+x"}])[1]["content"])
     assert "contract_context" not in plain
+
+
+def test_contracts_payload_enforces_total_budget():
+    """#145: many max-size entries must fit the total prompt budget.
+
+    Sequential fill: earlier entries keep their text (per-entry cap),
+    the entry where the budget runs out truncates, later entries drop.
+    The total cap (12000) equals the worker's upstream bounds
+    (in-repo 8000 + cross-repo 4000), so production payloads pass
+    through untruncated.
+    """
+    from engine.prompt import _contracts_payload
+
+    big = "x" * MAX_CONTRACT_ENTRY_CHARS
+    entries = [
+        {"source": f"c{i}.yaml", "text": big} for i in range(50)
+    ]
+    payload = _contracts_payload(entries)
+    total = sum(len(e["text"]) for e in payload)
+    assert total == MAX_CONTRACTS_TOTAL_CHARS
+    assert len(payload) == 2  # 8000 + 4000(truncated), rest dropped
+    assert len(payload[0]["text"]) == MAX_CONTRACT_ENTRY_CHARS
+    assert len(payload[1]["text"]) == MAX_CONTRACTS_TOTAL_CHARS - MAX_CONTRACT_ENTRY_CHARS
+
+
+def test_contracts_payload_matches_worker_upstream_budgets():
+    """In-repo (<=8000 total) + cross-repo (<=4000) pass untruncated."""
+    from engine.prompt import _contracts_payload
+
+    entries = [
+        {"source": "openapi.yaml", "text": "a" * 8000},
+        {"source": "owner/repo:src/x.py", "text": "b" * 4000},
+    ]
+    payload = _contracts_payload(entries)
+    assert payload == entries
+
+
+def test_contracts_payload_invalid_entries_do_not_consume_budget():
+    """Dropped entries (bad source/non-str) must not eat the budget."""
+    from engine.prompt import _contracts_payload
+
+    entries = [
+        {"source": "../escape.yaml", "text": "x" * 8000},
+        {"source": "ok.yaml", "text": 12345},
+        {"source": "ok.yaml", "text": "y" * 10},
+    ]
+    assert _contracts_payload(entries) == [{"source": "ok.yaml", "text": "y" * 10}]
 
 
 def test_repository_context_is_bounded_and_marked_as_untrusted_source():

@@ -406,18 +406,38 @@ def _memory_payload(memory: list | None) -> list[dict]:
     return payload
 
 
+# Prompt-boundary budgets for _contracts_payload (#145): per-entry
+# 8000 chars (unchanged) plus a TOTAL cap across entries, so a future
+# caller that trusts the boundary cannot blow the prompt budget with
+# many max-size entries. 12000 = the worker's current upstream
+# bounds without truncation: in-repo contracts <= 8000 total
+# (MAX_CONTRACT_CHARS in engine/rules.py) + cross-repo context <=
+# 4000 (DeliveryWorker._cross_repo_context). Sequential fill, mirroring
+# the rules.py fetch philosophy: earlier entries keep their text,
+# later entries truncate to the remaining budget and drop once spent.
+MAX_CONTRACT_ENTRY_CHARS = 8000
+MAX_CONTRACTS_TOTAL_CHARS = 12000
+MAX_CONTRACT_SOURCE_CHARS = 500
+
+
 def _contracts_payload(contracts: list | None) -> list[dict]:
     """In-repo contract context (#27) as untrusted prompt data.
 
     Defensive re-validation at the prompt boundary: repo-relative
-    source paths and string text (capped) survive; anything else is
-    dropped. Contracts are fetched at the base SHA by the worker —
+    source paths and string text survive; anything else is dropped.
+    Per-entry text is capped at MAX_CONTRACT_ENTRY_CHARS and the
+    total across entries at MAX_CONTRACTS_TOTAL_CHARS (#145), so
+    the boundary holds even if a future caller stops bounding
+    upstream. Contracts are fetched at the base SHA by the worker —
     never from the PR head and never from the network.
     """
     if not contracts:
         return []
     payload = []
+    remaining = MAX_CONTRACTS_TOTAL_CHARS
     for entry in contracts:
+        if remaining <= 0:
+            break
         if not isinstance(entry, dict):
             continue
         source = entry.get("source")
@@ -429,7 +449,13 @@ def _contracts_payload(contracts: list | None) -> list[dict]:
             or not isinstance(text, str) or not text
         ):
             continue
-        payload.append({"source": source[:500], "text": text[:8000]})
+        kept = text[: min(MAX_CONTRACT_ENTRY_CHARS, remaining)]
+        if not kept:
+            continue
+        remaining -= len(kept)
+        payload.append({
+            "source": source[:MAX_CONTRACT_SOURCE_CHARS], "text": kept,
+        })
     return payload
 
 
