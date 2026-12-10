@@ -22,6 +22,43 @@ _JWT_TTL_S = 540
 # Max bytes of one file's contents fetched for review source context; the
 # prompt truncates context lines anyway, this bounds the GitHub fetch.
 MAX_CONTENT_BYTES = 65536
+# Hard cap on one API response body (#144). Sizes are driven by
+# PR/MR-controlled data — list_pull_files paginates 100 files/page
+# (each with a patch), notes/discussions carry history, file contents
+# carry the base64 payload (capped at MAX_CONTENT_BYTES decoded,
+# ~4/3x on the wire). One large page must not balloon worker memory:
+# 16 MiB covers a full 100-file page of generous patches and a
+# contents response for the largest accepted file with headroom,
+# while refusing anything beyond that as a malformed/hostile
+# response. The token fetch uses the same cap (its body is a few
+# hundred bytes; the cap is a transport bound, not a size estimate).
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+
+
+def _read_bounded(response, *, cap: int = MAX_RESPONSE_BYTES) -> bytes:
+    """Read at most `cap`+1 bytes; raise ValueError on overflow (#144).
+
+    `response.read(n)` on a real HTTPResponse returns up to n bytes
+    per call and may return fewer without EOF, so loop in chunks
+    rather than trusting a single read(cap) to return the whole
+    body (a single read(cap+1) would work for urllib but the loop
+    also bounds the *retained* bytes for chunked streams). Overflow
+    degrades through the callers' existing ValueError handling —
+    the worker treats transport/shape errors as best-effort where
+    the endpoint is context, and fails the review cleanly where
+    the payload is load-bearing.
+    """
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = response.read(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > cap:
+            raise ValueError(f"API response exceeds {cap} byte cap")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -121,7 +158,7 @@ class GitHubApp:
                 },
             )
             with self._opener.open(request, timeout=self._timeout_s) as response:
-                payload = json.loads(response.read())
+                payload = json.loads(_read_bounded(response))
             token = payload.get("token") if isinstance(payload, dict) else None
             expires = payload.get("expires_at") if isinstance(payload, dict) else None
             if not isinstance(token, str) or not token:
@@ -179,7 +216,7 @@ class GitHubApp:
             },
         )
         with self._opener.open(request, timeout=self._timeout_s) as response:
-            raw = response.read()
+            raw = _read_bounded(response)
         if not raw:
             return None
         return json.loads(raw)

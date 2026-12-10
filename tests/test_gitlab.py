@@ -10,6 +10,7 @@ from delivery.store import DeliveryStore
 class _Response:
     def __init__(self, body):
         self.body = body if isinstance(body, bytes) else json.dumps(body).encode()
+        self._offset = 0
 
     def __enter__(self):
         return self
@@ -17,8 +18,15 @@ class _Response:
     def __exit__(self, *_args):
         return False
 
-    def read(self):
-        return self.body
+    def read(self, size=-1):
+        # http.client.HTTPResponse.read(n) semantics (#144): up to n
+        # bytes, short reads allowed; bounded reader chunks at 64KiB.
+        if size is None or size < 0:
+            out, self.body = self.body[self._offset:], b""
+            return out
+        out = self.body[self._offset:self._offset + size]
+        self._offset += len(out)
+        return out
 
 
 class FakeOpener:
@@ -57,6 +65,18 @@ MR = {
     "target_branch": "main",
     "diff_refs": {"base_sha": "b" * 40, "head_sha": "a" * 40, "start_sha": "c" * 40},
 }
+
+
+def test_api_json_refuses_oversized_response():
+    """#144: GitLab _api_json must refuse an over-cap body."""
+    import pytest
+
+    from delivery.github import MAX_RESPONSE_BYTES
+
+    oversized = b"x" * (MAX_RESPONSE_BYTES + 1)
+    client = _client([("/merge_requests/", oversized)])
+    with pytest.raises(ValueError, match="exceeds"):
+        client._api_json("GET", "/projects/o%2Fr/merge_requests/7")
 
 
 def test_both_clients_satisfy_delivery_protocol(tmp_path):

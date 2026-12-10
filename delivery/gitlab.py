@@ -36,7 +36,7 @@ from urllib.parse import quote, urlencode
 
 from engine.prompt import PROMPT_VERSION
 
-from .github import MAX_CONTENT_BYTES, _NoRedirectHandler
+from .github import MAX_CONTENT_BYTES, _NoRedirectHandler, _read_bounded
 from .store import DeliveryConflict
 from .webhook import MAX_BODY_BYTES
 
@@ -79,7 +79,7 @@ class GitLabClient:
             },
         )
         with self._opener.open(request, timeout=self._timeout_s) as response:
-            raw = response.read()
+            raw = _read_bounded(response)  # capped transport read (#144)
         if not raw:
             return None
         return json.loads(raw)

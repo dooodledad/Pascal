@@ -14,7 +14,8 @@ from delivery.github import GitHubApp
 
 class _Response:
     def __init__(self, body):
-        self.body = json.dumps(body).encode()
+        self.body = body if isinstance(body, bytes) else json.dumps(body).encode()
+        self._offset = 0
 
     def __enter__(self):
         return self
@@ -22,8 +23,16 @@ class _Response:
     def __exit__(self, *_args):
         return False
 
-    def read(self):
-        return self.body
+    def read(self, size=-1):
+        # http.client.HTTPResponse.read(n) semantics: up to n bytes,
+        # short reads allowed. The bounded reader (#144) chunks by
+        # 64KiB, so honor size or tests would hang on b'' loops.
+        if size is None or size < 0:
+            out, self.body = self.body[self._offset:], b""
+            return out
+        out = self.body[self._offset:self._offset + size]
+        self._offset += len(out)
+        return out
 
 
 def _key_file(tmp_path):
@@ -55,6 +64,61 @@ def test_app_jwt_uses_rs256_and_github_claim_window(tmp_path, monkeypatch):
 
     assert claims["iat"] == now - 60
     assert claims["exp"] == now + 540
+
+
+def test_read_bounded_enforces_cap_and_exact_boundary():
+    """#144: chunked reader stops at cap+1 in retained bytes."""
+    class _Chunky:
+        def __init__(self, data, chunk=7):
+            self._data, self._chunk, self._off = data, chunk, 0
+
+        def read(self, size=-1):
+            if self._off >= len(self._data):
+                return b""
+            n = self._chunk if size < 0 else min(size, self._chunk)
+            out = self._data[self._off:self._off + n]
+            self._off += len(out)
+            return out
+
+    cap = 100
+    assert github._read_bounded(_Chunky(b"x" * cap), cap=cap) == b"x" * cap
+    with pytest.raises(ValueError, match="exceeds 100 byte cap"):
+        github._read_bounded(_Chunky(b"x" * (cap + 1)), cap=cap)
+    # empty body is fine (callers map b'' -> None)
+    assert github._read_bounded(_Chunky(b""), cap=cap) == b""
+
+
+def test_api_json_refuses_oversized_response(tmp_path, monkeypatch):
+    """#144: GitHub _api_json must refuse an over-cap body."""
+    path, _ = _key_file(tmp_path)
+    oversized = b"x" * (github.MAX_RESPONSE_BYTES + 1)
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            return _Response(oversized)
+
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    app._opener = FakeOpener()
+    monkeypatch.setattr(
+        app, "installation_token", lambda _installation_id: "tok"
+    )
+    with pytest.raises(ValueError, match="exceeds"):
+        app._api_json("GET", "/repos/o/r/pulls/1", 3)
+
+
+def test_installation_token_refuses_oversized_response(tmp_path, monkeypatch):
+    """#144: the token fetch is bounded like every other read."""
+    path, _ = _key_file(tmp_path)
+    oversized = b"x" * (github.MAX_RESPONSE_BYTES + 1)
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            return _Response(oversized)
+
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    app._opener = FakeOpener()
+    with pytest.raises(ValueError, match="exceeds"):
+        app.installation_token(3)
 
 
 def test_app_id_must_be_positive(tmp_path):
