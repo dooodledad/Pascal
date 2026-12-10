@@ -361,7 +361,29 @@ def _run_check_command(command: str) -> tuple[int, str]:
     # same conscious platform commitment as engine.executor (#25);
     # on Windows the kill degrades to proc.kill() and no new
     # session is implied (guard below; the oversized-output test
-    # skips there for the same reason).
+    # skips there for the same reason). Same for signal handlers:
+    # SIGHUP/SIGTERM exist on Windows as constants but signal.signal
+    # only wires SIGINT/SIGTERM/BREAK there — guard with hasattr so
+    # a missing handler degrades to the old orphan behavior instead
+    # of crashing the CLI.
+    #
+    # The detached child (own session) sees no terminal signals:
+    # SIGINT arrives as KeyboardInterrupt (handled below), but
+    # SIGHUP/SIGTERM would kill the CLI and orphan the child where
+    # the old subprocess.run child shared our group and died with
+    # us. Install handlers that kill the group, restore the default
+    # handler, and re-raise so exit semantics stay conventional
+    # (128+signo). Restored in the finally below.
+    _active_check_proc.proc = proc  # type: ignore[attr-defined]
+    previous_handlers: dict[int, object] = {}
+    for signum in (signal.SIGHUP, signal.SIGTERM):
+        if not hasattr(signal, f"SIG_{signum.name[3:]}"):
+            continue
+        try:
+            previous_handlers[signum] = signal.getsignal(signum)
+            signal.signal(signum, _signal_cleanup_handler)
+        except (OSError, ValueError):
+            previous_handlers.pop(signum, None)
     for reader in readers:
         reader.start()
     timed_out = False
@@ -384,6 +406,8 @@ def _run_check_command(command: str) -> tuple[int, str]:
         # so it never sees the terminal SIGINT — kill its group
         # before propagating or it is orphaned and keeps running.
         _kill_group(proc)
+        _active_check_proc.proc = None  # type: ignore[attr-defined]
+        _restore_signal_handlers(previous_handlers)
         raise
     # Kill the group on BOTH paths: a child that exits leaving a
     # background descendant holding the pipes would block the readers
@@ -394,7 +418,40 @@ def _run_check_command(command: str) -> tuple[int, str]:
     output = (tails.get("out", "") + tails.get("err", ""))[-_CHECK_TAIL_CHARS:]
     # 124 matches timeout(1): the killed child's -SIGKILL is not a
     # meaningful exit code to hand back to the fix loop.
+    # Restore handlers: our handlers delegate to the defaults via
+    # re-raise, and leaving them installed after the check would
+    # kill a *finished* child's group on a later unrelated signal.
+    _active_check_proc.proc = None  # type: ignore[attr-defined]
+    _restore_signal_handlers(previous_handlers)
     return (124 if timed_out else returncode), output
+
+
+def _signal_cleanup_handler(signum, _frame) -> None:
+    """Kill the check child's group, then die the default way.
+
+    Installed for SIGHUP/SIGTERM while the check runs (#143 review):
+    the child is in its own session and would otherwise be orphaned.
+    Restoring SIG_DFL and re-sending the signal to ourselves keeps
+    the CLI's exit status conventional (terminated by the signal)
+    instead of swallowing it — handlers run on the main thread, so
+    the re-sent signal terminates immediately.
+    """
+    proc = _active_check_proc.get()
+    if proc is not None:
+        _kill_group(proc)
+    signal.signal(signum, signal.SIG_DFL)
+    os.kill(os.getpid(), signum)
+
+
+def _restore_signal_handlers(previous: dict[int, object]) -> None:
+    for signum, handler in previous.items():
+        try:
+            signal.signal(signum, handler)  # type: ignore[arg-type]
+        except (OSError, ValueError):
+            pass
+
+
+_active_check_proc: threading.local = threading.local()
 
 
 def _kill_group(proc: subprocess.Popen) -> None:
