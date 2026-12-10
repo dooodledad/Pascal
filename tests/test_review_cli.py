@@ -386,6 +386,48 @@ def test_run_check_command_malformed_command_is_clean_error():
     assert "invalid check command" in output
 
 
+def test_run_check_command_bounds_oversized_output():
+    """#143: a chatty check must not buffer its whole output.
+
+    Emits ~20MB; _run_check_command returns only the bounded tail,
+    fast (streamed drain, not buffered-then-sliced). Retention
+    through a text pipe is not directly observable from the return
+    value, so the drain trimming is proven exactly in
+    test_drain_tail_keeps_only_bounded_tail below.
+    """
+    import sys
+    import time
+
+    # A quoted -c payload: shlex.split keeps TAIL-MARKER as one token
+    # (inner backslash-escapes are preserved verbatim by the split).
+    emit = "import sys;sys.stdout.write(chr(120)*20000000);sys.stdout.write(\"TAIL-MARKER\")"
+    cmd = f"{sys.executable} -c '{emit}'"
+    started = time.monotonic()
+    returncode, output = cli._run_check_command(cmd)
+    elapsed = time.monotonic() - started
+    assert returncode == 0
+    assert len(output) == cli._CHECK_TAIL_CHARS
+    assert output.endswith("TAIL-MARKER")
+    assert elapsed < 60  # streamed, not buffered-then-sliced
+
+
+def test_drain_tail_keeps_only_bounded_tail():
+    """Direct drain proof: 100k fed in -> exactly the bounded tail."""
+    import io
+
+    stream = io.StringIO("a" * 100000 + "END")
+    tail = cli._drain_tail(stream, keep=2000)
+    assert len(tail) == 2000
+    assert tail.endswith("END")
+    assert set(tail[:1997]) == {"a"}
+
+
+def test_run_check_command_missing_binary_is_127():
+    returncode, output = cli._run_check_command("pascal-no-such-binary-xyz --check")
+    assert returncode == 127
+    assert output
+
+
 def test_main_fix_check_failure_feeds_next_review(monkeypatch, tmp_path, capsys):
     import sys
 

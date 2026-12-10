@@ -32,10 +32,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 from engine.config import Settings
@@ -285,8 +288,45 @@ def apply_suggestions(
     return applied
 
 
+# Retained output per stream for the check command (#143). Capture
+# is streamed — a chatty child can no longer grow memory without
+# bound over the 600s window.
+_CHECK_TAIL_CHARS = 2000
+_CHECK_TIMEOUT_S = 600
+
+
+def _drain_tail(stream, keep: int = _CHECK_TAIL_CHARS) -> str:
+    """Read a pipe to EOF keeping only the bounded tail (#143).
+
+    Same bounded-tail contract as engine.executor._drain_stream
+    (there the sink keeps up to 2x in flight; here the accumulator
+    is trimmed to `keep` so the tail length is exact): incremental
+    capture so a runaway check cannot OOM the CLI before the timeout.
+    The local
+    CLI cannot reuse run_check itself — that scrubs the environment
+    and runs in an ephemeral workspace; the check here must run in
+    the user's tree with their env — so the bounded drain is
+    duplicated rather than the execution contract changed.
+    """
+    tail = ""
+    try:
+        for chunk in iter(lambda: stream.read(4096), ""):
+            tail = (tail + chunk)[-keep:]
+    except (OSError, ValueError):
+        pass
+    return tail
+
+
 def _run_check_command(command: str) -> tuple[int, str]:
-    """Run the user's check command (no shell); return (exit, output tail)."""
+    """Run the user's check command (no shell); return (exit, output tail).
+
+    Output is streamed with a bounded tail (#143, same treatment as
+    engine.executor.run_check): subprocess.run(capture_output=True)
+    buffered the child's entire stdout+stderr before the tail slice,
+    so a chatty/runaway check grew memory without bound for the full
+    600s timeout. A timeout kills the child's process group so
+    grandchildren cannot outlive it; spawn errors return 127.
+    """
     try:
         argv = shlex.split(command)
     except ValueError as exc:
@@ -294,14 +334,55 @@ def _run_check_command(command: str) -> tuple[int, str]:
     if not argv:
         return 2, "empty check command"
     try:
-        result = subprocess.run(
-            argv, capture_output=True, text=True, errors="replace",
-            timeout=600, check=False,
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+            start_new_session=True,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except (OSError, ValueError) as exc:
         return 127, str(exc)
-    output = ((result.stdout or "") + (result.stderr or ""))[-2000:]
-    return result.returncode, output
+    assert proc.stdout is not None and proc.stderr is not None
+    tails: dict[str, str] = {}
+    readers = [
+        threading.Thread(
+            target=lambda s=proc.stdout: tails.__setitem__("out", _drain_tail(s)),
+            daemon=True,
+        ),
+        threading.Thread(
+            target=lambda s=proc.stderr: tails.__setitem__("err", _drain_tail(s)),
+            daemon=True,
+        ),
+    ]
+    for reader in readers:
+        reader.start()
+    timed_out = False
+    try:
+        returncode = proc.wait(timeout=_CHECK_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _kill_group(proc)
+        returncode = proc.wait()
+    # Kill the group on BOTH paths: a child that exits leaving a
+    # background descendant holding the pipes would block the readers
+    # forever (same guard as engine.executor.run_check).
+    _kill_group(proc)
+    for reader in readers:
+        reader.join(timeout=5)
+    output = (tails.get("out", "") + tails.get("err", ""))[-_CHECK_TAIL_CHARS:]
+    # 124 matches timeout(1): the killed child's -SIGKILL is not a
+    # meaningful exit code to hand back to the fix loop.
+    return (124 if timed_out else returncode), output
+
+
+def _kill_group(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
 
 
 def _meets_fail_threshold(comments: list[Comment], fail_on: str | None) -> bool:
