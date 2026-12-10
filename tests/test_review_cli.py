@@ -446,6 +446,10 @@ def test_run_check_command_timeout_kills_and_returns_124(monkeypatch):
     assert elapsed < 10
 
 
+@pytest.mark.skipif(
+    __import__("os").name == "nt",
+    reason="signal.signal cannot wire SIGHUP on Windows; install degrades there",
+)
 def test_signal_cleanup_handlers_installed_during_check(monkeypatch):
     """SIGHUP/SIGTERM cleanup handlers are installed while checking.
 
