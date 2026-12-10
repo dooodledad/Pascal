@@ -426,6 +426,25 @@ def test_drain_tail_keeps_only_bounded_tail():
     assert set(tail[:1997]) == {"a"}
 
 
+def test_run_check_command_timeout_kills_and_returns_124(monkeypatch):
+    """Timeout path: sleep past a tiny timeout -> 124, prompt return.
+
+    Prompt return also proves the group kill reaped the child (an
+    unkilled sleeper would hold the pipes and stall the joins).
+    """
+    import sys
+    import time
+
+    monkeypatch.setattr(cli, "_CHECK_TIMEOUT_S", 0.5)
+    started = time.monotonic()
+    returncode, _output = cli._run_check_command(
+        f"{sys.executable} -c 'import time; time.sleep(60)'"
+    )
+    elapsed = time.monotonic() - started
+    assert returncode == 124
+    assert elapsed < 10
+
+
 def test_run_check_command_missing_binary_is_127():
     # (works on Windows too: Popen raises FileNotFoundError there)
     returncode, output = cli._run_check_command("pascal-no-such-binary-xyz --check")

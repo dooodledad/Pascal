@@ -366,11 +366,25 @@ def _run_check_command(command: str) -> tuple[int, str]:
         reader.start()
     timed_out = False
     try:
-        returncode = proc.wait(timeout=_CHECK_TIMEOUT_S)
-    except subprocess.TimeoutExpired:
-        timed_out = True
+        try:
+            returncode = proc.wait(timeout=_CHECK_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _kill_group(proc)
+            # Bound the post-kill wait: _kill_group swallows kill
+            # failures (e.g. PermissionError against a uid-dropping
+            # check) — an unbounded wait would hang the CLI forever
+            # instead of returning the timeout code.
+            try:
+                returncode = proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                returncode = 124
+    except KeyboardInterrupt:
+        # Ctrl-C: the child has its own session (start_new_session),
+        # so it never sees the terminal SIGINT — kill its group
+        # before propagating or it is orphaned and keeps running.
         _kill_group(proc)
-        returncode = proc.wait()
+        raise
     # Kill the group on BOTH paths: a child that exits leaving a
     # background descendant holding the pipes would block the readers
     # forever (same guard as engine.executor.run_check).
