@@ -72,9 +72,12 @@ def test_review_metrics_aggregates(tmp_path):
 
     assert metrics["total_jobs"] == 3
     assert metrics["posted_reviews"] == 2
-    assert metrics["findings_total"] == 5
+    # Posted-only findings (#142): the dry-run job's nit is excluded —
+    # dry-run never reached the git host. 3 posted (blocker/minor/
+    # unknown) + 1 posted (major) = 4.
+    assert metrics["findings_total"] == 4
     assert metrics["findings_by_severity"] == {
-        "blocker": 1, "major": 1, "minor": 1, "nit": 1, "unknown": 1,
+        "blocker": 1, "major": 1, "minor": 1, "nit": 0, "unknown": 1,
     }
     assert metrics["cost_usd_total"] == "0.0030"
     by_repo = {r["repo"]: r for r in metrics["repos"]}
@@ -92,6 +95,47 @@ def test_review_metrics_since_filter(tmp_path):
     assert metrics["total_jobs"] == 2
     assert metrics["findings_by_severity"]["major"] == 0  # 40-day job excluded
     assert metrics["cost_usd_total"] == "0.0010"
+
+
+def test_review_metrics_excludes_unposted_states(tmp_path):
+    """#142: dry_run/ready/blocked findings must not inflate metrics."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+
+    def _job(index, state, n_comments, posted=False):
+        job = store.enqueue_review(
+            delivery_id=f"mixed-{index}", payload_sha256=str(index) * 64,
+            repo="owner/repo", number=index + 1,
+            head_sha=str(index) * 40, installation_id=3,
+            prompt_version="v15",
+        )
+        comments = [
+            {"path": "a.py", "line": i,
+             "body": f"**[major/correctness] F{i}**"}
+            for i in range(n_comments)
+        ]
+        if posted:
+            store.save_review_result(
+                job.job_id, f"m{index}", {"comments": comments}, state="ready"
+            )
+            store.mark_review_posted(job.job_id, f"m{index}", 42)
+        else:
+            store.save_review_result(
+                job.job_id, f"m{index}", {"comments": comments}, state=state
+            )
+        return job
+
+    _job(2, "posted", 2, posted=True)   # 2 posted findings count
+    _job(3, "dry_run", 3)               # excluded
+    _job(4, "ready", 4)                 # excluded: not yet delivered
+    _job(5, "blocked", 5)               # excluded
+
+    metrics = DeliveryStore(tmp_path / "delivery.sqlite3", read_only=True).review_metrics()
+    assert metrics["posted_reviews"] == 1
+    assert metrics["findings_total"] == 2
+    assert metrics["findings_by_severity"]["major"] == 2
+    repo_entry = metrics["repos"][0]
+    assert repo_entry["findings_total"] == 2
+    assert sum(d["findings"] for d in metrics["daily"]) == 2
 
 
 def test_report_cli_json_and_csv(tmp_path, capsys):

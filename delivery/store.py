@@ -1910,10 +1910,14 @@ class DeliveryStore:
 
         Per-repo job/review/finding counts and settled cost, global
         findings-by-severity, and a per-day series (UTC) of jobs,
-        findings, and settled cost. Severity is parsed from stored
-        comment bodies (`**[severity/category] Title**`); anything
-        unparseable counts as "unknown". `since` (epoch seconds)
-        bounds jobs by created_at; cost follows the job's day/repo.
+        findings, and settled cost. Findings are counted from POSTED
+        results only (matching finding_clusters): dry-run never reached
+        the git host and ready/blocked results may be superseded or
+        never delivered, so counting them would mix unlike populations
+        (#142). Severity is parsed from stored comment bodies
+        (`**[severity/category] Title**`); anything unparseable counts
+        as "unknown". `since` (epoch seconds) bounds jobs by
+        created_at; cost follows the job's day/repo.
         """
         if since is not None and (
             isinstance(since, bool)
@@ -1958,7 +1962,7 @@ class DeliveryStore:
             day = datetime.fromtimestamp(created_at, tz=timezone.utc).strftime("%Y-%m-%d")
             day_entry = daily.setdefault(day, {"day": day, "jobs": 0, "findings": 0, "cost_usd": "0"})
             day_entry["jobs"] += 1
-            if result_json:
+            if result_state == "posted" and result_json:
                 try:
                     result = json.loads(result_json)
                 except json.JSONDecodeError:
