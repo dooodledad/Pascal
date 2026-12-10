@@ -100,14 +100,34 @@ class _BoundedResp:
 
 
 def test_http_refuses_oversized_success_body(monkeypatch):
-    """#146: a 20MB success body must raise, not buffer-then-parse."""
-    oversized = b"x" * (4 * 1024 * 1024 + 1)
+    """#146: a body over the batch cap must raise; that cap is sized
+    for inline results (which scale with batch contents), NOT the
+    4 MiB provider default — the reviewer round-1 point."""
+    oversized = b"x" * (batch._MAX_BODY_BYTES + 1)
     monkeypatch.setattr(
         batch.providers, "open_no_redirect",
         lambda req, timeout=None: _BoundedResp(oversized),
     )
     with pytest.raises(ValueError, match="exceeds"):
         batch._http("GET", OR, "k", "/batches/b-1")
+
+
+def test_http_accepts_batch_body_above_provider_cap(monkeypatch):
+    """Round 1: 5 MiB of valid JSON parses — polling a legitimate
+    multi-result body must not be refused by the 4 MiB catalog cap."""
+    import json as _json
+    payload = _json.dumps(
+        {"data": {"pad": "x" * (5 * 1024 * 1024)}}
+    ).encode()
+    assert len(payload) > 4 * 1024 * 1024
+    assert len(payload) <= batch._MAX_BODY_BYTES
+    monkeypatch.setattr(
+        batch.providers, "open_no_redirect",
+        lambda req, timeout=None: _BoundedResp(payload),
+    )
+    status, body = batch._http("GET", OR, "k", "/batches/b-1")
+    assert status == 200
+    assert body["data"]["pad"].startswith("x")
 
 
 def test_http_caps_error_body_to_none(monkeypatch):

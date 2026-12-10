@@ -63,6 +63,13 @@ _TIMEOUT_S = 30.0
 # are small JSON messages; anything past this is truncated to None
 # by the existing except path rather than buffered whole.
 _ERROR_BODY_CAP = 65536
+# Success-body cap (#146, reviewer round 1): inline batch results SCALE
+# with batch contents (one answer per custom_id), unlike the fixed-size
+# catalog/generation JSON the 4 MiB provider cap was sized for — a
+# legitimate multi-result body must not become permanently unpollable.
+# 32 MiB still bounds retained memory while comfortably fitting any
+# Pascal batch (one request each; answers are review-sized JSON).
+_MAX_BODY_BYTES = 32 * 1024 * 1024
 
 # Batch statuses that mean the request will never produce an answer.
 _FINAL_DEAD = ("failed", "cancelled", "expired")
@@ -98,9 +105,9 @@ def _http(method: str, base_url: str, api_key: str, path: str,
     try:
         with providers.open_no_redirect(req, timeout=_TIMEOUT_S) as resp:
             # Bounded reads (#146): the batch body carries inline
-            # results, so it gets the full provider cap; the error
-            # path below is diagnostic only and gets a small slice.
-            raw = providers.read_bounded(resp)
+            # results, so it gets its own larger cap (_MAX_BODY_BYTES);
+            # the error path below is diagnostic only, 64 KiB slice.
+            raw = providers.read_bounded(resp, cap=_MAX_BODY_BYTES)
             return resp.status, json.loads(raw) if raw else None
     except urllib.error.HTTPError as e:
         try:
