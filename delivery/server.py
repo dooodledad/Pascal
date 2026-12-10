@@ -417,8 +417,10 @@ def create_server(
                     limit = max(1, min(limit, 100))
                     jobs = store.recent_jobs(limit=limit)
                     for job in jobs:
+                        # recent_jobs sets comments_count to the full total;
+                        # truncating here must not recompute it from the
+                        # capped list (#141).
                         job["comments"] = job["comments"][:10]
-                        job["comments_count"] = len(job["comments"])
                     self._send(200, {"jobs": jobs})
             else:
                 self._send(404, {"status": "not_found"})

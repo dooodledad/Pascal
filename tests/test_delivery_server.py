@@ -119,9 +119,15 @@ def test_dashboard_status_and_history_require_secret_and_serialize(tmp_path):
         jobs = json.loads(body)["jobs"]
         assert jobs[0]["repo"] == "owner/repo" and jobs[0]["number"] == 17
         assert jobs[0]["comments"][0]["body"] == "finding 0"
-        # Capped at 10 with a consistent count (not the full total).
+        # List capped at 10, but comments_count keeps the full total (#141:
+        # the handler used to recompute it from the truncated list, so a
+        # 15-comment job reported 10). /api/status strips the list and
+        # keeps the true count, so the endpoints must now agree.
         assert len(jobs[0]["comments"]) == 10
-        assert jobs[0]["comments_count"] == 10
+        assert jobs[0]["comments_count"] == 15
+        status_recent = json.loads(_get(server, "/api/status", SECRET)[1])["recent"]
+        assert status_recent[0]["comments_count"] == 15
+        assert "comments" not in status_recent[0]
 
         response, body = _get(server, "/")
         assert response.status == 200
