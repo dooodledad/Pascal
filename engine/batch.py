@@ -59,6 +59,10 @@ logger = logging.getLogger(__name__)
 LEDGER_DIR = Path("data/batch")
 POLL_INTERVAL_S = 15.0
 _TIMEOUT_S = 30.0
+# Diagnostic slice for batch HTTPError bodies (#146): error payloads
+# are small JSON messages; anything past this is truncated to None
+# by the existing except path rather than buffered whole.
+_ERROR_BODY_CAP = 65536
 
 # Batch statuses that mean the request will never produce an answer.
 _FINAL_DEAD = ("failed", "cancelled", "expired")
@@ -93,12 +97,15 @@ def _http(method: str, base_url: str, api_key: str, path: str,
                  "Content-Type": "application/json"})
     try:
         with providers.open_no_redirect(req, timeout=_TIMEOUT_S) as resp:
-            raw = resp.read()
+            # Bounded reads (#146): the batch body carries inline
+            # results, so it gets the full provider cap; the error
+            # path below is diagnostic only and gets a small slice.
+            raw = providers.read_bounded(resp)
             return resp.status, json.loads(raw) if raw else None
     except urllib.error.HTTPError as e:
         try:
-            return e.code, json.loads(e.read())
-        except Exception:  # noqa: BLE001 — unreadable error body
+            return e.code, json.loads(providers.read_bounded(e, cap=_ERROR_BODY_CAP))
+        except Exception:  # noqa: BLE001 — unreadable/oversized error body
             return e.code, None
 
 

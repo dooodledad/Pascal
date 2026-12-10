@@ -72,6 +72,64 @@ KEY = "k" * 40
 BODY = {"messages": [{"role": "user", "content": "hi"}], "temperature": 0}
 
 
+class _BoundedResp:
+    """HTTPResponse-like fake honoring read(n) (#146)."""
+
+    def __init__(self, body, status=200):
+        self._body = body
+        self._offset = 0
+        self.status = status
+
+    def read(self, size=-1):
+        if size is None or size < 0:
+            out = self._body[self._offset:]
+            self._offset = len(self._body)
+            return out
+        out = self._body[self._offset:self._offset + size]
+        self._offset += len(out)
+        return out
+
+    def close(self):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+
+def test_http_refuses_oversized_success_body(monkeypatch):
+    """#146: a 20MB success body must raise, not buffer-then-parse."""
+    oversized = b"x" * (4 * 1024 * 1024 + 1)
+    monkeypatch.setattr(
+        batch.providers, "open_no_redirect",
+        lambda req, timeout=None: _BoundedResp(oversized),
+    )
+    with pytest.raises(ValueError, match="exceeds"):
+        batch._http("GET", OR, "k", "/batches/b-1")
+
+
+def test_http_caps_error_body_to_none(monkeypatch):
+    """#146: an oversized error body degrades to (code, None)."""
+    import email.message
+    import urllib.error
+
+    oversized = b"x" * (batch._ERROR_BODY_CAP + 1)
+
+    def raise_with_body(req, timeout=None):
+        raise urllib.error.HTTPError(
+            url=req.full_url, code=400, msg="bad request",
+            hdrs=email.message.Message(),
+            fp=_BoundedResp(oversized, status=400),
+        )
+
+    monkeypatch.setattr(batch.providers, "open_no_redirect", raise_with_body)
+    status, body = batch._http("GET", OR, "k", "/batches/b-1")
+    assert status == 400
+    assert body is None
+
+
 def test_http_does_not_forward_credentials_across_redirects():
     source_authorization = []
     destination_authorization = []

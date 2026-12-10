@@ -163,7 +163,7 @@ def canonical_model_slug(base_url: str, model: str, api_key: str) -> str | None:
             headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
         )
         with open_no_redirect(request, timeout=_FETCH_TIMEOUT_S) as response:
-            payload = json.loads(response.read())
+            payload = json.loads(read_bounded(response))
         data = payload.get("data") if isinstance(payload, dict) else None
         canonical = data.get("canonical_slug") if isinstance(data, dict) else None
         if isinstance(canonical, str) and canonical.strip():
@@ -181,6 +181,41 @@ def canonical_model_slug(base_url: str, model: str, api_key: str) -> str | None:
     return slug
 
 _FETCH_TIMEOUT_S = 30.0
+
+# Hard cap on one provider GET body (#146, follow-up to #144's
+# delivery bound). The 30s timeout bounds time, not bytes: a fast
+# local/proxied/misconfigured endpoint (or a compromised base_url,
+# which is operator-configurable) can stream arbitrarily many bytes
+# in well under 30s, and every fetch here json.loads() the whole
+# body in the review path. 4 MiB is generous for catalog/generation
+# JSON (endpoint lists are a few hundred KiB at most) and finite
+# everywhere. Overflow is raised as ValueError so each caller's
+# existing except path degrades the way it already does for a
+# failed fetch: canonical slug -> None, catalog -> [] (unpinned),
+# generation record -> propagates (cost cross-check unavailable).
+MAX_FETCH_BYTES = 4 * 1024 * 1024
+
+
+def read_bounded(response, *, cap: int = MAX_FETCH_BYTES) -> bytes:
+    """Read at most `cap`+1 bytes; raise ValueError on overflow (#146).
+
+    Same contract as delivery.github._read_bounded, kept local:
+    engine must not import delivery (the engine is the shared core
+    the delivery layer builds on). Chunked loop rather than a single
+    read(cap+1): real HTTPResponse.read(n) may short-read, and the
+    loop also bounds retained bytes on chunked streams.
+    """
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = response.read(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > cap:
+            raise ValueError(f"provider response exceeds {cap} byte cap")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 # Upper bound on the parallel endpoints burst for a route group's cold
 # cache — one dead API costs one timeout window, not one per candidate.
@@ -349,7 +384,7 @@ def fetch_endpoints(base_url: str, model: str, api_key: str) -> list[dict]:
     req = urllib.request.Request(url, headers={"Authorization": f"Bearer {api_key}"})
     try:
         with open_no_redirect(req, timeout=_FETCH_TIMEOUT_S) as resp:
-            data = json.loads(resp.read())
+            data = json.loads(read_bounded(resp))
         endpoints = data.get("data", {}).get("endpoints", [])
         return endpoints if isinstance(endpoints, list) else []
     except Exception as e:  # noqa: BLE001 — any fetch failure degrades to unpinned
@@ -1068,7 +1103,7 @@ def get_generation_stats(
                 headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
             )
             with open_no_redirect(request, timeout=_FETCH_TIMEOUT_S) as response:
-                payload = json.loads(response.read(), parse_float=Decimal)
+                payload = json.loads(read_bounded(response), parse_float=Decimal)
         except urllib.error.HTTPError as exc:
             if exc.code != 404:
                 raise

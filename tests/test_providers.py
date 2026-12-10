@@ -414,9 +414,18 @@ def test_full_tie_keeps_catalog_order():
 class _FakeResp:
     def __init__(self, body):
         self._body = body
+        self._offset = 0
 
-    def read(self):
-        return self._body
+    def read(self, size=-1):
+        # http.client.HTTPResponse.read(n) semantics (#146): up to n
+        # bytes, short reads allowed; read_bounded chunks at 64KiB.
+        if size is None or size < 0:
+            out = self._body[self._offset:]
+            self._offset = len(self._body)
+            return out
+        out = self._body[self._offset:self._offset + size]
+        self._offset += len(out)
+        return out
 
     def __enter__(self):
         return self
@@ -444,6 +453,63 @@ def test_fetch_endpoints_empty_on_valid_json_non_object(monkeypatch):
     )
     assert providers.fetch_endpoints(
         "https://openrouter.ai/api/v1", "m/x", "k") == []
+
+
+def test_fetch_endpoints_empty_on_oversized_body(monkeypatch):
+    """#146: an over-cap catalog body degrades to [] (unpinned)."""
+    oversized = b"x" * (providers.MAX_FETCH_BYTES + 1)
+    _patch_catalog_open(monkeypatch, lambda *a, **kw: _FakeResp(oversized))
+    assert providers.fetch_endpoints(
+        "https://openrouter.ai/api/v1", "m/x", "k") == []
+
+
+def test_canonical_model_slug_none_on_oversized_body(monkeypatch):
+    """#146: a 5MB canonical_slug must not be accepted verbatim."""
+    payload = json.dumps(
+        {"data": {"canonical_slug": "m/" + "x" * 5_000_000}}
+    ).encode()
+    assert len(payload) > providers.MAX_FETCH_BYTES
+    _patch_catalog_open(monkeypatch, lambda *a, **kw: _FakeResp(payload))
+    assert providers.canonical_model_slug(
+        "https://openrouter.ai/api/v1", "m/x", "k") is None
+
+
+def test_generation_stats_raises_on_oversized_body(monkeypatch):
+    """#146: over-cap generation record raises ValueError (propagates)."""
+    oversized = b"x" * (providers.MAX_FETCH_BYTES + 1)
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            return _FakeResp(oversized)
+
+    monkeypatch.setattr(
+        providers.urllib.request, "build_opener", lambda *_: FakeOpener()
+    )
+    with pytest.raises(ValueError, match="exceeds"):
+        providers.get_generation_stats(
+            "https://openrouter.ai/api/v1", "secret-test", "gen-abc"
+        )
+
+
+def test_read_bounded_boundary():
+    """#146: exactly-cap passes, cap+1 raises, empty returns b''."""
+    class _Chunky:
+        def __init__(self, data, chunk=7):
+            self._data, self._chunk, self._off = data, chunk, 0
+
+        def read(self, size=-1):
+            if self._off >= len(self._data):
+                return b""
+            n = self._chunk if size < 0 else min(size, self._chunk)
+            out = self._data[self._off:self._off + n]
+            self._off += len(out)
+            return out
+
+    cap = 100
+    assert providers.read_bounded(_Chunky(b"x" * cap), cap=cap) == b"x" * cap
+    with pytest.raises(ValueError, match="exceeds 100 byte cap"):
+        providers.read_bounded(_Chunky(b"x" * (cap + 1)), cap=cap)
+    assert providers.read_bounded(_Chunky(b""), cap=cap) == b""
 
 
 def test_fetch_endpoints_empty_on_raising_transport(monkeypatch):
