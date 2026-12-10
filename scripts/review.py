@@ -357,6 +357,11 @@ def _run_check_command(command: str) -> tuple[int, str]:
             daemon=True,
         ),
     ]
+    # POSIX-only primitives (os.killpg/SIGKILL/start_new_session) —
+    # same conscious platform commitment as engine.executor (#25);
+    # on Windows the kill degrades to proc.kill() and no new
+    # session is implied (guard below; the oversized-output test
+    # skips there for the same reason).
     for reader in readers:
         reader.start()
     timed_out = False
@@ -379,9 +384,20 @@ def _run_check_command(command: str) -> tuple[int, str]:
 
 
 def _kill_group(proc: subprocess.Popen) -> None:
+    # os.killpg/SIGKILL are POSIX-only. On Windows (os.name == 'nt')
+    # neither exists and start_new_session is a no-op — fall back to
+    # killing just the child; a leaked grandchild there degrades to
+    # the old behavior rather than crashing the CLI. AttributeError
+    # is caught too so a missing symbol can never escape this guard.
+    if os.name == "nt" or not hasattr(os, "killpg"):
+        try:
+            proc.kill()
+        except (OSError, ValueError):
+            pass
+        return
     try:
         os.killpg(proc.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
+    except (ProcessLookupError, PermissionError, OSError, AttributeError):
         pass
 
 

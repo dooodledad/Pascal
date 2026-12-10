@@ -386,6 +386,10 @@ def test_run_check_command_malformed_command_is_clean_error():
     assert "invalid check command" in output
 
 
+@pytest.mark.skipif(
+    __import__("os").name == "nt",
+    reason="POSIX-only check primitives (killpg/SIGKILL); shlex mangles spaced exe",
+)
 def test_run_check_command_bounds_oversized_output():
     """#143: a chatty check must not buffer its whole output.
 
@@ -423,6 +427,7 @@ def test_drain_tail_keeps_only_bounded_tail():
 
 
 def test_run_check_command_missing_binary_is_127():
+    # (works on Windows too: Popen raises FileNotFoundError there)
     returncode, output = cli._run_check_command("pascal-no-such-binary-xyz --check")
     assert returncode == 127
     assert output
