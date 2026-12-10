@@ -1,6 +1,7 @@
 """TDD for scripts/review.py: the local pre-push CLI (issue #16)."""
 import json
 import os
+import shlex
 import subprocess
 
 import pytest
@@ -405,7 +406,7 @@ def test_run_check_command_bounds_oversized_output():
     # A quoted -c payload: shlex.split keeps TAIL-MARKER as one token
     # (inner backslash-escapes are preserved verbatim by the split).
     emit = "import sys;sys.stdout.write(chr(120)*20000000);sys.stdout.write(\"TAIL-MARKER\")"
-    cmd = f"{sys.executable} -c '{emit}'"
+    cmd = f"{shlex.quote(sys.executable)} -c '{emit}'"
     started = time.monotonic()
     returncode, output = cli._run_check_command(cmd)
     elapsed = time.monotonic() - started
@@ -438,7 +439,7 @@ def test_run_check_command_timeout_kills_and_returns_124(monkeypatch):
     monkeypatch.setattr(cli, "_CHECK_TIMEOUT_S", 0.5)
     started = time.monotonic()
     returncode, _output = cli._run_check_command(
-        f"{sys.executable} -c 'import time; time.sleep(60)'"
+        f"{shlex.quote(sys.executable)} -c 'import time; time.sleep(60)'"
     )
     elapsed = time.monotonic() - started
     assert returncode == 124
