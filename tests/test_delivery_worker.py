@@ -2429,3 +2429,25 @@ def test_cross_repo_budget_covers_serialized_entries(tmp_path, monkeypatch):
     contracts = captured["pr"]["contracts"]
     assert contracts
     assert sum(len(json.dumps(c)) for c in contracts) <= 4000
+
+
+def test_find_addressed_compares_full_normalized_titles():
+    """Regression #581: title matching compared only the first 300
+    chars with exact case/whitespace — distinct long titles sharing
+    a 300-char prefix falsely matched (genuinely-addressed finding
+    not annotated), and case/whitespace retitles falsely missed
+    (still-present finding falsely annotated Addressed)."""
+    from delivery.worker import find_addressed
+
+    # Distinct titles sharing a 300-char prefix: NOT the same finding.
+    prior_long = [_stored("src/a.py", 10, "A" * 300 + "X")]
+    new_long = [_stored("src/a.py", 50, "A" * 300 + "Y")]
+    result = find_addressed(prior_long, new_long, "b" * 40)
+    assert [e["line"] for e in result] == [10]
+    # Display field keeps the 300-char truncation.
+    assert result[0]["title"] == "A" * 300
+
+    # Same finding retitled in case/whitespace only: still present.
+    prior_case = [_stored("src/a.py", 10, "Null check missing")]
+    new_case = [_stored("src/a.py", 50, "null    check   missing")]
+    assert find_addressed(prior_case, new_case, "b" * 40) == []
