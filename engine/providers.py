@@ -111,11 +111,15 @@ _CHARS_PER_TOKEN = 3
 CATALOG_TTL_S = 3600.0
 
 # In-memory catalog caches are bounded and lock-guarded (#56): the
-# lock covers only dict check/insert (never the network fetch, so the
-# parallel cold burst in _catalogs stays parallel — concurrent misses
-# for the same key may duplicate one fetch, bounded by the parallel
-# cap), and overflow clears the cache rather than growing forever.
+# lock covers only dict check/insert (never the network fetch),
+# and overflow clears the cache rather than growing forever.
+# Catalog fetches are single-flighted per key (#606): concurrent
+# cold misses for the same (base_url, model) share ONE fetch — a
+# leader fetches outside the lock while followers wait on its
+# Event, then re-read the cache. Distinct keys still fetch in
+# parallel, so the _catalogs cold burst stays a burst.
 _CATALOG_CACHE_LOCK = threading.Lock()
+_ENDPOINT_FLIGHTS: dict[tuple[str, str], threading.Event] = {}
 _MAX_CATALOG_CACHE_ENTRIES = 64
 _MAX_SLUG_CACHE_ENTRIES = 256
 
@@ -123,6 +127,51 @@ _MAX_SLUG_CACHE_ENTRIES = 256
 def _bounded_cache_get(cache: dict, key):
     with _CATALOG_CACHE_LOCK:
         return cache.get(key)
+
+
+def _fetch_endpoints_cached(base_url: str, model: str, api_key: str) -> list[dict]:
+    """Endpoints for (base_url, model), TTL-cached and single-flighted.
+
+    On a cold/stale entry exactly one caller (the leader) fetches;
+    concurrent callers for the same key wait on the leader's Event
+    and then re-read the cache instead of issuing duplicate fetches
+    (#606). The lock never covers the fetch itself, and distinct
+    keys fetch in parallel. `fetch_endpoints` never raises (failures
+    degrade to []), so the leader always completes; if it somehow
+    did not populate the cache, a follower loops and becomes the
+    next leader rather than returning nothing.
+    """
+    key = (base_url, model)
+    while True:
+        cached = _bounded_cache_get(_catalog_cache, key)
+        now = time.monotonic()
+        if cached is not None and now - cached[0] < CATALOG_TTL_S:
+            return cached[1]
+        # Registration through cleanup in ONE try/finally (#614
+        # review): an async exception (KeyboardInterrupt/SystemExit)
+        # in the gap between registering and entering the fetch
+        # would otherwise strand a never-set Event and wedge this
+        # (base_url, model) key for the process's lifetime. The
+        # finally is identity-guarded so a follower's exit never
+        # tears down the leader's entry.
+        my_flight = threading.Event()
+        try:
+            with _CATALOG_CACHE_LOCK:
+                flight = _ENDPOINT_FLIGHTS.setdefault(key, my_flight)
+            if flight is not my_flight:
+                flight.wait()
+                continue
+            endpoints = fetch_endpoints(base_url, model, api_key)
+            _bounded_cache_put(
+                _catalog_cache, key, (time.monotonic(), endpoints),
+                _MAX_CATALOG_CACHE_ENTRIES,
+            )
+            return endpoints
+        finally:
+            with _CATALOG_CACHE_LOCK:
+                if _ENDPOINT_FLIGHTS.get(key) is my_flight:
+                    del _ENDPOINT_FLIGHTS[key]
+            my_flight.set()
 
 
 def _bounded_cache_put(cache: dict, key, value, max_entries: int) -> None:
@@ -689,12 +738,8 @@ def _catalogs(base_url: str, models: list[str], api_key: str) -> dict[str, list[
         with ThreadPoolExecutor(
                 max_workers=min(_MAX_PARALLEL_FETCHES, len(cold))) as ex:
             fetched = list(ex.map(
-                lambda m: (m, fetch_endpoints(base_url, m, api_key)), cold))
+                lambda m: (m, _fetch_endpoints_cached(base_url, m, api_key)), cold))
         for m, endpoints in fetched:
-            _bounded_cache_put(
-                _catalog_cache, (base_url, m),
-                (time.monotonic(), endpoints), _MAX_CATALOG_CACHE_ENTRIES,
-            )
             catalogs[m] = endpoints
     return catalogs
 
@@ -752,16 +797,7 @@ def provider_pin(base_url: str, model: str, api_key: str,
     """
     if model.endswith(":free"):
         return None
-    key = (base_url, model)
-    now = time.monotonic()
-    cached = _bounded_cache_get(_catalog_cache, key)
-    if cached is not None and now - cached[0] < CATALOG_TTL_S:
-        endpoints = cached[1]
-    else:
-        endpoints = fetch_endpoints(base_url, model, api_key)
-        _bounded_cache_put(
-            _catalog_cache, key, (now, endpoints), _MAX_CATALOG_CACHE_ENTRIES,
-        )
+    endpoints = _fetch_endpoints_cached(base_url, model, api_key)
     slug = cheapest_provider_slug(endpoints, est_prompt_tokens,
                                   allowed_providers, max_rate)
     if not slug:
@@ -813,17 +849,7 @@ def provider_cost_bounds(
     if approved and provider_slug.lower() not in approved:
         raise UnpriceableRoute("selected provider violates the route allowlist")
 
-    key = (base_url, model)
-    now = time.monotonic()
-    cached = _bounded_cache_get(_catalog_cache, key)
-    if cached is not None and now - cached[0] < CATALOG_TTL_S:
-        endpoints = cached[1]
-    else:
-        endpoints = fetch_endpoints(base_url, model, api_key)
-        _bounded_cache_put(
-            _catalog_cache, key, (time.monotonic(), endpoints),
-            _MAX_CATALOG_CACHE_ENTRIES,
-        )
+    endpoints = _fetch_endpoints_cached(base_url, model, api_key)
 
     possible = []
     served_names: set[str] = set()

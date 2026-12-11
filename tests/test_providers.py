@@ -1210,3 +1210,72 @@ def test_bounded_cache_put_clears_on_overflow():
         providers._MAX_CATALOG_CACHE_ENTRIES,
     )
     assert cache_dict[("u", "overflow")] == (1.0, [])
+
+
+def test_provider_pin_single_flights_cold_catalog_fetch(monkeypatch):
+    """Regression #606: N concurrent workers on a cold cache each
+    issued their own identical fetch_endpoints call. One leader
+    fetches; followers share its result."""
+    import threading
+    import time
+
+    providers._catalog_cache.clear()
+    calls = {"n": 0}
+    lock = threading.Lock()
+
+    def slow_fetch(base_url, model, api_key):
+        with lock:
+            calls["n"] += 1
+        time.sleep(0.2)
+        return [_ep("prov-a", "0.000001", "0.000002", context_length=100_000)]
+
+    monkeypatch.setattr(providers, "fetch_endpoints", slow_fetch)
+    results = []
+
+    def pin():
+        results.append(providers.provider_pin(
+            "https://openrouter.ai/api/v1", "model-x", "key"))
+
+    threads = [threading.Thread(target=pin) for _ in range(10)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+    assert not any(t.is_alive() for t in threads)
+    assert calls["n"] == 1, f"expected single-flight, got {calls['n']} fetches"
+    assert results == [{"provider": {"only": ["prov-a"], "allow_fallbacks": False}}] * 10
+
+
+def test_catalog_single_flight_does_not_serialize_distinct_models(monkeypatch):
+    """Regression #606: single-flight is per key — a slow fetch for
+    model A must not block a fetch for model B (the parallel cold
+    burst in _catalogs stays parallel)."""
+    import threading
+    import time
+
+    providers._catalog_cache.clear()
+    slow_started = threading.Event()
+
+    def fake_fetch(base_url, model, api_key):
+        if model == "slow-model":
+            slow_started.set()
+            time.sleep(1.0)
+        return [_ep("prov-a", "0.000001", "0.000002", context_length=100_000)]
+
+    monkeypatch.setattr(providers, "fetch_endpoints", fake_fetch)
+
+    def pin_slow():
+        providers.provider_pin("https://openrouter.ai/api/v1", "slow-model", "key")
+
+    thread = threading.Thread(target=pin_slow)
+    thread.start()
+    try:
+        assert slow_started.wait(timeout=5)
+        started = time.monotonic()
+        pin = providers.provider_pin(
+            "https://openrouter.ai/api/v1", "fast-model", "key")
+        elapsed = time.monotonic() - started
+        assert pin == {"provider": {"only": ["prov-a"], "allow_fallbacks": False}}
+        assert elapsed < 0.8, f"distinct model blocked behind slow fetch: {elapsed:.2f}s"
+    finally:
+        thread.join(timeout=10)
