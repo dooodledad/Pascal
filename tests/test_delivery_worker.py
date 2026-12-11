@@ -2493,3 +2493,41 @@ def test_worker_skip_and_always_review_labels_match_case_insensitively(tmp_path,
     )
     result2 = worker2.run_once(worker_id="test", now=time.time())
     assert result2 is not None and result2["status"] == "dry_run"
+
+
+@pytest.mark.parametrize("code", [400, 422])
+def test_definite_validation_rejection_blocks_immediately(tmp_path, monkeypatch, code):
+    """Regression #603: a definite 4xx validation rejection of the
+    review POST (400/422: the stored payload can never post) fell
+    through to post_uncertain, left the result in posting, and then
+    blocked on reclaim after burning a full lease while logs claimed
+    an uncertain outcome for a definitively answered response. It now
+    blocks immediately with the HTTP status persisted."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+
+    class RejectingGitHub(FakeGitHub):
+        def create_review(self, *args, **kwargs) -> int:
+            self.create_count += 1
+            raise HTTPError(
+                "https://api.github.com/reviews", code, "bad payload", Message(), None,
+            )
+
+    github = RejectingGitHub()
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, github), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+        dry_run=False, lease_seconds=10,
+    )
+    now = time.time()
+    first = worker.run_once(worker_id="first", now=now)
+    assert first is not None and first["status"] == "blocked"
+    assert f"HTTP {code}" in (first.get("reason") or "")
+    stored = store.get_review_result(job.job_id)
+    assert stored["state"] == "blocked"
+    assert f"HTTP {code}" in (stored.get("reason") or "")
+    # Terminal now: no reclaim cycle, no second POST.
+    second = worker.run_once(worker_id="second", now=now + 11)
+    assert second is None
+    assert github.create_count == 1
