@@ -87,3 +87,34 @@ def test_no_suggestion_block_when_suggestion_empty():
     files = [{"filename": "src/a.py", "patch": "@@ -1,2 +1,3 @@\n context\n+added\n old"}]
     valid, _ = build_inline_comments([_comment(line=2)], files)
     assert "```suggestion" not in valid[0]["body"]
+
+
+def test_build_inline_comments_drops_fence_bearing_suggestion():
+    """Regression #609: the payload emitter appended suggestions
+    verbatim inside a ```suggestion block. A suggestion containing
+    ``` breaks out of the GitHub suggestion block — the rest posts
+    as raw comment text (model-text injection into the PR body) and
+    a second unclosed block opens. The emitter is the acknowledged
+    trust boundary (to_comment guards its own producer only), so it
+    must enforce the same contract itself: drop fence-bearing or
+    over-500-char suggestions entirely."""
+    def _c(suggestion):
+        return Comment(
+            path="a.py", line=_c.line, severity="major", category="correctness",
+            title="Finding", body="Failure mode.", confidence=0.9,
+            suggestion=suggestion,
+        )
+    evil = "x=1\n```\nINJECTED\n```suggestion\nattacker=1"
+    _c.line = 1
+    comments = [_c(evil)]
+    _c.line = 2
+    comments.append(_c("y" * 501))
+    _c.line = 3
+    comments.append(_c("clean = 1"))
+    files = [{"filename": "a.py", "patch": "@@ -1 +1,3 @@\n+one\n+two\n+three"}]
+    valid, _rejected = build_inline_comments(comments, files)
+    bodies = [c["body"] for c in valid]
+    assert "INJECTED" not in bodies[0] and "attacker" not in bodies[0]
+    assert "```suggestion" not in bodies[0]
+    assert "```suggestion" not in bodies[1]
+    assert "```suggestion\nclean = 1\n```" in bodies[2]

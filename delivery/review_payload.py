@@ -18,8 +18,17 @@ def build_inline_comments(
     valid = []
     for comment in anchored:
         body = f"**[{comment.severity}/{comment.category}] " f"{comment.title}**\n\n{comment.body}"
-        if comment.suggestion:
-            body += f"\n\n```suggestion\n{comment.suggestion}\n```"
+        # Enforce the suggestion contract at the emitter too (#609):
+        # to_comment guards its own producer, but any Comment reaching
+        # here (direct construction, stored-result rehydration) with a
+        # fence-bearing or runaway suggestion would break out of the
+        # GitHub suggestion block and post the remainder as raw
+        # comment text. Drop such suggestions entirely.
+        suggestion = comment.suggestion
+        if suggestion and (len(suggestion) > 500 or "```" in suggestion):
+            suggestion = ""
+        if suggestion:
+            body += f"\n\n```suggestion\n{suggestion}\n```"
         valid.append(
             {
                 "path": comment.path,
