@@ -88,3 +88,25 @@ def test_cache_dir_expands_tilde(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("REVIEW_CACHE_DIR", "~/mycache")
     assert cache.cache_dir() == home / "mycache"
+
+
+def test_write_prune_never_evicts_just_written_entry(tmp_path, monkeypatch):
+    """Regression #611: prune sorted purely by mtime and evicted the
+    oldest `excess` files regardless of age. Under clock skew
+    (backward NTP step, restored future mtimes) the just-written
+    entry has the OLDEST mtime, so the same write() that stored it
+    deleted it — cache.read immediately returned None and every
+    repeat request re-billed, silently, forever."""
+    monkeypatch.setenv("REVIEW_CACHE_DIR", str(tmp_path))
+    monkeypatch.setenv("REVIEW_CACHE_MAX_FILES", "3")
+    for i in range(3):
+        p = tmp_path / f"old{i}.json"
+        p.write_text("{}")
+        # Future mtimes: 2033. The fresh entry (wall clock, 2026)
+        # sorts oldest and used to be the eviction victim.
+        os.utime(p, (2_000_000_000, 2_000_000_000))
+
+    cache.write("newkey", "hello")
+
+    assert (tmp_path / "newkey.json").exists()
+    assert cache.read("newkey") == "hello"
