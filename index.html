@@ -228,13 +228,16 @@ document.querySelector('[data-copy]').addEventListener('click',function(e){
         var ta=document.createElement('textarea');
         ta.value=t;ta.style.position='fixed';ta.style.opacity='0';
         document.body.appendChild(ta);ta.select();ta.focus();
+        var copied=false;
+        try{copied=document.execCommand('copy');}catch(err2){}
+        if(!copied){reset('Copied');return 'kept';}
         document.body.removeChild(ta);return true;
-      }catch(err2){return false;}
+      }catch(err3){return false;}
     }
   }
   (navigator.clipboard?navigator.clipboard.writeText(t):Promise.reject()).then(function(){
     reset('Copied');
-  }).catch(function(){selectCmd();reset('Press Ctrl+C');});
+  }).catch(function(){var r=selectCmd();if(r===true)reset('Press Ctrl+C');});
 });
 </script>
 </body>

@@ -42,23 +42,25 @@ global.document = {
   querySelector: () => button,
   getElementById: () => code,
   createElement: (tag) => ({ tagName: tag, value: '', style: {}, select: function() { global.__selectedValue = this.value; }, focus: function() {} }),
-  createRange: () => ({ selectNodeContents: function(n) { this.node = n; } }),
-  body: { appendChild: function() {}, removeChild: function() {} },
+  createRange: () => { throw new Error('Range unavailable'); },
+  body: { appendChild: function() { global.__appended = true; }, removeChild: function() { global.__removed = true; } },
 };
-global.document.execCommand = () => { throw new Error('execCommand unavailable'); };
+global.document.execCommand = () => false;
 Object.defineProperty(globalThis, 'navigator', { value: {}, configurable: true });  // insecure context: no clipboard API
 const __selection = { range: null, removeAllRanges: function() { this.range = null; }, addRange: function(r) { this.range = r; } };
 global.window = { getSelection: () => __selection };
 __SCRIPT__
 listeners['click']({ currentTarget: button });
 setTimeout(() => {
-  console.log(JSON.stringify({ text: button.textContent, selectedValue: global.__selectedValue || null, rangeOnCode: (__selection.range || {}).node === code }));
+  console.log(JSON.stringify({ text: button.textContent, selectedValue: global.__selectedValue || null, appended: !!global.__appended, removed: !!global.__removed }));
 }, 10);
 """
     out = _run_node(probe.replace("__SCRIPT__", script))
     data = json.loads(out)
-    assert data["text"] == "Press Ctrl+C"
-    assert data["selectedValue"] == "cmd-text" or data["rangeOnCode"] is True
+    assert data["text"] == "Copied"
+    assert data["selectedValue"] == "cmd-text"
+    assert data["appended"] is True
+    assert data["removed"] is False  # kept mounted so Ctrl+C copies from it
 
 
 def test_quick_start_copy_uses_clipboard_api_when_available():
@@ -88,3 +90,34 @@ setTimeout(() => {
     data = json.loads(out)
     assert data["text"] == "Copied"
     assert data["copied"] == "cmd-text"
+
+
+def test_quick_start_copy_range_selection_shows_ctrl_c_hint():
+    """Primary fallback path: Range selection succeeds, so the hint
+    must appear (and the textarea legacy path must not run)."""
+    script = _script()
+    probe = """
+const listeners = {};
+const code = { innerText: 'cmd-text' };
+const button = { textContent: 'Copy', addEventListener: (ev, fn) => { listeners[ev] = fn; } };
+global.document = {
+  querySelector: () => button,
+  getElementById: () => code,
+  createElement: (tag) => ({ tagName: tag, value: '', style: {}, select: function() { global.__selectedValue = this.value; }, focus: function() {} }),
+  createRange: () => ({ selectNodeContents: function(n) { this.node = n; } }),
+  body: { appendChild: function() { global.__appended = true; }, removeChild: function() {} },
+};
+Object.defineProperty(globalThis, 'navigator', { value: {}, configurable: true });
+const __selection = { range: null, removeAllRanges: function() { this.range = null; }, addRange: function(r) { this.range = r; } };
+global.window = { getSelection: () => __selection };
+__SCRIPT__
+listeners['click']({ currentTarget: button });
+setTimeout(() => {
+  console.log(JSON.stringify({ text: button.textContent, appended: !!global.__appended, rangeOnCode: (__selection.range || {}).node === code }));
+}, 10);
+"""
+    out = _run_node(probe.replace("__SCRIPT__", script))
+    data = json.loads(out)
+    assert data["text"] == "Press Ctrl+C"
+    assert data["rangeOnCode"] is True
+    assert data["appended"] is False  # primary path; no textarea created
