@@ -226,10 +226,13 @@ def test_only_allowlisted_post_endpoints_exist():
         seen = [_normalize_placeholders(url) for _, url in _post_call_sites(tree)]
         allowed_n = [_normalize_placeholders(a) for a in allowed]
         for url in seen:
-            if not any(url.endswith(a) or a in url for a in allowed_n):
+            # Tail match only (modulo a trailing slash): substring
+            # containment would admit a write endpoint nested under an
+            # allowlisted prefix, e.g. /pulls/{}/reviews/dismissals.
+            if not any(url.rstrip("/").endswith(a) for a in allowed_n):
                 problems.append(f"{rel}: POST path {url!r} not allowlisted")
         for a in allowed_n:
-            if not any(a in s or s.endswith(a) for s in seen):
+            if not any(s.rstrip("/").endswith(a) for s in seen):
                 problems.append(f"{rel}: allowlisted POST {a!r} no longer found (stale allowlist?)")
     # No other file may POST at all — literal or .post() shape.
     for path in _source_files():
@@ -376,17 +379,22 @@ def _subprocess_attr_counts(tree: ast.AST) -> dict[str, int]:
     Comments are not AST nodes, so prose mentions never count."""
     counts: dict[str, int] = {}
     aliases = _module_aliases(tree, "subprocess")
-    run_names = _imported_names(tree, "subprocess", "run")
+    # From-imported local name → entry point, for EVERY tracked entry
+    # point (`from subprocess import Popen as _P`): Name references
+    # count per use, so an added call pushes past the pin instead of
+    # hiding behind the import statement's single count.
+    imported: dict[str, str] = {}
+    for entry in ("run", "Popen", "call", "check_output", "check_call",
+                  "getoutput", "getstatusoutput"):
+        for local in _imported_names(tree, "subprocess", entry):
+            imported[local] = entry
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) \
                 and node.value.id in aliases:
             counts[node.attr] = counts.get(node.attr, 0) + 1
-        elif isinstance(node, ast.Name) and node.id in run_names:
-            counts["run"] = counts.get("run", 0) + 1
-        elif isinstance(node, ast.ImportFrom) and node.module == "subprocess":
-            for alias in node.names:
-                if alias.name in ("Popen", "call", "check_output", "check_call", "getoutput", "getstatusoutput"):
-                    counts[alias.name] = counts.get(alias.name, 0) + 1
+        elif isinstance(node, ast.Name) and node.id in imported:
+            entry = imported[node.id]
+            counts[entry] = counts.get(entry, 0) + 1
     return counts
 
 
