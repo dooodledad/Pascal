@@ -221,10 +221,24 @@ def test_entrypoint_exits_when_server_dies_mid_run(_boot_env):
         assert _wait_until(lambda: len(_child_pids(proc.pid)) >= 2), (
             "entrypoint did not spawn both server and worker children"
         )
-        time.sleep(2.0)  # let both children settle into their loops
+        # Poll for the server child instead of a fixed settle sleep: CI
+        # spawn/login timing varies, and if the entrypoint has already
+        # exited (a child died at startup) the poll times out — surface
+        # its stderr so the failure says why.
+        server_pid = None
+        deadline = time.time() + 15.0
+        while time.time() < deadline and server_pid is None:
+            if proc.poll() is not None:
+                break
+            server_pid = _child_with(proc.pid, "delivery.server")
+            if server_pid is None:
+                time.sleep(0.2)
+        if server_pid is None:
+            err = proc.stderr.read() if proc.poll() is not None else ""
+            raise AssertionError(
+                f"no server child found (entrypoint rc={proc.poll()}): {err[-2000:]}"
+            )
         child_pids = _child_pids(proc.pid)
-        server_pid = _child_with(proc.pid, "delivery.server")
-        assert server_pid is not None, f"no server child among {child_pids}"
         worker_pid = next(p for p in child_pids if p != server_pid)
         os.kill(server_pid, signal.SIGKILL)
         rc = proc.wait(timeout=15)
