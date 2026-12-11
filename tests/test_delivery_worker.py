@@ -2248,3 +2248,100 @@ def test_main_valid_config_runs_once_and_returns_zero(monkeypatch, tmp_path):
     monkeypatch.setattr(worker_module, "GitHubApp", _StubApp)
     assert worker_module.main() == 0
     assert seen == {"once": False, "poll_seconds": 5.0, "budget": "1.00"}
+
+
+def test_run_once_records_worker_heartbeat(tmp_path):
+    """Regression #568: every worker tick refreshes the heartbeat, so a
+    dead worker's last-seen age grows while an idle live worker stays
+    fresh (no false positive on an empty queue)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    worker = DeliveryWorker(
+        store, FakeGitHub(), _settings(),
+        budget_usd="1.00", max_completion_tokens=100, dry_run=True,
+    )
+    assert worker.run_once(now=5000.0) is None  # empty queue
+    live = store.worker_liveness(now=5005.0)
+    assert live["worker_alive"] is True
+    assert live["worker_last_seen_age_s"] == pytest.approx(5.0)
+
+
+def test_renewal_loop_keeps_heartbeat_fresh_during_long_job(tmp_path):
+    """Regression #568 review: a busy tick (fetch + LLM review + posting)
+    routinely exceeds the 60s staleness threshold, so the heartbeat
+    written at tick entry ages out mid-work and /api/status would flap
+    worker_alive=false on a healthy worker. The lease-renewal thread
+    must refresh the heartbeat while a job runs."""
+    import threading
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    store.record_worker_heartbeat("review-worker", now=time.time() - 3600.0)
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, FakeGitHub()), _settings(),
+        budget_usd="0.01", max_completion_tokens=100, lease_seconds=0.3,
+    )
+    # A claimed job so renew_lease succeeds instead of exiting the loop.
+    job = _job(store)
+    claim = store.claim_next(worker_id="review-worker", lease_seconds=0.3)
+    assert claim is not None and claim.job_id == job.job_id
+    stop = threading.Event()
+    thread = threading.Thread(
+        target=worker._renew_lease_loop, args=(claim, stop), daemon=True
+    )
+    thread.start()
+    try:
+        # The seeded heartbeat is an hour old; within a couple of
+        # renewal ticks it must read fresh again.
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            if store.worker_liveness()["worker_alive"]:
+                break
+            time.sleep(0.05)
+        assert store.worker_liveness()["worker_alive"] is True
+    finally:
+        stop.set()
+        thread.join(timeout=5)
+
+
+def test_poll_sleep_keeps_heartbeat_fresh_at_long_poll_interval(tmp_path, monkeypatch):
+    """Regression #568 review: the idle heartbeat cadence is the poll
+    interval, but the staleness threshold is a fixed 60s while poll
+    intervals up to 3600s are accepted — an idle healthy worker with
+    --poll-seconds above 60 read worker_alive=false between ticks.
+    The inter-tick sleep must be sliced and refresh the heartbeat."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, FakeGitHub()), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    sleeps: list[float] = []
+    phase = {"n": 0}
+
+    def fake_sleep(seconds):
+        sleeps.append(seconds)
+        # Phase 2 simulates the poll interval actually elapsing: every
+        # sleep call backdates the heartbeat an hour, so only a
+        # mid-sleep refresh (after the sleep returns) can revive
+        # liveness — the tick-entry write is also backdated away.
+        if len(sleeps) == 3:
+            raise KeyboardInterrupt
+        if phase["n"] == 2:
+            store.record_worker_heartbeat(
+                "review-worker", now=time.time() - 3600.0)
+
+    monkeypatch.setattr("delivery.worker.time.sleep", fake_sleep)
+    # Phase 1: single long sleep (pre-fix shape) — drain 3 sleeps.
+    phase["n"] = 1
+    try:
+        run_worker_loop(worker, poll_seconds=3600)
+    except KeyboardInterrupt:
+        pass
+    # Phase 2: backdating sleep — liveness must still read alive, and
+    # no single sleep may exceed the heartbeat refresh slice.
+    phase["n"] = 2
+    sleeps.clear()
+    try:
+        run_worker_loop(worker, poll_seconds=3600)
+    except KeyboardInterrupt:
+        pass
+    assert sleeps and max(sleeps) <= 30.0
+    assert store.worker_liveness()["worker_alive"] is True

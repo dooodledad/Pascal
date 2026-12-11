@@ -53,6 +53,10 @@ _CONTEXT_FETCH_WORKERS = 5
 # are cheap indexed scans, but there is no reason to take the write
 # lock more than hourly.
 _RETENTION_INTERVAL_S = 3600.0
+# Heartbeat refresh slice inside the lease-renewal thread (#568 review):
+# half the store's 60s staleness threshold, so a worker busy on a long
+# review stays visibly alive instead of flapping worker_alive=false.
+_HEARTBEAT_REFRESH_S = 30.0
 
 
 _MAX_POLL_SECONDS = 3600.0
@@ -347,6 +351,7 @@ class DeliveryWorker:
         self, *, worker_id: str = "review-worker", now: float | None = None
     ) -> dict | None:
         current = time.time() if now is None else float(now)
+        self._record_heartbeat(worker_id, current)
         self._maybe_prune_retention(current)
         self._drain_commands()
         dead_lettered: list[DeadLetter] = []
@@ -363,7 +368,8 @@ class DeliveryWorker:
             return None
         stop_renewal = threading.Event()
         renewal = threading.Thread(
-            target=self._renew_lease_loop, args=(claim, stop_renewal), daemon=True
+            target=self._renew_lease_loop,
+            args=(claim, stop_renewal, worker_id), daemon=True,
         )
         renewal.start()
         try:
@@ -371,6 +377,20 @@ class DeliveryWorker:
         finally:
             stop_renewal.set()
             renewal.join(timeout=1)
+
+    def _record_heartbeat(self, worker_id: str, now: float) -> None:
+        """Refresh this worker's liveness row (#568).
+
+        Best-effort like the retention sweep: a heartbeat failure is
+        logged, never allowed to stop the drain — liveness is an
+        observability signal, and a store hiccup here is exactly the
+        kind of transient fault the tick should ride through (the
+        stale heartbeat will still surface if the fault persists).
+        """
+        try:
+            self.store.record_worker_heartbeat(worker_id, now=now)
+        except Exception as exc:  # noqa: BLE001 — heartbeat must not block the drain
+            logger.warning("worker heartbeat write failed: %s", exc)
 
     def _maybe_prune_retention(self, now: float) -> None:
         """Hourly retention sweep when retention_days is configured (#455).
@@ -398,7 +418,10 @@ class DeliveryWorker:
         if pruned["webhook_deliveries"] or pruned["pascal_commands"]:
             logger.info("ledger retention pruned %s", pruned)
 
-    def _renew_lease_loop(self, claim: JobClaim, stop: threading.Event) -> None:
+    def _renew_lease_loop(
+        self, claim: JobClaim, stop: threading.Event,
+        worker_id: str = "review-worker",
+    ) -> None:
         """Extend the claim lease periodically while a review runs (#67).
 
         A long review must not lose its lease mid-flight and be
@@ -407,11 +430,30 @@ class DeliveryWorker:
         stopped; the claim-token checks in finish() remain the guard.
         Renewal is bounded by a total lease-age cap so a hung review
         cannot hold its lease forever past the dead-letter path.
+
+        Also refreshes the worker heartbeat (#568 review): a busy tick
+        (fetch + LLM review + posting) routinely exceeds the 60s
+        staleness threshold, so a heartbeat written only at tick entry
+        would age out mid-work and flap worker_alive=false on a
+        healthy worker. The refresh runs on its own short slice
+        (_HEARTBEAT_REFRESH_S) inside the renewal wait, so lease
+        renewal keeps its lease_seconds/3 cadence unchanged.
         """
         interval = max(0.05, self.lease_seconds / 3)
+        slice_s = min(interval, _HEARTBEAT_REFRESH_S)
         deadline = time.monotonic() + max(4 * self.lease_seconds, _MAX_TOTAL_LEASE_S)
+        next_renewal = time.monotonic() + interval
         consecutive_failures = 0
-        while not stop.wait(interval):
+        while not stop.is_set():
+            # Refresh the heartbeat in short slices so a long job stays
+            # visibly alive; stop.wait returns True promptly on shutdown.
+            # Lease renewal itself keeps the interval cadence above.
+            if stop.wait(slice_s):
+                return
+            self._record_heartbeat(worker_id, time.time())
+            if time.monotonic() < next_renewal:
+                continue
+            next_renewal = time.monotonic() + interval
             if time.monotonic() >= deadline:
                 logger.warning(
                     "lease renewal giving up for job %s after max lease age; "
@@ -1474,6 +1516,26 @@ def _parse_dry_run_env() -> bool:
     )
 
 
+def _sleep_poll_slice(worker, poll_seconds: float) -> None:
+    """Sleep between ticks in heartbeat-fresh slices (#568 review).
+
+    The staleness threshold is a fixed 60s but poll intervals up to
+    3600s are accepted, so one long time.sleep would age an idle,
+    healthy worker's heartbeat past the threshold between ticks.
+    Sleep in _HEARTBEAT_REFRESH_S slices instead, refreshing the
+    heartbeat after each slice; workers without the heartbeat hook
+    (test fakes) simply sleep. KeyboardInterrupt propagates."""
+    refresh = getattr(worker, "_record_heartbeat", None)
+    remaining = poll_seconds
+    while remaining > 0:
+        step = min(remaining, _HEARTBEAT_REFRESH_S)
+        time.sleep(step)
+        remaining -= step
+        if refresh is not None:
+            # run_worker_loop ticks under run_once's default worker_id.
+            refresh("review-worker", time.time())
+
+
 def run_worker_loop(
     worker, *, once: bool = False, poll_seconds: float = 5.0
 ) -> dict | None:
@@ -1499,7 +1561,7 @@ def run_worker_loop(
             "post_uncertain",
             "post_claim_unavailable",
         }:
-            time.sleep(poll_seconds)
+            _sleep_poll_slice(worker, poll_seconds)
 
 
 def main() -> int:

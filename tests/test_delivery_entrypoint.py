@@ -55,8 +55,14 @@ def _boot_env(tmp_path):
             # worker vars (entrypoint's worker child reads these)
             "GITHUB_APP_ID": "1",
             "GITHUB_APP_PRIVATE_KEY_PATH": str(key_file),
-            "REVIEW_MAX_REVIEW_COST_USD": "1.0",
+                                    "REVIEW_MAX_REVIEW_COST_USD": "1.0",
             "REVIEW_MAX_COMPLETION_TOKENS": "1000",
+            # The worker's ctor validates provider routes and refuses to
+            # start keyless (engine.config.model_routes). CI has no real
+            # keys in the environment — pin a dummy so the worker boots
+            # and loops on the empty queue; REVIEW_DRY_RUN means it is
+            # never used for a live call.
+            "OPENROUTER_API_KEY": "boot-test-dummy-key",
             # pin dry-run: this boot test must never attempt a live GitHub POST
             "REVIEW_DRY_RUN": "true",
             # keep PYTHONPATH to the repo so `-m delivery.*` resolves
@@ -189,6 +195,75 @@ def test_entrypoint_clean_exit_before_health_is_failure(tmp_path):
     assert "webhook server exited during startup (exit 0)" in proc.stderr
 
 
+def _child_with(parent: int, needle: str) -> int | None:
+    """Direct child of `parent` whose command line contains `needle`."""
+    for pid in _child_pids(parent):
+        out = subprocess.run(
+            ["ps", "-o", "command=", "-p", str(pid)],
+            capture_output=True, text=True,
+        ).stdout
+        if needle in out:
+            return pid
+    return None
+
+
+def test_entrypoint_exits_when_server_dies_mid_run(_boot_env):
+    """Regression #568/#200: if the server dies after startup, the
+    entrypoint must notice, reap the worker, and exit — not sit
+    foreground forever waiting only on the worker while /healthz is
+    down and nothing restarts the container. The old script waited
+    solely on WORKER_PID, so a dead server was silent."""
+    env, port = _boot_env
+    proc = subprocess.Popen(
+        ["sh", str(ENTRYPOINT)],
+        cwd=REPO_ROOT,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert _wait_healthz(port), "webhook server did not become healthy"
+        assert _wait_until(lambda: len(_child_pids(proc.pid)) >= 2), (
+            "entrypoint did not spawn both server and worker children"
+        )
+                # Poll for BOTH children by cmdline instead of a fixed settle
+        # sleep: CI spawn timing varies, the worker spawns only after
+        # the server is healthy, and the supervision loop's transient
+        # `sleep` child makes count/exclusion-based discovery unsound
+        # (#588 review). If the entrypoint exits first (a child died at
+        # startup), surface its stderr so the failure says why.
+        server_pid = None
+        worker_pid = None
+        deadline = time.time() + 15.0
+        while time.time() < deadline and (server_pid is None or worker_pid is None):
+            if proc.poll() is not None:
+                break
+            if server_pid is None:
+                server_pid = _child_with(proc.pid, "delivery.server")
+            if worker_pid is None:
+                worker_pid = _child_with(proc.pid, "delivery.worker")
+            if server_pid is None or worker_pid is None:
+                time.sleep(0.2)
+        if server_pid is None or worker_pid is None:
+            err = proc.stderr.read() if proc.poll() is not None else ""
+            raise AssertionError(
+                f"children not found (server={server_pid}, worker={worker_pid}, "
+                f"entrypoint rc={proc.poll()}): {err[-2000:]}"
+            )
+        os.kill(server_pid, signal.SIGKILL)
+        rc = proc.wait(timeout=15)
+        assert rc != 0, "entrypoint exited 0 after the server was SIGKILLed"
+        time.sleep(1.0)
+        assert _wait_until(lambda: not _pid_alive(worker_pid)), (
+            "worker survived the server's death"
+        )
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
 def test_entrypoint_boots_and_reaps_children(_boot_env):
     env, port = _boot_env
     proc = subprocess.Popen(
@@ -222,3 +297,61 @@ def test_entrypoint_boots_and_reaps_children(_boot_env):
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5)
+
+def test_entrypoint_kills_term_ignoring_sibling(tmp_path):
+    """Regression #588 review: sibling teardown sent SIGTERM then waited
+    unboundedly — a worker that ignores/defers TERM (its mid-review
+    path can run for minutes; #561) hung container exit forever with
+    /healthz down. Teardown must escalate to SIGKILL after a grace."""
+    # Fake curl: health probe passes instantly so the worker spawns.
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    fake_curl = bindir / "curl"
+    fake_curl.write_text("#!/bin/sh\nexit 0\n")
+    fake_curl.chmod(0o755)
+    # Fake python: server dies shortly after startup (exit 42) — delayed
+    # so the worker reliably installs its TERM trap before teardown;
+    # worker ignores TERM and loops forever, so only a KILL escalation
+    # after the grace can reap it.
+    fake_python = bindir / "python"
+    fake_python.write_text(
+        "#!/bin/sh\n"
+        'case "$2" in\n'
+        "  delivery.server) sleep 2; exit 42 ;;\n"
+        "  delivery.worker) trap '' TERM; while :; do sleep 1; done ;;\n"
+        "esac\n"
+    )
+    fake_python.chmod(0o755)
+    env = dict(os.environ)
+    env["PYTHON"] = str(fake_python)
+    env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
+    env["GITHUB_WEBHOOK_PORT"] = str(_free_port())
+
+    proc = subprocess.Popen(
+        ["sh", str(ENTRYPOINT)],
+        cwd=REPO_ROOT, env=env,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        start_new_session=True,
+    )
+    try:
+        started = time.time()
+        try:
+            rc = proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            raise AssertionError(
+                "entrypoint hung in sibling teardown (no SIGKILL escalation)"
+            ) from None
+        elapsed = time.time() - started
+        assert rc == 42, f"expected server's 42, got {rc}"
+        # The worker ignores TERM, so exit is impossible before the
+        # grace expires and the KILL lands — and must not hang past it.
+        assert elapsed >= 9, f"teardown finished in {elapsed:.1f}s, before the grace"
+        assert elapsed < 25, f"teardown took {elapsed:.1f}s"
+        err = proc.stderr.read()
+        assert "webhook server exited mid-run (exit 42)" in err
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        proc.wait(timeout=5)

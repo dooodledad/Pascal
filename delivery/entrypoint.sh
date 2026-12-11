@@ -36,19 +36,25 @@ SERVER_PID=$!
 # Wait for the server to be ready before starting the worker.
 # A server that died at startup can never answer /healthz: stop waiting
 # immediately and surface its exit code instead of spinning 30s (#94).
-_server_exited() {
-    kill -0 "$SERVER_PID" 2>/dev/null || return 0
-    # A zombie still answers kill -0; detect state Z (procfs on Linux,
-    # ps elsewhere — the container is Linux, local runs may lack /proc).
-    if [ -r "/proc/$SERVER_PID/stat" ]; then
-        read -r _stat_line < "/proc/$SERVER_PID/stat" || return 1
+# True if PID $1 is gone or a zombie. A zombie still answers kill -0,
+# and shells differ in how promptly they reap background children
+# (dash reaps opportunistically; bash waits for `wait`), so check the
+# process state too: procfs on Linux, ps elsewhere.
+_pid_exited() {
+    kill -0 "$1" 2>/dev/null || return 0
+    if [ -r "/proc/$1/stat" ]; then
+        read -r _stat_line < "/proc/$1/stat" || return 1
         _after_comm=${_stat_line##*) }
         [ "${_after_comm%% *}" = "Z" ] && return 0
     else
-        _state=$(ps -o state= -p "$SERVER_PID" 2>/dev/null | tr -d '[:space:]')
+        _state=$(ps -o state= -p "$1" 2>/dev/null | tr -d '[:space:]')
         [ "$_state" = "Z" ] && return 0
     fi
     return 1
+}
+
+_server_exited() {
+    _pid_exited "$SERVER_PID"
 }
 
 i=0
@@ -79,18 +85,58 @@ done
 "$PYTHON" -m delivery.worker &
 WORKER_PID=$!
 
-# Hold foreground; reap both children. wait returns the last's exit code.
-# Disable set -e here: a signaled child's nonzero wait would otherwise abort
-# before the signal-to-0 mapping below runs.
+# Hold foreground; supervise BOTH children (#568/#200). The old script
+# waited only on the worker, so a server death after startup left the
+# container foreground-healthy with /healthz down and nothing to
+# restart from. Now whichever child exits first tears the container
+# down with that child's code, after reaping the sibling.
 set +e
-wait "$WORKER_PID"
-W_RC=$?
-kill "$SERVER_PID" 2>/dev/null || true
-wait "$SERVER_PID" 2>/dev/null || true
+# Teardown helper (#588 review): TERM the sibling, give it a bounded
+# grace to exit, then SIGKILL — a worker mid-review can defer TERM for
+# minutes (#561), and an unbounded wait would hang container exit with
+# /healthz down and the restart policy never firing.
+TERM_GRACE_S=10
+_reap() {
+    # _reap PID — TERM, bounded grace (zombie counts as exited), KILL, reap.
+    kill "$1" 2>/dev/null || true
+    _i=0
+    while [ "$_i" -lt "$TERM_GRACE_S" ]; do
+        _pid_exited "$1" && break
+        sleep 1
+        _i=$((_i + 1))
+    done
+    kill -9 "$1" 2>/dev/null || true
+    wait "$1" 2>/dev/null || true
+}
+# Portable supervision: poll both children (no `wait -n` — not POSIX
+# and absent in some sh builds) and reap whichever exits first.
+CHILD_RC=0
+DEAD=""
+while [ -z "$DEAD" ]; do
+    if _pid_exited "$SERVER_PID"; then
+        DEAD=server
+    elif _pid_exited "$WORKER_PID"; then
+        DEAD=worker
+    else
+        sleep 1
+        continue
+    fi
+done
+if [ "$DEAD" = "server" ]; then
+    wait "$SERVER_PID" 2>/dev/null
+    CHILD_RC=$?
+    _reap "$WORKER_PID"
+    echo "webhook server exited mid-run (exit $CHILD_RC); exiting" >&2
+else
+    wait "$WORKER_PID" 2>/dev/null
+    CHILD_RC=$?
+    _reap "$SERVER_PID"
+    echo "delivery worker exited mid-run (exit $CHILD_RC); exiting" >&2
+fi
 # A SIGTERM/SIGINT shutdown (our trap) is a clean stop; map only those
 # signal exits (143/130) back to 0 so orchestrators see a graceful
 # container exit — crash signals keep their code.
-if [ "$W_RC" -eq 130 ] || [ "$W_RC" -eq 143 ]; then
+if [ "$CHILD_RC" -eq 130 ] || [ "$CHILD_RC" -eq 143 ]; then
     exit 0
 fi
-exit "$W_RC"
+exit "$CHILD_RC"

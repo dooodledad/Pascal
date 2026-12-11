@@ -116,6 +116,7 @@ def _dashboard_status(store: DeliveryStore, settings) -> dict:
         recent.append({k: v for k, v in job.items() if k != "comments"})
     return {
         "jobs": store.job_state_counts(),
+        **store.worker_liveness(),
         "routes": routes,
         "pass_mode": settings.pass_mode if settings else None,
         "prompt_version": settings.prompt_version if settings else None,
