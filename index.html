@@ -217,10 +217,29 @@ python -m delivery.server</code></pre>
 </div>
 <script>
 document.querySelector('[data-copy]').addEventListener('click',function(e){
-  var b=e.currentTarget,t=document.getElementById('cmd').innerText;
+  var b=e.currentTarget,n=document.getElementById('cmd'),t=n.innerText;
+  function reset(label){b.textContent=label;clearTimeout(b._copyTimer);b._copyTimer=setTimeout(function(){b.textContent='Copy'},1800);}
+  function selectCmd(){
+    try{
+      var sel=window.getSelection(),range=document.createRange();
+      range.selectNodeContents(n);sel.removeAllRanges();sel.addRange(range);return true;
+    }catch(err){
+      try{
+        var ta=document.getElementById('copy-ta');
+        if(!ta){ta=document.createElement('textarea');ta.id='copy-ta';}
+        ta.value=t;ta.style.position='fixed';ta.style.opacity='0';
+        if(!ta.parentNode)document.body.appendChild(ta);
+        ta.select();ta.focus();
+        var copied=false;
+        try{copied=document.execCommand('copy');}catch(err2){}
+        if(copied){document.body.removeChild(ta);reset('Copied');return 'copied';}
+        reset('Press Ctrl+C');return 'kept';
+      }catch(err3){return false;}
+    }
+  }
   (navigator.clipboard?navigator.clipboard.writeText(t):Promise.reject()).then(function(){
-    b.textContent='Copied';setTimeout(function(){b.textContent='Copy'},1800);
-  }).catch(function(){b.textContent='Press Ctrl+C';setTimeout(function(){b.textContent='Copy'},1800)});
+    reset('Copied');
+  }).catch(function(){var r=selectCmd();if(r===true||r==='kept')reset('Press Ctrl+C');});
 });
 </script>
 </body>
