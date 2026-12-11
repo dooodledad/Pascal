@@ -485,3 +485,31 @@ def test_get_file_contents_rejects_alphabet_free_garbage_base64():
     client = _client([("repository/files", by_path)])
     assert client.get_file_contents("g/p", "a.py", "a" * 40, 1) is None
     assert client.get_file_contents("g/p", "b.py", "a" * 40, 1) == ""
+
+
+def test_create_status_rejects_non_string_description_and_target_url():
+    """Regression #585 (GitLab twin): description/target_url validate
+    pre-flight; nothing is posted for malformed values."""
+    import pytest
+
+    seen = []
+
+    def record(request):
+        seen.append(json.loads(request.data))
+        return {}
+
+    client = _client([("/statuses/", record)])
+    for bad_description in (None, b"desc", 123):
+        with pytest.raises(ValueError, match="description"):
+            client.create_status("g/p", "a" * 40, 1, "success", bad_description)
+    for bad_url in (123, ["x"]):
+        with pytest.raises(ValueError, match="target_url"):
+            client.create_status(
+                "g/p", "a" * 40, 1, "success", "d", target_url=bad_url)
+    assert seen == []  # nothing was posted
+    client.create_status("g/p", "a" * 40, 1, "success", "d")
+    client.create_status("g/p", "a" * 40, 1, "success", "d", target_url="https://x/y")
+    assert seen[0] == {
+        "state": "success", "name": "pascal/review",
+        "context": "pascal/review", "description": "d"}
+    assert seen[1]["target_url"] == "https://x/y"

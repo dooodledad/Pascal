@@ -512,10 +512,14 @@ class GitHubApp:
             raise ValueError("status state must be pending, success, error, or failure")
         if not isinstance(context, str) or not context:
             raise ValueError("status context is required")
+        if not isinstance(description, str):
+            raise ValueError("status description must be a string")
+        if target_url is not None and not isinstance(target_url, str):
+            raise ValueError("status target_url must be a string or None")
         payload: dict = {
             "state": state,
             "context": context,
-            "description": str(description)[:140],
+            "description": description[:140],
         }
         if target_url:
             payload["target_url"] = target_url

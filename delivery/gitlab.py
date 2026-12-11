@@ -498,13 +498,17 @@ class GitLabClient:
         }
         if state not in state_map:
             raise ValueError("status state must be pending, success, error, or failure")
+        if not isinstance(description, str):
+            raise ValueError("status description must be a string")
+        if target_url is not None and not isinstance(target_url, str):
+            raise ValueError("status target_url must be a string or None")
         # GitLab's statuses API label param is `name` or `context` (aliases
         # per the API docs); send both with the same value.
         payload: dict = {
             "state": state_map[state],
             "name": context,
             "context": context,
-            "description": str(description)[:140],
+            "description": description[:140],
         }
         if target_url:
             payload["target_url"] = target_url
