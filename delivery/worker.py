@@ -954,10 +954,16 @@ class DeliveryWorker:
         # by editing .pascal/ files in the same PR. Best-effort inside.
         repo_config, repo_rules, repo_contracts = self._repo_config_and_rules(claim, pull)
         labels = _label_names(pull)
-        # always_review wins over skip when both match.
-        if labels & set(repo_config.skip_labels) and not labels & set(
-            repo_config.always_review_labels
-        ):
+        # always_review wins over skip when both match. Label
+        # matching is case-insensitive on both sides (#604): GitHub
+        # treats label names case-insensitively, and exact-case
+        # intersection silently missed Go-Away vs ["go-away"].
+        folded_labels = {label.lower() for label in labels}
+        if folded_labels & {
+            label.lower() for label in repo_config.skip_labels
+        } and not folded_labels & {
+            label.lower() for label in repo_config.always_review_labels
+        }:
             if not self._finish(claim, now=now, state="complete"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "skipped"}
