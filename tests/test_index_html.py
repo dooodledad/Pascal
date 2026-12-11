@@ -40,7 +40,7 @@ const code = { innerText: 'cmd-text' };
 const button = { textContent: 'Copy', addEventListener: (ev, fn) => { listeners[ev] = fn; } };
 global.document = {
   querySelector: () => button,
-  getElementById: () => code,
+  getElementById: (id) => (id === 'cmd' ? code : null),
   createElement: (tag) => ({ tagName: tag, value: '', style: {}, select: function() { global.__selectedValue = this.value; }, focus: function() {} }),
   createRange: () => { throw new Error('Range unavailable'); },
   body: { appendChild: function() { global.__appended = true; }, removeChild: function() { global.__removed = true; } },
@@ -72,7 +72,7 @@ const code = { innerText: 'cmd-text' };
 const button = { textContent: 'Copy', addEventListener: (ev, fn) => { listeners[ev] = fn; } };
 global.document = {
   querySelector: () => button,
-  getElementById: () => code,
+  getElementById: (id) => (id === 'cmd' ? code : null),
   createElement: (tag) => ({ tagName: tag, value: '', style: {}, select: function() {}, focus: function() {} }),
   createRange: () => ({ selectNodeContents: function(n) { this.node = n; } }),
   body: { appendChild: function() {}, removeChild: function() {} },
@@ -102,7 +102,7 @@ const code = { innerText: 'cmd-text' };
 const button = { textContent: 'Copy', addEventListener: (ev, fn) => { listeners[ev] = fn; } };
 global.document = {
   querySelector: () => button,
-  getElementById: () => code,
+  getElementById: (id) => (id === 'cmd' ? code : null),
   createElement: (tag) => ({ tagName: tag, value: '', style: {}, select: function() { global.__selectedValue = this.value; }, focus: function() {} }),
   createRange: () => ({ selectNodeContents: function(n) { this.node = n; } }),
   body: { appendChild: function() { global.__appended = true; }, removeChild: function() {} },
