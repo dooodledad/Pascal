@@ -219,20 +219,65 @@ _PINNED_SUBPROCESS_REFS: dict[str, dict[str, int]] = {
 }
 
 
+def _module_aliases(tree: ast.AST, module: str) -> dict[str, str]:
+    """Local names bound to *module* (canonical or aliased) → module.
+
+    Resolves `import subprocess`, `import subprocess as sp`, and
+    `import subprocess.run` — every shape that can reach a
+    subprocess/os attribute — so aliasing cannot evade the scans."""
+    out: dict[str, str] = {module: module}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == module:
+                    out[alias.asname or module] = module
+                elif alias.name.startswith(module + "."):
+                    # `import subprocess.run` binds `subprocess`
+                    out[alias.asname or module.split(".")[0]] = module.split(".")[0]
+    return out
+
+
+def _imported_names(tree: ast.AST, module: str, attr: str) -> set[str]:
+    """Local names bound to `module.attr` via `from module import attr`
+    (or `attr as x`)."""
+    out: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == module:
+            for alias in node.names:
+                if alias.name == attr:
+                    out.add(alias.asname or alias.name)
+    return out
+
+
 def test_no_dangerous_execution_primitives():
-    """shell=True, os.system/popen, and bare eval()/exec() on any data
-    must never appear in the review path. (AST-based: docstrings and
-    comments mentioning them are prose, not calls; `….eval(` method
-    calls on objects are not the builtin.)"""
+    """shell=True, os.system/popen (in every import shape), and bare
+    eval()/exec() on any data must never appear in the review path.
+    (AST-based: docstrings and comments mentioning them are prose,
+    not calls; `….eval(` method calls on objects are not the builtin.)"""
     offenders = []
     for path in _source_files():
         tree = ast.parse(_read(path), filename=str(path))
+        os_aliases = _module_aliases(tree, "os")
+        system_names = _imported_names(tree, "os", "system") | _imported_names(tree, "os", "popen")
+        # The import binding itself is an offense, call or not — an
+        # imported os.system can be re-exported or called later.
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module == "os":
+                for alias in node.names:
+                    if alias.name in ("system", "popen"):
+                        offenders.append(
+                            f"{path.relative_to(ROOT)}:{node.lineno}: from os import {alias.name}"
+                        )
         for node in ast.walk(tree):
             if isinstance(node, ast.Call):
                 func = node.func
                 if isinstance(func, ast.Name) and func.id in ("eval", "exec"):
                     offenders.append(
                         f"{path.relative_to(ROOT)}:{node.lineno}: bare {func.id}()"
+                    )
+                if isinstance(func, ast.Name) and func.id in system_names:
+                    offenders.append(
+                        f"{path.relative_to(ROOT)}:{node.lineno}: os.{func.id}() via from-import"
                     )
                 for kw in node.keywords:
                     if kw.arg == "shell" and isinstance(kw.value, ast.Constant) \
@@ -241,8 +286,8 @@ def test_no_dangerous_execution_primitives():
                             f"{path.relative_to(ROOT)}:{node.lineno}: shell=True"
                         )
             if isinstance(node, ast.Attribute):
-                # os.system / os.popen accessed as attributes
-                if isinstance(node.value, ast.Name) and node.value.id == "os" \
+                # os.system / os.popen accessed as attributes (any alias)
+                if isinstance(node.value, ast.Name) and node.value.id in os_aliases \
                         and node.attr in ("system", "popen"):
                     offenders.append(
                         f"{path.relative_to(ROOT)}:{node.lineno}: os.{node.attr}"
@@ -251,18 +296,30 @@ def test_no_dangerous_execution_primitives():
 
 
 def _subprocess_attr_counts(tree: ast.AST) -> dict[str, int]:
-    """Count every `subprocess.<name>` attribute reference, call or not.
+    """Count every subprocess entry-point reference, call or not.
 
     Counting references (not just Calls) is what pins the one
     legitimate non-call site — `runner=subprocess.run` as a default
     arg in scripts/review.py — so adding any real `subprocess.run(...)`
     call pushes the count past the pin instead of hiding behind a
-    clamp. Comments are not AST nodes, so prose mentions never count."""
+    clamp. Every import shape resolves to the same entry point:
+    `subprocess.X`, an aliased module (`import subprocess as sp;
+    sp.X`), and from-imports (`from subprocess import run`) all
+    count, so an idiomatic rewrite cannot evade the allowlist.
+    Comments are not AST nodes, so prose mentions never count."""
     counts: dict[str, int] = {}
+    aliases = _module_aliases(tree, "subprocess")
+    run_names = _imported_names(tree, "subprocess", "run")
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) \
-                and node.value.id == "subprocess":
+                and node.value.id in aliases:
             counts[node.attr] = counts.get(node.attr, 0) + 1
+        elif isinstance(node, ast.Name) and node.id in run_names:
+            counts["run"] = counts.get("run", 0) + 1
+        elif isinstance(node, ast.ImportFrom) and node.module == "subprocess":
+            for alias in node.names:
+                if alias.name in ("Popen", "call", "check_output", "check_call", "getoutput", "getstatusoutput"):
+                    counts[alias.name] = counts.get(alias.name, 0) + 1
     return counts
 
 
