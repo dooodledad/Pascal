@@ -387,8 +387,15 @@ class Settings:
             "max_blended_rate",
             "batch_wait_s",
         ):
+            value = getattr(self, name)
+            # bool subclasses int: True≡1.0 / False≡0.0 would pass
+            # the finiteness check and silently reprogram the
+            # timeout/budget (#607) — reject explicitly, like
+            # max_comments below.
+            if isinstance(value, bool):
+                raise ValueError(f"{name} must be finite")
             try:
-                finite = math.isfinite(getattr(self, name))
+                finite = math.isfinite(value)
             except (TypeError, OverflowError):
                 finite = False
             if not finite:
