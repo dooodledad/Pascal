@@ -85,19 +85,20 @@ _FORBIDDEN_SUBSTRINGS = (
     "'tools'",
 )
 
-_WRITE_METHODS = ('"PUT"', '"PATCH"', '"DELETE"', "'PUT'", "'PATCH'", "'DELETE'")
+_WRITE_METHODS = ("PUT", "PATCH", "DELETE")
 
 
-def _strip_strings_and_comments(source: str) -> str:
-    """Replace string-literal *contents* with '' and drop comment lines,
-    keeping structure. Used for call-shape scanning only."""
-    out_lines = []
-    for line in source.splitlines():
-        stripped = line.lstrip()
-        if stripped.startswith("#"):
-            continue
-        out_lines.append(re.sub(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'', '""', line))
-    return "\n".join(out_lines)
+def _string_constants(tree: ast.AST) -> list[tuple[str, int]]:
+    """(value, lineno) for every string constant in the tree.
+
+    AST-based scanning sees literal *contents* regardless of quote
+    style, and call-argument literals (HTTP methods, endpoint paths)
+    are never docstrings — prose mentions stay prose."""
+    out = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            out.append((node.value, node.lineno))
+    return out
 
 
 def test_no_forbidden_capability_strings_anywhere():
@@ -117,17 +118,18 @@ def test_no_forbidden_capability_strings_anywhere():
 
 
 def test_no_write_http_methods_outside_allowlist():
-    """PUT/PATCH/DELETE never appear in engine/delivery/scripts today.
-    Adding one is a deliberate, reviewed diff (and must extend the
-    POST allowlist discipline to that method)."""
+    """PUT/PATCH/DELETE method literals never appear in
+    engine/delivery/scripts today. AST constants, so quote style
+    cannot blind the scan (a regex over string-emptied code could
+    never match the literal it searches for)."""
     offenders = []
     for path in _source_files():
-        code = _strip_strings_and_comments(_read(path))
-        for method in _WRITE_METHODS:
-            if method.replace('"', "") in code.upper() and method in code:
-                offenders.append(f"{path.relative_to(ROOT)}: {method}")
+        tree = ast.parse(_read(path), filename=str(path))
+        for value, lineno in _string_constants(tree):
+            if value in _WRITE_METHODS:
+                offenders.append(f"{path.relative_to(ROOT)}:{lineno}: {value!r} literal")
     assert not offenders, (
-        "write HTTP method(s) outside the allowlist:\n" + "\n".join(offenders)
+        "write HTTP method(s) outside the allowlist:\n" + "\n".join(sorted(offenders))
     )
 
 
@@ -136,9 +138,10 @@ def _post_paths_in_file(path: Path) -> set[str]:
     from the string literals around each "POST" marker."""
     text = _read(path)
     found: set[str] = set()
-    for m in re.finditer(r'"POST"', text):
+    for m in re.finditer(r"(['\"])POST\1", text):
         window = text[max(0, m.start() - 400): m.end() + 400]
-        for lit in re.findall(r'"([^"\n]{1,200})"', window):
+        for dq, sq in re.findall(r'"([^"\n]{1,200})"|' + r"'([^'\n]{1,200})'", window):
+            lit = dq or sq
             if "/" not in lit or "+" in lit or lit.startswith("application/"):
                 continue  # media types like application/vnd.github+json carry a slash
             # normalize: drop query strings and the leading repo/project prefix
@@ -166,7 +169,8 @@ def test_only_allowlisted_post_endpoints_exist():
         rel = str(path.relative_to(ROOT))
         if rel in _ALLOWED_POSTS:
             continue
-        if '"POST"' in _read(path):
+        tree = ast.parse(_read(path), filename=str(path))
+        if any(v == "POST" for v, _ in _string_constants(tree)):
             problems.append(f"{rel}: POST call site in a file with no allowlist entry")
     assert not problems, "\n".join(sorted(problems))
 
@@ -179,9 +183,9 @@ def test_no_pr_or_mr_creation_endpoints():
     for path in _source_files():
         text = _read(path)
         # ".../pulls" as a complete path literal (nothing after it)
-        for m in re.finditer(r'"[^"\n]*/pulls"', text):
+        for m in re.finditer(r"(['\"])[^'\"\n]*/pulls\1", text):
             problems.append(f"{path.relative_to(ROOT)}: bare /pulls collection literal")
-        for m in re.finditer(r'"[^"\n]*/merge_requests"', text):
+        for m in re.finditer(r"(['\"])[^'\"\n]*/merge_requests\1", text):
             problems.append(f"{path.relative_to(ROOT)}: bare /merge_requests collection literal")
     assert not problems, "\n".join(sorted(problems))
 
@@ -354,7 +358,9 @@ def test_repo_toml_cannot_populate_exec_fields(tmp_path, monkeypatch):
               "REVIEW_BASE_URL", "REVIEW_API_KEY", "REVIEW_MODEL",
               "REVIEW_MIN_CONFIDENCE", "REVIEW_ALLOW_NITS",
               "REVIEW_MAX_BLENDED_RATE", "REVIEW_TIMEOUT_S",
-              "REVIEW_BATCH_WAIT_S", "REVIEW_REPO_CONTEXT"):
+              "REVIEW_BATCH_WAIT_S", "REVIEW_REPO_CONTEXT",
+              "REVIEW_VERIFY_EXEC_CMD", "REVIEW_VERIFY",
+              "REVIEW_PROMPT_VERSION", "REVIEW_PASS_MODE"):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("OPENROUTER_API_KEY", "or-test")
     monkeypatch.chdir(tmp_path)  # no repo .env to re-load (load_dotenv in from_env)
