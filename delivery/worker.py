@@ -210,26 +210,36 @@ def find_addressed(
     is not falsely reported as addressed. Returns capped entries
     sorted by path/line, each stamped with the addressing head SHA.
     """
-    def matches(prior: dict, new: dict) -> bool:
-        if prior.get("path") != new.get("path"):
+    # Precompute each side's identity once (#586): matches() previously
+    # re-ran _finding_identity (regex + SHA-256) on BOTH comments for
+    # every priorxnew pair — quadratic re-hashing on large same-path
+    # reviews. Only the parsed title feeds matching; the prior tuple
+    # also supplies the addressed entry below.
+    prior_rows = [
+        (c, _finding_identity(c)) for c in prior_comments if isinstance(c, dict)
+    ]
+    new_titles = [
+        (c.get("path"), c.get("line"), _finding_identity(c)[2])
+        for c in new_comments if isinstance(c, dict)
+    ]
+
+    def matches(prior: dict, prior_title: str, new: tuple) -> bool:
+        new_path, new_line, new_title = new
+        if prior.get("path") != new_path:
             return False
-        pl, nl = prior.get("line"), new.get("line")
+        pl, nl = prior.get("line"), new_line
         if (
             isinstance(pl, int) and not isinstance(pl, bool)
             and isinstance(nl, int) and not isinstance(nl, bool)
             and abs(pl - nl) <= 3
         ):
             return True
-        prior_title = _finding_identity(prior)[2]
-        return bool(prior_title) and prior_title == _finding_identity(new)[2]
+        return bool(prior_title) and prior_title == new_title
 
     addressed = []
-    for prior in prior_comments:
-        if not isinstance(prior, dict):
+    for prior, (_, path, title) in prior_rows:
+        if any(matches(prior, title, new) for new in new_titles):
             continue
-        if any(isinstance(c, dict) and matches(prior, c) for c in new_comments):
-            continue
-        _, path, title = _finding_identity(prior)
         line = prior.get("line")
         addressed.append({
             "path": path,
