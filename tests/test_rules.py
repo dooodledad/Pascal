@@ -275,3 +275,21 @@ def test_fetch_repo_rules_caps_total_rule_text():
     )
     _, rules, _contracts = fetch_repo_rules(github, "owner/repo", BASE_SHA, 3)
     assert sum(len(r.text) for r in rules) <= MAX_RULES_TOTAL_CHARS
+
+
+def test_parse_rule_file_capitalized_keys_scope_identically():
+    """Regression #579: frontmatter keys dispatched by exact lowercase
+    match, so Paths:/Severity: were ignored as unknown keys and the
+    rule silently applied to every file with no severity."""
+    rule = parse_rule_file(
+        "r.md", "---\nPaths: [src/*.py]\nSeverity: Major\n---\nBody\n"
+    )
+    assert rule.paths == ("src/*.py",)
+    assert rule.severity == "major"
+    assert rule.applies_to("README.md") is False
+    assert rule.applies_to("src/a.py") is True
+
+    block = parse_rule_file(
+        "r.md", "---\nPATHS:\n- src/*.py\n- lib/*.py\n---\nBody\n"
+    )
+    assert block.paths == ("src/*.py", "lib/*.py")
