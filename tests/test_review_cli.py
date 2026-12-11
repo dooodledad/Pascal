@@ -691,3 +691,15 @@ def test_main_real_git_subprocess_default_runner(tmp_path):
     diff = cli.fetch_diff(cwd=str(tmp_path))
     assert "+x = 2" in diff
     assert cli.parse_unified_diff(diff)[0]["filename"] == "a.py"
+
+
+def test_apply_suggestions_never_writes_into_empty_file(tmp_path):
+    """Regression #605: a 0-byte file split into [""] counted as one
+    real line, so a line-1 suggestion passed the bounds check and
+    resurrected content into a file the change under review emptied."""
+    root = tmp_path
+    (root / "e.py").write_bytes(b"")
+    comments = [_comment(path="e.py", line=1, title="phantom", suggestion="x=1")]
+    applied = cli.apply_suggestions(comments, root, allowed_paths={"e.py"})
+    assert applied == []
+    assert (root / "e.py").read_bytes() == b""
