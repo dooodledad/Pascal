@@ -1516,6 +1516,26 @@ def _parse_dry_run_env() -> bool:
     )
 
 
+def _sleep_poll_slice(worker, poll_seconds: float) -> None:
+    """Sleep between ticks in heartbeat-fresh slices (#568 review).
+
+    The staleness threshold is a fixed 60s but poll intervals up to
+    3600s are accepted, so one long time.sleep would age an idle,
+    healthy worker's heartbeat past the threshold between ticks.
+    Sleep in _HEARTBEAT_REFRESH_S slices instead, refreshing the
+    heartbeat after each slice; workers without the heartbeat hook
+    (test fakes) simply sleep. KeyboardInterrupt propagates."""
+    refresh = getattr(worker, "_record_heartbeat", None)
+    remaining = poll_seconds
+    while remaining > 0:
+        step = min(remaining, _HEARTBEAT_REFRESH_S)
+        time.sleep(step)
+        remaining -= step
+        if refresh is not None:
+            # run_worker_loop ticks under run_once's default worker_id.
+            refresh("review-worker", time.time())
+
+
 def run_worker_loop(
     worker, *, once: bool = False, poll_seconds: float = 5.0
 ) -> dict | None:
@@ -1541,7 +1561,7 @@ def run_worker_loop(
             "post_uncertain",
             "post_claim_unavailable",
         }:
-            time.sleep(poll_seconds)
+            _sleep_poll_slice(worker, poll_seconds)
 
 
 def main() -> int:

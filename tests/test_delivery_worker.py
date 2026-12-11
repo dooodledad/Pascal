@@ -2300,3 +2300,48 @@ def test_renewal_loop_keeps_heartbeat_fresh_during_long_job(tmp_path):
     finally:
         stop.set()
         thread.join(timeout=5)
+
+
+def test_poll_sleep_keeps_heartbeat_fresh_at_long_poll_interval(tmp_path, monkeypatch):
+    """Regression #568 review: the idle heartbeat cadence is the poll
+    interval, but the staleness threshold is a fixed 60s while poll
+    intervals up to 3600s are accepted — an idle healthy worker with
+    --poll-seconds above 60 read worker_alive=false between ticks.
+    The inter-tick sleep must be sliced and refresh the heartbeat."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, FakeGitHub()), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    sleeps: list[float] = []
+    phase = {"n": 0}
+
+    def fake_sleep(seconds):
+        sleeps.append(seconds)
+        # Phase 2 simulates the poll interval actually elapsing: every
+        # sleep call backdates the heartbeat an hour, so only a
+        # mid-sleep refresh (after the sleep returns) can revive
+        # liveness — the tick-entry write is also backdated away.
+        if len(sleeps) == 3:
+            raise KeyboardInterrupt
+        if phase["n"] == 2:
+            store.record_worker_heartbeat(
+                "review-worker", now=time.time() - 3600.0)
+
+    monkeypatch.setattr("delivery.worker.time.sleep", fake_sleep)
+    # Phase 1: single long sleep (pre-fix shape) — drain 3 sleeps.
+    phase["n"] = 1
+    try:
+        run_worker_loop(worker, poll_seconds=3600)
+    except KeyboardInterrupt:
+        pass
+    # Phase 2: backdating sleep — liveness must still read alive, and
+    # no single sleep may exceed the heartbeat refresh slice.
+    phase["n"] = 2
+    sleeps.clear()
+    try:
+        run_worker_loop(worker, poll_seconds=3600)
+    except KeyboardInterrupt:
+        pass
+    assert sleeps and max(sleeps) <= 30.0
+    assert store.worker_liveness()["worker_alive"] is True
