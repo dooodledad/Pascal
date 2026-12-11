@@ -225,19 +225,21 @@ document.querySelector('[data-copy]').addEventListener('click',function(e){
       range.selectNodeContents(n);sel.removeAllRanges();sel.addRange(range);return true;
     }catch(err){
       try{
-        var ta=document.createElement('textarea');
+        var ta=document.getElementById('copy-ta');
+        if(!ta){ta=document.createElement('textarea');ta.id='copy-ta';}
         ta.value=t;ta.style.position='fixed';ta.style.opacity='0';
-        document.body.appendChild(ta);ta.select();ta.focus();
+        if(!ta.parentNode)document.body.appendChild(ta);
+        ta.select();ta.focus();
         var copied=false;
         try{copied=document.execCommand('copy');}catch(err2){}
-        if(!copied){reset('Copied');return 'kept';}
-        document.body.removeChild(ta);return true;
+        if(copied){document.body.removeChild(ta);reset('Copied');return 'copied';}
+        reset('Press Ctrl+C');return 'kept';
       }catch(err3){return false;}
     }
   }
   (navigator.clipboard?navigator.clipboard.writeText(t):Promise.reject()).then(function(){
     reset('Copied');
-  }).catch(function(){var r=selectCmd();if(r===true)reset('Press Ctrl+C');});
+  }).catch(function(){var r=selectCmd();if(r===true||r==='kept')reset('Press Ctrl+C');});
 });
 </script>
 </body>

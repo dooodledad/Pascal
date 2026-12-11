@@ -57,7 +57,7 @@ setTimeout(() => {
 """
     out = _run_node(probe.replace("__SCRIPT__", script))
     data = json.loads(out)
-    assert data["text"] == "Copied"
+    assert data["text"] == "Press Ctrl+C"  # execCommand refused: nothing copied yet, selection is live for Ctrl+C
     assert data["selectedValue"] == "cmd-text"
     assert data["appended"] is True
     assert data["removed"] is False  # kept mounted so Ctrl+C copies from it
