@@ -313,8 +313,11 @@ def apply_suggestions(
             text = text[1:]
         lines = text.split("\n")
         # split("\n") on a newline-terminated file yields a phantom
-        # trailing element; the real line count excludes it.
-        real_line_count = len(lines) - (1 if text.endswith("\n") else 0)
+        # trailing element; the real line count excludes it. A
+        # 0-byte file splits to [""] and has NO real lines (#605).
+        real_line_count = (
+            0 if text == "" else len(lines) - (1 if text.endswith("\n") else 0)
+        )
         file_applied = []
         for comment in sorted(by_file[path], key=lambda c: -c.line):
             if 1 <= comment.line <= real_line_count:
