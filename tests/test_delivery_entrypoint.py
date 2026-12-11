@@ -221,25 +221,30 @@ def test_entrypoint_exits_when_server_dies_mid_run(_boot_env):
         assert _wait_until(lambda: len(_child_pids(proc.pid)) >= 2), (
             "entrypoint did not spawn both server and worker children"
         )
-        # Poll for the server child instead of a fixed settle sleep: CI
-        # spawn/login timing varies, and if the entrypoint has already
-        # exited (a child died at startup) the poll times out — surface
-        # its stderr so the failure says why.
+                # Poll for BOTH children by cmdline instead of a fixed settle
+        # sleep: CI spawn timing varies, the worker spawns only after
+        # the server is healthy, and the supervision loop's transient
+        # `sleep` child makes count/exclusion-based discovery unsound
+        # (#588 review). If the entrypoint exits first (a child died at
+        # startup), surface its stderr so the failure says why.
         server_pid = None
+        worker_pid = None
         deadline = time.time() + 15.0
-        while time.time() < deadline and server_pid is None:
+        while time.time() < deadline and (server_pid is None or worker_pid is None):
             if proc.poll() is not None:
                 break
-            server_pid = _child_with(proc.pid, "delivery.server")
             if server_pid is None:
+                server_pid = _child_with(proc.pid, "delivery.server")
+            if worker_pid is None:
+                worker_pid = _child_with(proc.pid, "delivery.worker")
+            if server_pid is None or worker_pid is None:
                 time.sleep(0.2)
-        if server_pid is None:
+        if server_pid is None or worker_pid is None:
             err = proc.stderr.read() if proc.poll() is not None else ""
             raise AssertionError(
-                f"no server child found (entrypoint rc={proc.poll()}): {err[-2000:]}"
+                f"children not found (server={server_pid}, worker={worker_pid}, "
+                f"entrypoint rc={proc.poll()}): {err[-2000:]}"
             )
-        child_pids = _child_pids(proc.pid)
-        worker_pid = next(p for p in child_pids if p != server_pid)
         os.kill(server_pid, signal.SIGKILL)
         rc = proc.wait(timeout=15)
         assert rc != 0, "entrypoint exited 0 after the server was SIGKILLed"
