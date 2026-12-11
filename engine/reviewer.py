@@ -270,8 +270,12 @@ def parse_review_v15(text: str, pr: dict) -> tuple[str, list[dict], dict]:
 def to_comment(d: dict) -> Comment | None:
     """Map one raw model dict to a Comment, clamping junk values."""
     path = d.get("path")
-    if not isinstance(path, str) or not path:
+    # Strip like every other string field below (#580): a padded
+    # path could never match the gate's filename keys, and a
+    # whitespace-only path must fail the emptiness check.
+    if not isinstance(path, str) or not path.strip():
         return None
+    path = path.strip()
     raw_line = d.get("line")
     if isinstance(raw_line, bool):
         return None

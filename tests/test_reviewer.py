@@ -453,3 +453,19 @@ def test_to_comment_keeps_suggestion_and_drops_injection():
         {"path": "a.py", "line": 10, "confidence": 0.9, "suggestion": "x" * 501}
     )
     assert huge is not None and huge.suggestion == ""
+
+
+def test_to_comment_strips_whitespace_from_path():
+    """Regression #580: path was the one string field not stripped —
+    a whitespace-padded path could never match the gate's filename
+    keys and the finding was silently dropped as file_not_changed;
+    a whitespace-only path passed the emptiness check."""
+    from engine.reviewer import to_comment
+
+    base = {
+        "line": 1, "severity": "major", "category": "correctness",
+        "title": "t", "body": "b", "confidence": 0.9,
+    }
+    comment = to_comment({**base, "path": " a.py "})
+    assert comment is not None and comment.path == "a.py"
+    assert to_comment({**base, "path": "   "}) is None
