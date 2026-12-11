@@ -195,6 +195,10 @@ def test_no_pr_or_mr_creation_endpoints():
 # Every subprocess call site today, with its justification. A new
 # site anywhere else (or a new call in these files) fails until
 # allowlisted deliberately.
+# The allowlist IS the control: test_subprocess_sites_match_allowlist
+# reads both tables below — which entry points each file may use, and
+# the exact attribute-reference count pinned per entry point. A
+# legitimate new site extends these tables deliberately, in the same PR.
 _ALLOWED_SUBPROCESS: dict[str, frozenset[str]] = {
     # engine/executor.py: the operator-configured verify check runner
     # (argv list, scrubbed env, killpg timeout) — #25.
@@ -204,20 +208,15 @@ _ALLOWED_SUBPROCESS: dict[str, frozenset[str]] = {
     "scripts/review.py": frozenset({"run", "Popen"}),
 }
 
-_DANGEROUS_CALLS = ("shell=True", "os.system", "os.popen", "eval(", "exec(")
-
-
-def _bare_name_calls(tree: ast.AST) -> dict[str, int]:
-    counts: dict[str, int] = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            func = node.func
-            if isinstance(func, ast.Name):
-                counts[func.id] = counts.get(func.id, 0) + 1
-            elif isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
-                if func.value.id == "subprocess":
-                    counts[func.attr] = counts.get(func.attr, 0) + 1
-    return counts
+_PINNED_SUBPROCESS_REFS: dict[str, dict[str, int]] = {
+    "engine/executor.py": {"Popen": 1},
+    # run: exactly 1 reference — the runner=subprocess.run default
+    # in fetch_diff. Real run CALLS are pinned at 0 by this count:
+    # any added call makes it 2 and fails.
+    # Popen: 2 references — the _run_check_command call plus the
+    # `proc: subprocess.Popen` type annotation on _kill_group.
+    "scripts/review.py": {"run": 1, "Popen": 2},
+}
 
 
 def test_no_dangerous_execution_primitives():
@@ -275,32 +274,25 @@ def test_subprocess_sites_match_allowlist():
     problems = []
     tracked = ("run", "Popen", "call", "check_output", "check_call",
                "getoutput", "getstatusoutput")
-    expected_counts: dict[str, dict[str, int]] = {
-        "engine/executor.py": {"Popen": 1},
-        # run: exactly 1 reference — the runner=subprocess.run default
-        # in fetch_diff. Real run CALLS are pinned at 0 by this count:
-        # any added call makes it 2 and fails.
-        # Popen: 2 references — the _run_check_command call plus the
-        # `proc: subprocess.Popen` type annotation on _kill_group.
-        "scripts/review.py": {"run": 1, "Popen": 2},
-    }
     for path in _source_files():
         rel = str(path.relative_to(ROOT))
         tree = ast.parse(_read(path), filename=str(path))
         refs = _subprocess_attr_counts(tree)
         sub = {k: refs[k] for k in tracked if k in refs}
-        if rel in expected_counts:
-            exp = expected_counts[rel]
-            for name in sub:
-                if name not in exp:
-                    problems.append(f"{rel}: subprocess.{name} not allowlisted")
-            for name, count in exp.items():
-                if sub.get(name, 0) != count:
-                    problems.append(
-                        f"{rel}: subprocess.{name} references {sub.get(name, 0)} != pinned {count}"
-                    )
-        elif sub:
-            problems.append(f"{rel}: subprocess call(s) {sub} with no allowlist entry")
+        allowed = _ALLOWED_SUBPROCESS.get(rel)
+        if allowed is None:
+            if sub:
+                problems.append(f"{rel}: subprocess call(s) {sub} with no allowlist entry")
+            continue
+        exp = _PINNED_SUBPROCESS_REFS.get(rel, {})
+        for name in sub:
+            if name not in allowed:
+                problems.append(f"{rel}: subprocess.{name} not allowlisted")
+        for name, count in exp.items():
+            if sub.get(name, 0) != count:
+                problems.append(
+                    f"{rel}: subprocess.{name} references {sub.get(name, 0)} != pinned {count}"
+                )
     assert not problems, "\n".join(sorted(problems))
 
 
