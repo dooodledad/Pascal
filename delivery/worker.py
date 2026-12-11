@@ -1495,6 +1495,27 @@ class DeliveryWorker:
                 event=event,
             )
         except HTTPError as exc:
+            # Definite rejections (#603): a 4xx validation answer says
+            # the stored payload can never post (commit_id moved,
+            # comment line no longer in the diff) — retrying the same
+            # payload loops through every attempt before blocking on
+            # reclaim. Block now with the status persisted; no lease
+            # burn, no reclaim cycle. (Distinct from #411's definite
+            # 5xx, which should rearm; 429 rearms below.)
+            if exc.code in (400, 422):
+                reason = f"GitHub rejected review POST (HTTP {exc.code})"
+                logger.warning(
+                    "GitHub review POST rejected definitively (HTTP %s); blocking",
+                    exc.code,
+                )
+                self.store.block_review_result(claim.job_id, marker, reason)
+                if not self._finish(claim, now=now, state="blocked"):
+                    return {"job_id": claim.job_id, "status": "lease_lost"}
+                return {
+                    "job_id": claim.job_id,
+                    "status": "blocked",
+                    "reason": reason,
+                }
             if exc.code == 429:
                 rejected_at = time.time()
                 if self.store.rearm_review_post(
