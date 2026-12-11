@@ -579,3 +579,33 @@ def test_get_file_contents_rejects_alphabet_free_garbage_base64(tmp_path, monkey
     assert app.get_file_contents("o/r", "b.py", "a" * 40, 3) is None  # garbage+letter
     assert app.get_file_contents("o/r", "c.py", "a" * 40, 3) == ""  # genuinely empty
     assert app.get_file_contents("o/r", "d.py", "a" * 40, 3) == "wrapped ok\n"
+
+
+def test_create_status_rejects_non_string_description_and_target_url(tmp_path, monkeypatch):
+    """Regression #585: str(description) coerced None->'None' and
+    target_url was posted verbatim, so malformed payloads reached the
+    API (422) and were swallowed downstream. Both must validate
+    pre-flight like state/context/SHA already do."""
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    calls = []
+
+    def fake_api(method, api_path, installation_id, payload=None):
+        calls.append(payload)
+        return {"id": 1}
+
+    monkeypatch.setattr(app, "_api_json", fake_api)
+    for bad_description in (None, b"desc", 123):
+        with pytest.raises(ValueError, match="description"):
+            app.create_status("o/r", "a" * 40, 3, "success", bad_description)
+    for bad_url in (123, ["x"]):
+        with pytest.raises(ValueError, match="target_url"):
+            app.create_status(
+                "o/r", "a" * 40, 3, "success", "d", target_url=bad_url)
+    assert calls == []  # nothing was posted
+    # Valid string forms still post (target_url omitted when None/empty).
+    app.create_status("o/r", "a" * 40, 3, "success", "d")
+    app.create_status("o/r", "a" * 40, 3, "success", "d", target_url="https://x/y")
+    assert calls[0] == {
+        "state": "success", "context": "pascal/review", "description": "d"}
+    assert calls[1]["target_url"] == "https://x/y"
