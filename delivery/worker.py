@@ -183,19 +183,36 @@ def _path_skipped(file: dict, globs: tuple[str, ...]) -> bool:
 _TITLE_LINE_RE = re.compile(r"^\*\*\[[^\]]*\]\s*(.*?)\*\*\s*$")
 
 
+def _parsed_title(comment: dict) -> str:
+    """Finding title parsed from the posted body's first line."""
+    body = comment.get("body") if isinstance(comment.get("body"), str) else ""
+    first_line = body.splitlines()[0] if body else ""
+    match = _TITLE_LINE_RE.match(first_line)
+    return match.group(1).strip() if match else first_line.strip()
+
+
+def _normalized_title(comment: dict) -> str:
+    """Full title lowercased with whitespace collapsed (#581).
+
+    The same normalization finding_clusters uses in the store, so
+    addressed-tracking and feedback memory agree on what "the same
+    finding" is: case/whitespace retitles still match, and distinct
+    long titles sharing a 300-char prefix do not.
+    """
+    return " ".join(_parsed_title(comment).lower().split())
+
+
 def _finding_identity(comment: dict) -> tuple[str, str, str]:
     """Stable (finding_key, path, title) for a stored inline comment (#18).
 
     The key hashes path + finding title (parsed from the posted body's
     ``**[severity/category] Title**`` first line), so the same kind of
     finding across PRs aggregates into one memory entry while distinct
-    findings stay separate.
+    findings stay separate. The returned title is the 300-char
+    DISPLAY truncation; matching must use `_normalized_title` (#581).
     """
     path = comment.get("path") if isinstance(comment.get("path"), str) else ""
-    body = comment.get("body") if isinstance(comment.get("body"), str) else ""
-    first_line = body.splitlines()[0] if body else ""
-    match = _TITLE_LINE_RE.match(first_line)
-    title = match.group(1).strip() if match else first_line.strip()
+    title = _parsed_title(comment)
     key = hashlib.sha256(f"{path}\n{title}".encode("utf-8")).hexdigest()[:16]
     return key, path[:500], title[:300]
 
@@ -219,8 +236,11 @@ def find_addressed(
     prior_rows = [
         (c, _finding_identity(c)) for c in prior_comments if isinstance(c, dict)
     ]
+    # Title comparison uses the FULL normalized title (#581) — the
+    # 300-char display truncation in _finding_identity fused distinct
+    # long titles and split case/whitespace retitles.
     new_titles = [
-        (c.get("path"), c.get("line"), _finding_identity(c)[2])
+        (c.get("path"), c.get("line"), _normalized_title(c))
         for c in new_comments if isinstance(c, dict)
     ]
 
@@ -239,7 +259,8 @@ def find_addressed(
 
     addressed = []
     for prior, (_, path, title) in prior_rows:
-        if any(matches(prior, title, new) for new in new_titles):
+        prior_norm = _normalized_title(prior)
+        if any(matches(prior, prior_norm, new) for new in new_titles):
             continue
         line = prior.get("line")
         addressed.append({
