@@ -230,7 +230,10 @@ def parse_rule_file(source: str, text: str) -> Rule:
                 if ":" not in line:
                     continue
                 key, _, value = line.partition(":")
-                key, value = key.strip(), value.strip()
+                # Keys are the only documented lowercase words here;
+                # normalize so Paths:/Severity: scope identically
+                # instead of being silently dropped (#579).
+                key, value = key.strip().lower(), value.strip()
                 if key == "paths":
                     current_key = "paths"
                     if value.startswith("[") and value.endswith("]"):
