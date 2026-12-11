@@ -181,21 +181,18 @@ def test_default_chain_is_the_keyed_hermes_routes_in_order(tmp_path, monkeypatch
     s = Settings.from_env()
     assert [(r.provider, r.model) for r in s.routes] == [
         # the OpenRouter route group — one chain position, mirror = first candidate
-        ("openrouter", "deepseek/deepseek-v4.1-flash-1017"),
+        ("openrouter", "meta/muse-ember-1.1:free"),
         # the NVIDIA route — single model
         ("nvidia", "z-ai/glm-5.3-flash"),
     ]
     assert s.routes[0].models == (
-        "deepseek/deepseek-v4.1-flash-1017",
+        "meta/muse-ember-1.1:free",
         "baidu/ernie-5.5-flash-preview:free",
-        "z-ai/glm-5.3-flash",
-        "meta/muse-spark-1.3-contributor",
-        "anthropic/claude-haiku-5.5:batch",
     )
     # the unkeyed nous/experiential routes are skipped, not invented
     assert all(r.provider not in ("nous", "experiential") for r in s.routes)
     assert (s.model, s.base_url, s.api_key) == (
-        "deepseek/deepseek-v4.1-flash-1017",
+        "meta/muse-ember-1.1:free",
         "https://openrouter.ai/api/v1",
         "or",
     )
@@ -227,13 +224,13 @@ def test_review_model_pin_selects_in_set_route(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("NVIDIA_API_KEY", "nv")
     monkeypatch.setenv("OPENROUTER_API_KEY", "or")
-    s = Settings.from_env(model="deepseek/deepseek-v4.1-flash-1017")
-    assert s.model == "deepseek/deepseek-v4.1-flash-1017"
+    s = Settings.from_env(model="meta/muse-ember-1.1:free")
+    assert s.model == "meta/muse-ember-1.1:free"
     # the pin matches the OpenRouter group's first candidate: the whole group
     # is promoted, never collapsed to the single pinned member
     assert s.base_url == "https://openrouter.ai/api/v1"
-    assert s.routes[0].model == "deepseek/deepseek-v4.1-flash-1017"
-    assert len(s.routes[0].models) == 5
+    assert s.routes[0].model == "meta/muse-ember-1.1:free"
+    assert len(s.routes[0].models) == 2
     # Two keyed routes in the config: OpenRouter group + NVIDIA
     assert len(s.routes) == 2
 
