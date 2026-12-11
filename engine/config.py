@@ -137,14 +137,8 @@ ROUTES: list[RouteSpec] = [
         "openrouter",
         "https://openrouter.ai/api/v1",
         [
-            "deepseek/deepseek-v4.1-flash-1017",
+            "meta/muse-ember-1.1:free",
             "baidu/ernie-5.5-flash-preview:free",
-            # Non-batch ref (budgeted selection filters out :batch refs
-            # like anthropic/...:batch below, so this entry remains
-            # eligible there; selection then ranks by priced cost).
-            "z-ai/glm-5.3-flash",
-            "meta/muse-spark-1.3-contributor",
-            "anthropic/claude-haiku-5.5:batch",
         ],
         "OPENROUTER_API_KEY",
         (),  # all OpenRouter providers eligible; blended-rate cap picks the cheapest
