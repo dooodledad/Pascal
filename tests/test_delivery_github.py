@@ -609,3 +609,15 @@ def test_create_status_rejects_non_string_description_and_target_url(tmp_path, m
     assert calls[0] == {
         "state": "success", "context": "pascal/review", "description": "d"}
     assert calls[1]["target_url"] == "https://x/y"
+
+
+def test_github_app_expands_tilde_in_private_key_path(tmp_path, monkeypatch):
+    """Regression #583: ~/ private-key paths (the README's suggested
+    ~/.config/pascal/private-key.pem) raised FileNotFoundError at
+    startup because the tilde was never expanded."""
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "key.pem").write_bytes(b"fake-key-bytes")
+    monkeypatch.setenv("HOME", str(home))
+    app = GitHubApp(app_id="123", private_key_path="~/key.pem")
+    assert app._private_key == b"fake-key-bytes"
