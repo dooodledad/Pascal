@@ -471,3 +471,17 @@ def test_gitlab_webhook_malformed_json_shapes_never_500(tmp_path):
     finally:
         sys.set_int_max_str_digits(old_limit)
     assert store.claim_next(worker_id="w") is None
+
+
+def test_get_file_contents_rejects_alphabet_free_garbage_base64():
+    """Regression #587 (GitLab twin): strict decoding rejects
+    alphabet-free garbage as None; a genuinely empty file stays ''."""
+    garbage = {"encoding": "base64", "content": "####", "size": 4}
+    empty = {"encoding": "base64", "content": "", "size": 0}
+
+    def by_path(request):
+        return empty if "b.py" in request.full_url else garbage
+
+    client = _client([("repository/files", by_path)])
+    assert client.get_file_contents("g/p", "a.py", "a" * 40, 1) is None
+    assert client.get_file_contents("g/p", "b.py", "a" * 40, 1) == ""

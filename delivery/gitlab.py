@@ -218,7 +218,11 @@ class GitLabClient:
         if not isinstance(content, str):
             return None
         try:
-            raw = base64.b64decode(content)
+            # validate=True (#587): the default silently discards
+            # non-alphabet bytes, turning garbage like "####" into a
+            # phantom empty file. Strip whitespace first (twin of the
+            # GitHub adapter); violations raise -> None.
+            raw = base64.b64decode("".join(content.split()), validate=True)
         except (ValueError, TypeError):
             return None
         if len(raw) > MAX_CONTENT_BYTES or b"\x00" in raw:
