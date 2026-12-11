@@ -133,45 +133,112 @@ def test_no_write_http_methods_outside_allowlist():
     )
 
 
-def _post_paths_in_file(path: Path) -> set[str]:
-    """Endpoint suffixes of POST call sites in one file, reconstructed
-    from the string literals around each "POST" marker."""
-    text = _read(path)
-    found: set[str] = set()
-    for m in re.finditer(r"(['\"])POST\1", text):
-        window = text[max(0, m.start() - 400): m.end() + 400]
-        for dq, sq in re.findall(r'"([^"\n]{1,200})"|' + r"'([^'\n]{1,200})'", window):
-            lit = dq or sq
-            if "/" not in lit or "+" in lit or lit.startswith("application/"):
-                continue  # media types like application/vnd.github+json carry a slash
-            # normalize: drop query strings and the leading repo/project prefix
-            suffix = lit.split("?")[0]
-            found.add(suffix)
-    return found
+def _literal_head(node: ast.AST) -> str | None:
+    """URL skeleton of a URL argument: constant text with each
+    f-string interpolation replaced by `{}`.
+
+    Github paths look like f"{base}/pulls/{n}/reviews" — the
+    identity spans several constant segments joined by formatted
+    values, so a single segment (`/pulls/`) loses the tail. The
+    skeleton keeps every literal segment."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.JoinedStr):
+        parts: list[str] = []
+        for part in node.values:
+            if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                parts.append(part.value)
+            else:
+                parts.append("{}")
+        joined = "".join(parts)
+        return joined if "/" in joined else None
+    return None
+
+
+def _normalize_placeholders(s: str) -> str:
+    """Collapse `{name}`/`{}` placeholders so allowlist templates
+    (`/pulls/{number}/reviews`) match URL skeletons (`/pulls/{}/reviews`)."""
+    return re.sub(r"\{[^}]*\}", "{}", s)
+
+
+def _post_call_sites(tree: ast.AST) -> list[tuple[int, str]]:
+    """(lineno, url-head) for every POST call site in the tree.
+
+    Structural, not textual: a Call with a "POST" literal argument
+    (the codebase's `_api_json("POST", url)` / `_http("POST", ...)`
+    shape), or an `.post(...)` attribute call (httpx/requests style).
+    The URL head comes from the argument itself — never from a
+    harvested ±400-char window, so unrelated nearby literals can
+    neither false-alarm nor hide a real site."""
+    sites: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        is_post_literal = any(
+            isinstance(a, ast.Constant) and a.value == "POST"
+            for a in list(node.args) + [kw.value for kw in node.keywords]
+        )
+        is_post_attr = isinstance(node.func, ast.Attribute) and node.func.attr == "post"
+        if not (is_post_literal or is_post_attr):
+            continue
+        # The URL argument: for the method-literal shape it is the
+        # first string-ish arg after the "POST" literal; for .post()
+        # it is the first arg. Fail closed ("<<dynamic>>") when the
+        # URL is built dynamically — an unallowlisted surprise.
+        url = "<<dynamic>>"
+        if is_post_attr and node.args:
+            head = _literal_head(node.args[0])
+            if head is not None:
+                url = head.split("?")[0]
+        elif is_post_literal:
+            args = list(node.args)
+            post_idx = next(
+                (i for i, a in enumerate(args)
+                 if isinstance(a, ast.Constant) and a.value == "POST"),
+                -1,
+            )
+            for cand in args[post_idx + 1:]:
+                head = _literal_head(cand)
+                if head is not None and "/" in head:
+                    url = head.split("?")[0]
+                    break
+            else:
+                for kw in node.keywords:
+                    if kw.arg == "url":
+                        head = _literal_head(kw.value)
+                        if head is not None:
+                            url = head.split("?")[0]
+                        break
+        sites.append((node.lineno, url))
+    return sites
 
 
 def test_only_allowlisted_post_endpoints_exist():
-    """Every POST call site's path must be in the allowlist for its file.
-    A new POST (fork, PR-create, contents-write, dispatch, ...) fails
+    """Every POST call site's URL must be in the allowlist for its
+    file (checked structurally against the call's own URL argument).
+    A new POST (fork, PR-create, contents-write, dispatch, ...) —
+    in the `_api_json('POST', ...)` shape or as `.post(...)` — fails
     here until someone deliberately allowlists it with justification."""
     problems = []
     for rel, allowed in _ALLOWED_POSTS.items():
         path = ROOT / rel
-        seen = _post_paths_in_file(path)
-        for suffix in seen:
-            if not any(suffix.endswith(a) or a in suffix for a in allowed):
-                problems.append(f"{rel}: POST path {suffix!r} not allowlisted")
-        for a in allowed:
+        tree = ast.parse(_read(path), filename=str(path))
+        seen = [_normalize_placeholders(url) for _, url in _post_call_sites(tree)]
+        allowed_n = [_normalize_placeholders(a) for a in allowed]
+        for url in seen:
+            if not any(url.endswith(a) or a in url for a in allowed_n):
+                problems.append(f"{rel}: POST path {url!r} not allowlisted")
+        for a in allowed_n:
             if not any(a in s or s.endswith(a) for s in seen):
                 problems.append(f"{rel}: allowlisted POST {a!r} no longer found (stale allowlist?)")
-    # No other file may POST at all.
+    # No other file may POST at all — literal or .post() shape.
     for path in _source_files():
         rel = str(path.relative_to(ROOT))
         if rel in _ALLOWED_POSTS:
             continue
         tree = ast.parse(_read(path), filename=str(path))
-        if any(v == "POST" for v, _ in _string_constants(tree)):
-            problems.append(f"{rel}: POST call site in a file with no allowlist entry")
+        for lineno, url in _post_call_sites(tree):
+            problems.append(f"{rel}:{lineno}: POST call site ({url!r}) in a file with no allowlist entry")
     assert not problems, "\n".join(sorted(problems))
 
 
