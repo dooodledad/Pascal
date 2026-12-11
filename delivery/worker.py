@@ -347,6 +347,7 @@ class DeliveryWorker:
         self, *, worker_id: str = "review-worker", now: float | None = None
     ) -> dict | None:
         current = time.time() if now is None else float(now)
+        self._record_heartbeat(worker_id, current)
         self._maybe_prune_retention(current)
         self._drain_commands()
         dead_lettered: list[DeadLetter] = []
@@ -371,6 +372,20 @@ class DeliveryWorker:
         finally:
             stop_renewal.set()
             renewal.join(timeout=1)
+
+    def _record_heartbeat(self, worker_id: str, now: float) -> None:
+        """Refresh this worker's liveness row (#568).
+
+        Best-effort like the retention sweep: a heartbeat failure is
+        logged, never allowed to stop the drain — liveness is an
+        observability signal, and a store hiccup here is exactly the
+        kind of transient fault the tick should ride through (the
+        stale heartbeat will still surface if the fault persists).
+        """
+        try:
+            self.store.record_worker_heartbeat(worker_id, now=now)
+        except Exception as exc:  # noqa: BLE001 — heartbeat must not block the drain
+            logger.warning("worker heartbeat write failed: %s", exc)
 
     def _maybe_prune_retention(self, now: float) -> None:
         """Hourly retention sweep when retention_days is configured (#455).

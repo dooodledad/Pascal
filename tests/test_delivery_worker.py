@@ -2248,3 +2248,18 @@ def test_main_valid_config_runs_once_and_returns_zero(monkeypatch, tmp_path):
     monkeypatch.setattr(worker_module, "GitHubApp", _StubApp)
     assert worker_module.main() == 0
     assert seen == {"once": False, "poll_seconds": 5.0, "budget": "1.00"}
+
+
+def test_run_once_records_worker_heartbeat(tmp_path):
+    """Regression #568: every worker tick refreshes the heartbeat, so a
+    dead worker's last-seen age grows while an idle live worker stays
+    fresh (no false positive on an empty queue)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    worker = DeliveryWorker(
+        store, FakeGitHub(), _settings(),
+        budget_usd="1.00", max_completion_tokens=100, dry_run=True,
+    )
+    assert worker.run_once(now=5000.0) is None  # empty queue
+    live = store.worker_liveness(now=5005.0)
+    assert live["worker_alive"] is True
+    assert live["worker_last_seen_age_s"] == pytest.approx(5.0)

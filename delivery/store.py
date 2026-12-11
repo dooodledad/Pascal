@@ -25,6 +25,11 @@ _SHA_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
 # A job claimed this many times without finishing is dead-lettered to
 # the terminal 'failed' state instead of retrying forever (#67).
 DEFAULT_MAX_ATTEMPTS = 5
+# A worker heartbeat older than this means the worker is presumed dead:
+# the poll interval defaults to 5s and every tick refreshes the row, so
+# 60s is ~12 missed ticks — a detectable stall without false positives
+# on a live-but-idle worker (#568).
+WORKER_HEARTBEAT_STALE_AFTER_S = 60.0
 _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 _REPO_PART_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 
@@ -134,6 +139,10 @@ CREATE TABLE IF NOT EXISTS comment_feedback (
     path           TEXT NOT NULL DEFAULT '',
     finding_title  TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (repo, number, comment_id, sentiment)
+);
+CREATE TABLE IF NOT EXISTS worker_heartbeats (
+    worker_id TEXT PRIMARY KEY,
+    last_seen REAL NOT NULL
 );
 """
 
@@ -2270,8 +2279,58 @@ class DeliveryStore:
         ranked.sort(key=lambda c: (-c["occurrences"], c["repo"], c["path"], c["title"]))
         return ranked[:limit]
 
+    def record_worker_heartbeat(
+        self, worker_id: str, *, now: float | None = None
+    ) -> None:
+        """Record a worker liveness tick (#568).
+
+        Upserted per worker id; the freshest row across workers is the
+        pipeline's liveness signal. Refuses blank ids and non-finite
+        times so a corrupt tick can never masquerade as fresh.
+        """
+        if not isinstance(worker_id, str) or not worker_id.strip():
+            raise ValueError("worker_id is required")
+        current = time.time() if now is None else float(now)
+        if not math.isfinite(current):
+            raise ValueError("heartbeat time must be finite")
+        with closing(self._connect()) as conn:
+            conn.execute(
+                "INSERT INTO worker_heartbeats (worker_id, last_seen) VALUES (?, ?) "
+                "ON CONFLICT(worker_id) DO UPDATE SET last_seen = excluded.last_seen",
+                (worker_id, current),
+            )
+            conn.commit()
+
+    def worker_liveness(self, *, now: float | None = None) -> dict:
+        """Freshest worker heartbeat and its age (#568).
+
+        `worker_alive` is True iff some worker ticked within
+        WORKER_HEARTBEAT_STALE_AFTER_S. With no heartbeat ever
+        recorded, age/last_seen are None and the worker reads dead —
+        a never-started worker must not look healthy.
+        """
+        current = time.time() if now is None else float(now)
+        if not math.isfinite(current):
+            raise ValueError("liveness time must be finite")
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT MAX(last_seen) FROM worker_heartbeats"
+            ).fetchone()
+        last_seen = row[0] if row else None
+        if last_seen is None:
+            return {
+                "worker_alive": False,
+                "worker_last_seen_at": None,
+                "worker_last_seen_age_s": None,
+            }
+        age = current - float(last_seen)
+        return {
+            "worker_alive": age <= WORKER_HEARTBEAT_STALE_AFTER_S,
+            "worker_last_seen_at": float(last_seen),
+            "worker_last_seen_age_s": age,
+        }
+
     def job_state_counts(self) -> dict[str, int]:
-        """Job counts by state for the dashboard pipeline view (#76)."""
         with closing(self._connect()) as conn:
             rows = conn.execute(
                 "SELECT state, COUNT(*) FROM review_jobs GROUP BY state"

@@ -189,6 +189,56 @@ def test_entrypoint_clean_exit_before_health_is_failure(tmp_path):
     assert "webhook server exited during startup (exit 0)" in proc.stderr
 
 
+def _child_with(parent: int, needle: str) -> int | None:
+    """Direct child of `parent` whose command line contains `needle`."""
+    for pid in _child_pids(parent):
+        out = subprocess.run(
+            ["ps", "-o", "command=", "-p", str(pid)],
+            capture_output=True, text=True,
+        ).stdout
+        if needle in out:
+            return pid
+    return None
+
+
+def test_entrypoint_exits_when_server_dies_mid_run(_boot_env):
+    """Regression #568/#200: if the server dies after startup, the
+    entrypoint must notice, reap the worker, and exit — not sit
+    foreground forever waiting only on the worker while /healthz is
+    down and nothing restarts the container. The old script waited
+    solely on WORKER_PID, so a dead server was silent."""
+    env, port = _boot_env
+    proc = subprocess.Popen(
+        ["sh", str(ENTRYPOINT)],
+        cwd=REPO_ROOT,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert _wait_healthz(port), "webhook server did not become healthy"
+        assert _wait_until(lambda: len(_child_pids(proc.pid)) >= 2), (
+            "entrypoint did not spawn both server and worker children"
+        )
+        time.sleep(2.0)  # let both children settle into their loops
+        child_pids = _child_pids(proc.pid)
+        server_pid = _child_with(proc.pid, "delivery.server")
+        assert server_pid is not None, f"no server child among {child_pids}"
+        worker_pid = next(p for p in child_pids if p != server_pid)
+        os.kill(server_pid, signal.SIGKILL)
+        rc = proc.wait(timeout=15)
+        assert rc != 0, "entrypoint exited 0 after the server was SIGKILLed"
+        time.sleep(1.0)
+        assert _wait_until(lambda: not _pid_alive(worker_pid)), (
+            "worker survived the server's death"
+        )
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
 def test_entrypoint_boots_and_reaps_children(_boot_env):
     env, port = _boot_env
     proc = subprocess.Popen(

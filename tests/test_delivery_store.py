@@ -1027,3 +1027,35 @@ def test_ambiguous_post_can_be_blocked_without_becoming_retryable(tmp_path):
         store.block_review_result(job.job_id, "marker-1", "POST outcome unresolved")
         is False
     )
+
+
+def test_worker_heartbeat_fresh_and_stale(tmp_path):
+    """Regression #568: a dead worker must be detectable — the store
+    carries the worker's last-seen timestamp, and liveness flips from
+    alive to dead once the heartbeat ages past the threshold."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    assert store.worker_liveness(now=1000.0) == {
+        "worker_alive": False,
+        "worker_last_seen_at": None,
+        "worker_last_seen_age_s": None,
+    }
+    store.record_worker_heartbeat("worker-1", now=1000.0)
+    live = store.worker_liveness(now=1030.0)
+    assert live["worker_alive"] is True
+    assert live["worker_last_seen_at"] == 1000.0
+    assert live["worker_last_seen_age_s"] == pytest.approx(30.0)
+    dead = store.worker_liveness(now=2000.0)
+    assert dead["worker_alive"] is False
+    assert dead["worker_last_seen_at"] == 1000.0
+    assert dead["worker_last_seen_age_s"] == pytest.approx(1000.0)
+
+
+def test_worker_heartbeat_upserts_latest_and_validates(tmp_path):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    store.record_worker_heartbeat("worker-1", now=1000.0)
+    store.record_worker_heartbeat("worker-1", now=1010.0)
+    assert store.worker_liveness(now=1010.0)["worker_last_seen_at"] == 1010.0
+    with pytest.raises(ValueError):
+        store.record_worker_heartbeat("", now=1010.0)
+    with pytest.raises(ValueError):
+        store.record_worker_heartbeat("worker-1", now=float("nan"))

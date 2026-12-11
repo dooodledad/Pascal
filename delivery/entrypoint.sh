@@ -79,18 +79,43 @@ done
 "$PYTHON" -m delivery.worker &
 WORKER_PID=$!
 
-# Hold foreground; reap both children. wait returns the last's exit code.
-# Disable set -e here: a signaled child's nonzero wait would otherwise abort
-# before the signal-to-0 mapping below runs.
+# Hold foreground; supervise BOTH children (#568/#200). The old script
+# waited only on the worker, so a server death after startup left the
+# container foreground-healthy with /healthz down and nothing to
+# restart from. Now whichever child exits first tears the container
+# down with that child's code, after reaping the sibling.
 set +e
-wait "$WORKER_PID"
-W_RC=$?
-kill "$SERVER_PID" 2>/dev/null || true
-wait "$SERVER_PID" 2>/dev/null || true
+# Portable supervision: poll both children (no `wait -n` — not POSIX
+# and absent in some sh builds) and reap whichever exits first.
+CHILD_RC=0
+DEAD=""
+while [ -z "$DEAD" ]; do
+    if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+        DEAD=server
+    elif ! kill -0 "$WORKER_PID" 2>/dev/null; then
+        DEAD=worker
+    else
+        sleep 1
+        continue
+    fi
+done
+if [ "$DEAD" = "server" ]; then
+    wait "$SERVER_PID" 2>/dev/null
+    CHILD_RC=$?
+    kill "$WORKER_PID" 2>/dev/null || true
+    wait "$WORKER_PID" 2>/dev/null || true
+    echo "webhook server exited mid-run (exit $CHILD_RC); exiting" >&2
+else
+    wait "$WORKER_PID" 2>/dev/null
+    CHILD_RC=$?
+    kill "$SERVER_PID" 2>/dev/null || true
+    wait "$SERVER_PID" 2>/dev/null || true
+    echo "delivery worker exited mid-run (exit $CHILD_RC); exiting" >&2
+fi
 # A SIGTERM/SIGINT shutdown (our trap) is a clean stop; map only those
 # signal exits (143/130) back to 0 so orchestrators see a graceful
 # container exit — crash signals keep their code.
-if [ "$W_RC" -eq 130 ] || [ "$W_RC" -eq 143 ]; then
+if [ "$CHILD_RC" -eq 130 ] || [ "$CHILD_RC" -eq 143 ]; then
     exit 0
 fi
-exit "$W_RC"
+exit "$CHILD_RC"
