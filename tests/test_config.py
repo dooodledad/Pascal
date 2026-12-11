@@ -454,3 +454,20 @@ def test_batch_wait_s_default_env_and_arg(tmp_path, monkeypatch):
     monkeypatch.setenv("REVIEW_BATCH_WAIT_S", "60")
     assert Settings.from_env().batch_wait_s == 60.0
     assert Settings.from_env(batch_wait_s=5).batch_wait_s == 5.0  # arg wins
+
+
+@pytest.mark.parametrize("field", ["min_confidence", "timeout_s", "max_blended_rate", "batch_wait_s"])
+@pytest.mark.parametrize("bad", [True, False])
+def test_settings_rejects_bool_numeric_knobs(tmp_path, monkeypatch, field, bad):
+    """Regression #607: __post_init__ checked only math.isfinite(),
+    and bool subclasses int — True≡1.0, False≡0.0 silently passed,
+    reprogramming timeouts/budgets. Every numeric knob must reject
+    bools explicitly, like max_comments already does."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("NVIDIA_API_KEY", "nv")
+    settings = Settings.from_env()
+    for good in (0.5, 1.0, 0.0):
+        replace(settings, **{field: good})  # real numbers still pass
+    with pytest.raises(ValueError, match=f"{field} must be finite"):
+        replace(settings, **{field: bad})
