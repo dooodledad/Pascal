@@ -550,3 +550,32 @@ def test_get_file_contents_validates_path_and_ref(tmp_path):
         app.get_file_contents("o/r", "../escape", "a" * 40, 3)
     with pytest.raises(ValueError, match="hex SHA"):
         app.get_file_contents("o/r", "a.py", "not-a-sha", 3)
+
+
+def test_get_file_contents_rejects_alphabet_free_garbage_base64(tmp_path, monkeypatch):
+    """Regression #587: b64decode(validate=False) discards non-alphabet
+    bytes, so '####' decoded to a phantom empty file instead of None.
+    Strict decoding must reject it, while a genuinely empty file and
+    GitHub's newline-wrapped valid base64 still decode."""
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    wrapped = base64.b64encode(b"wrapped ok\n").decode()
+    wrapped = wrapped[:4] + "\n" + wrapped[4:] + "\n"
+    responses = iter(
+        [
+            {"type": "file", "encoding": "base64", "content": "####", "size": 4},
+            {"type": "file", "encoding": "base64", "content": "!!!x!!!", "size": 7},
+            {"type": "file", "encoding": "base64", "content": "", "size": 0},
+            {"type": "file", "encoding": "base64", "content": wrapped, "size": 11},
+        ]
+    )
+
+    def fake_api(method, api_path, installation_id, payload=None):
+        return next(responses)
+
+    monkeypatch.setattr(app, "_api_json", fake_api)
+
+    assert app.get_file_contents("o/r", "a.py", "a" * 40, 3) is None  # garbage
+    assert app.get_file_contents("o/r", "b.py", "a" * 40, 3) is None  # garbage+letter
+    assert app.get_file_contents("o/r", "c.py", "a" * 40, 3) == ""  # genuinely empty
+    assert app.get_file_contents("o/r", "d.py", "a" * 40, 3) == "wrapped ok\n"
