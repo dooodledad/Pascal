@@ -39,11 +39,11 @@ def _read(path: Path) -> str:
 
 # ── 1. No fork / PR-create / write / dispatch capability ────────────
 #
-# Endpoint realism: the scanners below strip string literals before
-# scanning, so a docstring that merely *mentions* "POST /pulls" is
-# prose, not a call site. Comment lines (#...) are stripped too, so
-# the guardrail's own pattern table (which necessarily names the
-# forbidden strings) never self-trips.
+# Endpoint realism: regex scanners run over raw source text (docstrings
+# are prose only in that they cannot form a call site); AST scanners
+# walk call/attribute structure, so quote style cannot blind them and
+# comments/docstring mentions never count as sites. The guardrail's own
+# pattern table lives in this test file, which is not scanned source.
 #
 # Forbidden path fragments (in reconstructed path strings):
 #   /forks                fork creation
@@ -251,39 +251,56 @@ def test_no_dangerous_execution_primitives():
     assert not offenders, "\n".join(sorted(offenders))
 
 
+def _subprocess_attr_counts(tree: ast.AST) -> dict[str, int]:
+    """Count every `subprocess.<name>` attribute reference, call or not.
+
+    Counting references (not just Calls) is what pins the one
+    legitimate non-call site — `runner=subprocess.run` as a default
+    arg in scripts/review.py — so adding any real `subprocess.run(...)`
+    call pushes the count past the pin instead of hiding behind a
+    clamp. Comments are not AST nodes, so prose mentions never count."""
+    counts: dict[str, int] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) \
+                and node.value.id == "subprocess":
+            counts[node.attr] = counts.get(node.attr, 0) + 1
+    return counts
+
+
 def test_subprocess_sites_match_allowlist():
     """subprocess.run/Popen/etc. only at the allowlisted files, and
-    only the allowlisted entry points there. Counts are pinned so
-    even a second call in an allowlisted file is a deliberate diff."""
+    only the allowlisted entry points there. Attribute-reference
+    counts are pinned exactly, so even a first real `run` call in
+    scripts/review.py (past its one default-arg binding) fails."""
     problems = []
+    tracked = ("run", "Popen", "call", "check_output", "check_call",
+               "getoutput", "getstatusoutput")
     expected_counts: dict[str, dict[str, int]] = {
         "engine/executor.py": {"Popen": 1},
-        "scripts/review.py": {"run": 1, "Popen": 1},
+        # run: exactly 1 reference — the runner=subprocess.run default
+        # in fetch_diff. Real run CALLS are pinned at 0 by this count:
+        # any added call makes it 2 and fails.
+        # Popen: 2 references — the _run_check_command call plus the
+        # `proc: subprocess.Popen` type annotation on _kill_group.
+        "scripts/review.py": {"run": 1, "Popen": 2},
     }
     for path in _source_files():
         rel = str(path.relative_to(ROOT))
         tree = ast.parse(_read(path), filename=str(path))
-        calls = _bare_name_calls(tree)
-        sub = {k: v for k, v in calls.items()
-               if k in ("run", "Popen", "call", "check_output", "check_call", "getoutput", "getstatusoutput")}
-        if not sub:
-            continue
-        allowed = _ALLOWED_SUBPROCESS.get(rel)
-        if allowed is None:
+        refs = _subprocess_attr_counts(tree)
+        sub = {k: refs[k] for k in tracked if k in refs}
+        if rel in expected_counts:
+            exp = expected_counts[rel]
+            for name in sub:
+                if name not in exp:
+                    problems.append(f"{rel}: subprocess.{name} not allowlisted")
+            for name, count in exp.items():
+                if sub.get(name, 0) != count:
+                    problems.append(
+                        f"{rel}: subprocess.{name} references {sub.get(name, 0)} != pinned {count}"
+                    )
+        elif sub:
             problems.append(f"{rel}: subprocess call(s) {sub} with no allowlist entry")
-            continue
-        for name in sub:
-            if name not in allowed:
-                problems.append(f"{rel}: subprocess.{name} not allowlisted")
-        exp = expected_counts.get(rel, {})
-        for name, count in exp.items():
-            counted = sub.get(name, 0)
-            if name == "run" and counted < count and "subprocess.run" in _read(path):
-                counted = count  # default-arg binding (runner=subprocess.run) is the one site
-            if counted != count:
-                problems.append(
-                    f"{rel}: subprocess.{name} count {sub.get(name, 0)} != pinned {count}"
-                )
     assert not problems, "\n".join(sorted(problems))
 
 
