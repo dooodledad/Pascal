@@ -33,6 +33,30 @@ WORKER_HEARTBEAT_STALE_AFTER_S = 60.0
 _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 _REPO_PART_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 
+
+def _to_float(value) -> float:
+    """float() that maps OverflowError to ValueError (#608).
+
+    `float(10**400)` raises OverflowError, not ValueError — and
+    `math.isfinite(10**400)` does too. Every timestamp/duration
+    parameter in the store funnels through here so a huge int
+    surfaces as the documented ValueError like prune_retention
+    already did (#477). Non-numeric types raise TypeError from
+    float() itself, unchanged."""
+    try:
+        return float(value)
+    except OverflowError as exc:
+        raise ValueError(f"value must be finite: {value!r}") from exc
+
+
+def _is_finite(value) -> bool:
+    """math.isfinite that returns False instead of raising
+    OverflowError on huge ints (#608)."""
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS review_jobs (
     job_id          TEXT PRIMARY KEY,
@@ -536,8 +560,8 @@ class DeliveryStore:
             installation_id,
             prompt_version,
         )
-        now = time.time() if received_at is None else float(received_at)
-        if not math.isfinite(now):
+        now = time.time() if received_at is None else _to_float(received_at)
+        if not _is_finite(now):
             raise ValueError("received_at must be finite")
         conn = self._connect()
         try:
@@ -638,10 +662,10 @@ class DeliveryStore:
             or max_attempts <= 0
         ):
             raise ValueError("max_attempts must be a positive integer")
-        current = time.time() if now is None else float(now)
+        current = time.time() if now is None else _to_float(now)
         if (
-            not math.isfinite(current)
-            or not math.isfinite(lease_seconds)
+            not _is_finite(current)
+            or not _is_finite(lease_seconds)
             or lease_seconds <= 0
         ):
             raise ValueError(
@@ -743,10 +767,10 @@ class DeliveryStore:
         now: float | None = None,
         lease_seconds: float = 1800.0,
     ) -> bool:
-        current = time.time() if now is None else float(now)
+        current = time.time() if now is None else _to_float(now)
         if (
-            not math.isfinite(current)
-            or not math.isfinite(lease_seconds)
+            not _is_finite(current)
+            or not _is_finite(lease_seconds)
             or lease_seconds <= 0
         ):
             raise ValueError(
@@ -773,8 +797,8 @@ class DeliveryStore:
         """Finish only if the caller still owns a live lease."""
         if state not in {"complete", "blocked", "failed"}:
             raise ValueError("terminal state must be complete, blocked, or failed")
-        current = time.time() if now is None else float(now)
-        if not math.isfinite(current):
+        current = time.time() if now is None else _to_float(now)
+        if not _is_finite(current):
             raise ValueError("finish time must be finite")
         with closing(self._connect()) as conn:
             cursor = conn.execute(
@@ -1622,14 +1646,14 @@ class DeliveryStore:
             raise ValueError("review marker is required")
         if not isinstance(lease_token, str) or not lease_token:
             raise ValueError("lease_token is required")
-        current = time.time() if now is None else float(now)
+        current = time.time() if now is None else _to_float(now)
         if (
             isinstance(retry_after_s, bool)
             or not isinstance(retry_after_s, (int, float))
-            or not math.isfinite(current)
-            or not math.isfinite(retry_after_s)
+            or not _is_finite(current)
+            or not _is_finite(retry_after_s)
             or retry_after_s <= 0
-            or not math.isfinite(current + retry_after_s)
+            or not _is_finite(current + retry_after_s)
         ):
             raise ValueError("retry time must be finite and positive")
         conn = self._connect()
@@ -1841,7 +1865,7 @@ class DeliveryStore:
     def pending_commands(self, *, limit: int = 5, now: float | None = None) -> list[dict]:
         if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
             raise ValueError("command limit must be a positive integer")
-        current = time.time() if now is None else float(now)
+        current = time.time() if now is None else _to_float(now)
         with closing(self._connect()) as conn:
             rows = conn.execute(
                 "SELECT command_id, repo, number, installation_id, command, "
@@ -1863,7 +1887,7 @@ class DeliveryStore:
         """Atomically claim one pending command for this worker attempt."""
         if not isinstance(claim_token, str) or not claim_token:
             raise ValueError("command claim token is required")
-        current = time.time() if now is None else float(now)
+        current = time.time() if now is None else _to_float(now)
         with closing(self._connect()) as conn:
             cursor = conn.execute(
                 "UPDATE pascal_commands SET claimed_at = ?, claim_token = ? "
@@ -1897,7 +1921,7 @@ class DeliveryStore:
                 "WHERE command_id = ? AND processed_at IS NULL "
                 "AND (? IS NULL OR claim_token = ?)",
                 (
-                    time.time() if now is None else float(now),
+                    time.time() if now is None else _to_float(now),
                     command_id, claim_token, claim_token,
                 ),
             )
@@ -2082,7 +2106,7 @@ class DeliveryStore:
                 "finding_title = excluded.finding_title",
                 (
                     repo, number, comment_id, sentiment, reaction_count,
-                    time.time() if now is None else float(now),
+                    time.time() if now is None else _to_float(now),
                     finding_key, path, finding_title,
                 ),
             )
@@ -2105,7 +2129,7 @@ class DeliveryStore:
         if since is not None and (
             isinstance(since, bool)
             or not isinstance(since, (int, float))
-            or not math.isfinite(since)
+            or not _is_finite(since)
         ):
             raise ValueError("since must be a finite epoch timestamp")
         severity_re = re.compile(r"^\*\*\[(blocker|major|minor|nit)/")
@@ -2292,8 +2316,8 @@ class DeliveryStore:
         """
         if not isinstance(worker_id, str) or not worker_id.strip():
             raise ValueError("worker_id is required")
-        current = time.time() if now is None else float(now)
-        if not math.isfinite(current):
+        current = time.time() if now is None else _to_float(now)
+        if not _is_finite(current):
             raise ValueError("heartbeat time must be finite")
         with closing(self._connect()) as conn:
             conn.execute(
@@ -2311,8 +2335,8 @@ class DeliveryStore:
         recorded, age/last_seen are None and the worker reads dead —
         a never-started worker must not look healthy.
         """
-        current = time.time() if now is None else float(now)
-        if not math.isfinite(current):
+        current = time.time() if now is None else _to_float(now)
+        if not _is_finite(current):
             raise ValueError("liveness time must be finite")
         with closing(self._connect()) as conn:
             row = conn.execute(
