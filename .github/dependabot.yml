@@ -1,0 +1,18 @@
+# Keep the digest/SHA pins from #385 moving (#612): security patches
+# to the base image, the pinned actions, and the pip deps are
+# proposed automatically instead of silently ageing. Weekly, grouped
+# per ecosystem so routine bumps land as one reviewable PR each.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "weekly"
