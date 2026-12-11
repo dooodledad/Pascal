@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import hashlib
+import json
 import logging
 import math
 import os
@@ -792,7 +793,9 @@ class DeliveryWorker:
                 "positive": positive,
                 "negative": negative,
             }
-            cost = len(entry["path"]) + len(entry["finding_title"]) + 40
+            # Charge the serialized entry (#582): path+title+40
+            # undercharged JSON keys/quotes/signal/counts by ~50%.
+            cost = len(json.dumps(entry))
             if cost > budget:
                 continue
             budget -= cost
@@ -1101,10 +1104,14 @@ class DeliveryWorker:
                     path = hit.get("path") if isinstance(hit.get("path"), str) else ""
                     snippet = hit.get("snippet") if isinstance(hit.get("snippet"), str) else ""
                     text = f"# {symbol} referenced in {linked_repo}:\n{path}: {snippet}"
-                    if len(text) > budget:
+                    entry = {"source": f"{linked_repo}:{path}", "text": text}
+                    # Charge the serialized entry (#582): the source
+                    # field and JSON overhead previously rode free.
+                    cost = len(json.dumps(entry))
+                    if cost > budget:
                         continue
-                    budget -= len(text)
-                    entries.append({"source": f"{linked_repo}:{path}", "text": text})
+                    budget -= cost
+                    entries.append(entry)
         return entries
 
     def _linked_issues(self, claim: JobClaim, pull: dict) -> list[dict]:
