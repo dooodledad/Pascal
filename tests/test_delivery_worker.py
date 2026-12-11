@@ -2451,3 +2451,45 @@ def test_find_addressed_compares_full_normalized_titles():
     prior_case = [_stored("src/a.py", 10, "Null check missing")]
     new_case = [_stored("src/a.py", 50, "null    check   missing")]
     assert find_addressed(prior_case, new_case, "b" * 40) == []
+
+
+def test_worker_skip_and_always_review_labels_match_case_insensitively(tmp_path, monkeypatch):
+    """Regression #604: label matching was exact-case on both sides —
+    a 'Go-Away' GitHub label never matched config skip_labels
+    ['go-away'], so the PR was reviewed despite its skip label (and
+    an always-review override could silently lose to a skip)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    called = {}
+
+    def fail_review(pr, settings, *, budget):
+        called["yes"] = True
+        raise AssertionError("label-skipped PR must not be reviewed")
+
+    config_toml = 'skip_labels = ["go-away"]\nalways_review_labels = ["must-review"]\n'
+    monkeypatch.setattr("delivery.worker.review_pr", fail_review)
+    github = RepoRulesGitHub(
+        files={".pascal/review.toml": config_toml}, labels=["Go-Away"]
+    )
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, github), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "skipped"
+    assert "yes" not in called
+
+    # always_review wins over skip, case-insensitively on both sides.
+    store2 = DeliveryStore(tmp_path / "second.sqlite3")
+    _job(store2)
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store2))
+    github2 = RepoRulesGitHub(
+        files={".pascal/review.toml": config_toml},
+        labels=["Go-Away", "MUST-REVIEW"],
+    )
+    worker2 = DeliveryWorker(
+        store2, cast(GitHubApp, github2), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    result2 = worker2.run_once(worker_id="test", now=time.time())
+    assert result2 is not None and result2["status"] == "dry_run"
