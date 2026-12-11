@@ -51,8 +51,16 @@ def max_cache_age_s() -> int:
 
 
 def _prune_cache_dir(directory: Path, max_files: int, max_age_s: float,
-                     now: float | None = None) -> None:
-    """Delete aged/overflow cache files, oldest first. Best-effort."""
+                     now: float | None = None,
+                     keep: Path | None = None) -> None:
+    """Delete aged/overflow cache files, oldest first. Best-effort.
+
+    `keep` (the just-written entry, #611) is exempt from EXCESS
+    eviction: under clock skew (backward NTP step, restored future
+    mtimes) its mtime sorts oldest, so excess-eviction alone used
+    to delete it in the same write() that stored it, and every
+    repeat request re-billed silently. Age eviction still applies
+    to it on later writes."""
     try:
         entries = [p for p in directory.glob("*.json") if p.is_file()]
     except OSError:
@@ -67,7 +75,7 @@ def _prune_cache_dir(directory: Path, max_files: int, max_age_s: float,
     aged.sort(key=lambda item: item[0])
     excess = max(0, len(aged) - max_files)
     for index, (mtime, entry) in enumerate(aged):
-        if mtime < cutoff or index < excess:
+        if mtime < cutoff or (index < excess and entry != keep):
             try:
                 entry.unlink()
             except OSError:
@@ -107,7 +115,7 @@ def write(key: str, content: str) -> None:
             os.fsync(temp_file.fileno())
         os.replace(temp_path, cache_file)
         try:
-            _prune_cache_dir(directory, max_cache_files(), max_cache_age_s())
+            _prune_cache_dir(directory, max_cache_files(), max_cache_age_s(), keep=cache_file)
         except Exception:  # noqa: BLE001 — pruning must never break a write
             pass
     finally:
