@@ -53,6 +53,10 @@ _CONTEXT_FETCH_WORKERS = 5
 # are cheap indexed scans, but there is no reason to take the write
 # lock more than hourly.
 _RETENTION_INTERVAL_S = 3600.0
+# Heartbeat refresh slice inside the lease-renewal thread (#568 review):
+# half the store's 60s staleness threshold, so a worker busy on a long
+# review stays visibly alive instead of flapping worker_alive=false.
+_HEARTBEAT_REFRESH_S = 30.0
 
 
 _MAX_POLL_SECONDS = 3600.0
@@ -364,7 +368,8 @@ class DeliveryWorker:
             return None
         stop_renewal = threading.Event()
         renewal = threading.Thread(
-            target=self._renew_lease_loop, args=(claim, stop_renewal), daemon=True
+            target=self._renew_lease_loop,
+            args=(claim, stop_renewal, worker_id), daemon=True,
         )
         renewal.start()
         try:
@@ -413,7 +418,10 @@ class DeliveryWorker:
         if pruned["webhook_deliveries"] or pruned["pascal_commands"]:
             logger.info("ledger retention pruned %s", pruned)
 
-    def _renew_lease_loop(self, claim: JobClaim, stop: threading.Event) -> None:
+    def _renew_lease_loop(
+        self, claim: JobClaim, stop: threading.Event,
+        worker_id: str = "review-worker",
+    ) -> None:
         """Extend the claim lease periodically while a review runs (#67).
 
         A long review must not lose its lease mid-flight and be
@@ -422,11 +430,30 @@ class DeliveryWorker:
         stopped; the claim-token checks in finish() remain the guard.
         Renewal is bounded by a total lease-age cap so a hung review
         cannot hold its lease forever past the dead-letter path.
+
+        Also refreshes the worker heartbeat (#568 review): a busy tick
+        (fetch + LLM review + posting) routinely exceeds the 60s
+        staleness threshold, so a heartbeat written only at tick entry
+        would age out mid-work and flap worker_alive=false on a
+        healthy worker. The refresh runs on its own short slice
+        (_HEARTBEAT_REFRESH_S) inside the renewal wait, so lease
+        renewal keeps its lease_seconds/3 cadence unchanged.
         """
         interval = max(0.05, self.lease_seconds / 3)
+        slice_s = min(interval, _HEARTBEAT_REFRESH_S)
         deadline = time.monotonic() + max(4 * self.lease_seconds, _MAX_TOTAL_LEASE_S)
+        next_renewal = time.monotonic() + interval
         consecutive_failures = 0
-        while not stop.wait(interval):
+        while not stop.is_set():
+            # Refresh the heartbeat in short slices so a long job stays
+            # visibly alive; stop.wait returns True promptly on shutdown.
+            # Lease renewal itself keeps the interval cadence above.
+            if stop.wait(slice_s):
+                return
+            self._record_heartbeat(worker_id, time.time())
+            if time.monotonic() < next_renewal:
+                continue
+            next_renewal = time.monotonic() + interval
             if time.monotonic() >= deadline:
                 logger.warning(
                     "lease renewal giving up for job %s after max lease age; "

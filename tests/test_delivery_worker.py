@@ -2263,3 +2263,40 @@ def test_run_once_records_worker_heartbeat(tmp_path):
     live = store.worker_liveness(now=5005.0)
     assert live["worker_alive"] is True
     assert live["worker_last_seen_age_s"] == pytest.approx(5.0)
+
+
+def test_renewal_loop_keeps_heartbeat_fresh_during_long_job(tmp_path):
+    """Regression #568 review: a busy tick (fetch + LLM review + posting)
+    routinely exceeds the 60s staleness threshold, so the heartbeat
+    written at tick entry ages out mid-work and /api/status would flap
+    worker_alive=false on a healthy worker. The lease-renewal thread
+    must refresh the heartbeat while a job runs."""
+    import threading
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    store.record_worker_heartbeat("review-worker", now=time.time() - 3600.0)
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, FakeGitHub()), _settings(),
+        budget_usd="0.01", max_completion_tokens=100, lease_seconds=0.3,
+    )
+    # A claimed job so renew_lease succeeds instead of exiting the loop.
+    job = _job(store)
+    claim = store.claim_next(worker_id="review-worker", lease_seconds=0.3)
+    assert claim is not None and claim.job_id == job.job_id
+    stop = threading.Event()
+    thread = threading.Thread(
+        target=worker._renew_lease_loop, args=(claim, stop), daemon=True
+    )
+    thread.start()
+    try:
+        # The seeded heartbeat is an hour old; within a couple of
+        # renewal ticks it must read fresh again.
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            if store.worker_liveness()["worker_alive"]:
+                break
+            time.sleep(0.05)
+        assert store.worker_liveness()["worker_alive"] is True
+    finally:
+        stop.set()
+        thread.join(timeout=5)
