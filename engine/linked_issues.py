@@ -17,12 +17,21 @@ from __future__ import annotations
 
 import logging
 import re
+import time
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
+from concurrent.futures import as_completed
 
 logger = logging.getLogger(__name__)
 
 MAX_LINKED_ISSUES = 5
 MAX_ISSUE_BODY_CHARS = 4000
 MAX_LINKED_TOTAL_CHARS = 8000
+# Overall deadline for the linked-issue fetch burst (#584): the client
+# timeout applies per call, so without a bound a hung endpoint cost up
+# to MAX_LINKED_ISSUES sequential timeouts on the review's critical
+# path. Mirrors the worker's repo-context burst (#384).
+_FETCH_DEADLINE_S = 15.0
 
 _KEYWORD_RE = re.compile(
     # GitHub's full closing-keyword list (close/closed, fix/fixed,
@@ -81,16 +90,54 @@ def fetch_linked_issues(
     """
     if not numbers:
         return []
-    fetched: list[dict] = []
-    budget = total_chars
-    for number in numbers[:max_issues]:
-        if budget <= 0:
-            break
+    selected = list(numbers[:max_issues])
+    if not selected:
+        return []
+
+    def fetch_one(number):
         try:
-            issue = github.get_issue(repo, number, installation_id)
+            return github.get_issue(repo, number, installation_id)
         except Exception:  # noqa: BLE001 — linked context is best-effort
             logger.debug("linked issue %s#%s skipped", repo, number)
-            continue
+            return None
+
+    # Fetch concurrently under one overall deadline (#584), like the
+    # worker's repo-context burst (#384): caps and the total budget are
+    # applied afterwards in `numbers` order, so results (including
+    # budget truncation) are identical to the old serial loop.
+    deadline = time.monotonic() + _FETCH_DEADLINE_S
+    by_number: dict[int, object] = {}
+    ex = ThreadPoolExecutor(max_workers=min(len(selected), MAX_LINKED_ISSUES))
+    futures = {}
+    try:
+        futures = {ex.submit(fetch_one, n): n for n in selected}
+        try:
+            for fut in as_completed(futures, timeout=_FETCH_DEADLINE_S):
+                if time.monotonic() > deadline:
+                    break
+                try:
+                    by_number[futures[fut]] = fut.result()
+                except Exception:  # noqa: BLE001 — fetch_one already swallows
+                    by_number[futures[fut]] = None
+        except FuturesTimeoutError:
+            # Deadline passed with futures outstanding: degrade to the
+            # results collected so far; missing numbers skip below.
+            pass
+    finally:
+        # Cancel what never started and do NOT wait for in-flight calls:
+        # shutdown(wait=True) would drain a hung fetch and defeat the
+        # deadline. In-flight threads end on their own client timeout;
+        # their results are simply unused.
+        for fut in futures:
+            fut.cancel()
+        ex.shutdown(wait=False, cancel_futures=True)
+
+    fetched: list[dict] = []
+    budget = total_chars
+    for number in selected:
+        if budget <= 0:
+            break
+        issue = by_number.get(number)
         if not isinstance(issue, dict) or issue.get("number") != number:
             continue
         title = issue.get("title") if isinstance(issue.get("title"), str) else ""
