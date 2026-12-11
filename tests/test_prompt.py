@@ -427,3 +427,24 @@ def test_v9_drops_silence_anchors_keeps_v8_payload():
     m8, m9 = build_messages_v8("t", "b", files), build_messages_v9("t", "b", files)
     assert m8[1] == m9[1]  # user payload byte-identical — single variable
     assert m9[0]["content"] is SYSTEM_V9
+
+
+def test_compute_caps_redistributes_unused_cap_from_tiny_patches():
+    """Regression #610: floors were reserved per file and never
+    returned when a tiny patch used 1 of its reserved lines, so
+    100x1-line + 1x3000-line capped the big file at ~98 lines and
+    left 1302 of the 1500 budget lines unsent — the largest,
+    riskiest file got ~7% of its diff reviewed. Clamp each cap to
+    its own line count and water-fill the freed lines to files
+    still over cap, preserving the MIN_FILE_LINES floor."""
+    counts = [1] * 100 + [3000]
+    caps = _compute_caps(_files(counts))
+    # Tiny patches keep their floor (>=1 actual line; cap clamped
+    # to their own size is fine — _truncate sends whole patches).
+    assert all(c >= 1 for c in caps[:100])
+    # The big file absorbs (almost) the whole budget.
+    assert caps[-1] >= 1300, caps[-1]
+    assert sum(caps) <= MAX_TOTAL_LINES
+    # Lines actually sent: tiny patches fully, big file up to cap.
+    sent = sum(min(c, n) for c, n in zip(caps, counts))
+    assert sent >= 1400

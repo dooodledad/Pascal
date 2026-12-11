@@ -479,6 +479,37 @@ def _compute_caps(files: list[dict]) -> list[int]:
     caps = [cap + remaining * n // total for cap, n in zip(caps, counts)]
     for i in range(MAX_TOTAL_LINES - sum(caps)):
         caps[i % len(caps)] += 1
+    # Water-fill (#610): a cap above its file's own line count is
+    # wasted budget — a 1-line patch "uses" 1 line but kept its
+    # full reservation, so in a many-tiny + one-large PR the large
+    # file was truncated to ~98 of 3000 lines while 1302 budget
+    # lines went unsent. Clamp each cap to its file's count, then
+    # redistribute the freed lines to files still over cap
+    # (proportionally, iterated), preserving the floor guarantee
+    # for the first pass. Caps still sum to at most the budget.
+    caps = [min(cap, n) for cap, n in zip(caps, counts)]
+    while True:
+        freed = MAX_TOTAL_LINES - sum(caps)
+        over = [i for i, n in enumerate(counts) if caps[i] < n]
+        if freed <= 0 or not over:
+            break
+        over_total = sum(counts[i] for i in over)
+        progressed = False
+        for i in over:
+            add = freed * counts[i] // over_total
+            room = counts[i] - caps[i]
+            add = min(add, room)
+            if add:
+                caps[i] += add
+                progressed = True
+        if not progressed:
+            # Remainder smaller than the proportional shares: hand
+            # out single lines to still-over files, largest first.
+            for i in sorted(over, key=lambda i: -(counts[i] - caps[i])):
+                if sum(caps) >= MAX_TOTAL_LINES:
+                    break
+                caps[i] += 1
+            break
     return caps
 
 
