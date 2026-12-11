@@ -2345,3 +2345,29 @@ def test_poll_sleep_keeps_heartbeat_fresh_at_long_poll_interval(tmp_path, monkey
         pass
     assert sleeps and max(sleeps) <= 30.0
     assert store.worker_liveness()["worker_alive"] is True
+
+
+def test_find_addressed_precomputes_identity_once_per_comment(monkeypatch):
+    """Regression #586: matches() recomputed _finding_identity (regex +
+    SHA-256) on both comments for every priorxnew pair — quadratic
+    re-hashing on large same-path reviews. Identity must be computed
+    at most once per comment, with identical results."""
+    import delivery.worker as worker_mod
+    from delivery.worker import find_addressed
+
+    calls = {"n": 0}
+    real = worker_mod._finding_identity
+
+    def counting(comment):
+        calls["n"] += 1
+        return real(comment)
+
+    monkeypatch.setattr(worker_mod, "_finding_identity", counting)
+    prior = [_stored("src/a.py", 1000 + 10 * i, f"Prior {i}") for i in range(300)]
+    new = [_stored("src/a.py", 5000 + 10 * i, f"New {i}") for i in range(300)]
+    result = find_addressed(prior, new, "a" * 40)
+    assert len(result) == 20  # capped, disjoint titles/lines match nothing
+    assert calls["n"] <= len(prior) + len(new), (
+        f"_finding_identity called {calls['n']} times for "
+        f"{len(prior)}x{len(new)} comments — per-pair recomputation"
+    )
