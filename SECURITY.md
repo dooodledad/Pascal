@@ -68,6 +68,34 @@ Runtime dependencies are listed in `requirements.txt` (pinned versions). The
 project runs in a single container with no external services required beyond
 the GitHub API and an LLM provider.
 
+## Capability Boundary (enforced by tests, #596)
+
+- **Model output is data, never capability.** Findings become gated
+  review comments; no provider payload declares `tools`/`tool_choice`,
+  and extra capability fields in model JSON (`action`, `fork`,
+  `command`, …) are inert by construction.
+- **No fork / PR-create / write surface.** The only POSTs in the
+  review path are: LLM batch submission, GitHub installation-token
+  mint, review create, commit status, issue comment; GitLab MR note,
+  MR discussion, MR approve, status. `tests/test_capability_boundary.py`
+  pins this allowlist — a new endpoint fails CI until deliberately
+  allowlisted with justification.
+- **Execution is operator-only.** The verify check runner uses an
+  argv list (no shell), a scrubbed environment, and process-group
+  kill on timeout; the command comes from operator env/CLI, never
+  from repo content. `RepoConfig` (PR-controlled
+  `.pascal/review.toml`) has no exec/fork/PR field and cannot gain
+  one without breaking the guardrail tests.
+- **GitHub token scope is minimal and pinned:** installation tokens
+  request only `contents: read` + `pull_requests: write`.
+- **GitLab token expectation:** Pascal uses an operator-provisioned
+  instance token with `read/write_api` scope (read + write via the
+  API for notes/statuses/approvals), scoped to the projects it
+  serves — never an admin/owner token.
+- **Every system prompt carries the untrusted-data banner**, so
+  PR input is framed as data, never instructions, in every pass
+  (review variants, experts, verify, checklist).
+
 ## CI / Supply Chain
 
 - GitHub Actions runs tests on every push/PR (`python -m pytest -q`)
