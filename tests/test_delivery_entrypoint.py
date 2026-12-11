@@ -297,3 +297,61 @@ def test_entrypoint_boots_and_reaps_children(_boot_env):
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5)
+
+def test_entrypoint_kills_term_ignoring_sibling(tmp_path):
+    """Regression #588 review: sibling teardown sent SIGTERM then waited
+    unboundedly — a worker that ignores/defers TERM (its mid-review
+    path can run for minutes; #561) hung container exit forever with
+    /healthz down. Teardown must escalate to SIGKILL after a grace."""
+    # Fake curl: health probe passes instantly so the worker spawns.
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    fake_curl = bindir / "curl"
+    fake_curl.write_text("#!/bin/sh\nexit 0\n")
+    fake_curl.chmod(0o755)
+    # Fake python: server dies shortly after startup (exit 42) — delayed
+    # so the worker reliably installs its TERM trap before teardown;
+    # worker ignores TERM and loops forever, so only a KILL escalation
+    # after the grace can reap it.
+    fake_python = bindir / "python"
+    fake_python.write_text(
+        "#!/bin/sh\n"
+        'case "$2" in\n'
+        "  delivery.server) sleep 2; exit 42 ;;\n"
+        "  delivery.worker) trap '' TERM; while :; do sleep 1; done ;;\n"
+        "esac\n"
+    )
+    fake_python.chmod(0o755)
+    env = dict(os.environ)
+    env["PYTHON"] = str(fake_python)
+    env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
+    env["GITHUB_WEBHOOK_PORT"] = str(_free_port())
+
+    proc = subprocess.Popen(
+        ["sh", str(ENTRYPOINT)],
+        cwd=REPO_ROOT, env=env,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        start_new_session=True,
+    )
+    try:
+        started = time.time()
+        try:
+            rc = proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            raise AssertionError(
+                "entrypoint hung in sibling teardown (no SIGKILL escalation)"
+            ) from None
+        elapsed = time.time() - started
+        assert rc == 42, f"expected server's 42, got {rc}"
+        # The worker ignores TERM, so exit is impossible before the
+        # grace expires and the KILL lands — and must not hang past it.
+        assert elapsed >= 9, f"teardown finished in {elapsed:.1f}s, before the grace"
+        assert elapsed < 25, f"teardown took {elapsed:.1f}s"
+        err = proc.stderr.read()
+        assert "webhook server exited mid-run (exit 42)" in err
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        proc.wait(timeout=5)
