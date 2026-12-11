@@ -87,3 +87,58 @@ def test_fetch_linked_issues_enforces_total_budget():
 def test_fetch_linked_issues_without_client_method_or_numbers():
     assert fetch_linked_issues(object(), "o/r", [1], 3) == []
     assert fetch_linked_issues(FakeIssueGitHub({}), "o/r", [], 3) == []
+
+
+def test_fetch_linked_issues_runs_concurrently():
+    """Regression #584: fetches were sequential (5 x latency on the
+    critical path). With slow fakes the peak in-flight count must
+    exceed 1 — structural proof, no wall-clock timing."""
+    import threading
+    import time
+
+    class SlowGitHub:
+        def __init__(self):
+            self._lock = threading.Lock()
+            self._in_flight = 0
+            self.peak = 0
+
+        def get_issue(self, repo, number, installation_id):
+            with self._lock:
+                self._in_flight += 1
+                self.peak = max(self.peak, self._in_flight)
+            try:
+                time.sleep(0.2)
+                return {"number": number, "title": f"t{number}", "body": "b"}
+            finally:
+                with self._lock:
+                    self._in_flight -= 1
+
+    github = SlowGitHub()
+    fetched = fetch_linked_issues(github, "o/r", [1, 2, 3, 4, 5], 3)
+    assert [f["number"] for f in fetched] == [1, 2, 3, 4, 5]
+    assert github.peak >= 2, f"fetches ran sequentially (peak={github.peak})"
+
+
+def test_fetch_linked_issues_deadline_returns_partial_results(monkeypatch):
+    """Regression #584: one hung issue (client timeout 10s each, no
+    overall deadline) blocked the rest for up to ~50s. Under a short
+    deadline the fast issues return and the hung one degrades away."""
+    import time
+
+    import engine.linked_issues as linked_mod
+
+    monkeypatch.setattr(linked_mod, "_FETCH_DEADLINE_S", 0.3)
+
+    class HungGitHub:
+        def get_issue(self, repo, number, installation_id):
+            if number == 2:
+                # Self-terminating hang: a broken implementation that
+                # waits fails slowly (2s) instead of hanging forever.
+                time.sleep(2.0)
+            return {"number": number, "title": f"t{number}", "body": "b"}
+
+    started = time.time()
+    fetched = fetch_linked_issues(HungGitHub(), "o/r", [1, 2, 3], 3)
+    elapsed = time.time() - started
+    assert [f["number"] for f in fetched] == [1, 3]
+    assert elapsed < 1.5, f"hung issue blocked the fetch for {elapsed:.2f}s"
