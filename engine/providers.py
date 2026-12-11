@@ -147,18 +147,20 @@ def _fetch_endpoints_cached(base_url: str, model: str, api_key: str) -> list[dic
         now = time.monotonic()
         if cached is not None and now - cached[0] < CATALOG_TTL_S:
             return cached[1]
-        with _CATALOG_CACHE_LOCK:
-            flight = _ENDPOINT_FLIGHTS.get(key)
-            if flight is None:
-                flight = threading.Event()
-                _ENDPOINT_FLIGHTS[key] = flight
-                leader = True
-            else:
-                leader = False
-        if not leader:
-            flight.wait()
-            continue
+        # Registration through cleanup in ONE try/finally (#614
+        # review): an async exception (KeyboardInterrupt/SystemExit)
+        # in the gap between registering and entering the fetch
+        # would otherwise strand a never-set Event and wedge this
+        # (base_url, model) key for the process's lifetime. The
+        # finally is identity-guarded so a follower's exit never
+        # tears down the leader's entry.
+        my_flight = threading.Event()
         try:
+            with _CATALOG_CACHE_LOCK:
+                flight = _ENDPOINT_FLIGHTS.setdefault(key, my_flight)
+            if flight is not my_flight:
+                flight.wait()
+                continue
             endpoints = fetch_endpoints(base_url, model, api_key)
             _bounded_cache_put(
                 _catalog_cache, key, (time.monotonic(), endpoints),
@@ -167,8 +169,9 @@ def _fetch_endpoints_cached(base_url: str, model: str, api_key: str) -> list[dic
             return endpoints
         finally:
             with _CATALOG_CACHE_LOCK:
-                _ENDPOINT_FLIGHTS.pop(key, None)
-            flight.set()
+                if _ENDPOINT_FLIGHTS.get(key) is my_flight:
+                    del _ENDPOINT_FLIGHTS[key]
+            my_flight.set()
 
 
 def _bounded_cache_put(cache: dict, key, value, max_entries: int) -> None:
