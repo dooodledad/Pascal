@@ -429,4 +429,5 @@ def test_status_surfaces_worker_liveness(tmp_path):
         assert status["worker_last_seen_at"] is not None
         assert 0 <= status["worker_last_seen_age_s"] < 60
     finally:
+        server.shutdown()
         server.server_close()
