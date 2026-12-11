@@ -2371,3 +2371,61 @@ def test_find_addressed_precomputes_identity_once_per_comment(monkeypatch):
         f"_finding_identity called {calls['n']} times for "
         f"{len(prior)}x{len(new)} comments — per-pair recomputation"
     )
+
+
+def test_feedback_memory_budget_covers_serialized_entries(tmp_path):
+    """Regression #582: the 2000-char feedback budget charged only
+    path+title+40, admitting ~3040 serialized chars. The charge must
+    cover the whole serialized entry. Unit-level: the real store caps
+    rows at 10, so feed the loop crafted rows directly."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    claim = store.claim_next(worker_id="w")
+    assert claim is not None
+
+    class StubStore:
+        def feedback_memory(self, repo):
+            return [
+                {"path": "src/long/module/name.py", "finding_title": "t" * 33,
+                 "positive": 10, "negative": 0}
+                for _ in range(100)
+            ]
+
+    worker = DeliveryWorker(
+        cast(DeliveryStore, StubStore()), cast(GitHubApp, FakeGitHub()),
+        _settings(), budget_usd="0.01", max_completion_tokens=100,
+    )
+    entries = worker._feedback_memory(claim)
+    assert entries
+    assert sum(len(json.dumps(e)) for e in entries) <= 2000
+
+
+def test_cross_repo_budget_covers_serialized_entries(tmp_path, monkeypatch):
+    """Regression #582: the 4000-char cross-repo budget charged only
+    `text` — the `source` field and JSON overhead were free, admitting
+    ~4448 serialized chars. Charge must cover the whole entry."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    defs = "\n".join(f"+def sym{i}():" for i in range(10))
+
+    class ManyHitsGitHub(RepoRulesGitHub):
+        def search_code(self, repo, query, installation_id):
+            return [
+                {"path": f"src/caller{i}.py", "snippet": "s" * 400}
+                for i in range(3)
+            ]
+
+    github = ManyHitsGitHub(
+        files={".pascal/review.toml": 'linked_repos = ["owner/sibling"]\n'},
+        pull_files=[{
+            "filename": "src/a.py",
+            "patch": f"@@ -1 +1,10 @@\n{defs}\n",
+        }],
+    )
+    captured = {}
+    worker = _repo_rules_worker(store, github, monkeypatch, captured)
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "dry_run"
+    contracts = captured["pr"]["contracts"]
+    assert contracts
+    assert sum(len(json.dumps(c)) for c in contracts) <= 4000
