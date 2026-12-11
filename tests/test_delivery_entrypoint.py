@@ -55,8 +55,14 @@ def _boot_env(tmp_path):
             # worker vars (entrypoint's worker child reads these)
             "GITHUB_APP_ID": "1",
             "GITHUB_APP_PRIVATE_KEY_PATH": str(key_file),
-            "REVIEW_MAX_REVIEW_COST_USD": "1.0",
+                                    "REVIEW_MAX_REVIEW_COST_USD": "1.0",
             "REVIEW_MAX_COMPLETION_TOKENS": "1000",
+            # The worker's ctor validates provider routes and refuses to
+            # start keyless (engine.config.model_routes). CI has no real
+            # keys in the environment — pin a dummy so the worker boots
+            # and loops on the empty queue; REVIEW_DRY_RUN means it is
+            # never used for a live call.
+            "OPENROUTER_API_KEY": "boot-test-dummy-key",
             # pin dry-run: this boot test must never attempt a live GitHub POST
             "REVIEW_DRY_RUN": "true",
             # keep PYTHONPATH to the repo so `-m delivery.*` resolves
