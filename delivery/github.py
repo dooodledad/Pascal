@@ -94,7 +94,9 @@ class GitHubApp:
             raise ValueError("GitHub App ID must be a positive decimal string")
         if not isinstance(timeout_s, (int, float)) or timeout_s <= 0:
             raise ValueError("timeout_s must be positive")
-        key = Path(private_key_path).read_bytes()
+        # expanduser (#583): the README suggests saving the key under
+        # ~/.config/... — a leading ~/ must resolve, not crash startup.
+        key = Path(private_key_path).expanduser().read_bytes()
         if not key:
             raise ValueError("GitHub App private key file is empty")
         self.app_id = app_id

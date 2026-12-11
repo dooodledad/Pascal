@@ -78,3 +78,13 @@ def test_env_int_fallbacks(monkeypatch):
     assert cache._env_positive_int("X_TEST_CACHE_INT", 7) == 7
     monkeypatch.setenv("X_TEST_CACHE_INT", "42")
     assert cache._env_positive_int("X_TEST_CACHE_INT", 7) == 42
+
+
+def test_cache_dir_expands_tilde(tmp_path, monkeypatch):
+    """Regression #583: REVIEW_CACHE_DIR=~/... created a literal ./~/
+    cache in the cwd instead of expanding to HOME."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("REVIEW_CACHE_DIR", "~/mycache")
+    assert cache.cache_dir() == home / "mycache"

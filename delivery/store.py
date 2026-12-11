@@ -268,7 +268,9 @@ class DeliveryStore:
     def __init__(
         self, path: str | Path = "data/delivery.sqlite3", *, read_only: bool = False
     ):
-        self.path = Path(path)
+        # expanduser (#583): a ~/ ledger path must not become a literal
+        # ./~/ directory in the cwd (different cwds = different ledgers).
+        self.path = Path(path).expanduser()
         if not isinstance(read_only, bool):
             raise ValueError("read_only must be a bool")
         self.read_only = read_only

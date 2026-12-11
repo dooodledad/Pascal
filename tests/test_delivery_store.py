@@ -1059,3 +1059,19 @@ def test_worker_heartbeat_upserts_latest_and_validates(tmp_path):
         store.record_worker_heartbeat("", now=1010.0)
     with pytest.raises(ValueError):
         store.record_worker_heartbeat("worker-1", now=float("nan"))
+
+
+def test_delivery_store_expands_tilde_in_path(tmp_path, monkeypatch):
+    """Regression #583: a ~/ ledger path was treated as a literal
+    ./~/ directory in the cwd — server/worker from different cwds
+    silently opened different ledgers. Tilde must expand to HOME."""
+    home = tmp_path / "home"
+    home.mkdir()
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(work)
+    store = DeliveryStore("~/ledger.sqlite3")
+    assert store.path == home / "ledger.sqlite3"
+    assert (home / "ledger.sqlite3").is_file()
+    assert not (work / "~" / "ledger.sqlite3").exists()

@@ -37,7 +37,9 @@ def _env_positive_int(name: str, default: int) -> int:
 # long after this module is imported, so import-time constants would
 # freeze the defaults and ignore .env configuration entirely.
 def cache_dir() -> Path:
-    return Path(os.environ.get("REVIEW_CACHE_DIR") or "data/cache")
+    # expanduser (#583): REVIEW_CACHE_DIR=~/... must not create a
+    # literal ./~/ cache in the cwd.
+    return Path(os.environ.get("REVIEW_CACHE_DIR") or "data/cache").expanduser()
 
 
 def max_cache_files() -> int:
