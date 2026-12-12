@@ -1127,3 +1127,89 @@ def test_store_huge_int_timestamps_raise_value_error_not_overflow(tmp_path):
         store.record_worker_heartbeat("w", now=HUGE_INT)
     with _pytest.raises(ValueError):
         store.worker_liveness(now=HUGE_INT)
+
+
+def _legacy_pre_pass_mode_db(path, *, stale_scratch=False, orphan=False):
+    """Build a pre-pass_mode DB (4-col UNIQUE) like the #47 test."""
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE review_jobs ("
+        "job_id TEXT PRIMARY KEY, repo TEXT NOT NULL, "
+        "number INTEGER NOT NULL CHECK (number > 0), head_sha TEXT NOT NULL, "
+        "installation_id INTEGER NOT NULL CHECK (installation_id > 0), "
+        "prompt_version TEXT NOT NULL, "
+        "state TEXT NOT NULL CHECK (state IN "
+        "('queued', 'processing', 'complete', 'blocked', 'failed')), "
+        "created_at REAL NOT NULL, updated_at REAL NOT NULL, "
+        "attempt_count INTEGER NOT NULL DEFAULT 0, "
+        "lease_owner TEXT, lease_token TEXT, lease_until REAL, "
+        "UNIQUE (repo, number, head_sha, prompt_version))"
+    )
+    conn.execute(
+        "INSERT INTO review_jobs (job_id, repo, number, head_sha, "
+        "installation_id, prompt_version, state, created_at, updated_at) "
+        "VALUES ('legacy-job', 'owner/repo', 17, ?, 3, 'v5', 'queued', 1, 1)",
+        ("a" * 40,),
+    )
+    if stale_scratch:
+        # Interrupted legacy rebuild: scratch table matching the
+        # rebuild target schema was left behind (pre-3.12 DDL commit).
+        conn.execute(
+            "CREATE TABLE review_jobs_new ("
+            "job_id TEXT PRIMARY KEY, repo TEXT NOT NULL, "
+            "number INTEGER NOT NULL, head_sha TEXT NOT NULL, "
+            "installation_id INTEGER NOT NULL, prompt_version TEXT NOT NULL, "
+            "pass_mode TEXT NOT NULL DEFAULT 'single', "
+            "state TEXT NOT NULL, created_at REAL NOT NULL, "
+            "updated_at REAL NOT NULL, attempt_count INTEGER NOT NULL DEFAULT 0, "
+            "lease_owner TEXT, lease_token TEXT, lease_until REAL, "
+            "UNIQUE (repo, number, head_sha, prompt_version, pass_mode))"
+        )
+    if orphan:
+        # Real spend_attempts shape (the store's schema bootstrap
+        # would otherwise no-op against a stub and fail on indexes).
+        conn.execute(
+            "CREATE TABLE spend_attempts ("
+            "job_id TEXT NOT NULL REFERENCES review_jobs(job_id), "
+            "attempt_id TEXT NOT NULL, reserved_usd TEXT NOT NULL, "
+            "actual_usd TEXT, "
+            "state TEXT NOT NULL CHECK (state IN "
+            "('reserved', 'settled', 'not_sent', 'breach')), "
+            "details_json TEXT NOT NULL, created_at REAL NOT NULL, "
+            "settled_at REAL, PRIMARY KEY (job_id, attempt_id))"
+        )
+        conn.execute(
+            "INSERT INTO spend_attempts (job_id, attempt_id, reserved_usd, "
+            "state, details_json, created_at) "
+            "VALUES ('ghost-job', 'att-1', '0.01', 'settled', '{}', 1)"
+        )
+    conn.commit()
+    conn.close()
+    return path
+
+
+def test_pre_pass_mode_migration_drops_stale_scratch_table(tmp_path):
+    """Regression #702: a leftover review_jobs_new from an interrupted
+    legacy rebuild must not wedge DeliveryStore init forever."""
+    path = _legacy_pre_pass_mode_db(
+        tmp_path / "stale.sqlite3", stale_scratch=True
+    )
+    store = DeliveryStore(path)
+    claim = store.claim_next(worker_id="migration-check")
+    assert claim is not None and claim.job_id == "legacy-job"
+    # Reopening is a no-op.
+    DeliveryStore(path)
+
+
+def test_pre_pass_mode_migration_tolerates_preexisting_fk_orphans(tmp_path, caplog):
+    """Regression #702: a pre-existing unrelated FK orphan must not
+    fail the whole init; only orphans the rebuild itself introduces
+    are fatal."""
+    import logging
+
+    path = _legacy_pre_pass_mode_db(tmp_path / "orphan.sqlite3", orphan=True)
+    with caplog.at_level(logging.WARNING, logger="delivery.store"):
+        store = DeliveryStore(path)
+    claim = store.claim_next(worker_id="migration-check")
+    assert claim is not None and claim.job_id == "legacy-job"
+    assert "foreign key" in caplog.text.lower()
