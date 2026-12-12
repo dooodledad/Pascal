@@ -293,3 +293,94 @@ def test_parse_rule_file_capitalized_keys_scope_identically():
         "r.md", "---\nPATHS:\n- src/*.py\n- lib/*.py\n---\nBody\n"
     )
     assert block.paths == ("src/*.py", "lib/*.py")
+
+
+def test_parse_repo_config_caps_skip_paths_at_limit():
+    """#749: _MAX_PATH_GLOBS caps skip_paths; over-limit entries are
+    truncated to the first 100 (the cap was deletable with a green
+    suite — no test pinned it)."""
+    entries = ", ".join(f'"p{i}/**"' for i in range(150))
+    config = parse_repo_config(f"skip_paths = [{entries}]\n")
+    assert len(config.skip_paths) == 100
+    assert config.skip_paths[0] == "p0/**"
+    assert config.skip_paths[-1] == "p99/**"
+
+
+def test_parse_repo_config_caps_labels_at_limit():
+    """#749: _MAX_LABELS caps skip_labels and always_review_labels."""
+    entries = ", ".join(f'"label-{i}"' for i in range(150))
+    config = parse_repo_config(
+        f"skip_labels = [{entries}]\nalways_review_labels = [{entries}]\n"
+    )
+    assert len(config.skip_labels) == 100
+    assert config.skip_labels[-1] == "label-99"
+    assert len(config.always_review_labels) == 100
+    assert config.always_review_labels[-1] == "label-99"
+
+
+def test_parse_rule_file_caps_frontmatter_paths_at_limit():
+    """#749: rule frontmatter paths are capped at _MAX_PATH_GLOBS too."""
+    entries = ", ".join(f'"g{i}/**"' for i in range(150))
+    rule = parse_rule_file("r.md", f"---\npaths: [{entries}]\n---\nBody\n")
+    assert len(rule.paths) == 100
+    assert rule.paths[-1] == "g99/**"
+
+
+def test_rule_applies_to_matches_fnmatch_semantics():
+    """#749: applies_to must keep fnmatch's exact matching semantics
+    (the fan-out fix switches to a combined regex). Corpus covers
+    star/question/classes/negation/globstar-literal/newline/literal
+    brackets and multi-glob alternation."""
+    import fnmatch
+
+    from engine.rules import Rule
+
+    cases = [
+        (("*.py",), "a.py", True),
+        (("*.py",), "a/b.py", True),          # fnmatch `*` crosses `/`
+        (("*.py",), "a.pyc", False),
+        (("src/*.py",), "src/a.py", True),
+        (("src/*.py",), "src/sub/a.py", True),
+        (("src/?.py",), "src/a.py", True),
+        (("src/?.py",), "src/ab.py", False),
+        (("[a-c].txt",), "b.txt", True),
+        (("[a-c].txt",), "d.txt", False),
+        (("[!a-c].txt",), "d.txt", True),
+        (("[!a-c].txt",), "a.txt", False),
+        (("a[.]py",), "a.py", True),
+        (("literal.py",), "literal.py", True),
+        (("literal.py",), "literal0.py", False),
+        (("**/*.py",), "a/b/c.py", True),
+        (("**/*.py",), "c.py", False),        # fnmatch: `**/` needs a `/`
+        (("*.py", "*.sql"), "q.sql", True),
+        (("*.py", "*.sql"), "q.txt", False),
+        (("",), "", True),
+        (("",), "x", False),
+        (("*.py",), "a\nb.py", True),        # newline in name: DOTALL
+        ((r"a\?b",), r"a\xb", True),          # fnmatch: backslash literal
+        ((r"a\?b",), "a?b", False),
+    ]
+    for globs, path, expected in cases:
+        rule = Rule(source="r.md", text="t", paths=globs)
+        assert rule.applies_to(path) is expected, (globs, path)
+        # Corpus itself must agree with fnmatch, or the pin is wrong.
+        assert any(fnmatch.fnmatch(path, g) for g in globs) is expected, (globs, path)
+    # #749 review: fnmatch.fnmatch normcases (OS-dependent casing);
+    # applies_to must track it on every OS, not just POSIX.
+    rule = Rule(source="r.md", text="t", paths=("*.PY",))
+    assert rule.applies_to("a.py") is fnmatch.fnmatch("a.py", "*.PY")
+    assert rule.applies_to("A.PY") is fnmatch.fnmatch("A.PY", "*.PY")
+
+
+def test_rule_equality_hash_repr_ignore_matcher():
+    """#749 review: the compiled _matcher is a derived cache, not
+    identity — two Rules with equal fields must compare/hash equal
+    and repr must not embed the regex."""
+    from engine.rules import Rule
+
+    a = Rule(source="r.md", text="t", paths=("*.py",))
+    b = Rule(source="r.md", text="t", paths=("*.py",))
+    assert a == b
+    assert hash(a) == hash(b)
+    assert "_matcher" not in repr(a)
+    assert "match" not in repr(a) or "(?s" not in repr(a)
