@@ -2794,3 +2794,116 @@ def test_label_skipped_pr_pays_only_for_the_config_fetch(tmp_path, monkeypatch):
     assert result is not None and result["status"] == "skipped"
     assert fetched == [".pascal/review.toml"]
     assert listed == []
+
+
+def _valid_attempt_details(**overrides):
+    details = {
+        "attestation_valid": True,
+        "model": "model-x",
+        "provider": "ProviderX",
+        "prompt_tokens": 10,
+        "completion_tokens": 4,
+        "max_prompt_tokens": 1000,
+        "max_completion_tokens": 100,
+        "completion_limit_parameter": "max_completion_tokens",
+        "actual_cost_usd": "0.0005",
+    }
+    details.update(overrides)
+    return {"actual_usd": "0.0005", "details": details}
+
+
+def test_valid_spend_attempt_rejects_unhashable_limit_parameter():
+    """Regression #699: completion_limit_parameter=[] crashed with
+    TypeError (unhashable in set membership) instead of returning
+    False — the validator must never raise on malformed details."""
+    from delivery.worker import _valid_spend_attempt
+
+    assert _valid_spend_attempt(_valid_attempt_details()) is True
+    assert (
+        _valid_spend_attempt(
+            _valid_attempt_details(completion_limit_parameter=[])
+        )
+        is False
+    )
+    assert (
+        _valid_spend_attempt(
+            _valid_attempt_details(completion_limit_parameter={"x": 1})
+        )
+        is False
+    )
+    assert (
+        _valid_spend_attempt(_valid_attempt_details(completion_limit_parameter=5))
+        is False
+    )
+
+
+def test_valid_spend_attempt_rejects_non_dict_details():
+    """Regression #699: non-dict details crashed with AttributeError
+    instead of returning False."""
+    from delivery.worker import _valid_spend_attempt
+
+    for bad in ([], "nope", 5, None):
+        assert _valid_spend_attempt({"actual_usd": "0.0005", "details": bad}) is False
+
+
+def test_worker_blocks_unhashable_limit_parameter_attempt(tmp_path, monkeypatch):
+    """Regression #699 end-to-end: a settled attempt whose details
+    carry completion_limit_parameter=[] (settle accepted via the
+    public store API) must block immediately with
+    attestation-unavailable, not raise into the generic handler and
+    burn attempts to dead-letter."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    github = FakeGitHub()
+
+    def bad_details_review(_pr, _settings, *, budget):
+        store.reserve_attempt(budget.job_id, "model-attempt", "0.001")
+        store.record_attempt_response(
+            budget.job_id,
+            "model-attempt",
+            {"generation_id": "gen-test", "response_content": "[]"},
+        )
+        store.settle_attempt(
+            budget.job_id,
+            "model-attempt",
+            "0.0005",
+            details={
+                "model": "model-x",
+                "provider": "ProviderX",
+                "quantization": None,
+                "prompt_tokens": 10,
+                "completion_tokens": 4,
+                "max_prompt_tokens": 1000,
+                "max_completion_tokens": 100,
+                "completion_limit_parameter": [],
+                "actual_cost_usd": "0.0005",
+                "attestation_valid": True,
+            },
+        )
+        return [
+            Comment(
+                path="src/a.py",
+                line=1,
+                severity="major",
+                category="correctness",
+                title="Bug",
+                body="Breaks.",
+                confidence=0.9,
+            )
+        ]
+
+    monkeypatch.setattr("delivery.worker.review_pr", bad_details_review)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+    )
+
+    result = worker.run_once(worker_id="test", now=time.time())
+
+    assert result is not None and result["status"] == "blocked"
+    assert store.get_review_result(job.job_id)["state"] == "blocked"
+    assert github.create_count == 0
