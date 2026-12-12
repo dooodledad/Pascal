@@ -262,14 +262,34 @@ def rules_for_files(rules: list[Rule], files: list[dict]) -> list[Rule]:
     return [r for r in rules if not r.paths or any(r.applies_to(p) for p in paths)]
 
 
-def fetch_repo_rules(github, repo: str, ref: str | None, installation_id: int):
+def fetch_repo_config(github, repo: str, ref: str | None, installation_id: int):
+    """Fetch + parse only review.toml at a pinned ref; best-effort.
+
+    Split from fetch_repo_rules (#652) so the label-skip decision —
+    which needs only the config — happens before the rules listing,
+    rule files, auto files, and contracts are fetched. A
+    missing/invalid ref or any fetch failure yields defaults.
+    """
+    if not isinstance(ref, str) or not _REF_RE.fullmatch(ref):
+        return RepoConfig()
+    try:
+        text = github.get_file_contents(repo, CONFIG_PATH, ref, installation_id)
+    except Exception:  # noqa: BLE001 — config is best-effort
+        logger.debug("repo config skipped")
+        return RepoConfig()
+    return parse_repo_config(text if isinstance(text, str) and text else None)
+
+
+def fetch_repo_rules(github, repo: str, ref: str | None, installation_id: int, config=None):
     """Fetch (config, rules, contracts) at a pinned ref; best-effort.
 
     ``github`` is duck-typed like ``GitHubApp`` (``get_file_contents`` /
     ``list_directory``). A missing/invalid ref or any fetch failure yields
     defaults for that piece — repo config must never block a review.
     Contracts are the config-named in-repo files (#27), capped at
-    MAX_CONTRACT_CHARS total, as {"source", "text"} dicts.
+    MAX_CONTRACT_CHARS total, as {"source", "text"} dicts. ``config``
+    may be pre-fetched via fetch_repo_config (#652) to avoid a
+    second review.toml read.
     """
     if not isinstance(ref, str) or not _REF_RE.fullmatch(ref):
         return RepoConfig(), [], []
@@ -282,7 +302,8 @@ def fetch_repo_rules(github, repo: str, ref: str | None, installation_id: int):
             return None
         return text if isinstance(text, str) and text else None
 
-    config = parse_repo_config(fetch(CONFIG_PATH))
+    if config is None:
+        config = parse_repo_config(fetch(CONFIG_PATH))
 
     rules: list[Rule] = []
     budget = MAX_RULES_TOTAL_CHARS

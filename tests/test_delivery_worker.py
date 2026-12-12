@@ -2751,3 +2751,46 @@ def test_worker_stores_intent_and_proof_with_caps(tmp_path, monkeypatch):
     stored = store.get_review_result(job.job_id)["result"]
     assert len(stored["intent"]) == 600
     assert len(stored["proof"]) == 1200
+
+
+def test_label_skipped_pr_pays_only_for_the_config_fetch(tmp_path, monkeypatch):
+    """Regression #652: the skip decision needs only review.toml.
+    A label-skipped PR must not pay for the rules listing, rule
+    files, auto files, or contracts — those fetches happen only
+    for PRs that will actually be reviewed."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+
+    def fail_review(pr, settings, *, budget):
+        raise AssertionError("label-skipped PR must not be reviewed")
+
+    monkeypatch.setattr("delivery.worker.review_pr", fail_review)
+    fetched = []
+    listed = []
+
+    class RecordingGitHub(RepoRulesGitHub):
+        def get_file_contents(self, repo, path, ref, installation_id):
+            fetched.append(path)
+            return super().get_file_contents(repo, path, ref, installation_id)
+
+        def list_directory(self, repo, path, ref, installation_id):
+            listed.append(path)
+            return super().list_directory(repo, path, ref, installation_id)
+
+    github = RecordingGitHub(
+        files={
+            ".pascal/review.toml": 'skip_labels = ["skip-review"]\ncontext_files = ["CONTRACT.md"]\n',
+            ".pascal/rules/db.md": "Never raw SQL.\n",
+            "AGENTS.md": "Always add tests.\n",
+            "CONTRACT.md": "Contract text.\n",
+        },
+        labels=["skip-review"],
+    )
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, github), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "skipped"
+    assert fetched == [".pascal/review.toml"]
+    assert listed == []

@@ -25,7 +25,12 @@ from engine.config import KNOWN_PASS_MODES, Settings, configure_logging, load_do
 from engine.prompt import PROMPT_VERSION
 from engine.reviewer import review_pr
 from engine.linked_issues import fetch_linked_issues, parse_linked_issue_numbers
-from engine.rules import effective_settings, fetch_repo_rules, rules_for_files
+from engine.rules import (
+    effective_settings,
+    fetch_repo_config,
+    fetch_repo_rules,
+    rules_for_files,
+)
 
 from engine.budget import ReviewBudget, RpcBudgetExceeded, SpendAttemptUnsettled, SpendBreachError
 from .github import GitHubApp
@@ -963,7 +968,11 @@ class DeliveryWorker:
         # Per-repo config/rules come from the PR's base SHA: a PR author
         # must not be able to weaken their own review (or inject rules)
         # by editing .pascal/ files in the same PR. Best-effort inside.
-        repo_config, repo_rules, repo_contracts = self._repo_config_and_rules(claim, pull)
+        # The label-skip decision needs only the config (#652): fetch
+        # review.toml first, decide, and fetch rules/contracts only
+        # for PRs that will actually be reviewed — a skipped WIP PR
+        # re-queued on every push otherwise burns ~15-54 API calls.
+        repo_config = self._repo_config(claim, pull)
         labels = _label_names(pull)
         # always_review wins over skip when both match. Label
         # matching is case-insensitive on both sides (#604): GitHub
@@ -978,6 +987,9 @@ class DeliveryWorker:
             if not self._finish(claim, now=now, state="complete"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "skipped"}
+        repo_rules, repo_contracts = self._repo_rules_and_contracts(
+            claim, pull, repo_config
+        )
         self._poll_reaction_feedback(claim)
         files = self.github.list_pull_files(
             claim.repo, claim.number, claim.installation_id
@@ -1120,13 +1132,26 @@ class DeliveryWorker:
             }
         return self._deliver(claim, marker, result, "ready", now)
 
-    def _repo_config_and_rules(self, claim: JobClaim, pull: dict):
-        """Repo .pascal config + rules at the base SHA (never the PR head)."""
+    def _repo_base_sha(self, pull: dict):
         base = pull.get("base") if isinstance(pull, dict) else None
-        base_sha = base.get("sha") if isinstance(base, dict) else None
-        return fetch_repo_rules(
-            self.github, claim.repo, base_sha, claim.installation_id
+        return base.get("sha") if isinstance(base, dict) else None
+
+    def _repo_config(self, claim: JobClaim, pull: dict):
+        """Repo .pascal config at the base SHA (never the PR head)."""
+        return fetch_repo_config(
+            self.github, claim.repo, self._repo_base_sha(pull), claim.installation_id
         )
+
+    def _repo_rules_and_contracts(self, claim: JobClaim, pull: dict, config):
+        """Repo rules + contracts at the base SHA, config pre-fetched."""
+        _config, rules, contracts = fetch_repo_rules(
+            self.github,
+            claim.repo,
+            self._repo_base_sha(pull),
+            claim.installation_id,
+            config=config,
+        )
+        return rules, contracts
 
     def _cross_repo_context(self, claim: JobClaim, files: list[dict], config) -> list[dict]:
         """Call-site context from config-linked sibling repos (#30 v1).
