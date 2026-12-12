@@ -495,6 +495,18 @@ def test_apply_suggestions_skips_unwritable_file():
             target.chmod(0o644)
 
 
+def test_apply_suggestions_restores_indent_on_whitespace_only_line(tmp_path):
+    """Regression #695: a suggestion landing on a whitespace-only
+    line inside a block must inherit that line's (entire) indent;
+    the old `core.strip()` guard skipped restoration exactly for
+    blank cores, emitting column-0 code (IndentationError)."""
+    (tmp_path / "a.py").write_bytes(b"if x:\n        \n        pass\n")
+    comment = _comment(path="a.py", line=2, title="blank", suggestion="y = 1")
+    applied = cli.apply_suggestions([comment], tmp_path, allowed_paths={"a.py"})
+    assert [a["line"] for a in applied] == [2]
+    assert (tmp_path / "a.py").read_bytes() == b"if x:\n        y = 1\n        pass\n"
+
+
 def test_apply_suggestions_preserves_crlf_bom_and_indentation():
     import tempfile
     from pathlib import Path as _P
