@@ -578,3 +578,20 @@ def test_verify_truly_malformed_item_skipped_not_fatal(monkeypatch, caplog):
     assert titles == ["KeepMe"]
     assert pr.get("verify_failed") is True
     assert "malformed" in caplog.text
+
+
+def test_verify_weird_digit_string_indices_skipped(monkeypatch, caplog):
+    """Reviewer finding on #656: indices like "--1" or "²" must be
+    counted malformed and skipped, never reach int() and crash
+    the verify pass."""
+    import logging
+    verdicts = json.dumps([
+        {"index": "--0", "verdict": "confirmed", "evidence": "yes"},
+        {"index": "²", "verdict": "confirmed", "evidence": "yes"},
+        {"index": 1, "verdict": "refuted", "evidence": "guard exists"},
+    ])
+    with caplog.at_level(logging.WARNING, logger="engine.reviewer"):
+        pr, titles = _two_findings(monkeypatch, verdicts)
+    assert titles == ["KeepMe"]  # uncovered -> kept; refuted dropped
+    assert pr.get("verify_failed") is True
+    assert "malformed" in caplog.text

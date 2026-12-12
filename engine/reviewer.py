@@ -414,7 +414,9 @@ def _apply_verification(
             malformed += 1
             continue
         idx = item.get("index")
-        if isinstance(idx, str) and idx.strip().lstrip("-").isdigit():
+        if isinstance(idx, str) and idx.strip().removeprefix("-").isdecimal():
+            # removeprefix/isdecimal (not lstrip/isdigit): "--1"
+            # and non-decimal digits like "²" must not reach int().
             idx = int(idx.strip())
         if isinstance(idx, bool) or not isinstance(idx, int):
             malformed += 1
