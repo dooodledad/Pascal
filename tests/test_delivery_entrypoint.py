@@ -15,6 +15,7 @@ import os
 import signal
 import socket
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -355,3 +356,97 @@ def test_entrypoint_kills_term_ignoring_sibling(tmp_path):
         except (ProcessLookupError, PermissionError):
             pass
         proc.wait(timeout=5)
+
+
+def test_entrypoint_health_wait_bypasses_proxy(tmp_path):
+    """Regression #701: in a proxied environment the loopback
+    readiness probe must not be routed through http_proxy — curl
+    honours the proxy env vars, so without --noproxy the entrypoint
+    waits 30s and exits 1 against a healthy server (502 from the
+    proxy, or forever against a hanging one).
+
+    Pins both loopback curl callsites: the entrypoint health-wait
+    here, and the Dockerfile HEALTHCHECK in
+    test_delivery_deploy_boot."""
+    server_py = tmp_path / "fake_server.py"
+    server_py.write_text(
+        "import os, sys\n"
+        "from http.server import BaseHTTPRequestHandler, HTTPServer\n"
+        "port = int(os.environ.get('GITHUB_WEBHOOK_PORT', '0'))\n"
+        "class H(BaseHTTPRequestHandler):\n"
+        "    def do_GET(self):\n"
+        "        if self.path == '/healthz':\n"
+        "            self.send_response(200); self.end_headers(); self.wfile.write(b'ok')\n"
+        "        else:\n"
+        "            self.send_response(404); self.end_headers()\n"
+        "    def log_message(self, *a): pass\n"
+        "srv = HTTPServer(('127.0.0.1', port), H)\n"
+        "open(os.environ['FAKE_MARKER'], 'w').close()\n"
+        "srv.serve_forever()\n"
+    )
+    marker = tmp_path / "served"
+    log = tmp_path / "calls.log"
+    fake_python = tmp_path / "python"
+    fake_python.write_text(
+        "#!/bin/sh\n"
+        f": >> {log}\n"
+        f"if [ \"$1\" = \"-m\" ] && [ \"$2\" = \"delivery.server\" ]; then\n"
+        f"  printf 'server\\n' >> {log}\n"
+        # Run the fake server SCRIPT directly: via -m, cwd (repo root)
+        # shadows PYTHONPATH and the real delivery.server would run
+        # instead of the fake (observed on CI: missing secret env).
+        f"  exec {sys.executable} {server_py} > {tmp_path}/server-out.txt 2>&1\n"
+        f"fi\n"
+        f"printf 'other:%s\\n' \"$*\" >> {log}\n"
+        f"printf '%s\\n' \"$*\" > {tmp_path}/other-args.txt\n"
+        "exit 0\n"
+    )
+    fake_python.chmod(0o755)
+    port = _free_port()
+    env = dict(os.environ)
+    env.update(
+        {
+            "PYTHON": str(fake_python),
+            "GITHUB_WEBHOOK_PORT": str(port),
+            "FAKE_MARKER": str(marker),
+            # Blackhole proxy: anything routed here dies slowly.
+            "http_proxy": "http://127.0.0.1:9",
+            "https_proxy": "http://127.0.0.1:9",
+            "HTTP_PROXY": "http://127.0.0.1:9",
+            "HTTPS_PROXY": "http://127.0.0.1:9",
+            "no_proxy": "",
+            "NO_PROXY": "",
+            "PYTHONPATH": str(REPO_ROOT) + os.pathsep + env.get("PYTHONPATH", ""),
+        }
+    )
+
+    proc = subprocess.Popen(
+        ["sh", str(ENTRYPOINT)],
+        cwd=REPO_ROOT,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        # The worker spawn line in the log proves the health wait
+        # passed: without the proxy bypass the loop would wait ~30s
+        # then exit 1 against a server that answered at once.
+        ok = _wait_until(
+            lambda: log.exists() and "other:-m delivery.worker" in log.read_text(),
+            timeout_s=20,
+        )
+        assert ok, (
+            "entrypoint never spawned the worker under a blackhole "
+            "http_proxy; "
+            f"log={log.read_text() if log.exists() else '<none>'!r} "
+            f"server_out={(tmp_path / 'server-out.txt').read_text(errors='replace')[:500]!r}"
+        )
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
