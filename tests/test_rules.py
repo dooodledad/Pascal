@@ -365,3 +365,22 @@ def test_rule_applies_to_matches_fnmatch_semantics():
         assert rule.applies_to(path) is expected, (globs, path)
         # Corpus itself must agree with fnmatch, or the pin is wrong.
         assert any(fnmatch.fnmatch(path, g) for g in globs) is expected, (globs, path)
+    # #749 review: fnmatch.fnmatch normcases (OS-dependent casing);
+    # applies_to must track it on every OS, not just POSIX.
+    rule = Rule(source="r.md", text="t", paths=("*.PY",))
+    assert rule.applies_to("a.py") is fnmatch.fnmatch("a.py", "*.PY")
+    assert rule.applies_to("A.PY") is fnmatch.fnmatch("A.PY", "*.PY")
+
+
+def test_rule_equality_hash_repr_ignore_matcher():
+    """#749 review: the compiled _matcher is a derived cache, not
+    identity — two Rules with equal fields must compare/hash equal
+    and repr must not embed the regex."""
+    from engine.rules import Rule
+
+    a = Rule(source="r.md", text="t", paths=("*.py",))
+    b = Rule(source="r.md", text="t", paths=("*.py",))
+    assert a == b
+    assert hash(a) == hash(b)
+    assert "_matcher" not in repr(a)
+    assert "match" not in repr(a) or "(?s" not in repr(a)

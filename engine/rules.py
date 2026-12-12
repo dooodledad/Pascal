@@ -25,9 +25,10 @@ from __future__ import annotations
 import fnmatch
 import logging
 import math
+import os.path
 import re
 import tomllib
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 logger = logging.getLogger(__name__)
 
@@ -73,24 +74,29 @@ class Rule:
     text: str
     paths: tuple[str, ...] = ()
     severity: str | None = None
-    _matcher: re.Pattern[str] | None = None
+    _matcher: re.Pattern[str] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         # One combined regex per rule (#749): at the documented caps
         # (53 rules x 100 globs x 3000 files) per-glob fnmatch spent
         # ~8.5s per review matching. fnmatch.translate already emits
         # (?s:...)\\Z patterns, so the alternation keeps fnmatch's
-        # semantics exactly (pinned by a corpus test).
+        # semantics exactly (pinned by a corpus test). Globs are
+        # normcased at compile time and the path at match time so
+        # fnmatch's OS-case folding is preserved (#749 review).
         if self.paths:
             combined = "(?:" + "|".join(
-                fnmatch.translate(g).removesuffix("\\Z") for g in self.paths
+                fnmatch.translate(os.path.normcase(g)).removesuffix("\\Z")
+                for g in self.paths
             ) + ")\\Z"
             object.__setattr__(self, "_matcher", re.compile(combined))
 
     def applies_to(self, path: str) -> bool:
         if not self.paths:
             return True
-        return self._matcher.match(path) is not None
+        return self._matcher.match(os.path.normcase(path)) is not None
 
     def as_payload(self) -> dict:
         entry = {"source": self.source, "text": self.text}
