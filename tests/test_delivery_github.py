@@ -652,3 +652,36 @@ def test_github_compare_pull_files_maps_and_validates(tmp_path, monkeypatch):
         except ValueError:
             raised = True
         assert raised, bad
+
+
+def test_list_reviews_normalizes_nonstring_bodies(tmp_path):
+    """Regression #700: GitHub list_reviews must normalize body to
+    str (else "") like the GitLab adapter — raw pass-through breaks
+    the worker's uniform {id, body:str} marker scan."""
+    path, _ = _key_file(tmp_path)
+    reviews = [
+        {"id": 7, "body": 12345},
+        {"id": 8, "body": ["<!-- pascal:abc -->"]},
+        {"id": 9},
+        {"id": 10, "body": "<!-- pascal:abc --> real"},
+        {"id": 11, "body": None},
+        {"id": 12, "body": {"nested": True}},
+    ]
+
+    class FakeOpener:
+        def open(self, request, timeout=None):
+            return _Response(reviews)
+
+    app = GitHubApp(app_id="1", private_key_path=path)
+    app._opener = FakeOpener()
+    app.installation_token = lambda _installation_id: "tok"
+    out = app.list_reviews("o/r", 7, 1)
+    assert out == [
+        {"id": 7, "body": ""},
+        {"id": 8, "body": ""},
+        {"id": 9, "body": ""},
+        {"id": 10, "body": "<!-- pascal:abc --> real"},
+        {"id": 11, "body": ""},
+        {"id": 12, "body": ""},
+    ]
+    assert all(isinstance(r["body"], str) for r in out)

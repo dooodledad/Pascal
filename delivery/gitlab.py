@@ -321,7 +321,12 @@ class GitLabClient:
     ) -> list[dict]:
         self._validate_number(number)
         return [
-            {"id": note.get("id"), "body": note.get("body") or ""}
+            {
+                "id": note.get("id"),
+                "body": note.get("body")
+                if isinstance(note.get("body"), str)
+                else "",
+            }
             for note in self._mr_notes(repo, number)
             if not note.get("system")
             and isinstance(note.get("id"), int)
