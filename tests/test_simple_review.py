@@ -64,3 +64,31 @@ def test_load_pr_preserves_unicode_separators_in_jsonl(tmp_path, separator, newl
     )
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == record
+
+
+@pytest.mark.parametrize("payload", ["[1, 2]", "42", '"a string"'], ids=["list", "number", "string"])
+def test_main_non_dict_toplevel_is_clean_error(tmp_path, capsys, payload):
+    """Regression #730: valid JSON that is not an object must not traceback."""
+    pr_file = tmp_path / "pr.jsonl"
+    pr_file.write_text(payload + "\n")
+
+    assert simple_review.main([str(pr_file)]) == 1
+    err = capsys.readouterr().err
+    assert "Error loading PR" in err
+    assert "JSON object" in err
+
+
+def test_load_pr_rejects_non_dict_record(tmp_path):
+    """#730: the shape guard lives in _load_pr, like scripts/review.py."""
+    pr_file = tmp_path / "pr.jsonl"
+    pr_file.write_text("[1, 2]\n")
+
+    with pytest.raises(ValueError, match="JSON object"):
+        simple_review._load_pr(pr_file)
+
+
+def test_load_pr_still_accepts_an_object_record(tmp_path):
+    pr_file = tmp_path / "pr.jsonl"
+    pr_file.write_text('{"title": "t", "files": []}\n')
+
+    assert simple_review._load_pr(pr_file) == {"title": "t", "files": []}

@@ -15,7 +15,13 @@ def _load_pr(path: Path) -> dict:
     for raw in path.read_text().split("\n"):
         line = raw.strip()
         if line:
-            return json.loads(line)
+            pr = json.loads(line)
+            # Valid JSON that is not an object (a JSONL array export, a bare
+            # number) reaches review_pr's pr.get() and tracebacks there; fail
+            # here instead so the CLI reports it like any other bad file (#730).
+            if not isinstance(pr, dict):
+                raise ValueError("PR file must be a JSON object")
+            return pr
     raise ValueError(f"PR file {path} contains no JSON data")
 
 def _serialize_comments(comments: list[Comment]) -> str:
