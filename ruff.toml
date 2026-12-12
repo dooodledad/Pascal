@@ -1,4 +1,4 @@
-# Ruff configuration for engine/delivery/scripts/tests.
+# Ruff configuration for the whole repo (`ruff check .`).
 # The selected set is ruff's default (E4/E7/E9/F) stated explicitly so
 # the CI lint gate's rule set is reviewable in one place (#57).
 target-version = "py312"
