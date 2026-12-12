@@ -73,9 +73,24 @@ class Rule:
     text: str
     paths: tuple[str, ...] = ()
     severity: str | None = None
+    _matcher: re.Pattern[str] | None = None
+
+    def __post_init__(self) -> None:
+        # One combined regex per rule (#749): at the documented caps
+        # (53 rules x 100 globs x 3000 files) per-glob fnmatch spent
+        # ~8.5s per review matching. fnmatch.translate already emits
+        # (?s:...)\\Z patterns, so the alternation keeps fnmatch's
+        # semantics exactly (pinned by a corpus test).
+        if self.paths:
+            combined = "(?:" + "|".join(
+                fnmatch.translate(g).removesuffix("\\Z") for g in self.paths
+            ) + ")\\Z"
+            object.__setattr__(self, "_matcher", re.compile(combined))
 
     def applies_to(self, path: str) -> bool:
-        return not self.paths or any(fnmatch.fnmatch(path, g) for g in self.paths)
+        if not self.paths:
+            return True
+        return self._matcher.match(path) is not None
 
     def as_payload(self) -> dict:
         entry = {"source": self.source, "text": self.text}
