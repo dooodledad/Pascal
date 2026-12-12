@@ -35,6 +35,17 @@ class DeliveryClient(Protocol):
         """Changed files as {"filename": ..., "patch": ...} dicts."""
         ...
 
+    def compare_pull_files(
+        self, repo: str, number: int, installation_id: int,
+        prev_head_sha: str, head_sha: str,
+    ) -> list[dict]:
+        """Incremental changed files between two pinned heads (#634).
+
+        Same shape as list_pull_files. Adapters may raise; the worker
+        treats a compare failure as no follow-up scope (full summary).
+        """
+        ...
+
     def get_file_contents(
         self, repo: str, path: str, ref: str, installation_id: int
     ) -> str | None:

@@ -1022,6 +1022,13 @@ class DeliveryWorker:
             prompt_version=claim.prompt_version,
             pass_mode=resolved_mode,
         )
+        # Follow-up rounds (#634): when a prior review was posted for
+        # a different head, scope the summary to the incremental diff
+        # since that head. Findings still anchor to the full PR diff.
+        previous_head_sha, update_files = self._update_scope(claim)
+        if update_files:
+            pr["update_diff"] = update_files
+            pr["previous_head_sha"] = previous_head_sha
         findings = review_pr(pr, run_settings, budget=budget)
         summary = pr.get("summary")
         summary = summary.strip()[:_SUMMARY_MAX_CHARS] if isinstance(summary, str) else ""
@@ -1058,6 +1065,11 @@ class DeliveryWorker:
             "effort": pr.get("effort"),
             "merge_risk": pr.get("merge_risk"),
         }
+        if update_files:
+            result["previous_head_sha"] = previous_head_sha
+            result["update_files"] = [
+                f["filename"] for f in update_files[:50]
+            ]
         self.store.save_review_result(claim.job_id, marker, result, state=state)
         if state == "blocked":
             if not self._finish(claim, now=now, state="blocked"):
@@ -1242,6 +1254,53 @@ class DeliveryWorker:
             f["context"] = kept
             budget -= len(kept)
 
+    def _update_scope(self, claim: JobClaim) -> tuple[str, list[dict]]:
+        """Follow-up scope (#634): (previous_head_sha, update_files).
+
+        Best-effort like the addressed annotation: any failure (no
+        prior posted review, client without compare, compare error,
+        malformed rows) degrades to ("", []) so the review falls back
+        to the full-PR summary instead of failing.
+        """
+        try:
+            prior = self.store.previous_review_result(
+                claim.repo, claim.number, exclude_head_sha=claim.head_sha
+            )
+        except Exception:  # noqa: BLE001 — follow-up scope is best-effort
+            logger.debug("follow-up scope lookup skipped for %s#%s", claim.repo, claim.number)
+            return "", []
+        if not prior:
+            return "", []
+        prev_sha = prior.get("head_sha")
+        compare = getattr(self.github, "compare_pull_files", None)
+        if not isinstance(prev_sha, str) or not prev_sha or compare is None:
+            return "", []
+        try:
+            files = compare(
+                claim.repo, claim.number, claim.installation_id,
+                prev_sha, claim.head_sha,
+            )
+        except Exception:  # noqa: BLE001 — compare failure must not sink the review
+            logger.debug("update diff compare skipped for %s#%s", claim.repo, claim.number)
+            return "", []
+        if not isinstance(files, list):
+            return "", []
+        clean = []
+        for f in files:
+            if not isinstance(f, dict):
+                continue
+            name = f.get("filename") or f.get("path")
+            if not isinstance(name, str) or not name:
+                continue
+            patch_text = f.get("patch")
+            clean.append({
+                "filename": name,
+                "patch": patch_text if isinstance(patch_text, str) else "",
+            })
+        if not clean:
+            return "", []
+        return prev_sha, clean
+
     def _addressed_findings(self, claim: JobClaim, inline: list[dict]) -> list[dict]:
         """Prior-head findings no longer present in this review (#21).
 
@@ -1273,6 +1332,21 @@ class DeliveryWorker:
         summary = result.get("summary")
         if isinstance(summary, str) and summary.strip():
             segments.append(f"## Summary\n\n{summary.strip()}")
+        # Follow-up rounds (#634): name the files that changed since
+        # the last reviewed head so the reader sees the increment
+        # instead of a fresh whole-PR narrative. Validated at render
+        # time like every other stored field.
+        update_files = result.get("update_files")
+        if isinstance(update_files, list) and update_files:
+            names = [
+                name for name in update_files[:50]
+                if isinstance(name, str) and name
+            ]
+            if names:
+                segments.append(
+                    "## Changes since last review\n\n"
+                    + "\n".join(f"- `{name}`" for name in names)
+                )
         # Walkthrough extras (#28): validated again at render time so
         # legacy/hand-edited stored results cannot inject free text.
         walk_parts = []

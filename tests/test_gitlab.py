@@ -513,3 +513,32 @@ def test_create_status_rejects_non_string_description_and_target_url():
         "state": "success", "name": "pascal/review",
         "context": "pascal/review", "description": "d"}
     assert seen[1]["target_url"] == "https://x/y"
+
+
+def test_compare_pull_files_maps_diffs_between_refs():
+    """Regression #634: GitLab compare is diffs between the two
+    pinned refs; header lines are stripped like list_pull_files."""
+    client = _client([("/repository/compare", {
+        "diffs": [
+            {
+                "new_path": "src/a.py", "old_path": "src/a.py",
+                "diff": "--- a/src/a.py\n+++ b/src/a.py\n@@ -1 +1 @@\n+x\n",
+            },
+            {"new_path": "big.py", "old_path": "big.py", "diff": None},
+        ],
+    })])
+    files = client.compare_pull_files("g/p", 7, 1, "b" * 40, "a" * 40)
+    assert files == [
+        {"filename": "src/a.py", "patch": "@@ -1 +1 @@\n+x\n"},
+        {"filename": "big.py", "patch": ""},
+    ]
+    url = client._opener.requests[0].full_url
+    assert "from=b" in url.replace("%2F", "/")
+    assert "to=a" in url.replace("%2F", "/")
+    for bad in ("nope", "", None, 42):
+        try:
+            client.compare_pull_files("g/p", 7, 1, bad, "a" * 40)
+            raised = False
+        except ValueError:
+            raised = True
+        assert raised, bad

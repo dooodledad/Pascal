@@ -902,10 +902,13 @@ def build_messages(
     linked_issues: list | None = None,
     memory: list | None = None,
     contracts: list | None = None,
+    update_diff: list | None = None,
 ) -> list[dict]:
     """files: [{"path": ..., "patch": ...}] as stored by the ingest step."""
     payload_files = build_payload_files(files)
     payload = {"title": title or "", "description": body or "", "files": payload_files}
+    if update_diff:
+        payload["update_diff"] = build_payload_files(update_diff)
     review_rules = _rules_payload(rules)
     if review_rules:
         payload["review_rules"] = review_rules
@@ -1000,6 +1003,16 @@ def build_messages_v14(
     )
 
 
+_FOLLOWUP_SUMMARY_INSTRUCTION = (
+    "\n\nThis is a follow-up review: the payload also includes an "
+    "update_diff entry with only the changes since the previously "
+    "reviewed head. For the summary field, instead summarize "
+    "only what changed in update_diff (the latest commit(s)); do "
+    "not re-summarize the whole PR. Findings still anchor to the "
+    "full PR diff."
+)
+
+
 def build_messages_v15(
     title: str,
     body: str,
@@ -1008,11 +1021,19 @@ def build_messages_v15(
     linked_issues: list | None = None,
     memory: list | None = None,
     contracts: list | None = None,
+    update_diff: list | None = None,
 ) -> list[dict]:
     """v15: v6 prompt payload (truncation caps) with the {summary, findings}
-    envelope system. Reuses build_messages so the payload shaping is shared."""
-    messages = build_messages(title, body, files, rules=rules, linked_issues=linked_issues, memory=memory, contracts=contracts)
-    messages[0] = {"role": "system", "content": SYSTEM_V15}
+    envelope system. Reuses build_messages so the payload shaping is shared.
+
+    Follow-up rounds (#634) pass the incremental diff since the last
+    reviewed head as update_diff; the system prompt then scopes the
+    summary to those latest changes instead of the whole PR."""
+    messages = build_messages(title, body, files, rules=rules, linked_issues=linked_issues, memory=memory, contracts=contracts, update_diff=update_diff)
+    system = SYSTEM_V15
+    if update_diff:
+        system += _FOLLOWUP_SUMMARY_INSTRUCTION
+    messages[0] = {"role": "system", "content": system}
     return messages
 
 
