@@ -245,8 +245,10 @@ def _head_resolves(runner, cwd) -> bool:
 
     Only a clean non-zero exit means unborn. OSError (git missing /
     cwd gone) and TimeoutExpired (a hanging git on a committed repo
-    must not silently switch to the empty-tree surface) propagate
-    to the caller as the same RuntimeError the diff path raises.
+    must not silently switch to the empty-tree surface) surface as
+    the same RuntimeError the diff path raises — a raw spawn error
+    must not leak from the default surface while staged/base raise
+    RuntimeError.
     """
     try:
         probe = runner(
@@ -258,6 +260,8 @@ def _head_resolves(runner, cwd) -> bool:
         raise RuntimeError(
             f"git diff timed out after {_FETCH_DIFF_TIMEOUT_S}s"
         ) from exc
+    except OSError as exc:
+        raise RuntimeError(str(exc) or "git rev-parse failed") from exc
     return probe.returncode == 0
 
 

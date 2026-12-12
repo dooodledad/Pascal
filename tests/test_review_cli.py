@@ -350,6 +350,19 @@ def test_fetch_diff_probe_timeout_is_an_error_not_unborn():
         cli.fetch_diff(runner=runner)
 
 
+def test_fetch_diff_probe_oserror_is_runtime_error():
+    """Review finding on #694: a missing git binary (OSError from
+    the probe) must surface as RuntimeError like every other
+    fetch_diff failure, not leak raw."""
+    def runner(args, **kwargs):
+        if args[:2] == ["git", "rev-parse"]:
+            raise FileNotFoundError("git")
+        return _FakeResult(stdout=SAMPLE_DIFF)
+
+    with pytest.raises(RuntimeError):
+        cli.fetch_diff(runner=runner)
+
+
 def test_fetch_diff_raises_with_stderr_on_git_failure():
     def runner(args, **kwargs):
         return _FakeResult(returncode=128, stderr="fatal: not a git repository\n")
