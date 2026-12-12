@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import json
 import re
@@ -15,6 +16,8 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from engine.config import KNOWN_PASS_MODES
+
+logger = logging.getLogger(__name__)
 
 # Terminal review-job states: once here a job is never claimed again,
 # so its dedupe row is the only ledger row that becomes safe to
@@ -415,6 +418,16 @@ class DeliveryStore:
                 )
                 needs_pass_mode = "pass_mode" not in job_columns
                 if needs_pass_mode or needs_rebuild:
+                    # Snapshot FK violations before migrating (#702):
+                    # the post-rebuild check below must only fail on
+                    # orphans the rebuild itself introduces, not on
+                    # pre-existing unrelated ones that would wedge
+                    # init forever. Inside the guard so already-
+                    # migrated DBs pay no whole-DB scan per init.
+                    fk_before = {
+                        tuple(row)
+                        for row in conn.execute("PRAGMA foreign_key_check")
+                    }
                     if needs_pass_mode:
                         conn.execute(
                             "ALTER TABLE review_jobs ADD COLUMN "
@@ -434,6 +447,40 @@ class DeliveryStore:
                             for row in conn.execute("PRAGMA table_info(review_jobs)")
                         ]
                         column_list = ", ".join(columns)
+                        # A leftover review_jobs_new means an interrupted
+                        # legacy rebuild (pre-3.12 implicit DDL commit)
+                        # (#702). It is migration scratch — created and
+                        # renamed within one transaction, never
+                        # authoritative (review_jobs is) — so drop it
+                        # and proceed instead of failing every init.
+                        # Guard on schema shape: a matching scratch is
+                        # dropped quietly; a foreign-shaped table is
+                        # dropped with a warning rather than trusted.
+                        stale = conn.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                            "AND name = 'review_jobs_new'"
+                        ).fetchone()
+                        if stale:
+                            stale_columns = [
+                                row[1]
+                                for row in conn.execute(
+                                    "PRAGMA table_info(review_jobs_new)"
+                                )
+                            ]
+                            if stale_columns != [
+                                "job_id", "repo", "number", "head_sha",
+                                "installation_id", "prompt_version", "pass_mode",
+                                "state", "created_at", "updated_at",
+                                "attempt_count", "lease_owner", "lease_token",
+                                "lease_until",
+                            ]:
+                                logger.warning(
+                                    "dropping stale review_jobs_new with "
+                                    "unexpected schema %r during pass_mode "
+                                    "migration",
+                                    stale_columns,
+                                )
+                            conn.execute("DROP TABLE review_jobs_new")
                         conn.execute(
                             "CREATE TABLE review_jobs_new ("
                             "job_id TEXT PRIMARY KEY, "
@@ -467,8 +514,20 @@ class DeliveryStore:
                             "CREATE UNIQUE INDEX IF NOT EXISTS uq_review_jobs_unique "
                             "ON review_jobs(repo, number, head_sha, prompt_version, pass_mode)"
                         )
-                    if conn.execute("PRAGMA foreign_key_check").fetchall():
+                    fk_after = {
+                        tuple(row)
+                        for row in conn.execute("PRAGMA foreign_key_check")
+                    }
+                    introduced = fk_after - fk_before
+                    if introduced:
                         raise RuntimeError("foreign key check failed after review_jobs migration")
+                    if fk_before:
+                        logger.warning(
+                            "%d pre-existing foreign key violation(s) "
+                            "tolerated during review_jobs migration "
+                            "(not introduced by the rebuild)",
+                            len(fk_before),
+                        )
                     conn.commit()
                 conn.commit()
             except Exception:
