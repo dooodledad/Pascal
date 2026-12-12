@@ -9,6 +9,7 @@ from engine.prompt import (
     PROMPT_VERSION,
     SYSTEM_V15,
     _compute_caps,
+    _truncate,
     build_messages,
     build_messages_checklist,
     build_messages_expert,
@@ -189,7 +190,7 @@ def test_every_builder_enforces_total_caps():
         ctx_lines = sum(
             len(f.get("source_context", "").splitlines()) for f in payload["files"]
         )
-        assert patch_lines <= MAX_TOTAL_LINES + len(files), build
+        assert patch_lines <= MAX_TOTAL_LINES, build
         assert ctx_lines <= MAX_CONTEXT_LINES, build
 
 
@@ -197,7 +198,7 @@ def test_long_patch_truncated():
     patch = "\n".join(f"+line {i}" for i in range(900))
     msgs = build_messages("t", "b", [{"path": "big.py", "patch": patch}])
     user = msgs[1]["content"]
-    assert "truncated 500 more lines" in user
+    assert "truncated 501 more lines" in user
     assert PROMPT_VERSION == "v15"
 
 
@@ -465,3 +466,31 @@ def test_v15_followup_summary_scoped_to_update_diff():
     assert payload["update_diff"] == [{"path": "src/a.py", "patch": "@@ -1 +1 @@\n-x\n+y"}]
     assert "instead summarize" in follow[0]["content"]
     assert "update_diff" in follow[0]["content"]
+
+
+def test_truncation_marker_counts_toward_total_budget():
+    """Regression #658: the ``... [truncated N more lines]`` marker
+    is a real payload line. Emitting cap content lines PLUS the
+    marker made every truncated file exceed its cap by one, so a
+    200-file over-budget PR sent MAX_TOTAL_LINES + 200 lines despite
+    ``build_payload_files`` promising total <= MAX_TOTAL_LINES.
+    The marker now counts inside the cap, and the omitted count
+    includes the displaced content line."""
+    files = [
+        {"path": f"f{i}.py", "patch": "\n".join(f"+x {j}" for j in range(50))}
+        for i in range(200)
+    ]
+    payload = _payload(build_messages("t", "b", files)[1]["content"])
+    diff_lines = sum(len(f["patch"].splitlines()) for f in payload["files"])
+    assert diff_lines <= MAX_TOTAL_LINES, diff_lines
+    assert all("truncated" in f["patch"] for f in payload["files"])
+    # Single-file pin: cap content + marker == cap lines in total,
+    # and the omitted count covers the displaced line too.
+    patch = "\n".join(f"+line {i}" for i in range(10))
+    out = _truncate(patch, 3).splitlines()
+    assert len(out) == 3
+    assert out[-1] == "... [truncated 8 more lines]"
+    # Zero/one caps: marker alone, no leading blank line, omitted
+    # counts exactly the lines not sent (reviewer finding).
+    assert _truncate(patch, 1) == "... [truncated 10 more lines]"
+    assert _truncate(patch, 0) == "... [truncated 10 more lines]"

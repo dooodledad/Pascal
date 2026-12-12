@@ -311,11 +311,24 @@ MIN_FILE_LINES = 15     # every changed file keeps at least this much review sur
 
 
 def _truncate(patch: str, max_lines: int = MAX_PATCH_LINES) -> str:
+    """Truncate to at most max_lines lines, marker included (#658).
+
+    The "... [truncated N more lines]" marker is a real payload
+    line, so it counts inside the cap (cap-1 content lines + marker)
+    and N covers the displaced content line too. This keeps the
+    build_payload_files invariant (total <= MAX_TOTAL_LINES) true:
+    previously every truncated file added one uncounted marker line.
+    A zero/negative cap cannot hold content plus marker; emit just
+    the marker so truncation is still signalled.
+    """
     lines = patch.splitlines()
     if len(lines) <= max_lines:
         return patch
-    head = lines[:max_lines]
-    return "\n".join(head) + f"\n... [truncated {len(lines) - max_lines} more lines]"
+    keep = max(max_lines - 1, 0)
+    marker = f"... [truncated {len(lines) - keep} more lines]"
+    # keep == 0: joining would emit a leading blank line; the
+    # marker alone is the one line the cap allows.
+    return marker if keep == 0 else "\n".join(lines[:keep]) + "\n" + marker
 
 
 def _rules_payload(rules: list | None) -> list[dict]:
