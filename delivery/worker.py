@@ -1653,14 +1653,21 @@ class DeliveryWorker:
                 event=event,
             )
         except HTTPError as exc:
-            # Definite rejections (#603): a 4xx validation answer says
-            # the stored payload can never post (commit_id moved,
-            # comment line no longer in the diff) — retrying the same
-            # payload loops through every attempt before blocking on
-            # reclaim. Block now with the status persisted; no lease
-            # burn, no reclaim cycle. (Distinct from #411's definite
-            # 5xx, which should rearm; 429 rearms below.)
-            if exc.code in (400, 422):
+            # Definite rejections (#603 + #698): a received 4xx
+            # answer says no review was created and the stored
+            # payload can never post (400/422 validation — commit_id
+            # moved, comment line no longer in the diff; 401/404 —
+            # token/resource/permissions definitively rejected) —
+            # retrying the same payload loops through every attempt
+            # before blocking on reclaim with a false "outcome
+            # unresolved" reason. Block now with the status
+            # persisted; no lease burn, no reclaim cycle. (Distinct
+            # from #411's definite 5xx, which should rearm; 429
+            # rearms below. A bare ValueError is NOT treated here:
+            # adapters raise it both pre-send (validation) and
+            # post-send (malformed response id), and only the
+            # worker cannot tell which — that stays uncertain.)
+            if exc.code in (400, 401, 404, 422):
                 reason = f"GitHub rejected review POST (HTTP {exc.code})"
                 logger.warning(
                     "GitHub review POST rejected definitively (HTTP %s); blocking",
