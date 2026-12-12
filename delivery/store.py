@@ -417,15 +417,17 @@ class DeliveryStore:
                     )
                 )
                 needs_pass_mode = "pass_mode" not in job_columns
-                # Snapshot FK violations before migrating (#702): the
-                # post-rebuild check below must only fail on orphans
-                # the rebuild itself introduces, not on pre-existing
-                # unrelated ones that would wedge init forever.
-                fk_before = {
-                    tuple(row)
-                    for row in conn.execute("PRAGMA foreign_key_check")
-                }
                 if needs_pass_mode or needs_rebuild:
+                    # Snapshot FK violations before migrating (#702):
+                    # the post-rebuild check below must only fail on
+                    # orphans the rebuild itself introduces, not on
+                    # pre-existing unrelated ones that would wedge
+                    # init forever. Inside the guard so already-
+                    # migrated DBs pay no whole-DB scan per init.
+                    fk_before = {
+                        tuple(row)
+                        for row in conn.execute("PRAGMA foreign_key_check")
+                    }
                     if needs_pass_mode:
                         conn.execute(
                             "ALTER TABLE review_jobs ADD COLUMN "
