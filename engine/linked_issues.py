@@ -62,6 +62,10 @@ def parse_linked_issue_numbers(text: str) -> list[int]:
         if tail is None:
             continue
         for digits in re.findall(r"#(\d+)", tail.group(0)):
+            # Check the full digit run so a mixed reference like #12٣
+            # cannot be mistaken for either #12 or #123.
+            if not digits.isascii():
+                continue
             number = int(digits)
             if number > 0 and number not in seen:
                 seen.add(number)

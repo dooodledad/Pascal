@@ -19,6 +19,14 @@ def test_parse_linked_issue_numbers_keywords_and_lists():
     assert parse_linked_issue_numbers("Closes #1 and fixes #1 again") == [1]
 
 
+def test_linked_issues_require_ascii_digits():
+    assert parse_linked_issue_numbers("Closes #١٢٣") == []
+    assert parse_linked_issue_numbers("Fixes #१२३") == []
+    assert parse_linked_issue_numbers("Refs #１２３") == []
+    # Discard the whole mixed token, not just its non-ASCII suffix.
+    assert parse_linked_issue_numbers("Fixes #1, #12٣ and #4") == [1, 4]
+
+
 def test_parse_linked_issue_numbers_ignores_bare_mentions():
     assert parse_linked_issue_numbers("See #99 for background") == []
     assert parse_linked_issue_numbers("no numbers here") == []
