@@ -1212,7 +1212,7 @@ def test_pre_pass_mode_migration_tolerates_preexisting_fk_orphans(tmp_path, capl
         store = DeliveryStore(path)
     claim = store.claim_next(worker_id="migration-check")
     assert claim is not None and claim.job_id == "legacy-job"
-    assert "foreign key" in caplog.text.lower
+    assert "foreign key" in caplog.text.lower()
     
     
     def test_read_only_store_rejects_every_write(tmp_path):
