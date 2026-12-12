@@ -93,6 +93,13 @@ def _retention_days_seconds_finite(retention_days: int | float) -> bool:
     except OverflowError:
         return False
 _SUMMARY_MAX_CHARS = 1500
+# Per-field caps for the structured walkthrough fields (#659): intent
+# stays a short plain-language problem statement; proof may carry
+# test names/media links/log excerpts but stays bounded so long logs
+# cannot crowd out the rest of the posted body.
+_INTENT_MAX_CHARS = 600
+_PROOF_MAX_CHARS = 1200
+_NO_PROOF_LINE = "No proof attached in the PR description."
 
 
 def _valid_spend_attempt(attempt: dict) -> bool:
@@ -1032,6 +1039,12 @@ class DeliveryWorker:
         findings = review_pr(pr, run_settings, budget=budget)
         summary = pr.get("summary")
         summary = summary.strip()[:_SUMMARY_MAX_CHARS] if isinstance(summary, str) else ""
+        # Structured intent/proof (#659), capped per field at storage;
+        # re-validated again at render time in _review_body.
+        _intent = pr.get("intent")
+        intent = _intent.strip()[:_INTENT_MAX_CHARS] if isinstance(_intent, str) else ""
+        _proof = pr.get("proof")
+        proof = _proof.strip()[:_PROOF_MAX_CHARS] if isinstance(_proof, str) else ""
         inline, rejected = build_inline_comments(findings, files)
         addressed = self._addressed_findings(claim, inline)
         attestation = self._attestation(claim)
@@ -1062,6 +1075,8 @@ class DeliveryWorker:
             "outcome": outcome,
             "addressed": addressed,
             "verify_failed": bool(pr.get("verify_failed")),
+            **({"intent": intent} if intent else {}),
+            **({"proof": proof} if proof else {}),
             "effort": pr.get("effort"),
             "merge_risk": pr.get("merge_risk"),
         }
@@ -1329,9 +1344,28 @@ class DeliveryWorker:
         # unchanged — only the presentation differs.
         base = self.review_body if event == "APPROVE" else self.comment_body
         segments: list[str] = []
-        summary = result.get("summary")
-        if isinstance(summary, str) and summary.strip():
-            segments.append(f"## Summary\n\n{summary.strip()}")
+        # Intent/Proof first (#659): structured fields win; the legacy
+        # summary renders as Intent for back-compat. When intent is
+        # shown but no proof was stored, render the explicit
+        # no-proof line (informational only — never a finding).
+        # Everything is re-validated here so legacy/hand-edited stored
+        # results cannot inject free text.
+        _intent = result.get("intent")
+        _summary = result.get("summary")
+        intent_text = ""
+        if isinstance(_intent, str) and _intent.strip():
+            intent_text = _intent.strip()
+        elif isinstance(_summary, str) and _summary.strip():
+            intent_text = _summary.strip()
+        if intent_text:
+            segments.append(f"## Intent\n\n{intent_text}")
+            _proof = result.get("proof")
+            proof_text = (
+                _proof.strip() if isinstance(_proof, str) and _proof.strip() else ""
+            )
+            segments.append(
+                f"## Proof\n\n{proof_text or _NO_PROOF_LINE}"
+            )
         # Follow-up rounds (#634): name the files that changed since
         # the last reviewed head so the reader sees the increment
         # instead of a fresh whole-PR narrative. Validated at render

@@ -47,7 +47,7 @@ KNOWN_PASS_MODES = frozenset({"single", "per_file", "checklist", "experts"})
 # reviewer._builder_parser): v6 is the default builder; every other
 # known version has its own dispatch arm (#73/#106).
 KNOWN_PROMPT_VERSIONS = frozenset(
-    {"v6", "v7", "v8", "v9", "v10", "v11", "v12", "v14", "v15"}
+    {"v6", "v7", "v8", "v9", "v10", "v11", "v12", "v14", "v15", "v16"}
 )
 
 
