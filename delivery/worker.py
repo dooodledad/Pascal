@@ -1345,11 +1345,14 @@ class DeliveryWorker:
         base = self.review_body if event == "APPROVE" else self.comment_body
         segments: list[str] = []
         # Intent/Proof first (#659): structured fields win; the legacy
-        # summary renders as Intent for back-compat. When intent is
-        # shown but no proof was stored, render the explicit
-        # no-proof line (informational only — never a finding).
-        # Everything is re-validated here so legacy/hand-edited stored
-        # results cannot inject free text.
+        # summary renders as Intent for back-compat. Proof renders
+        # independently whenever a valid proof string is stored
+        # (intent is explicitly optional in the prompt, so coupling
+        # would silently drop extracted evidence); the explicit
+        # no-proof line appears only when Intent is shown
+        # (informational only — never a finding). Everything is
+        # re-validated here so legacy/hand-edited stored results
+        # cannot inject free text.
         _intent = result.get("intent")
         _summary = result.get("summary")
         intent_text = ""
@@ -1357,15 +1360,16 @@ class DeliveryWorker:
             intent_text = _intent.strip()
         elif isinstance(_summary, str) and _summary.strip():
             intent_text = _summary.strip()
+        _proof = result.get("proof")
+        proof_text = (
+            _proof.strip() if isinstance(_proof, str) and _proof.strip() else ""
+        )
         if intent_text:
             segments.append(f"## Intent\n\n{intent_text}")
-            _proof = result.get("proof")
-            proof_text = (
-                _proof.strip() if isinstance(_proof, str) and _proof.strip() else ""
-            )
-            segments.append(
-                f"## Proof\n\n{proof_text or _NO_PROOF_LINE}"
-            )
+        if proof_text:
+            segments.append(f"## Proof\n\n{proof_text}")
+        elif intent_text:
+            segments.append(f"## Proof\n\n{_NO_PROOF_LINE}")
         # Follow-up rounds (#634): name the files that changed since
         # the last reviewed head so the reader sees the increment
         # instead of a fresh whole-PR narrative. Validated at render

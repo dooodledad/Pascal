@@ -2718,6 +2718,13 @@ def test_review_body_renders_intent_and_proof_sections():
     )
     assert "True" not in bad2
     assert "No proof attached in the PR description." in bad2
+    # Proof without intent still renders (reviewer finding).
+    proof_only = worker._review_body(
+        {"intent": "", "proof": "- screenshot attached"}, "COMMENT"
+    )
+    assert "## Intent" not in proof_only
+    assert "## Proof\n\n- screenshot attached" in proof_only
+    assert "No proof attached" not in proof_only
 
 
 def test_worker_stores_intent_and_proof_with_caps(tmp_path, monkeypatch):
