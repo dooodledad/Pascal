@@ -361,9 +361,11 @@ def apply_suggestions(
                 had_cr = original.endswith("\r")
                 core = original[:-1] if had_cr else original
                 replacement = comment.suggestion
-                if replacement and replacement[0] not in " \t" and core.strip():
+                if replacement and replacement[0] not in " \t":
                     # Preserve the replaced line's indentation when the
-                    # suggestion omits it (else broken syntax).
+                    # suggestion omits it (else broken syntax) — including
+                    # whitespace-only originals, whose whole text is the
+                    # indent (#695).
                     indent = core[: len(core) - len(core.lstrip(" \t"))]
                     replacement = indent + replacement
                 lines[comment.line - 1] = replacement + ("\r" if had_cr else "")
