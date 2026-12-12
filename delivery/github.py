@@ -94,7 +94,9 @@ class GitHubApp:
             raise ValueError("GitHub App ID must be a positive decimal string")
         if not isinstance(timeout_s, (int, float)) or timeout_s <= 0:
             raise ValueError("timeout_s must be positive")
-        key = Path(private_key_path).read_bytes()
+        # expanduser (#583): the README suggests saving the key under
+        # ~/.config/... — a leading ~/ must resolve, not crash startup.
+        key = Path(private_key_path).expanduser().read_bytes()
         if not key:
             raise ValueError("GitHub App private key file is empty")
         self.app_id = app_id
@@ -295,7 +297,11 @@ class GitHubApp:
         if not isinstance(content, str):
             return None
         try:
-            raw = base64.b64decode(content)
+            # validate=True (#587): the default silently discards
+            # non-alphabet bytes, turning garbage like "####" into a
+            # phantom empty file. GitHub wraps base64 in newlines, so
+            # strip whitespace first; violations raise -> None.
+            raw = base64.b64decode("".join(content.split()), validate=True)
         except (ValueError, TypeError):
             return None
         if len(raw) > MAX_CONTENT_BYTES or b"\x00" in raw:
@@ -508,10 +514,14 @@ class GitHubApp:
             raise ValueError("status state must be pending, success, error, or failure")
         if not isinstance(context, str) or not context:
             raise ValueError("status context is required")
+        if not isinstance(description, str):
+            raise ValueError("status description must be a string")
+        if target_url is not None and not isinstance(target_url, str):
+            raise ValueError("status target_url must be a string or None")
         payload: dict = {
             "state": state,
             "context": context,
-            "description": str(description)[:140],
+            "description": description[:140],
         }
         if target_url:
             payload["target_url"] = target_url

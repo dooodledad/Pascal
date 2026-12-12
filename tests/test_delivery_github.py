@@ -550,3 +550,74 @@ def test_get_file_contents_validates_path_and_ref(tmp_path):
         app.get_file_contents("o/r", "../escape", "a" * 40, 3)
     with pytest.raises(ValueError, match="hex SHA"):
         app.get_file_contents("o/r", "a.py", "not-a-sha", 3)
+
+
+def test_get_file_contents_rejects_alphabet_free_garbage_base64(tmp_path, monkeypatch):
+    """Regression #587: b64decode(validate=False) discards non-alphabet
+    bytes, so '####' decoded to a phantom empty file instead of None.
+    Strict decoding must reject it, while a genuinely empty file and
+    GitHub's newline-wrapped valid base64 still decode."""
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    wrapped = base64.b64encode(b"wrapped ok\n").decode()
+    wrapped = wrapped[:4] + "\n" + wrapped[4:] + "\n"
+    responses = iter(
+        [
+            {"type": "file", "encoding": "base64", "content": "####", "size": 4},
+            {"type": "file", "encoding": "base64", "content": "!!!x!!!", "size": 7},
+            {"type": "file", "encoding": "base64", "content": "", "size": 0},
+            {"type": "file", "encoding": "base64", "content": wrapped, "size": 11},
+        ]
+    )
+
+    def fake_api(method, api_path, installation_id, payload=None):
+        return next(responses)
+
+    monkeypatch.setattr(app, "_api_json", fake_api)
+
+    assert app.get_file_contents("o/r", "a.py", "a" * 40, 3) is None  # garbage
+    assert app.get_file_contents("o/r", "b.py", "a" * 40, 3) is None  # garbage+letter
+    assert app.get_file_contents("o/r", "c.py", "a" * 40, 3) == ""  # genuinely empty
+    assert app.get_file_contents("o/r", "d.py", "a" * 40, 3) == "wrapped ok\n"
+
+
+def test_create_status_rejects_non_string_description_and_target_url(tmp_path, monkeypatch):
+    """Regression #585: str(description) coerced None->'None' and
+    target_url was posted verbatim, so malformed payloads reached the
+    API (422) and were swallowed downstream. Both must validate
+    pre-flight like state/context/SHA already do."""
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    calls = []
+
+    def fake_api(method, api_path, installation_id, payload=None):
+        calls.append(payload)
+        return {"id": 1}
+
+    monkeypatch.setattr(app, "_api_json", fake_api)
+    for bad_description in (None, b"desc", 123):
+        with pytest.raises(ValueError, match="description"):
+            app.create_status("o/r", "a" * 40, 3, "success", bad_description)
+    for bad_url in (123, ["x"]):
+        with pytest.raises(ValueError, match="target_url"):
+            app.create_status(
+                "o/r", "a" * 40, 3, "success", "d", target_url=bad_url)
+    assert calls == []  # nothing was posted
+    # Valid string forms still post (target_url omitted when None/empty).
+    app.create_status("o/r", "a" * 40, 3, "success", "d")
+    app.create_status("o/r", "a" * 40, 3, "success", "d", target_url="https://x/y")
+    assert calls[0] == {
+        "state": "success", "context": "pascal/review", "description": "d"}
+    assert calls[1]["target_url"] == "https://x/y"
+
+
+def test_github_app_expands_tilde_in_private_key_path(tmp_path, monkeypatch):
+    """Regression #583: ~/ private-key paths (the README's suggested
+    ~/.config/pascal/private-key.pem) raised FileNotFoundError at
+    startup because the tilde was never expanded."""
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "key.pem").write_bytes(b"fake-key-bytes")
+    monkeypatch.setenv("HOME", str(home))
+    app = GitHubApp(app_id="123", private_key_path="~/key.pem")
+    assert app._private_key == b"fake-key-bytes"

@@ -412,3 +412,22 @@ def test_responses_hide_python_version_and_dashboard_is_unframeable(tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_status_surfaces_worker_liveness(tmp_path):
+    """Regression #568: /api/status reports worker liveness so a dead
+    worker is a first-class, alertable signal instead of silence."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+        status = json.loads(_get(server, "/api/status", SECRET)[1])
+        assert status["worker_alive"] is False
+        assert status["worker_last_seen_age_s"] is None
+        store.record_worker_heartbeat("worker-1")
+        status = json.loads(_get(server, "/api/status", SECRET)[1])
+        assert status["worker_alive"] is True
+        assert status["worker_last_seen_at"] is not None
+        assert 0 <= status["worker_last_seen_age_s"] < 60
+    finally:
+        server.shutdown()
+        server.server_close()

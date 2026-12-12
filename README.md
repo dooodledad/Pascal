@@ -162,8 +162,34 @@ python -m delivery.server
 - [ ] Webhook secret matches `.env`
 - [ ] `REVIEW_DRY_RUN=false` for live reviews
 - [ ] Server runs behind reverse proxy (nginx/Traefik) with TLS
-- [ ] Worker runs continuously (`python -m delivery.worker` without `--once`)
-- [ ] Monitoring: watch `delivery.sqlite3` size, worker logs
+- [ ] Worker runs continuously under a supervisor (see "Keeping the worker alive" below) — bare `python -m delivery.worker` in a terminal is not supervision
+- [ ] Monitoring: watch `delivery.sqlite3` size, worker logs, and `worker_alive` on `/api/status`
+
+### Keeping the worker alive (#568)
+
+A dead worker stalls the queue silently — webhooks keep arriving and
+`/healthz` stays green because it only probes the server. Two layers
+close that gap:
+
+- **Observability (always on):** every worker tick writes a heartbeat
+  row to `delivery.sqlite3` (`worker_heartbeats`). `/api/status`
+  (secret-gated) reports `worker_alive`, `worker_last_seen_age_s`, and
+  `worker_last_seen_at`. A heartbeat older than 60s reads
+  `worker_alive: false` — alert on that. An idle live worker keeps
+  ticking, so there is no false positive on an empty queue.
+- **Supervision (act on death):**
+  - *Container:* the entrypoint now supervises **both** children — whichever
+    exits first tears the container down with that child's exit code, so
+    the restart policy can act. Run with an explicit policy, e.g.
+    `docker run --restart unless-stopped ...` (or compose
+    `restart: unless-stopped`). Avoid `restart: always` — a permanent
+    config error would crash-loop forever.
+  - *Local (non-Docker):* run server and worker under a supervisor instead
+    of bare terminals — e.g. a macOS launchd `LaunchAgent` with
+    `KeepAlive` + `RunAtLoad` + `ThrottleInterval` for each, or
+    `systemd` units on Linux. Both processes should restart on exit;
+    neither should restart-loop on a config error (`start limit` /
+    `ThrottleInterval` are your backoff).
 
 ## Architecture
 

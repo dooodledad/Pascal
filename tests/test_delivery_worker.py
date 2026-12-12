@@ -2248,3 +2248,286 @@ def test_main_valid_config_runs_once_and_returns_zero(monkeypatch, tmp_path):
     monkeypatch.setattr(worker_module, "GitHubApp", _StubApp)
     assert worker_module.main() == 0
     assert seen == {"once": False, "poll_seconds": 5.0, "budget": "1.00"}
+
+
+def test_run_once_records_worker_heartbeat(tmp_path):
+    """Regression #568: every worker tick refreshes the heartbeat, so a
+    dead worker's last-seen age grows while an idle live worker stays
+    fresh (no false positive on an empty queue)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    worker = DeliveryWorker(
+        store, FakeGitHub(), _settings(),
+        budget_usd="1.00", max_completion_tokens=100, dry_run=True,
+    )
+    assert worker.run_once(now=5000.0) is None  # empty queue
+    live = store.worker_liveness(now=5005.0)
+    assert live["worker_alive"] is True
+    assert live["worker_last_seen_age_s"] == pytest.approx(5.0)
+
+
+def test_renewal_loop_keeps_heartbeat_fresh_during_long_job(tmp_path):
+    """Regression #568 review: a busy tick (fetch + LLM review + posting)
+    routinely exceeds the 60s staleness threshold, so the heartbeat
+    written at tick entry ages out mid-work and /api/status would flap
+    worker_alive=false on a healthy worker. The lease-renewal thread
+    must refresh the heartbeat while a job runs."""
+    import threading
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    store.record_worker_heartbeat("review-worker", now=time.time() - 3600.0)
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, FakeGitHub()), _settings(),
+        budget_usd="0.01", max_completion_tokens=100, lease_seconds=0.3,
+    )
+    # A claimed job so renew_lease succeeds instead of exiting the loop.
+    job = _job(store)
+    claim = store.claim_next(worker_id="review-worker", lease_seconds=0.3)
+    assert claim is not None and claim.job_id == job.job_id
+    stop = threading.Event()
+    thread = threading.Thread(
+        target=worker._renew_lease_loop, args=(claim, stop), daemon=True
+    )
+    thread.start()
+    try:
+        # The seeded heartbeat is an hour old; within a couple of
+        # renewal ticks it must read fresh again.
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            if store.worker_liveness()["worker_alive"]:
+                break
+            time.sleep(0.05)
+        assert store.worker_liveness()["worker_alive"] is True
+    finally:
+        stop.set()
+        thread.join(timeout=5)
+
+
+def test_poll_sleep_keeps_heartbeat_fresh_at_long_poll_interval(tmp_path, monkeypatch):
+    """Regression #568 review: the idle heartbeat cadence is the poll
+    interval, but the staleness threshold is a fixed 60s while poll
+    intervals up to 3600s are accepted — an idle healthy worker with
+    --poll-seconds above 60 read worker_alive=false between ticks.
+    The inter-tick sleep must be sliced and refresh the heartbeat."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, FakeGitHub()), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    sleeps: list[float] = []
+    phase = {"n": 0}
+
+    def fake_sleep(seconds):
+        sleeps.append(seconds)
+        # Phase 2 simulates the poll interval actually elapsing: every
+        # sleep call backdates the heartbeat an hour, so only a
+        # mid-sleep refresh (after the sleep returns) can revive
+        # liveness — the tick-entry write is also backdated away.
+        if len(sleeps) == 3:
+            raise KeyboardInterrupt
+        if phase["n"] == 2:
+            store.record_worker_heartbeat(
+                "review-worker", now=time.time() - 3600.0)
+
+    monkeypatch.setattr("delivery.worker.time.sleep", fake_sleep)
+    # Phase 1: single long sleep (pre-fix shape) — drain 3 sleeps.
+    phase["n"] = 1
+    try:
+        run_worker_loop(worker, poll_seconds=3600)
+    except KeyboardInterrupt:
+        pass
+    # Phase 2: backdating sleep — liveness must still read alive, and
+    # no single sleep may exceed the heartbeat refresh slice.
+    phase["n"] = 2
+    sleeps.clear()
+    try:
+        run_worker_loop(worker, poll_seconds=3600)
+    except KeyboardInterrupt:
+        pass
+    assert sleeps and max(sleeps) <= 30.0
+    assert store.worker_liveness()["worker_alive"] is True
+
+
+def test_find_addressed_precomputes_identity_once_per_comment(monkeypatch):
+    """Regression #586: matches() recomputed _finding_identity (regex +
+    SHA-256) on both comments for every priorxnew pair — quadratic
+    re-hashing on large same-path reviews. Identity must be computed
+    at most once per comment, with identical results."""
+    import delivery.worker as worker_mod
+    from delivery.worker import find_addressed
+
+    calls = {"n": 0}
+    real = worker_mod._finding_identity
+
+    def counting(comment):
+        calls["n"] += 1
+        return real(comment)
+
+    monkeypatch.setattr(worker_mod, "_finding_identity", counting)
+    prior = [_stored("src/a.py", 1000 + 10 * i, f"Prior {i}") for i in range(300)]
+    new = [_stored("src/a.py", 5000 + 10 * i, f"New {i}") for i in range(300)]
+    result = find_addressed(prior, new, "a" * 40)
+    assert len(result) == 20  # capped, disjoint titles/lines match nothing
+    assert calls["n"] <= len(prior) + len(new), (
+        f"_finding_identity called {calls['n']} times for "
+        f"{len(prior)}x{len(new)} comments — per-pair recomputation"
+    )
+
+
+def test_feedback_memory_budget_covers_serialized_entries(tmp_path):
+    """Regression #582: the 2000-char feedback budget charged only
+    path+title+40, admitting ~3040 serialized chars. The charge must
+    cover the whole serialized entry. Unit-level: the real store caps
+    rows at 10, so feed the loop crafted rows directly."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    claim = store.claim_next(worker_id="w")
+    assert claim is not None
+
+    class StubStore:
+        def feedback_memory(self, repo):
+            return [
+                {"path": "src/long/module/name.py", "finding_title": "t" * 33,
+                 "positive": 10, "negative": 0}
+                for _ in range(100)
+            ]
+
+    worker = DeliveryWorker(
+        cast(DeliveryStore, StubStore()), cast(GitHubApp, FakeGitHub()),
+        _settings(), budget_usd="0.01", max_completion_tokens=100,
+    )
+    entries = worker._feedback_memory(claim)
+    assert entries
+    assert sum(len(json.dumps(e)) for e in entries) <= 2000
+
+
+def test_cross_repo_budget_covers_serialized_entries(tmp_path, monkeypatch):
+    """Regression #582: the 4000-char cross-repo budget charged only
+    `text` — the `source` field and JSON overhead were free, admitting
+    ~4448 serialized chars. Charge must cover the whole entry."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    defs = "\n".join(f"+def sym{i}():" for i in range(10))
+
+    class ManyHitsGitHub(RepoRulesGitHub):
+        def search_code(self, repo, query, installation_id):
+            return [
+                {"path": f"src/caller{i}.py", "snippet": "s" * 400}
+                for i in range(3)
+            ]
+
+    github = ManyHitsGitHub(
+        files={".pascal/review.toml": 'linked_repos = ["owner/sibling"]\n'},
+        pull_files=[{
+            "filename": "src/a.py",
+            "patch": f"@@ -1 +1,10 @@\n{defs}\n",
+        }],
+    )
+    captured = {}
+    worker = _repo_rules_worker(store, github, monkeypatch, captured)
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "dry_run"
+    contracts = captured["pr"]["contracts"]
+    assert contracts
+    assert sum(len(json.dumps(c)) for c in contracts) <= 4000
+
+
+def test_find_addressed_compares_full_normalized_titles():
+    """Regression #581: title matching compared only the first 300
+    chars with exact case/whitespace — distinct long titles sharing
+    a 300-char prefix falsely matched (genuinely-addressed finding
+    not annotated), and case/whitespace retitles falsely missed
+    (still-present finding falsely annotated Addressed)."""
+    from delivery.worker import find_addressed
+
+    # Distinct titles sharing a 300-char prefix: NOT the same finding.
+    prior_long = [_stored("src/a.py", 10, "A" * 300 + "X")]
+    new_long = [_stored("src/a.py", 50, "A" * 300 + "Y")]
+    result = find_addressed(prior_long, new_long, "b" * 40)
+    assert [e["line"] for e in result] == [10]
+    # Display field keeps the 300-char truncation.
+    assert result[0]["title"] == "A" * 300
+
+    # Same finding retitled in case/whitespace only: still present.
+    prior_case = [_stored("src/a.py", 10, "Null check missing")]
+    new_case = [_stored("src/a.py", 50, "null    check   missing")]
+    assert find_addressed(prior_case, new_case, "b" * 40) == []
+
+
+def test_worker_skip_and_always_review_labels_match_case_insensitively(tmp_path, monkeypatch):
+    """Regression #604: label matching was exact-case on both sides —
+    a 'Go-Away' GitHub label never matched config skip_labels
+    ['go-away'], so the PR was reviewed despite its skip label (and
+    an always-review override could silently lose to a skip)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    called = {}
+
+    def fail_review(pr, settings, *, budget):
+        called["yes"] = True
+        raise AssertionError("label-skipped PR must not be reviewed")
+
+    config_toml = 'skip_labels = ["go-away"]\nalways_review_labels = ["must-review"]\n'
+    monkeypatch.setattr("delivery.worker.review_pr", fail_review)
+    github = RepoRulesGitHub(
+        files={".pascal/review.toml": config_toml}, labels=["Go-Away"]
+    )
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, github), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "skipped"
+    assert "yes" not in called
+
+    # always_review wins over skip, case-insensitively on both sides.
+    store2 = DeliveryStore(tmp_path / "second.sqlite3")
+    _job(store2)
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store2))
+    github2 = RepoRulesGitHub(
+        files={".pascal/review.toml": config_toml},
+        labels=["Go-Away", "MUST-REVIEW"],
+    )
+    worker2 = DeliveryWorker(
+        store2, cast(GitHubApp, github2), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    result2 = worker2.run_once(worker_id="test", now=time.time())
+    assert result2 is not None and result2["status"] == "dry_run"
+
+
+@pytest.mark.parametrize("code", [400, 422])
+def test_definite_validation_rejection_blocks_immediately(tmp_path, monkeypatch, code):
+    """Regression #603: a definite 4xx validation rejection of the
+    review POST (400/422: the stored payload can never post) fell
+    through to post_uncertain, left the result in posting, and then
+    blocked on reclaim after burning a full lease while logs claimed
+    an uncertain outcome for a definitively answered response. It now
+    blocks immediately with the HTTP status persisted."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+
+    class RejectingGitHub(FakeGitHub):
+        def create_review(self, *args, **kwargs) -> int:
+            self.create_count += 1
+            raise HTTPError(
+                "https://api.github.com/reviews", code, "bad payload", Message(), None,
+            )
+
+    github = RejectingGitHub()
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, github), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+        dry_run=False, lease_seconds=10,
+    )
+    now = time.time()
+    first = worker.run_once(worker_id="first", now=now)
+    assert first is not None and first["status"] == "blocked"
+    assert f"HTTP {code}" in (first.get("reason") or "")
+    stored = store.get_review_result(job.job_id)
+    assert stored["state"] == "blocked"
+    assert f"HTTP {code}" in (stored.get("reason") or "")
+    # Terminal now: no reclaim cycle, no second POST.
+    second = worker.run_once(worker_id="second", now=now + 11)
+    assert second is None
+    assert github.create_count == 1

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import hashlib
+import json
 import logging
 import math
 import os
@@ -53,6 +54,10 @@ _CONTEXT_FETCH_WORKERS = 5
 # are cheap indexed scans, but there is no reason to take the write
 # lock more than hourly.
 _RETENTION_INTERVAL_S = 3600.0
+# Heartbeat refresh slice inside the lease-renewal thread (#568 review):
+# half the store's 60s staleness threshold, so a worker busy on a long
+# review stays visibly alive instead of flapping worker_alive=false.
+_HEARTBEAT_REFRESH_S = 30.0
 
 
 _MAX_POLL_SECONDS = 3600.0
@@ -178,19 +183,36 @@ def _path_skipped(file: dict, globs: tuple[str, ...]) -> bool:
 _TITLE_LINE_RE = re.compile(r"^\*\*\[[^\]]*\]\s*(.*?)\*\*\s*$")
 
 
+def _parsed_title(comment: dict) -> str:
+    """Finding title parsed from the posted body's first line."""
+    body = comment.get("body") if isinstance(comment.get("body"), str) else ""
+    first_line = body.splitlines()[0] if body else ""
+    match = _TITLE_LINE_RE.match(first_line)
+    return match.group(1).strip() if match else first_line.strip()
+
+
+def _normalized_title(comment: dict) -> str:
+    """Full title lowercased with whitespace collapsed (#581).
+
+    The same normalization finding_clusters uses in the store, so
+    addressed-tracking and feedback memory agree on what "the same
+    finding" is: case/whitespace retitles still match, and distinct
+    long titles sharing a 300-char prefix do not.
+    """
+    return " ".join(_parsed_title(comment).lower().split())
+
+
 def _finding_identity(comment: dict) -> tuple[str, str, str]:
     """Stable (finding_key, path, title) for a stored inline comment (#18).
 
     The key hashes path + finding title (parsed from the posted body's
     ``**[severity/category] Title**`` first line), so the same kind of
     finding across PRs aggregates into one memory entry while distinct
-    findings stay separate.
+    findings stay separate. The returned title is the 300-char
+    DISPLAY truncation; matching must use `_normalized_title` (#581).
     """
     path = comment.get("path") if isinstance(comment.get("path"), str) else ""
-    body = comment.get("body") if isinstance(comment.get("body"), str) else ""
-    first_line = body.splitlines()[0] if body else ""
-    match = _TITLE_LINE_RE.match(first_line)
-    title = match.group(1).strip() if match else first_line.strip()
+    title = _parsed_title(comment)
     key = hashlib.sha256(f"{path}\n{title}".encode("utf-8")).hexdigest()[:16]
     return key, path[:500], title[:300]
 
@@ -206,26 +228,40 @@ def find_addressed(
     is not falsely reported as addressed. Returns capped entries
     sorted by path/line, each stamped with the addressing head SHA.
     """
-    def matches(prior: dict, new: dict) -> bool:
-        if prior.get("path") != new.get("path"):
+    # Precompute each side's identity once (#586): matches() previously
+    # re-ran _finding_identity (regex + SHA-256) on BOTH comments for
+    # every priorxnew pair — quadratic re-hashing on large same-path
+    # reviews. Only the parsed title feeds matching; the prior tuple
+    # also supplies the addressed entry below.
+    prior_rows = [
+        (c, _finding_identity(c)) for c in prior_comments if isinstance(c, dict)
+    ]
+    # Title comparison uses the FULL normalized title (#581) — the
+    # 300-char display truncation in _finding_identity fused distinct
+    # long titles and split case/whitespace retitles.
+    new_titles = [
+        (c.get("path"), c.get("line"), _normalized_title(c))
+        for c in new_comments if isinstance(c, dict)
+    ]
+
+    def matches(prior: dict, prior_title: str, new: tuple) -> bool:
+        new_path, new_line, new_title = new
+        if prior.get("path") != new_path:
             return False
-        pl, nl = prior.get("line"), new.get("line")
+        pl, nl = prior.get("line"), new_line
         if (
             isinstance(pl, int) and not isinstance(pl, bool)
             and isinstance(nl, int) and not isinstance(nl, bool)
             and abs(pl - nl) <= 3
         ):
             return True
-        prior_title = _finding_identity(prior)[2]
-        return bool(prior_title) and prior_title == _finding_identity(new)[2]
+        return bool(prior_title) and prior_title == new_title
 
     addressed = []
-    for prior in prior_comments:
-        if not isinstance(prior, dict):
+    for prior, (_, path, title) in prior_rows:
+        prior_norm = _normalized_title(prior)
+        if any(matches(prior, prior_norm, new) for new in new_titles):
             continue
-        if any(isinstance(c, dict) and matches(prior, c) for c in new_comments):
-            continue
-        _, path, title = _finding_identity(prior)
         line = prior.get("line")
         addressed.append({
             "path": path,
@@ -347,6 +383,7 @@ class DeliveryWorker:
         self, *, worker_id: str = "review-worker", now: float | None = None
     ) -> dict | None:
         current = time.time() if now is None else float(now)
+        self._record_heartbeat(worker_id, current)
         self._maybe_prune_retention(current)
         self._drain_commands()
         dead_lettered: list[DeadLetter] = []
@@ -363,7 +400,8 @@ class DeliveryWorker:
             return None
         stop_renewal = threading.Event()
         renewal = threading.Thread(
-            target=self._renew_lease_loop, args=(claim, stop_renewal), daemon=True
+            target=self._renew_lease_loop,
+            args=(claim, stop_renewal, worker_id), daemon=True,
         )
         renewal.start()
         try:
@@ -371,6 +409,20 @@ class DeliveryWorker:
         finally:
             stop_renewal.set()
             renewal.join(timeout=1)
+
+    def _record_heartbeat(self, worker_id: str, now: float) -> None:
+        """Refresh this worker's liveness row (#568).
+
+        Best-effort like the retention sweep: a heartbeat failure is
+        logged, never allowed to stop the drain — liveness is an
+        observability signal, and a store hiccup here is exactly the
+        kind of transient fault the tick should ride through (the
+        stale heartbeat will still surface if the fault persists).
+        """
+        try:
+            self.store.record_worker_heartbeat(worker_id, now=now)
+        except Exception as exc:  # noqa: BLE001 — heartbeat must not block the drain
+            logger.warning("worker heartbeat write failed: %s", exc)
 
     def _maybe_prune_retention(self, now: float) -> None:
         """Hourly retention sweep when retention_days is configured (#455).
@@ -398,7 +450,10 @@ class DeliveryWorker:
         if pruned["webhook_deliveries"] or pruned["pascal_commands"]:
             logger.info("ledger retention pruned %s", pruned)
 
-    def _renew_lease_loop(self, claim: JobClaim, stop: threading.Event) -> None:
+    def _renew_lease_loop(
+        self, claim: JobClaim, stop: threading.Event,
+        worker_id: str = "review-worker",
+    ) -> None:
         """Extend the claim lease periodically while a review runs (#67).
 
         A long review must not lose its lease mid-flight and be
@@ -407,11 +462,30 @@ class DeliveryWorker:
         stopped; the claim-token checks in finish() remain the guard.
         Renewal is bounded by a total lease-age cap so a hung review
         cannot hold its lease forever past the dead-letter path.
+
+        Also refreshes the worker heartbeat (#568 review): a busy tick
+        (fetch + LLM review + posting) routinely exceeds the 60s
+        staleness threshold, so a heartbeat written only at tick entry
+        would age out mid-work and flap worker_alive=false on a
+        healthy worker. The refresh runs on its own short slice
+        (_HEARTBEAT_REFRESH_S) inside the renewal wait, so lease
+        renewal keeps its lease_seconds/3 cadence unchanged.
         """
         interval = max(0.05, self.lease_seconds / 3)
+        slice_s = min(interval, _HEARTBEAT_REFRESH_S)
         deadline = time.monotonic() + max(4 * self.lease_seconds, _MAX_TOTAL_LEASE_S)
+        next_renewal = time.monotonic() + interval
         consecutive_failures = 0
-        while not stop.wait(interval):
+        while not stop.is_set():
+            # Refresh the heartbeat in short slices so a long job stays
+            # visibly alive; stop.wait returns True promptly on shutdown.
+            # Lease renewal itself keeps the interval cadence above.
+            if stop.wait(slice_s):
+                return
+            self._record_heartbeat(worker_id, time.time())
+            if time.monotonic() < next_renewal:
+                continue
+            next_renewal = time.monotonic() + interval
             if time.monotonic() >= deadline:
                 logger.warning(
                     "lease renewal giving up for job %s after max lease age; "
@@ -740,7 +814,9 @@ class DeliveryWorker:
                 "positive": positive,
                 "negative": negative,
             }
-            cost = len(entry["path"]) + len(entry["finding_title"]) + 40
+            # Charge the serialized entry (#582): path+title+40
+            # undercharged JSON keys/quotes/signal/counts by ~50%.
+            cost = len(json.dumps(entry))
             if cost > budget:
                 continue
             budget -= cost
@@ -878,10 +954,16 @@ class DeliveryWorker:
         # by editing .pascal/ files in the same PR. Best-effort inside.
         repo_config, repo_rules, repo_contracts = self._repo_config_and_rules(claim, pull)
         labels = _label_names(pull)
-        # always_review wins over skip when both match.
-        if labels & set(repo_config.skip_labels) and not labels & set(
-            repo_config.always_review_labels
-        ):
+        # always_review wins over skip when both match. Label
+        # matching is case-insensitive on both sides (#604): GitHub
+        # treats label names case-insensitively, and exact-case
+        # intersection silently missed Go-Away vs ["go-away"].
+        folded_labels = {label.lower() for label in labels}
+        if folded_labels & {
+            label.lower() for label in repo_config.skip_labels
+        } and not folded_labels & {
+            label.lower() for label in repo_config.always_review_labels
+        }:
             if not self._finish(claim, now=now, state="complete"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "skipped"}
@@ -1049,10 +1131,14 @@ class DeliveryWorker:
                     path = hit.get("path") if isinstance(hit.get("path"), str) else ""
                     snippet = hit.get("snippet") if isinstance(hit.get("snippet"), str) else ""
                     text = f"# {symbol} referenced in {linked_repo}:\n{path}: {snippet}"
-                    if len(text) > budget:
+                    entry = {"source": f"{linked_repo}:{path}", "text": text}
+                    # Charge the serialized entry (#582): the source
+                    # field and JSON overhead previously rode free.
+                    cost = len(json.dumps(entry))
+                    if cost > budget:
                         continue
-                    budget -= len(text)
-                    entries.append({"source": f"{linked_repo}:{path}", "text": text})
+                    budget -= cost
+                    entries.append(entry)
         return entries
 
     def _linked_issues(self, claim: JobClaim, pull: dict) -> list[dict]:
@@ -1409,6 +1495,27 @@ class DeliveryWorker:
                 event=event,
             )
         except HTTPError as exc:
+            # Definite rejections (#603): a 4xx validation answer says
+            # the stored payload can never post (commit_id moved,
+            # comment line no longer in the diff) — retrying the same
+            # payload loops through every attempt before blocking on
+            # reclaim. Block now with the status persisted; no lease
+            # burn, no reclaim cycle. (Distinct from #411's definite
+            # 5xx, which should rearm; 429 rearms below.)
+            if exc.code in (400, 422):
+                reason = f"GitHub rejected review POST (HTTP {exc.code})"
+                logger.warning(
+                    "GitHub review POST rejected definitively (HTTP %s); blocking",
+                    exc.code,
+                )
+                self.store.block_review_result(claim.job_id, marker, reason)
+                if not self._finish(claim, now=now, state="blocked"):
+                    return {"job_id": claim.job_id, "status": "lease_lost"}
+                return {
+                    "job_id": claim.job_id,
+                    "status": "blocked",
+                    "reason": reason,
+                }
             if exc.code == 429:
                 rejected_at = time.time()
                 if self.store.rearm_review_post(
@@ -1474,6 +1581,26 @@ def _parse_dry_run_env() -> bool:
     )
 
 
+def _sleep_poll_slice(worker, poll_seconds: float) -> None:
+    """Sleep between ticks in heartbeat-fresh slices (#568 review).
+
+    The staleness threshold is a fixed 60s but poll intervals up to
+    3600s are accepted, so one long time.sleep would age an idle,
+    healthy worker's heartbeat past the threshold between ticks.
+    Sleep in _HEARTBEAT_REFRESH_S slices instead, refreshing the
+    heartbeat after each slice; workers without the heartbeat hook
+    (test fakes) simply sleep. KeyboardInterrupt propagates."""
+    refresh = getattr(worker, "_record_heartbeat", None)
+    remaining = poll_seconds
+    while remaining > 0:
+        step = min(remaining, _HEARTBEAT_REFRESH_S)
+        time.sleep(step)
+        remaining -= step
+        if refresh is not None:
+            # run_worker_loop ticks under run_once's default worker_id.
+            refresh("review-worker", time.time())
+
+
 def run_worker_loop(
     worker, *, once: bool = False, poll_seconds: float = 5.0
 ) -> dict | None:
@@ -1499,7 +1626,7 @@ def run_worker_loop(
             "post_uncertain",
             "post_claim_unavailable",
         }:
-            time.sleep(poll_seconds)
+            _sleep_poll_slice(worker, poll_seconds)
 
 
 def main() -> int:

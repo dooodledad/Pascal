@@ -137,14 +137,8 @@ ROUTES: list[RouteSpec] = [
         "openrouter",
         "https://openrouter.ai/api/v1",
         [
-            "deepseek/deepseek-v4.1-flash-1017",
+            "meta/muse-ember-1.1:free",
             "baidu/ernie-5.5-flash-preview:free",
-            # Non-batch ref (budgeted selection filters out :batch refs
-            # like anthropic/...:batch below, so this entry remains
-            # eligible there; selection then ranks by priced cost).
-            "z-ai/glm-5.3-flash",
-            "meta/muse-spark-1.3-contributor",
-            "anthropic/claude-haiku-5.5:batch",
         ],
         "OPENROUTER_API_KEY",
         (),  # all OpenRouter providers eligible; blended-rate cap picks the cheapest
@@ -393,8 +387,15 @@ class Settings:
             "max_blended_rate",
             "batch_wait_s",
         ):
+            value = getattr(self, name)
+            # bool subclasses int: True≡1.0 / False≡0.0 would pass
+            # the finiteness check and silently reprogram the
+            # timeout/budget (#607) — reject explicitly, like
+            # max_comments below.
+            if isinstance(value, bool):
+                raise ValueError(f"{name} must be finite")
             try:
-                finite = math.isfinite(getattr(self, name))
+                finite = math.isfinite(value)
             except (TypeError, OverflowError):
                 finite = False
             if not finite:

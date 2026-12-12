@@ -1027,3 +1027,103 @@ def test_ambiguous_post_can_be_blocked_without_becoming_retryable(tmp_path):
         store.block_review_result(job.job_id, "marker-1", "POST outcome unresolved")
         is False
     )
+
+
+def test_worker_heartbeat_fresh_and_stale(tmp_path):
+    """Regression #568: a dead worker must be detectable — the store
+    carries the worker's last-seen timestamp, and liveness flips from
+    alive to dead once the heartbeat ages past the threshold."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    assert store.worker_liveness(now=1000.0) == {
+        "worker_alive": False,
+        "worker_last_seen_at": None,
+        "worker_last_seen_age_s": None,
+    }
+    store.record_worker_heartbeat("worker-1", now=1000.0)
+    live = store.worker_liveness(now=1030.0)
+    assert live["worker_alive"] is True
+    assert live["worker_last_seen_at"] == 1000.0
+    assert live["worker_last_seen_age_s"] == pytest.approx(30.0)
+    dead = store.worker_liveness(now=2000.0)
+    assert dead["worker_alive"] is False
+    assert dead["worker_last_seen_at"] == 1000.0
+    assert dead["worker_last_seen_age_s"] == pytest.approx(1000.0)
+
+
+def test_worker_heartbeat_upserts_latest_and_validates(tmp_path):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    store.record_worker_heartbeat("worker-1", now=1000.0)
+    store.record_worker_heartbeat("worker-1", now=1010.0)
+    assert store.worker_liveness(now=1010.0)["worker_last_seen_at"] == 1010.0
+    with pytest.raises(ValueError):
+        store.record_worker_heartbeat("", now=1010.0)
+    with pytest.raises(ValueError):
+        store.record_worker_heartbeat("worker-1", now=float("nan"))
+
+
+def test_delivery_store_expands_tilde_in_path(tmp_path, monkeypatch):
+    """Regression #583: a ~/ ledger path was treated as a literal
+    ./~/ directory in the cwd — server/worker from different cwds
+    silently opened different ledgers. Tilde must expand to HOME."""
+    home = tmp_path / "home"
+    home.mkdir()
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(work)
+    store = DeliveryStore("~/ledger.sqlite3")
+    assert store.path == home / "ledger.sqlite3"
+    assert (home / "ledger.sqlite3").is_file()
+    assert not (work / "~" / "ledger.sqlite3").exists()
+
+
+HUGE_INT = 10**400
+
+
+def test_store_huge_int_timestamps_raise_value_error_not_overflow(tmp_path):
+    """Regression #608 (sibling of #477): huge-int timestamps escaped
+    as OverflowError from 11 DeliveryStore methods instead of the
+    documented ValueError, escaping callers that catch ValueError.
+    Every now/since/lease/retry parameter must map OverflowError
+    to ValueError, like prune_retention already does."""
+    import pytest as _pytest
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = store.enqueue_review(
+        delivery_id="d-huge", payload_sha256="a" * 64, repo="o/r", number=1,
+        head_sha="a" * 40, installation_id=1, prompt_version="v1",
+        received_at=1000.0,
+    )
+    with _pytest.raises(ValueError):
+        store.enqueue_review(
+            delivery_id="d2", payload_sha256="b" * 64, repo="o/r", number=2,
+            head_sha="b" * 40, installation_id=1, prompt_version="v1",
+            received_at=HUGE_INT,
+        )
+    with _pytest.raises(ValueError):
+        store.claim_next(worker_id="w", now=HUGE_INT, lease_seconds=60)
+    with _pytest.raises(ValueError):
+        store.claim_next(worker_id="w", now=1000.0, lease_seconds=HUGE_INT)
+    with _pytest.raises(ValueError):
+        store.renew_lease(job.job_id, "tok", lease_seconds=60, now=HUGE_INT)
+    with _pytest.raises(ValueError):
+        store.finish(job.job_id, "tok", now=HUGE_INT)
+    with _pytest.raises(ValueError):
+        store.rearm_review_post(job.job_id, "m", "tok", now=HUGE_INT, retry_after_s=1.0)
+    with _pytest.raises(ValueError):
+        store.pending_commands(now=HUGE_INT)
+    with _pytest.raises(ValueError):
+        store.claim_command("c", "tok", now=HUGE_INT)
+    with _pytest.raises(ValueError):
+        store.mark_command_processed("c", claim_token="tok", now=HUGE_INT)
+    with _pytest.raises(ValueError):
+        store.record_feedback(
+            repo="o/r", number=1, comment_id=1, sentiment="positive",
+            reaction_count=1, finding_key="k", path="a.py",
+            finding_title="t", now=HUGE_INT,
+        )
+    with _pytest.raises(ValueError):
+        store.review_metrics(since=HUGE_INT)
+    with _pytest.raises(ValueError):
+        store.record_worker_heartbeat("w", now=HUGE_INT)
+    with _pytest.raises(ValueError):
+        store.worker_liveness(now=HUGE_INT)
