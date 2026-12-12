@@ -1263,22 +1263,27 @@ class DeliveryWorker:
         return find_addressed(prior_comments, inline, claim.head_sha)
 
     def _review_body(self, result: dict, event: str) -> str:
+        # Readable sectioned layout (#635): headings with bullet
+        # paragraphs replace the old single-paragraph concatenation,
+        # which rendered summary + effort/risk + addressed findings
+        # as one wall of text. Section content and validation are
+        # unchanged — only the presentation differs.
         base = self.review_body if event == "APPROVE" else self.comment_body
         segments: list[str] = []
         summary = result.get("summary")
         if isinstance(summary, str) and summary.strip():
-            segments.append(summary.strip())
+            segments.append(f"## Summary\n\n{summary.strip()}")
         # Walkthrough extras (#28): validated again at render time so
         # legacy/hand-edited stored results cannot inject free text.
         walk_parts = []
         effort = result.get("effort")
         if isinstance(effort, int) and not isinstance(effort, bool) and 1 <= effort <= 5:
-            walk_parts.append(f"**Review effort:** {effort}/5")
+            walk_parts.append(f"- **Review effort:** {effort}/5")
         risk = result.get("merge_risk")
         if isinstance(risk, str) and risk.strip().lower() in ("low", "medium", "high"):
-            walk_parts.append(f"**Merge risk:** {risk.strip().lower()}")
+            walk_parts.append(f"- **Merge risk:** {risk.strip().lower()}")
         if walk_parts:
-            segments.append(" · ".join(walk_parts))
+            segments.append("## Review details\n\n" + "\n".join(walk_parts))
         addressed = result.get("addressed")
         if isinstance(addressed, list) and addressed:
             lines = []
@@ -1297,10 +1302,10 @@ class DeliveryWorker:
                     head_sha = entry["head_sha"]
             if lines:
                 heading = (
-                    f"Addressed in {head_sha[:7]}:" if head_sha
-                    else "Addressed in this update:"
+                    f"### Addressed in {head_sha[:7]}:" if head_sha
+                    else "### Addressed in this update:"
                 )
-                segments.append(heading + "\n" + "\n".join(lines))
+                segments.append(heading + "\n\n" + "\n".join(lines))
         segments.append(base)
         return "\n\n".join(segments)
 

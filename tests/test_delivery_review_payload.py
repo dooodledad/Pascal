@@ -64,6 +64,22 @@ def test_build_inline_comments_posts_only_added_lines_and_known_files():
     ]
 
 
+def test_empty_body_omits_details_paragraph_and_title_line_still_parses():
+    """#635: an empty/whitespace-only model body must not leave a
+    trailing blank paragraph; the bold title stays on line 1 so the
+    worker's _parsed_title/_finding_identity contract (#581) holds."""
+    from delivery.worker import _parsed_title
+
+    files = [{"filename": "src/a.py", "patch": "@@ -1 +1,2 @@\n+added\n+second"}]
+    valid, _ = build_inline_comments(
+        [_comment(line=1, body="  \n  "), _comment(line=2, body="  Real text.  ")],
+        files,
+    )
+    assert valid[0]["body"] == "**[major/correctness] Finding**"
+    assert _parsed_title(valid[0]) == "Finding"
+    assert valid[1]["body"] == "**[major/correctness] Finding**\n\nReal text."
+
+
 def test_malformed_hunk_cannot_authorize_a_comment_line():
     files = [{"filename": "src/a.py", "patch": "not a unified diff"}]
     valid, rejected = build_inline_comments([_comment()], files)
