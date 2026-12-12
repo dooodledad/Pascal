@@ -450,7 +450,16 @@ class GitHubApp:
                 not isinstance(r, dict) for r in result
             ):
                 raise ValueError("GitHub returned invalid pull-request reviews")
-            reviews.extend(result)
+            # Normalize body to str (#700, mirroring the GitLab
+            # adapter): the worker's marker scan requires the
+            # {id, body:str} platform contract on every record.
+            reviews.extend(
+                {
+                    **r,
+                    "body": r.get("body") if isinstance(r.get("body"), str) else "",
+                }
+                for r in result
+            )
             if len(result) < 100:
                 return reviews
         raise ValueError("pull request exceeds the supported 3000-review page bound")

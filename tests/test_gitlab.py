@@ -542,3 +542,31 @@ def test_compare_pull_files_maps_diffs_between_refs():
         except ValueError:
             raised = True
         assert raised, bad
+
+
+def test_list_reviews_normalizes_nonstring_bodies():
+    """Regression #700: truthy non-string note bodies (12345, a list
+    carrying the marker, a missing body) must not pass through
+    list_reviews raw — the platform contract is {id, body:str} and
+    the worker's marker scan guards isinstance(body, str), so a
+    wrong-typed body silently reads as "never posted"."""
+    notes = [
+        {"id": 7, "body": 12345},
+        {"id": 8, "body": ["<!-- pascal:abc -->"]},
+        {"id": 9},
+        {"id": 10, "body": "<!-- pascal:abc --> real"},
+        {"id": 11, "body": None},
+        {"id": 12, "body": "sys", "system": True},
+        {"id": "13", "body": "string id"},
+        {"id": True, "body": "bool id"},
+    ]
+    client = _client([("merge_requests/7/notes", notes)])
+    out = client.list_reviews("o/r", 7, 1)
+    assert out == [
+        {"id": 7, "body": ""},
+        {"id": 8, "body": ""},
+        {"id": 9, "body": ""},
+        {"id": 10, "body": "<!-- pascal:abc --> real"},
+        {"id": 11, "body": ""},
+    ]
+    assert all(isinstance(r["body"], str) for r in out)
