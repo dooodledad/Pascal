@@ -10,7 +10,7 @@ from .budget import SpendAttemptUnsettled
 from .client import chat
 from .config import Settings
 from .gate import apply_gate, filter_added_line_comments, filter_expert_agreement
-from .prompt import EXPERT_SYSTEMS, PROMPT_VERSION_CHECKLIST, build_messages, build_messages_expert, build_messages_v7, build_messages_v8, build_messages_v9, build_messages_v11, build_messages_v12, build_messages_v14, build_messages_v15, build_messages_checklist
+from .prompt import EXPERT_SYSTEMS, PROMPT_VERSION_CHECKLIST, build_messages, build_messages_expert, build_messages_v7, build_messages_v8, build_messages_v9, build_messages_v11, build_messages_v12, build_messages_v14, build_messages_v15, build_messages_v16, build_messages_checklist
 from .schema import Comment
 from .executor import ephemeral_workspace, parse_check_command, run_check
 from .verify import VERIFY_PROMPT_VERSION, build_verify_messages
@@ -95,6 +95,8 @@ def _builder_parser(prompt_version: str):
         return build_messages_v14, "v8"
     if prompt_version == "v15":
         return build_messages_v15, "v15"
+    if prompt_version == "v16":
+        return build_messages_v16, "v15"
     return build_messages, "v8"  # v8 parser tolerates findings without quotes
 
 
@@ -105,7 +107,7 @@ def _parse_versioned(kind: str, text: str, pr: dict) -> list[dict]:
         summary, findings, extras = parse_review_v15(text, pr)
         if summary and not pr.get("summary"):
             pr["summary"] = summary
-        for key in ("effort", "merge_risk"):
+        for key in ("effort", "merge_risk", "intent", "proof"):
             if key in extras and key not in pr:
                 pr[key] = extras[key]
         return findings
@@ -259,6 +261,14 @@ def parse_review_v15(text: str, pr: dict) -> tuple[str, list[dict], dict]:
                     "low", "medium", "high",
                 ):
                     extras["merge_risk"] = risk.strip().lower()
+                # Structured intent/proof (#659): same validation
+                # posture — strings only (bools are not str, so the
+                # isinstance check drops them), stripped, non-blank.
+                # Caps are applied again at storage in the worker.
+                for field in ("intent", "proof"):
+                    value = data.get(field)
+                    if isinstance(value, str) and value.strip():
+                        extras[field] = value.strip()
                 return (
                     summary if isinstance(summary, str) else "",
                     [d for d in raw if isinstance(d, dict)],
@@ -438,7 +448,7 @@ def review_pr(pr: dict, settings: Settings, *, budget=None) -> list[Comment]:
         chat_version = PROMPT_VERSION_CHECKLIST
 
     extra = {}
-    if chat_version == "v15" and pr.get("update_diff"):
+    if chat_version in ("v15", "v16") and pr.get("update_diff"):
         extra["update_diff"] = pr["update_diff"]
     messages = build(pr.get("title", ""), pr.get("body") or "", pr.get("files", []), rules=pr.get("rules"), linked_issues=pr.get("linked_issues"), memory=pr.get("feedback_memory"), contracts=pr.get("contracts"), **extra)
     kwargs = {"budget": budget} if budget is not None else {}

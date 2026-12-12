@@ -469,3 +469,28 @@ def test_to_comment_strips_whitespace_from_path():
     comment = to_comment({**base, "path": " a.py "})
     assert comment is not None and comment.path == "a.py"
     assert to_comment({**base, "path": "   "}) is None
+
+
+def test_parse_review_v16_intent_proof_validated():
+    """Regression #659: structured intent/proof extras validated
+    like effort/merge_risk — strings kept (stripped), non-strings
+    and bools dropped, legacy summary still returned."""
+    text = (
+        '{"summary": "Legacy.", "intent": " Fix the retry. ", '
+        '"proof": "- e2e test `tests/x.py`", "findings": []}'
+    )
+    summary, raw, extras = reviewer.parse_review_v15(text, _pr())
+    assert summary == "Legacy."
+    assert extras == {
+        "intent": "Fix the retry.",
+        "proof": "- e2e test `tests/x.py`",
+    }
+    bad = (
+        '{"summary": "s", "intent": 42, "proof": true, '
+        '"intent_text": "x", "findings": []}'
+    )
+    _s, _r, extras = reviewer.parse_review_v15(bad, _pr())
+    assert extras == {}
+    blank = '{"summary": "s", "intent": "   ", "proof": "", "findings": []}'
+    _s, _r, extras = reviewer.parse_review_v15(blank, _pr())
+    assert extras == {}

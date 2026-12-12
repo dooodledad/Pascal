@@ -1591,14 +1591,18 @@ def test_review_body_includes_addressed_section_and_keeps_default(tmp_path):
         {"summary": "Update.", "addressed": addressed}, "COMMENT"
     )
     assert body == (
-        "## Summary\n\nUpdate.\n\n### Addressed in aaaaaaa:\n\n"
+        "## Intent\n\nUpdate.\n\n"
+        "## Proof\n\nNo proof attached in the PR description.\n\n"
+        "### Addressed in aaaaaaa:\n\n"
         "- `src/a.py:50` Old bug\n\n"
         "Pascal at your service 🐶\n\n"
     )
     # No addressed entries: body composition is unchanged apart from
     # the section heading (#635 readable formatting).
     assert worker._review_body({"summary": "Update."}, "COMMENT") == (
-        "## Summary\n\nUpdate.\n\nPascal at your service 🐶\n\n"
+        "## Intent\n\nUpdate.\n\n"
+        "## Proof\n\nNo proof attached in the PR description.\n\n"
+        "Pascal at your service 🐶\n\n"
     )
     assert worker._review_body({}, "COMMENT") == "Pascal at your service 🐶\n\n"
 
@@ -1934,7 +1938,9 @@ def test_review_body_renders_walkthrough_extras(tmp_path):
         {"summary": "Update.", "effort": 3, "merge_risk": "HIGH"}, "COMMENT"
     )
     assert body == (
-        "## Summary\n\nUpdate.\n\n## Review details\n\n"
+        "## Intent\n\nUpdate.\n\n"
+        "## Proof\n\nNo proof attached in the PR description.\n\n"
+        "## Review details\n\n"
         "- **Review effort:** 3/5\n- **Merge risk:** high\n\n"
         "Pascal at your service 🐶\n\n"
     )
@@ -1942,7 +1948,11 @@ def test_review_body_renders_walkthrough_extras(tmp_path):
     body = worker._review_body(
         {"summary": "Update.", "effort": 9, "merge_risk": "scary"}, "COMMENT"
     )
-    assert body == "## Summary\n\nUpdate.\n\nPascal at your service 🐶\n\n"
+    assert body == (
+        "## Intent\n\nUpdate.\n\n"
+        "## Proof\n\nNo proof attached in the PR description.\n\n"
+        "Pascal at your service 🐶\n\n"
+    )
     body = worker._review_body(
         {"effort": True, "merge_risk": "low"}, "COMMENT"
     )
@@ -2082,7 +2092,7 @@ def test_worker_prepends_summary_to_posted_review_body(tmp_path, monkeypatch):
 
     assert result is not None and result["status"] == "posted"
     body = github.bodies[0]
-    assert body.startswith("## Summary\n\nAdds the refund flow and tightens auth.\n\n")
+    assert body.startswith("## Intent\n\nAdds the refund flow and tightens auth.\n\n## Proof\n\n")
     assert "Pascal at your service 🐶\n\n" in body
     assert "<!-- pascal:" in body  # idempotency marker preserved
 
@@ -2667,7 +2677,77 @@ def test_review_body_lists_changed_files_since_last_review():
         },
         "COMMENT",
     )
-    assert body.startswith("## Summary\n\nGuarded the retry path.")
+    assert body.startswith("## Intent\n\nGuarded the retry path.")
     assert "## Changes since last review" in body
     assert "- `src/a.py`" in body
     assert "- `src/b.py`" in body
+
+
+def test_review_body_renders_intent_and_proof_sections():
+    """Regression #659: distinct Intent/Proof sections at the top;
+    legacy summary renders as Intent; malformed stored fields drop;
+    missing proof renders the explicit line without findings."""
+    worker = DeliveryWorker.__new__(DeliveryWorker)
+    worker.review_body = "Approved."
+    worker.comment_body = "Review posted."
+    body = worker._review_body(
+        {
+            "intent": "Fixes the refund double-submit.",
+            "proof": "- e2e `tests/test_refunds.py`",
+            "summary": "Legacy blob.",
+        },
+        "COMMENT",
+    )
+    assert body.startswith("## Intent\n\nFixes the refund double-submit.")
+    assert "## Proof\n\n- e2e `tests/test_refunds.py`" in body
+    assert "Legacy blob." not in body
+    # Legacy stored result (summary only) renders as Intent.
+    legacy = worker._review_body({"summary": "Legacy blob."}, "COMMENT")
+    assert legacy.startswith("## Intent\n\nLegacy blob.")
+    assert "No proof attached in the PR description." in legacy
+    # Malformed stored values never inject free text.
+    bad = worker._review_body(
+        {"intent": 42, "proof": True, "summary": ["x"]}, "APPROVE"
+    )
+    assert "## Intent" not in bad
+    assert "## Proof" not in bad
+    assert bad.startswith("Approved.")
+    # Malformed proof under a valid intent must not leak either.
+    bad2 = worker._review_body(
+        {"intent": "Real intent.", "proof": True}, "COMMENT"
+    )
+    assert "True" not in bad2
+    assert "No proof attached in the PR description." in bad2
+    # Proof without intent still renders (reviewer finding).
+    proof_only = worker._review_body(
+        {"intent": "", "proof": "- screenshot attached"}, "COMMENT"
+    )
+    assert "## Intent" not in proof_only
+    assert "## Proof\n\n- screenshot attached" in proof_only
+    assert "No proof attached" not in proof_only
+
+
+def test_worker_stores_intent_and_proof_with_caps(tmp_path, monkeypatch):
+    """Regression #659: worker stores validated intent/proof from
+    the engine extras, each under its own cap."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+
+    def intent_review(pr, settings, *, budget):
+        pr["intent"] = "i" * 900
+        pr["proof"] = "p" * 3000
+        return _fake_review(store)(pr, settings, budget=budget)
+
+    monkeypatch.setattr("delivery.worker.review_pr", intent_review)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "dry_run"
+    stored = store.get_review_result(job.job_id)["result"]
+    assert len(stored["intent"]) == 600
+    assert len(stored["proof"]) == 1200

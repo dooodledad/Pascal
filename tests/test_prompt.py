@@ -199,7 +199,7 @@ def test_long_patch_truncated():
     msgs = build_messages("t", "b", [{"path": "big.py", "patch": patch}])
     user = msgs[1]["content"]
     assert "truncated 501 more lines" in user
-    assert PROMPT_VERSION == "v15"
+    assert PROMPT_VERSION == "v16"
 
 
 def test_total_size_capped_proportionally():
@@ -370,7 +370,7 @@ def test_repository_context_is_bounded_and_marked_as_untrusted_source():
     assert "0| source 0" in context
     assert "599| source 599" in context
     assert "600| source 600" not in context
-    assert PROMPT_VERSION == "v15"
+    assert PROMPT_VERSION == "v16"
 
 
 def test_prompt_requires_supplied_evidence_for_cross_file_claims():
@@ -378,7 +378,7 @@ def test_prompt_requires_supplied_evidence_for_cross_file_claims():
         "content"
     ]
 
-    assert PROMPT_VERSION == "v15"
+    assert PROMPT_VERSION == "v16"
     assert "may be reported only\nwhen the relevant definition" in system
     assert "If needed evidence is absent or you cannot verify it, omit the finding" in system
 
@@ -494,3 +494,18 @@ def test_truncation_marker_counts_toward_total_budget():
     # counts exactly the lines not sent (reviewer finding).
     assert _truncate(patch, 1) == "... [truncated 10 more lines]"
     assert _truncate(patch, 0) == "... [truncated 10 more lines]"
+
+
+def test_v16_prompt_instructs_intent_and_proof():
+    """Regression #659: v16 is the default; its system instructs
+    extract-never-invent proof and names the envelope fields."""
+    from engine.prompt import PROMPT_VERSION_V16, SYSTEM_V16, build_messages_v16
+
+    assert PROMPT_VERSION == "v16" == PROMPT_VERSION_V16
+    msgs = build_messages_v16("t", "b", [{"path": "a.py", "patch": "+x"}])
+    content = msgs[0]["content"]
+    assert content is SYSTEM_V16 or content.startswith(SYSTEM_V16)
+    assert '"intent"' in SYSTEM_V16
+    assert '"proof"' in SYSTEM_V16
+    assert "never invent" in SYSTEM_V16.lower()
+    assert "No proof attached" in SYSTEM_V16
