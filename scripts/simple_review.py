@@ -11,7 +11,8 @@ from engine.schema import Comment
 def _load_pr(path: Path) -> dict:
     if not path.is_file():
         raise FileNotFoundError(f"PR file not found: {path}")
-    for raw in path.read_text().splitlines():
+    # JSONL records use LF (CRLF is translated by read_text), not Unicode separators.
+    for raw in path.read_text().split("\n"):
         line = raw.strip()
         if line:
             return json.loads(line)
