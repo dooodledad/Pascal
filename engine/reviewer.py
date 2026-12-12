@@ -539,18 +539,25 @@ def review_pr_experts(pr: dict, settings: Settings, *, budget=None) -> list[Comm
             memory=pr.get("feedback_memory"), contracts=pr.get("contracts"),
         )
         kwargs = {"budget": batch_budget} if budget is not None else {}
+        # Parse inside the same try as the transport call (#654): a
+        # parse-time crash (deep nesting, giant ints) from one expert
+        # counts as that pass failing under the quorum rule below,
+        # rather than propagating and killing the remaining passes.
         try:
             text = chat(messages, settings, settings.prompt_version, **kwargs)
+            findings = parse_findings_v8(text, pr)
+            comments = [
+                replace(c, expert_origin=category)
+                for c in (to_comment(f) for f in findings)
+                if c is not None
+            ]
         except SpendAttemptUnsettled:
             raise
         except Exception as exc:  # noqa: BLE001 — one specialist down ≠ review down
             logger.warning("expert pass %s failed (%s)", category, type(exc).__name__)
             failures.append(exc)
             continue
-        for finding in parse_findings_v8(text, pr):
-            comment = to_comment(finding)
-            if comment is not None:
-                union.append(replace(comment, expert_origin=category))
+        union.extend(comments)
     if len(categories) - len(failures) < 2:
         # Below the agreement quorum every attributed finding would be
         # dropped anyway — surface the failure instead of a false-clean.
