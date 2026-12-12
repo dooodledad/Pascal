@@ -169,7 +169,12 @@ def _post_call_sites(tree: ast.AST) -> list[tuple[int, str]]:
     shape), or an `.post(...)` attribute call (httpx/requests style).
     The URL head comes from the argument itself — never from a
     harvested ±400-char window, so unrelated nearby literals can
-    neither false-alarm nor hide a real site."""
+    neither false-alarm nor hide a real site.
+
+    Write sites (`_WRITE_METHODS` literals + `.put/.patch/.delete`
+    attribute calls) are reported too, tagged with their method, so
+    the write-method guardrail sees attribute-style writes — the
+    very style this scan exists to anticipate — not just literals."""
     sites: list[tuple[int, str]] = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
@@ -179,14 +184,21 @@ def _post_call_sites(tree: ast.AST) -> list[tuple[int, str]]:
             for a in list(node.args) + [kw.value for kw in node.keywords]
         )
         is_post_attr = isinstance(node.func, ast.Attribute) and node.func.attr == "post"
-        if not (is_post_literal or is_post_attr):
+        # Sibling write shapes: .put/.patch/.delete attribute calls
+        # carry no method literal, so without this they would pass
+        # every guardrail (contents write, session.delete, ...).
+        write_attr = None
+        if isinstance(node.func, ast.Attribute) \
+                and node.func.attr.upper() in _WRITE_METHODS:
+            write_attr = node.func.attr.upper()
+        if not (is_post_literal or is_post_attr or write_attr):
             continue
         # The URL argument: for the method-literal shape it is the
         # first string-ish arg after the "POST" literal; for .post()
         # it is the first arg. Fail closed ("<<dynamic>>") when the
         # URL is built dynamically — an unallowlisted surprise.
         url = "<<dynamic>>"
-        if is_post_attr and node.args:
+        if (is_post_attr or write_attr) and node.args:
             head = _literal_head(node.args[0])
             if head is not None:
                 url = head.split("?")[0]
@@ -209,8 +221,27 @@ def _post_call_sites(tree: ast.AST) -> list[tuple[int, str]]:
                         if head is not None:
                             url = head.split("?")[0]
                         break
-        sites.append((node.lineno, url))
+        sites.append((node.lineno, url, write_attr))
     return sites
+
+
+def test_no_write_call_sites():
+    """PUT/PATCH/DELETE write call sites never appear in any shape:
+    method literals (test_no_write_http_methods_outside_allowlist)
+    or `.put/.patch/.delete` attribute calls (this test). Attribute
+    style is exactly what httpx/requests code uses, and a contents
+    write via `client.put(...)` must fail CI like any other write."""
+    offenders = []
+    for path in _source_files():
+        tree = ast.parse(_read(path), filename=str(path))
+        for lineno, url, write_attr in _post_call_sites(tree):
+            if write_attr is not None:
+                offenders.append(
+                    f"{path.relative_to(ROOT)}:{lineno}: .{write_attr.lower()}({url!r}) write call site"
+                )
+    assert not offenders, (
+        "write HTTP call site(s) outside the allowlist:\n" + "\n".join(sorted(offenders))
+    )
 
 
 def test_only_allowlisted_post_endpoints_exist():
@@ -223,7 +254,7 @@ def test_only_allowlisted_post_endpoints_exist():
     for rel, allowed in _ALLOWED_POSTS.items():
         path = ROOT / rel
         tree = ast.parse(_read(path), filename=str(path))
-        seen = [_normalize_placeholders(url) for _, url in _post_call_sites(tree)]
+        seen = [_normalize_placeholders(url) for _, url, _w in _post_call_sites(tree) if _w is None]
         allowed_n = [_normalize_placeholders(a) for a in allowed]
         for url in seen:
             # Tail match only (modulo a trailing slash): substring
@@ -240,7 +271,7 @@ def test_only_allowlisted_post_endpoints_exist():
         if rel in _ALLOWED_POSTS:
             continue
         tree = ast.parse(_read(path), filename=str(path))
-        for lineno, url in _post_call_sites(tree):
+        for lineno, url, write_attr in _post_call_sites(tree):
             problems.append(f"{rel}:{lineno}: POST call site ({url!r}) in a file with no allowlist entry")
     assert not problems, "\n".join(sorted(problems))
 
