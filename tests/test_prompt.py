@@ -11,15 +11,7 @@ from engine.prompt import (
     _compute_caps,
     _truncate,
     build_messages,
-    build_messages_checklist,
-    build_messages_expert,
-    build_messages_v11,
-    build_messages_v12,
-    build_messages_v14,
     build_messages_v15,
-    build_messages_v7,
-    build_messages_v8,
-    build_messages_v9,
 )
 
 
@@ -32,19 +24,46 @@ def _payload(message):
     return json.loads(body)
 
 
+def _all_builder_names():
+    """Every public prompt builder, derived from the module (#748).
+
+    The three payload-shaping contracts (#45 caps, #64 context kwargs,
+    #71 filename-only paths) must hold for EVERY builder — including
+    the production default. Hardcoded lists omitted build_messages_v16
+    (the default), so its caps were unpinned while v15's were.
+    Deriving from `dir(engine.prompt)` makes the lists undriftable:
+    adding a builder adds it to every contract automatically.
+    """
+    from engine import prompt as prompt_mod
+
+    return sorted(
+        name for name in dir(prompt_mod)
+        if name.startswith("build_messages") and callable(getattr(prompt_mod, name))
+    )
+
+
+def _shared_builders():
+    """Call-shape-normalized builders: expert gains its category arg."""
+    from engine import prompt as prompt_mod
+
+    builders = []
+    for name in _all_builder_names():
+        fn = getattr(prompt_mod, name)
+        if name == "build_messages_expert":
+            builders.append(lambda t, b, f, _fn=fn: _fn(t, b, f, "security"))
+        else:
+            builders.append(fn)
+    return builders
+
+
 def test_shared_builder_preserves_filename_only_paths():
     """Regression #71: GitHub/CLI-shaped files carry `filename`, not `path`;
     the shared builder must not emit empty paths for them (fixed by #45,
     pinned here)."""
     files = [{"filename": "src/gh.py", "patch": "+x"}]
-    for build in (
-        build_messages_v8,
-        build_messages_v9,
-        build_messages_checklist,
-        lambda t, b, f: build_messages_expert(t, b, f, "security"),
-    ):
+    for build in _shared_builders():
         payload = _payload(build("t", "b", files)[1]["content"])
-        assert [f["path"] for f in payload["files"]] == ["src/gh.py"]
+        assert [f["path"] for f in payload["files"]] == ["src/gh.py"], build
 
 
 def test_every_public_builder_accepts_context_kwargs():
@@ -54,12 +73,7 @@ def test_every_public_builder_accepts_context_kwargs():
 
     from engine import prompt as prompt_mod
 
-    builders = [
-        "build_messages", "build_messages_v7", "build_messages_v8",
-        "build_messages_v9", "build_messages_checklist",
-        "build_messages_v11", "build_messages_v12", "build_messages_v14",
-        "build_messages_v15", "build_messages_expert",
-    ]
+    builders = _all_builder_names()  # #748: derived, includes v16 (the default)
     for name in builders:
         params = inspect.signature(getattr(prompt_mod, name)).parameters
         for param in ("title", "body", "files", "rules", "linked_issues", "memory"):
@@ -178,13 +192,7 @@ def test_every_builder_enforces_total_caps():
         "patch": "\n".join("+x" for _ in range(5000)),
         "context": "\n".join(f"c{j}" for j in range(2000)),
     } for i in range(2)]
-    builders = [
-        build_messages, build_messages_v7, build_messages_v8,
-        build_messages_v9, build_messages_checklist, build_messages_v11,
-        build_messages_v12, build_messages_v14, build_messages_v15,
-        lambda t, b, f: build_messages_expert(t, b, f, "security"),
-    ]
-    for build in builders:
+    for build in _shared_builders():  # #748: derived, includes v16 (the default)
         payload = _payload(build("t", "b", files)[1]["content"])
         patch_lines = sum(len(f["patch"].splitlines()) for f in payload["files"])
         ctx_lines = sum(
