@@ -160,9 +160,9 @@ ROUTES: list[RouteSpec] = [
 # Legacy single-route knobs (kept working: they pin the chain to one entry).
 # REVIEW_BASE_URL/REVIEW_API_KEY target a specific route; REVIEW_MODEL selects
 # by model id. An explicit route outside ROUTES is still honored — it is the
-# documented escape hatch for a one-off experiment, logged at resolution time.
+# documented escape hatch for a one-off experiment; with no model pinned it
+# inherits the endpoint's ROUTES candidate (or the chain head's) (#746).
 DEFAULT_BASE_URL = "https://integrate.api.nvidia.com/v1"
-DEFAULT_MODEL = "z-ai/glm-5.3"
 # Local model base URL. Override with REVIEW_LOCAL_BASE_URL env var.
 # Defaults to Ollama's default port (11434) /v1 path, but many users run
 # vLLM/llama.cpp on 8080. Can be set to any OpenAI-compatible endpoint.
@@ -183,6 +183,29 @@ def _models_of(spec: RouteSpec) -> tuple[str, ...]:
         return (spec.model,)
     return tuple(dict.fromkeys(
         str(m).strip() for m in spec.model if str(m or "").strip()))
+
+
+def _hatch_default_model(base_url: str) -> str:
+    """Model for the explicit hatch when REVIEW_MODEL is not pinned (#746).
+
+    Inherits the first candidate of the ROUTES entry serving this
+    endpoint, else the chain head's first candidate (an off-table
+    endpoint gets the configured default rather than an invented one;
+    pin REVIEW_MODEL to override). The old hardcoded paid fallback
+    ($0.73/Mtok) sat ~2.4x above the default $0.30/Mtok blended-rate
+    cap, so the documented two-variable recipe died on its own
+    guardrail at the first RPC with a message blaming the budget knob
+    instead of the missing pin.
+    """
+    spec = next((s for s in ROUTES if s.base_url == base_url), None)
+    models = _models_of(spec) if spec is not None else (
+        _models_of(ROUTES[0]) if ROUTES else ())
+    if not models:
+        raise ValueError(
+            "REVIEW_BASE_URL hatch with no pin-able model: set REVIEW_MODEL "
+            "to the model id served at that endpoint"
+        )
+    return models[0]
 
 
 @dataclass(frozen=True)
@@ -265,8 +288,9 @@ def _resolve_routes(
             key = match.api_key if match else keyed[0].api_key
         if not key:
             key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+        resolved_model = (model or "").strip() or _hatch_default_model(base_url)
         return (Route(provider="explicit", base_url=base_url,
-                      models=(model or DEFAULT_MODEL,), api_key=key),)
+                      models=(resolved_model,), api_key=key),)
 
     if model:
         entry = next((s for s in ROUTES if model in _models_of(s)), None)
