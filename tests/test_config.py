@@ -95,6 +95,11 @@ def _clear_route_env(monkeypatch):
         "REVIEW_REPO_CONTEXT",
         "NOUS_API_KEY",
         "NVIDIA_API_KEY",
+        # #835: a present LOCAL_API_KEY builds a local route and
+        # silently un-refuses the refusal tests; REVIEW_LOCAL_BASE_URL
+        # similarly steers the local-auto default test.
+        "LOCAL_API_KEY",
+        "REVIEW_LOCAL_BASE_URL",
     ):
         monkeypatch.delenv(var, raising=False)
     # Leave OPENROUTER_API_KEY alone since it's the primary route

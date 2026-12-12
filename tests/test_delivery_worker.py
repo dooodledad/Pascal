@@ -2264,6 +2264,12 @@ def _main_env(monkeypatch, tmp_path, **overrides):
             monkeypatch.setenv(key, value)
     (tmp_path / "key.pem").write_text("dummy-key-material")
     monkeypatch.setattr(worker_module, "load_dotenv", lambda: None)
+    # #835: Settings.from_env() calls the REAL engine.config
+    # load_dotenv() (cwd-relative .env) — without a chdir it
+    # setdefaults the repo-root .env (e.g. LOCAL_API_KEY) into
+    # os.environ, leaking into later tests order-dependently.
+    # tmp_path has no .env, so the load becomes a no-op here.
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(sys, "argv", ["worker.py"])
 
 
