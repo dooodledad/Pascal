@@ -20,7 +20,7 @@ webhook server + worker.
 
 - Python 3.12+
 - Type hints on all public functions (checked by tests)
-- Ruff (`ruff check engine delivery scripts tests`, config in `ruff.toml`)
+- Ruff (`ruff check .`, config in `ruff.toml`)
   runs in CI — keep it clean; there is no auto-formatter in CI, so format
   added regions yourself (ruff/black locally)
 - Prefer consolidation over duplication; reuse existing abstractions
