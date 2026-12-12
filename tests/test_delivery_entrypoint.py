@@ -379,9 +379,9 @@ def test_entrypoint_health_wait_bypasses_proxy(tmp_path):
         "        else:\n"
         "            self.send_response(404); self.end_headers()\n"
         "    def log_message(self, *a): pass\n"
-        f"HTTPServer(('127.0.0.1', port), H).handle_request()\n"
+        "srv = HTTPServer(('127.0.0.1', port), H)\n"
         "open(os.environ['FAKE_MARKER'], 'w').close()\n"
-        "import time; time.sleep(30)\n"
+        "srv.serve_forever()\n"
     )
     marker = tmp_path / "served"
     log = tmp_path / "calls.log"
