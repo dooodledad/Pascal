@@ -324,9 +324,11 @@ def _truncate(patch: str, max_lines: int = MAX_PATCH_LINES) -> str:
     lines = patch.splitlines()
     if len(lines) <= max_lines:
         return patch
-    omitted = len(lines) - max_lines + 1
     keep = max(max_lines - 1, 0)
-    return "\n".join(lines[:keep]) + f"\n... [truncated {omitted} more lines]"
+    marker = f"... [truncated {len(lines) - keep} more lines]"
+    # keep == 0: joining would emit a leading blank line; the
+    # marker alone is the one line the cap allows.
+    return marker if keep == 0 else "\n".join(lines[:keep]) + "\n" + marker
 
 
 def _rules_payload(rules: list | None) -> list[dict]:

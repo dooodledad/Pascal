@@ -490,3 +490,7 @@ def test_truncation_marker_counts_toward_total_budget():
     out = _truncate(patch, 3).splitlines()
     assert len(out) == 3
     assert out[-1] == "... [truncated 8 more lines]"
+    # Zero/one caps: marker alone, no leading blank line, omitted
+    # counts exactly the lines not sent (reviewer finding).
+    assert _truncate(patch, 1) == "... [truncated 10 more lines]"
+    assert _truncate(patch, 0) == "... [truncated 10 more lines]"
