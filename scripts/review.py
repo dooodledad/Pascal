@@ -214,17 +214,12 @@ def build_pr_from_diff(diff: str, *, title: str = "", body: str = "") -> dict:
     return {"title": title, "body": body, "files": parse_unified_diff(diff)}
 
 
-def fetch_diff(
-    *, staged: bool = False, base: str | None = None, cwd: str | None = None,
-    runner=subprocess.run,
-) -> str:
-    """Run git diff for the requested surface; raise RuntimeError on failure."""
-    if base:
-        args = ["git", "diff", f"{base}...HEAD"]
-    elif staged:
-        args = ["git", "diff", "--staged"]
-    else:
-        args = ["git", "diff", "HEAD"]
+# Well-known empty-tree object id: `git diff <empty-tree>` works on a
+# repository with no commits.
+_EMPTY_TREE_HASH = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+
+def _run_git_diff(args, *, cwd, runner) -> str:
     # errors="replace": a changed line in a legacy-encoded file must not
     # crash the CLI with UnicodeDecodeError — review what we can decode.
     # timeout/stdin (#567): a stalling external diff/textconv/filter driver
@@ -243,6 +238,43 @@ def fetch_diff(
         detail = (result.stderr or "").strip() or f"git diff exited {result.returncode}"
         raise RuntimeError(detail)
     return result.stdout
+
+
+def _head_resolves(runner, cwd) -> bool:
+    """True iff HEAD names a commit (False on an unborn HEAD, #694).
+
+    OSError (git missing / cwd gone) is NOT conflated with a probe
+    failure: the subsequent diff raises the real error. Timeout maps
+    to False so a slow probe cannot hang the CLI — the empty-tree
+    diff then fails on its own if the repo is actually broken.
+    """
+    try:
+        probe = runner(
+            ["git", "rev-parse", "--verify", "HEAD"],
+            capture_output=True, text=True, errors="replace", cwd=cwd,
+            check=False, timeout=_FETCH_DIFF_TIMEOUT_S, stdin=subprocess.DEVNULL,
+        )
+    except subprocess.TimeoutExpired:
+        return False
+    return probe.returncode == 0
+
+
+def fetch_diff(
+    *, staged: bool = False, base: str | None = None, cwd: str | None = None,
+    runner=subprocess.run,
+) -> str:
+    """Run git diff for the requested surface; raise RuntimeError on failure."""
+    if base:
+        args = ["git", "diff", f"{base}...HEAD"]
+    elif staged:
+        args = ["git", "diff", "--staged"]
+    else:
+        # Default surface diffs against HEAD; on an unborn HEAD (no
+        # commits yet, #694) `git diff HEAD` errors outright, so fall
+        # back to the empty tree — the same working-tree surface.
+        target = "HEAD" if _head_resolves(runner, cwd) else _EMPTY_TREE_HASH
+        args = ["git", "diff", target]
+    return _run_git_diff(args, cwd=cwd, runner=runner)
 
 
 def _finding_dict(comment: Comment) -> dict:
