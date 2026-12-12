@@ -2627,3 +2627,258 @@ def test_budgeted_settle_breach_propagates_as_breach_not_retryable(
         )
     attempts = store.spend_attempts(job.job_id)
     assert [a["state"] for a in attempts] == ["breach"]
+
+
+@pytest.mark.parametrize("status", [400, 401, 403])
+def test_budgeted_definitive_4xx_releases_reservation_and_falls_through(
+    tmp_path, monkeypatch, status
+):
+    """Regression #653: a definitive pre-dispatch 4xx (400/401/403)
+    proves nothing was billed, like 404/429 — the reservation must
+    be released with proof, the exception must carry status + proof
+    + recoverable, and a later call under the same budget must be
+    able to proceed instead of wedging at recovery forever."""
+    monkeypatch.chdir(tmp_path)
+    store = DeliveryStore(tmp_path / f"delivery-{status}.sqlite3")
+    job = store.enqueue_review(
+        delivery_id=f"delivery-{status}",
+        payload_sha256="e" * 64,
+        repo="owner/repo",
+        number=1,
+        head_sha="f" * 40,
+        installation_id=1,
+        prompt_version="v7",
+    )
+    store.set_review_budget(job.job_id, "0.01")
+    budget = ReviewBudget(ledger=store, job_id=job.job_id, max_completion_tokens=100)
+    route = Route(
+        provider="openrouter",
+        base_url="https://openrouter.ai/api/v1",
+        api_key="key",
+        models=("model-x",),
+    )
+    settings = Settings(
+        base_url=route.base_url,
+        api_key=route.api_key,
+        model=route.model,
+        min_confidence=0.5,
+        allow_nits=False,
+        routes=(route,),
+        max_blended_rate=10.0,
+    )
+    quote = _bound(completion_limit_parameter="max_completion_tokens")
+    monkeypatch.setattr(client_mod.time, "sleep", lambda s: None)
+
+    def respond_refusal(request):
+        return httpx2.Response(
+            status,
+            request=request,
+            json={"error": {"message": "synthetic refusal"}},
+        )
+
+    default_client = openai.DefaultHttpxClient
+    monkeypatch.setattr(
+        openai,
+        "DefaultHttpxClient",
+        lambda **kwargs: default_client(
+            transport=cast(Any, httpx2.MockTransport(respond_refusal)), **kwargs
+        ),
+    )
+    monkeypatch.setattr(
+        client_mod.providers,
+        "select_target",
+        lambda *a, **kw: ("model-x", "ProviderX", 0.0000015),
+    )
+    monkeypatch.setattr(
+        client_mod.providers, "provider_cost_bounds", lambda *a, **kw: quote
+    )
+
+    with pytest.raises(SpendAttemptUnsettled, match=rf"status={status}\b") as exc_info:
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], settings, "v7", budget=budget
+        )
+    assert exc_info.value.status_code == status
+    assert exc_info.value.recoverable is True
+    assert exc_info.value.not_sent_proof is not None
+    assert "synthetic refusal" not in str(exc_info.value)
+
+    state = store.spend_state(job.job_id)
+    assert state["reserved_usd"] == "0"
+    attempts = store.spend_attempts(job.job_id)
+    assert attempts[-1]["state"] == "not_sent"
+    assert attempts[-1]["details"]["not_sent_proof"] == exc_info.value.not_sent_proof
+
+    # Operator fixed the cause: a second call under the same budget
+    # proceeds to a fresh reservation instead of wedging at recovery.
+    calls = []
+
+    def respond_200(request):
+        calls.append(request)
+        return httpx2.Response(
+            200,
+            request=request,
+            json={
+                "id": "gen-second",
+                "model": "model-x",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "[]"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 20,
+                    "total_tokens": 30,
+                },
+            },
+        )
+
+    monkeypatch.setattr(
+        openai,
+        "DefaultHttpxClient",
+        lambda **kwargs: default_client(
+            transport=cast(Any, httpx2.MockTransport(respond_200)), **kwargs
+        ),
+    )
+    monkeypatch.setattr(
+        client_mod.providers, "openrouter_inline_spend_facts", lambda *a, **kw: {}
+    )
+    monkeypatch.setattr(
+        client_mod.providers,
+        "get_generation_stats",
+        lambda *a, **kw: {
+            "id": "gen-second",
+            "model": "model-x",
+            "provider_name": "ProviderX",
+            "total_cost": "0.0000005",
+            "tokens_prompt": 10,
+            "tokens_completion": 20,
+            "native_tokens_prompt": 10,
+            "native_tokens_completion": 20,
+        },
+    )
+
+    assert client_mod.chat(
+        [{"role": "user", "content": "hi"}], settings, "v7", budget=budget
+    ) == "[]"
+    assert len(calls) == 1
+    assert store.spend_attempts(job.job_id)[-1]["state"] == "settled"
+
+
+def test_budgeted_definitive_4xx_falls_through_to_next_route(tmp_path, monkeypatch):
+    """Regression #653: a provably-not-sent 401 on the first route
+    releases its reservation and falls through to the next route
+    within the same chat() call — the fallback behavior, pinned
+    separately from the release behavior."""
+    monkeypatch.chdir(tmp_path)
+    store = DeliveryStore(tmp_path / "delivery-fallthrough.sqlite3")
+    job = store.enqueue_review(
+        delivery_id="delivery-fallthrough",
+        payload_sha256="e" * 64,
+        repo="owner/repo",
+        number=1,
+        head_sha="f" * 40,
+        installation_id=1,
+        prompt_version="v7",
+    )
+    store.set_review_budget(job.job_id, "0.01")
+    budget = ReviewBudget(ledger=store, job_id=job.job_id, max_completion_tokens=100)
+    # Both routes target the real OpenRouter host (is_openrouter is
+    # hostname-scoped); the bad key distinguishes the first route.
+    bad_route = Route(
+        provider="openrouter",
+        base_url="https://openrouter.ai/api/v1",
+        api_key="bad-key",
+        models=("model-x",),
+    )
+    good_route = Route(
+        provider="openrouter",
+        base_url="https://openrouter.ai/api/v1",
+        api_key="key",
+        models=("model-x",),
+    )
+    settings = Settings(
+        base_url=good_route.base_url,
+        api_key=good_route.api_key,
+        model=good_route.model,
+        min_confidence=0.5,
+        allow_nits=False,
+        routes=(bad_route, good_route),
+        max_blended_rate=10.0,
+    )
+    quote = _bound(completion_limit_parameter="max_completion_tokens")
+    monkeypatch.setattr(client_mod.time, "sleep", lambda s: None)
+
+    def respond(request):
+        if request.headers.get("authorization") == "Bearer bad-key":
+            return httpx2.Response(
+                401,
+                request=request,
+                json={"error": {"message": "synthetic bad key"}},
+            )
+        return httpx2.Response(
+            200,
+            request=request,
+            json={
+                "id": "gen-fallback",
+                "model": "model-x",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "[]"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 20,
+                    "total_tokens": 30,
+                },
+            },
+        )
+
+    default_client = openai.DefaultHttpxClient
+    monkeypatch.setattr(
+        openai,
+        "DefaultHttpxClient",
+        lambda **kwargs: default_client(
+            transport=cast(Any, httpx2.MockTransport(respond)), **kwargs
+        ),
+    )
+    monkeypatch.setattr(
+        client_mod.providers,
+        "select_target",
+        lambda *a, **kw: ("model-x", "ProviderX", 0.0000015),
+    )
+    monkeypatch.setattr(
+        client_mod.providers, "provider_cost_bounds", lambda *a, **kw: quote
+    )
+    monkeypatch.setattr(
+        client_mod.providers, "openrouter_inline_spend_facts", lambda *a, **kw: {}
+    )
+    monkeypatch.setattr(
+        client_mod.providers,
+        "get_generation_stats",
+        lambda *a, **kw: {
+            "id": "gen-fallback",
+            "model": "model-x",
+            "provider_name": "ProviderX",
+            "total_cost": "0.0000005",
+            "tokens_prompt": 10,
+            "tokens_completion": 20,
+            "native_tokens_prompt": 10,
+            "native_tokens_completion": 20,
+        },
+    )
+
+    assert client_mod.chat(
+        [{"role": "user", "content": "hi"}], settings, "v7", budget=budget
+    ) == "[]"
+    attempts = store.spend_attempts(job.job_id)
+    # The bad route burns its retries (each released as not_sent),
+    # then the good route settles — recovery is never wedged.
+    assert attempts[-1]["state"] == "settled"
+    assert all(a["state"] == "not_sent" for a in attempts[:-1])
+    assert store.spend_state(job.job_id)["reserved_usd"] == "0"

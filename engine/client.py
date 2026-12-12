@@ -98,6 +98,11 @@ logger = logging.getLogger(__name__)
 
 MAX_ATTEMPTS = 6
 
+# Gateway statuses that prove a request was refused before dispatch
+# (nothing billed): release the reservation and fall through (#653).
+# 402 is deliberately absent — a durable refusal that retains.
+_PROVABLY_NOT_SENT_STATUSES = (400, 401, 403, 404, 429)
+
 # The cost basis of a spend settled without a verifiable usage report: the
 # conservative reservation maximum for that exact request, which bounds the
 # real charge from above. Used when a provider bills a response whose usage
@@ -272,13 +277,13 @@ def _call_route(
                     )
                 except SpendAttemptUnsettled as exc:
                     if (
-                        exc.status_code not in (404, 429)
+                        exc.status_code not in _PROVABLY_NOT_SENT_STATUSES
                         or exc.not_sent_proof is None
                         or retry == MAX_ATTEMPTS - 1
                     ):
                         # Non-recoverable error, or max retries reached for this route
-                        # If this was a 404/429 on the last retry, try next route
-                        if exc.recoverable and exc.status_code in (404, 429) and route_index < len(routes) - 1:
+                        # If this was a provably-not-sent status on the last retry, try next route
+                        if exc.recoverable and exc.status_code in _PROVABLY_NOT_SENT_STATUSES and route_index < len(routes) - 1:
                             logger.warning(
                                 "route %s@%s provably-not-sent %s (%s) — trying next route",
                                 route.model, route.provider, exc.status_code, exc.not_sent_proof
@@ -944,14 +949,16 @@ def _call_budgeted_route(
             or not 100 <= status <= 599
         ):
             status = None
-        # A gateway refusal (429, 404) proves the request was
-        # refused before dispatch — nothing was billed. Release the
-        # reservation immediately so it never strands the job, and
-        # carry the proof on the exception for the caller's records.
+        # A definitive gateway refusal (400/401/403/404/429) proves
+        # the request was refused before dispatch — nothing was
+        # billed. Release the reservation immediately so it never
+        # strands the job, and carry the proof on the exception for
+        # the caller's records (#653: 400/401/403 used to keep a
+        # `reserved` attempt no retry could ever settle or release).
         # A 402 (payment required) deliberately retains: it is a
         # durable refusal, not a transient retry signal.
         not_sent_proof = None
-        if status in (404, 429):
+        if status in _PROVABLY_NOT_SENT_STATUSES:
             not_sent_proof = _safe_provider_error_context(e)
             try:
                 budget.release(attempt_id, proof=not_sent_proof)
@@ -1351,9 +1358,9 @@ def chat(
                 route_index,
             )
         except SpendAttemptUnsettled as exc:
-            # A provably-not-sent 404/429 releases the reservation;
+            # A provably-not-sent refusal releases the reservation;
             # fall back to the next route in the chain instead of halting.
-            if exc.recoverable and exc.status_code in (404, 429):
+            if exc.recoverable and exc.status_code in _PROVABLY_NOT_SENT_STATUSES:
                 logger.warning(
                     "route %s@%s provably-not-sent %s (%s) — trying next route",
                     route.model, route.provider, exc.status_code, exc.not_sent_proof
