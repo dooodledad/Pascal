@@ -1,2 +1,2 @@
-openai>=1.40
+openai>=3.66.0
 PyJWT[crypto]>=2.15.1,<3
