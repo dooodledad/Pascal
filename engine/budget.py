@@ -76,6 +76,16 @@ class RpcBudgetExceeded(RuntimeError):
     """The conservative reservation for one physical RPC exceeds its cap."""
 
 
+class SpendBreachError(RuntimeError):
+    """Settlement committed a breach: the actual charge exceeded the
+    reservation and the attempt is durably recorded as breached
+    (#655). Unlike SpendAttemptUnsettled this is terminal — the
+    money is accounted for, the reservation is NOT retained, and
+    retrying would re-bill. Defined here, at the client/ledger
+    boundary both sides already import, so the store can signal a
+    post-commit breach without the client importing store types."""
+
+
 def _require_positive_int(value: int, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise ValueError(f"{name} must be a positive integer")
@@ -140,9 +150,24 @@ class ReviewBudget:
         return self.ledger.request_response(self.job_id, request_fingerprint)
 
     def settle(self, attempt_id: str, actual_charge: Decimal, *, details: dict) -> bool:
-        return self.ledger.settle_attempt(
-            self.job_id, attempt_id, actual_charge, details=details
-        )
+        """Settle one attempt. A post-commit breach surfaces as
+        SpendBreachError (#655): the ledger commits the `breach`
+        state before raising its BudgetExceeded, so the exception
+        means terminal-and-accounted-for, never retained/retryable.
+        The store's exception type is matched by name to keep the
+        engine layer free of store imports; only the post-commit
+        overrun message is translated."""
+        try:
+            return self.ledger.settle_attempt(
+                self.job_id, attempt_id, actual_charge, details=details
+            )
+        except Exception as exc:
+            if (
+                type(exc).__name__ == "BudgetExceeded"
+                and "exceeded the reserved maximum" in str(exc)
+            ):
+                raise SpendBreachError(str(exc)) from exc
+            raise
 
     def record_response(self, attempt_id: str, details: dict) -> bool:
         return self.ledger.record_attempt_response(self.job_id, attempt_id, details)

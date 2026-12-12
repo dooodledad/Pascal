@@ -47,7 +47,7 @@ KNOWN_PASS_MODES = frozenset({"single", "per_file", "checklist", "experts"})
 # reviewer._builder_parser): v6 is the default builder; every other
 # known version has its own dispatch arm (#73/#106).
 KNOWN_PROMPT_VERSIONS = frozenset(
-    {"v6", "v7", "v8", "v9", "v10", "v11", "v12", "v14", "v15"}
+    {"v6", "v7", "v8", "v9", "v10", "v11", "v12", "v14", "v15", "v16"}
 )
 
 
@@ -387,8 +387,15 @@ class Settings:
             "max_blended_rate",
             "batch_wait_s",
         ):
+            value = getattr(self, name)
+            # bool subclasses int: True≡1.0 / False≡0.0 would pass
+            # the finiteness check and silently reprogram the
+            # timeout/budget (#607) — reject explicitly, like
+            # max_comments below.
+            if isinstance(value, bool):
+                raise ValueError(f"{name} must be finite")
             try:
-                finite = math.isfinite(getattr(self, name))
+                finite = math.isfinite(value)
             except (TypeError, OverflowError):
                 finite = False
             if not finite:

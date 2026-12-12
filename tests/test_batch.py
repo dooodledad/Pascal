@@ -520,3 +520,52 @@ def test_main_settings_failure_is_clean_error(monkeypatch, capsys):
     err = capsys.readouterr().err
     assert "Error loading settings" in err
     assert "REVIEW_TIMEOUT_S must be a number" in err
+
+
+def test_record_failure_after_submit_preserves_batch_id(tmp_path, monkeypatch, caplog):
+    """Regression #657: _record failing after a successful 202 must
+    not escape as a raw OSError with the batch id lost. The id is
+    logged at error level and carried in the BatchError message;
+    the claim file is kept (batch_id null), so the operator can
+    recover the handle and must NOT delete+resubmit."""
+    import logging
+    monkeypatch.chdir(tmp_path)
+    _install(monkeypatch, [_submitted("batch_123")])
+
+    def boom(key, batch_id):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(batch, "_record", boom)
+    with caplog.at_level(logging.ERROR):
+        with pytest.raises(batch.BatchError) as excinfo:
+            batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
+    assert "batch_123" in str(excinfo.value)
+    assert "batch_123" in caplog.text
+    claim = tmp_path / "data" / "batch" / f"{KEY}.json"
+    assert claim.exists()
+    assert json.loads(claim.read_text())["batch_id"] is None
+
+
+def test_clear_failure_after_filing_keeps_answer(tmp_path, monkeypatch, caplog):
+    """Regression #657: _clear failing after cache.write on the
+    completed path must not turn a filed answer into a raw
+    exception (route fallthrough + second synchronous spend). The
+    answer is returned; the stuck claim is recoverable by
+    reconcile, which drops claims whose answer is already cached."""
+    import logging
+    monkeypatch.chdir(tmp_path)
+    _install(monkeypatch, [_submitted("b-1"), _completed(KEY, "answer-1")])
+
+    real_unlink = Path.unlink
+
+    def failing_unlink(self, *args, **kwargs):
+        if self.name == f"{KEY}.json":
+            raise OSError("disk full")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", failing_unlink)
+    with caplog.at_level(logging.WARNING):
+        out = batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
+    assert out == "answer-1"
+    assert cache.read(KEY) == "answer-1"
+    assert KEY in caplog.text

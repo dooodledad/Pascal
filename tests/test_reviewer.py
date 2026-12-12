@@ -1,4 +1,6 @@
 """TDD for engine.reviewer: parse robustness, clamping, gate integration."""
+import json
+
 import pytest
 
 from engine import reviewer
@@ -469,3 +471,188 @@ def test_to_comment_strips_whitespace_from_path():
     comment = to_comment({**base, "path": " a.py "})
     assert comment is not None and comment.path == "a.py"
     assert to_comment({**base, "path": "   "}) is None
+
+
+def test_parse_review_v16_intent_proof_validated():
+    """Regression #659: structured intent/proof extras validated
+    like effort/merge_risk — strings kept (stripped), non-strings
+    and bools dropped, legacy summary still returned."""
+    text = (
+        '{"summary": "Legacy.", "intent": " Fix the retry. ", '
+        '"proof": "- e2e test `tests/x.py`", "findings": []}'
+    )
+    summary, raw, extras = reviewer.parse_review_v15(text, _pr())
+    assert summary == "Legacy."
+    assert extras == {
+        "intent": "Fix the retry.",
+        "proof": "- e2e test `tests/x.py`",
+    }
+    bad = (
+        '{"summary": "s", "intent": 42, "proof": true, '
+        '"intent_text": "x", "findings": []}'
+    )
+    _s, _r, extras = reviewer.parse_review_v15(bad, _pr())
+    assert extras == {}
+    blank = '{"summary": "s", "intent": "   ", "proof": "", "findings": []}'
+    _s, _r, extras = reviewer.parse_review_v15(blank, _pr())
+    assert extras == {}
+
+
+def _two_findings(monkeypatch, verdicts_json):
+    """Two findings through review_pr with a scripted verify pass."""
+    # Distinct lines: same path+line findings dedupe before verify.
+    payload = json.dumps([
+        {"path": "a.py", "line": 10, "severity": "major",
+         "category": "correctness", "title": "KeepMe", "body": "b",
+         "confidence": 0.9},
+        {"path": "a.py", "line": 20, "severity": "major",
+         "category": "correctness", "title": "RefutedOne", "body": "b",
+         "confidence": 0.8},
+    ])
+    responses = iter([payload, verdicts_json])
+    monkeypatch.setattr(reviewer, "chat", lambda *a, **k: next(responses))
+    pr = _pr()
+    # Lines 10 and 20 (both added, >3 apart so neither the
+    # added-line filter nor gate dedupe drops one).
+    pr["files"] = [{"path": "a.py", "patch": "@@ -9,12 +10,12 @@\n+x\n+y\n+z\n+a\n+b\n+c\n+d\n+e\n+f\n+g\n+h\n+i"}]
+    out = reviewer.review_pr(pr, _settings(verify=True), budget=object())
+    return pr, [c.title for c in out]
+
+
+def test_verify_malformed_item_does_not_discard_refutation(monkeypatch, caplog):
+    """Regression #656: one malformed verdict (capitalized
+    "Confirmed") must not fail the whole pass. The explicit
+    refutation for finding 1 is honored; the malformed item's
+    finding fails open (kept, flagged)."""
+    import logging
+    verdicts = json.dumps([
+        {"index": 0, "verdict": "Confirmed", "evidence": "yes"},
+        {"index": 1, "verdict": "refuted", "evidence": "guard exists"},
+    ])
+    with caplog.at_level(logging.WARNING, logger="engine.reviewer"):
+        pr, titles = _two_findings(monkeypatch, verdicts)
+    assert titles == ["KeepMe"]  # refuted dropped despite sibling defect
+    # "Confirmed" case-folds to a usable verdict, so nothing is
+    # malformed and no fail-open flag is set.
+    assert not pr.get("verify_failed")
+
+
+def test_verify_tolerant_parsing_keeps_valid_verdicts(monkeypatch):
+    """Regression #656: digit-string indices coerce and verdict
+    case-folds; a fully usable (if sloppy) verdict set applies
+    cleanly with no fail-open flag."""
+    verdicts = json.dumps([
+        {"index": "0", "verdict": "CONFIRMED", "evidence": "yes"},
+        {"index": 1, "verdict": "Refuted", "evidence": "guard exists"},
+    ])
+    pr, titles = _two_findings(monkeypatch, verdicts)
+    assert titles == ["KeepMe"]
+    assert not pr.get("verify_failed")
+
+
+def test_verify_missing_verdict_fails_open_only_that_finding(monkeypatch, caplog):
+    """Regression #656: an index with no verdict is kept unverified
+    (fail-open per item) while a sibling refutation still applies."""
+    import logging
+    verdicts = json.dumps([
+        {"index": 1, "verdict": "refuted", "evidence": "guard exists"},
+    ])
+    with caplog.at_level(logging.WARNING, logger="engine.reviewer"):
+        pr, titles = _two_findings(monkeypatch, verdicts)
+    assert titles == ["KeepMe"]
+    assert pr.get("verify_failed") is True
+    assert "no usable verdict" in caplog.text
+
+
+def test_verify_truly_malformed_item_skipped_not_fatal(monkeypatch, caplog):
+    """Regression #656: a genuinely unusable verdict (evidence not
+    a string) is skipped per-item: its finding fails open flagged,
+    while the sibling refutation still applies."""
+    import logging
+    verdicts = json.dumps([
+        {"index": 0, "verdict": "confirmed", "evidence": 42},
+        {"index": 1, "verdict": "refuted", "evidence": "guard exists"},
+    ])
+    with caplog.at_level(logging.WARNING, logger="engine.reviewer"):
+        pr, titles = _two_findings(monkeypatch, verdicts)
+    assert titles == ["KeepMe"]
+    assert pr.get("verify_failed") is True
+    assert "malformed" in caplog.text
+
+
+def test_verify_weird_digit_string_indices_skipped(monkeypatch, caplog):
+    """Reviewer finding on #656: indices like "--1" or "²" must be
+    counted malformed and skipped, never reach int() and crash
+    the verify pass."""
+    import logging
+    verdicts = json.dumps([
+        {"index": "--0", "verdict": "confirmed", "evidence": "yes"},
+        {"index": "²", "verdict": "confirmed", "evidence": "yes"},
+        {"index": 1, "verdict": "refuted", "evidence": "guard exists"},
+    ])
+    with caplog.at_level(logging.WARNING, logger="engine.reviewer"):
+        pr, titles = _two_findings(monkeypatch, verdicts)
+    assert titles == ["KeepMe"]  # uncovered -> kept; refuted dropped
+    assert pr.get("verify_failed") is True
+    assert "malformed" in caplog.text
+
+
+def _deep_json_crashes(monkeypatch):
+    """Make parsing of the deep-nesting payload crash deterministically.
+
+    json.loads recursion limits vary by interpreter (CI's 3.12 parses
+    2000-deep nesting without RecursionError), so inject the crash at
+    the parser boundary: any text starting with the deep payload
+    raises RecursionError, everything else parses for real."""
+    real_parse = reviewer.parse_findings_v8
+    deep = "[" * 2000 + "]" * 2000
+
+    def crashing_parse(text, pr):
+        if text == deep:
+            raise RecursionError("maximum recursion depth exceeded")
+        return real_parse(text, pr)
+
+    monkeypatch.setattr(reviewer, "parse_findings_v8", crashing_parse)
+    return deep
+
+
+def test_review_pr_experts_parse_crash_counts_as_failed_pass(monkeypatch):
+    """Regression #654: a parse-time crash (deeply nested JSON →
+    RecursionError) from one expert must count as that pass failing
+    under the quorum rule — not propagate and kill the review
+    before the remaining specialists run."""
+    deep = _deep_json_crashes(monkeypatch)
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        system = messages[0]["content"]
+        if "specializing in CORRECTNESS" in system:
+            return deep
+        if "specializing in SECURITY" in system:
+            return _finding(10, "same bug", 0.9)
+        return _finding(10, "same bug", 0.85)
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    out = reviewer.review_pr(_expert_pr(), _settings(pass_mode="experts"))
+    assert [c.title for c in out] == ["same bug"]
+    assert [(c.title, c.expert_origin) for c in out] == [("same bug", "security")]
+
+
+def test_review_pr_experts_parse_crashes_below_quorum_propagate(monkeypatch):
+    """Regression #654: 1 success + 1 route-down + 1 parse crash is
+    below the 2-quorum, so the first failure propagates instead of
+    a false-clean empty review. The parse crash is decisive: if it
+    were swallowed as a successful empty pass, quorum would be met
+    and this would return [] instead of raising."""
+    deep = _deep_json_crashes(monkeypatch)
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        system = messages[0]["content"]
+        if "specializing in CORRECTNESS" in system:
+            return _finding(10, "lone finding", 0.9)
+        if "specializing in SECURITY" in system:
+            raise RuntimeError("route down")
+        return deep
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    with __import__("pytest").raises(RuntimeError, match="route down"):
+        reviewer.review_pr(_expert_pr(), _settings(pass_mode="experts"))

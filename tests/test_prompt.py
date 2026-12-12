@@ -9,6 +9,7 @@ from engine.prompt import (
     PROMPT_VERSION,
     SYSTEM_V15,
     _compute_caps,
+    _truncate,
     build_messages,
     build_messages_checklist,
     build_messages_expert,
@@ -189,7 +190,7 @@ def test_every_builder_enforces_total_caps():
         ctx_lines = sum(
             len(f.get("source_context", "").splitlines()) for f in payload["files"]
         )
-        assert patch_lines <= MAX_TOTAL_LINES + len(files), build
+        assert patch_lines <= MAX_TOTAL_LINES, build
         assert ctx_lines <= MAX_CONTEXT_LINES, build
 
 
@@ -197,8 +198,8 @@ def test_long_patch_truncated():
     patch = "\n".join(f"+line {i}" for i in range(900))
     msgs = build_messages("t", "b", [{"path": "big.py", "patch": patch}])
     user = msgs[1]["content"]
-    assert "truncated 500 more lines" in user
-    assert PROMPT_VERSION == "v15"
+    assert "truncated 501 more lines" in user
+    assert PROMPT_VERSION == "v16"
 
 
 def test_total_size_capped_proportionally():
@@ -369,7 +370,7 @@ def test_repository_context_is_bounded_and_marked_as_untrusted_source():
     assert "0| source 0" in context
     assert "599| source 599" in context
     assert "600| source 600" not in context
-    assert PROMPT_VERSION == "v15"
+    assert PROMPT_VERSION == "v16"
 
 
 def test_prompt_requires_supplied_evidence_for_cross_file_claims():
@@ -377,7 +378,7 @@ def test_prompt_requires_supplied_evidence_for_cross_file_claims():
         "content"
     ]
 
-    assert PROMPT_VERSION == "v15"
+    assert PROMPT_VERSION == "v16"
     assert "may be reported only\nwhen the relevant definition" in system
     assert "If needed evidence is absent or you cannot verify it, omit the finding" in system
 
@@ -427,3 +428,84 @@ def test_v9_drops_silence_anchors_keeps_v8_payload():
     m8, m9 = build_messages_v8("t", "b", files), build_messages_v9("t", "b", files)
     assert m8[1] == m9[1]  # user payload byte-identical — single variable
     assert m9[0]["content"] is SYSTEM_V9
+
+
+def test_compute_caps_redistributes_unused_cap_from_tiny_patches():
+    """Regression #610: floors were reserved per file and never
+    returned when a tiny patch used 1 of its reserved lines, so
+    100x1-line + 1x3000-line capped the big file at ~98 lines and
+    left 1302 of the 1500 budget lines unsent — the largest,
+    riskiest file got ~7% of its diff reviewed. Clamp each cap to
+    its own line count and water-fill the freed lines to files
+    still over cap, preserving the MIN_FILE_LINES floor."""
+    counts = [1] * 100 + [3000]
+    caps = _compute_caps(_files(counts))
+    # Tiny patches keep their floor (>=1 actual line; cap clamped
+    # to their own size is fine — _truncate sends whole patches).
+    assert all(c >= 1 for c in caps[:100])
+    # The big file absorbs (almost) the whole budget.
+    assert caps[-1] >= 1300, caps[-1]
+    assert sum(caps) <= MAX_TOTAL_LINES
+    # Lines actually sent: tiny patches fully, big file up to cap.
+    sent = sum(min(c, n) for c, n in zip(caps, counts))
+    assert sent >= 1400
+
+
+def test_v15_followup_summary_scoped_to_update_diff():
+    """Regression #634: follow-up rounds summarize only the
+    incremental diff since the last reviewed head, not the whole
+    PR — instruction and diff travel together, and neither appears
+    on a first-round (no update_diff) build."""
+    files = [{"path": "src/a.py", "patch": "@@ -1 +1 @@\n-old\n+new"}]
+    update = [{"path": "src/a.py", "patch": "@@ -1 +1 @@\n-x\n+y"}]
+    first = build_messages_v15("t", "b", files)
+    assert "update_diff" not in first[1]["content"]
+    assert "instead summarize" not in first[0]["content"]
+    follow = build_messages_v15("t", "b", files, update_diff=update)
+    payload = _payload(follow[1]["content"])
+    assert payload["update_diff"] == [{"path": "src/a.py", "patch": "@@ -1 +1 @@\n-x\n+y"}]
+    assert "instead summarize" in follow[0]["content"]
+    assert "update_diff" in follow[0]["content"]
+
+
+def test_truncation_marker_counts_toward_total_budget():
+    """Regression #658: the ``... [truncated N more lines]`` marker
+    is a real payload line. Emitting cap content lines PLUS the
+    marker made every truncated file exceed its cap by one, so a
+    200-file over-budget PR sent MAX_TOTAL_LINES + 200 lines despite
+    ``build_payload_files`` promising total <= MAX_TOTAL_LINES.
+    The marker now counts inside the cap, and the omitted count
+    includes the displaced content line."""
+    files = [
+        {"path": f"f{i}.py", "patch": "\n".join(f"+x {j}" for j in range(50))}
+        for i in range(200)
+    ]
+    payload = _payload(build_messages("t", "b", files)[1]["content"])
+    diff_lines = sum(len(f["patch"].splitlines()) for f in payload["files"])
+    assert diff_lines <= MAX_TOTAL_LINES, diff_lines
+    assert all("truncated" in f["patch"] for f in payload["files"])
+    # Single-file pin: cap content + marker == cap lines in total,
+    # and the omitted count covers the displaced line too.
+    patch = "\n".join(f"+line {i}" for i in range(10))
+    out = _truncate(patch, 3).splitlines()
+    assert len(out) == 3
+    assert out[-1] == "... [truncated 8 more lines]"
+    # Zero/one caps: marker alone, no leading blank line, omitted
+    # counts exactly the lines not sent (reviewer finding).
+    assert _truncate(patch, 1) == "... [truncated 10 more lines]"
+    assert _truncate(patch, 0) == "... [truncated 10 more lines]"
+
+
+def test_v16_prompt_instructs_intent_and_proof():
+    """Regression #659: v16 is the default; its system instructs
+    extract-never-invent proof and names the envelope fields."""
+    from engine.prompt import PROMPT_VERSION_V16, SYSTEM_V16, build_messages_v16
+
+    assert PROMPT_VERSION == "v16" == PROMPT_VERSION_V16
+    msgs = build_messages_v16("t", "b", [{"path": "a.py", "patch": "+x"}])
+    content = msgs[0]["content"]
+    assert content is SYSTEM_V16 or content.startswith(SYSTEM_V16)
+    assert '"intent"' in SYSTEM_V16
+    assert '"proof"' in SYSTEM_V16
+    assert "never invent" in SYSTEM_V16.lower()
+    assert "No proof attached" in SYSTEM_V16

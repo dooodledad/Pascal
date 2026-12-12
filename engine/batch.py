@@ -174,10 +174,18 @@ def _record(key: str, batch_id: str) -> None:
 
 
 def _clear(key: str) -> None:
+    """Drop a claim file. FS faults are logged, never raised (#657):
+    a stuck claim is recoverable by reconcile (which drops claims
+    whose answer is already cached), whereas a raw OSError escaping
+    call() mid-completion would discard a filed answer and trigger
+    a second synchronous spend on fallthrough."""
     try:
         _claim_path(key).unlink()
     except FileNotFoundError:
         pass
+    except OSError as e:
+        logger.warning("batch claim clear failed for %s (%s) — claim "
+                       "kept; reconcile will retry", key, e)
 
 
 def _extract(body, batch_id: str, custom_id: str) -> str:
@@ -273,7 +281,24 @@ def call(base_url: str, api_key: str, model: str, custom_id: str,
             # claim and let the chain answer this request.
             raise BatchError(f"batch submit returned HTTP {status} "
                              f"without a usable id")
-        _record(custom_id, batch_id)
+        try:
+            _record(custom_id, batch_id)
+        except OSError as e:
+            # The submit SUCCEEDED (202) — this id is the only handle
+            # to a billed batch. Log it at error level and carry it
+            # in the ambiguous-fate BatchError so it survives even if
+            # logs are lost (#657). The claim file stays with a null
+            # batch_id: do NOT delete+resubmit (that duplicates the
+            # billed batch); recover the handle from the log/message.
+            logger.error(
+                "batch %s submitted for %s but recording it failed "
+                "(%s) — recover via this id; do not resubmit",
+                batch_id, custom_id, e)
+            raise BatchError(
+                f"batch {batch_id} submitted for {custom_id} but "
+                f"recording it failed ({e}); claim kept with null id "
+                f"— recover via batch id {batch_id}, do not "
+                f"delete+resubmit") from e
         logger.info("batch %s submitted for %s via %s", batch_id, custom_id, model)
 
     deadline = time.monotonic() + wait_s

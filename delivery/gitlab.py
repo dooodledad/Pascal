@@ -157,14 +157,8 @@ class GitLabClient:
             ],
         }
 
-    def list_pull_files(
-        self, repo: str, number: int, installation_id: int
-    ) -> list[dict]:
-        self._validate_number(number)
-        diffs = self._paged_dicts(
-            f"/projects/{self._project_path(repo)}/merge_requests/{number}/diffs",
-            {},
-        )
+    @staticmethod
+    def _diffs_to_files(diffs: list[dict]) -> list[dict]:
         files = []
         for diff in diffs:
             filename = diff.get("new_path") or diff.get("old_path") or ""
@@ -183,6 +177,36 @@ class GitLabClient:
                 patch = ""
             files.append({"filename": filename, "patch": patch})
         return files
+
+    def list_pull_files(
+        self, repo: str, number: int, installation_id: int
+    ) -> list[dict]:
+        self._validate_number(number)
+        diffs = self._paged_dicts(
+            f"/projects/{self._project_path(repo)}/merge_requests/{number}/diffs",
+            {},
+        )
+        return self._diffs_to_files(diffs)
+
+    def compare_pull_files(
+        self, repo: str, number: int, installation_id: int,
+        prev_head_sha: str, head_sha: str,
+    ) -> list[dict]:
+        """Diffs between two pinned refs (incremental diff, #634)."""
+        self._validate_number(number)
+        for sha in (prev_head_sha, head_sha):
+            if not isinstance(sha, str) or not _SHA_RE.fullmatch(sha):
+                raise ValueError("compare ref must be a 40- or 64-character hex SHA")
+        result = self._api_json(
+            "GET",
+            f"/projects/{self._project_path(repo)}/repository/compare?"
+            + urlencode({"from": prev_head_sha, "to": head_sha}),
+        )
+        if not isinstance(result, dict) or not isinstance(result.get("diffs"), list):
+            raise ValueError("GitLab returned an invalid compare record")
+        if any(not isinstance(d, dict) for d in result["diffs"]):
+            raise ValueError("GitLab returned an invalid compare record")
+        return self._diffs_to_files(result["diffs"])
 
     def get_file_contents(
         self, repo: str, path: str, ref: str, installation_id: int

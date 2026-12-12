@@ -10,7 +10,7 @@ from .budget import SpendAttemptUnsettled
 from .client import chat
 from .config import Settings
 from .gate import apply_gate, filter_added_line_comments, filter_expert_agreement
-from .prompt import EXPERT_SYSTEMS, PROMPT_VERSION_CHECKLIST, build_messages, build_messages_expert, build_messages_v7, build_messages_v8, build_messages_v9, build_messages_v11, build_messages_v12, build_messages_v14, build_messages_v15, build_messages_checklist
+from .prompt import EXPERT_SYSTEMS, PROMPT_VERSION_CHECKLIST, build_messages, build_messages_expert, build_messages_v7, build_messages_v8, build_messages_v9, build_messages_v11, build_messages_v12, build_messages_v14, build_messages_v15, build_messages_v16, build_messages_checklist
 from .schema import Comment
 from .executor import ephemeral_workspace, parse_check_command, run_check
 from .verify import VERIFY_PROMPT_VERSION, build_verify_messages
@@ -95,6 +95,8 @@ def _builder_parser(prompt_version: str):
         return build_messages_v14, "v8"
     if prompt_version == "v15":
         return build_messages_v15, "v15"
+    if prompt_version == "v16":
+        return build_messages_v16, "v15"
     return build_messages, "v8"  # v8 parser tolerates findings without quotes
 
 
@@ -105,7 +107,7 @@ def _parse_versioned(kind: str, text: str, pr: dict) -> list[dict]:
         summary, findings, extras = parse_review_v15(text, pr)
         if summary and not pr.get("summary"):
             pr["summary"] = summary
-        for key in ("effort", "merge_risk"):
+        for key in ("effort", "merge_risk", "intent", "proof"):
             if key in extras and key not in pr:
                 pr[key] = extras[key]
         return findings
@@ -259,6 +261,14 @@ def parse_review_v15(text: str, pr: dict) -> tuple[str, list[dict], dict]:
                     "low", "medium", "high",
                 ):
                     extras["merge_risk"] = risk.strip().lower()
+                # Structured intent/proof (#659): same validation
+                # posture — strings only (bools are not str, so the
+                # isinstance check drops them), stripped, non-blank.
+                # Caps are applied again at storage in the worker.
+                for field in ("intent", "proof"):
+                    value = data.get(field)
+                    if isinstance(value, str) and value.strip():
+                        extras[field] = value.strip()
                 return (
                     summary if isinstance(summary, str) else "",
                     [d for d in raw if isinstance(d, dict)],
@@ -391,26 +401,54 @@ def _apply_verification(
         return fail("invalid JSON in verify output")
     if not isinstance(data, list):
         return fail("verify verdicts not a list")
+    # Per-item tolerance (#656): a cosmetic deviation in one
+    # verdict (capitalized "Confirmed", digit-string index) must
+    # not discard valid verdicts for the others — in particular an
+    # explicit refutation. Parse tolerantly, skip only the
+    # malformed item, and fail open (keep, flagged) solely for
+    # indices with no usable verdict.
     verdicts = {}
+    malformed = 0
     for item in data:
         if not isinstance(item, dict):
-            return fail("malformed verdict item")
+            malformed += 1
+            continue
         idx = item.get("index")
+        if isinstance(idx, str) and idx.strip().removeprefix("-").isdecimal():
+            # removeprefix/isdecimal (not lstrip/isdigit): "--1"
+            # and non-decimal digits like "²" must not reach int().
+            idx = int(idx.strip())
         if isinstance(idx, bool) or not isinstance(idx, int):
-            return fail("malformed verdict index")
+            malformed += 1
+            continue
+        if not 0 <= idx < len(comments):
+            malformed += 1
+            continue
         v = item.get("verdict")
         ev = item.get("evidence")
+        v = v.strip().lower() if isinstance(v, str) else v
         if v not in ("confirmed", "refuted") or not isinstance(ev, str) or not ev.strip():
-            return fail("malformed verdict")
+            malformed += 1
+            continue
         verdicts[idx] = (v, ev)
-    if set(verdicts.keys()) != set(range(len(comments))):
-        return fail("verdict index mismatch")
+    uncovered = [i for i in range(len(comments)) if i not in verdicts]
+    if malformed or uncovered:
+        pr["verify_failed"] = True
+        logger.warning(
+            "verification partial (%d malformed verdict(s), %d "
+            "finding(s) with no usable verdict); refutations honored, "
+            "uncovered findings kept unverified",
+            malformed, len(uncovered),
+        )
     kept = []
     for i, c in enumerate(comments):
-        v, ev = verdicts[i]
-        if v == "confirmed":
+        verdict = verdicts.get(i)
+        if verdict is None or verdict[0] == "confirmed":
             kept.append(c)
     if not kept:
+        # Every finding explicitly refuted (or none uncovered and
+        # none confirmed): fail open as before (#148) — an
+        # all-refuted pass returning [] hid a broken verifier.
         return fail("all findings refuted")
     return kept
 
@@ -437,7 +475,10 @@ def review_pr(pr: dict, settings: Settings, *, budget=None) -> list[Comment]:
         build, kind = build_messages_checklist, "v8"
         chat_version = PROMPT_VERSION_CHECKLIST
 
-    messages = build(pr.get("title", ""), pr.get("body") or "", pr.get("files", []), rules=pr.get("rules"), linked_issues=pr.get("linked_issues"), memory=pr.get("feedback_memory"), contracts=pr.get("contracts"))
+    extra = {}
+    if chat_version in ("v15", "v16") and pr.get("update_diff"):
+        extra["update_diff"] = pr["update_diff"]
+    messages = build(pr.get("title", ""), pr.get("body") or "", pr.get("files", []), rules=pr.get("rules"), linked_issues=pr.get("linked_issues"), memory=pr.get("feedback_memory"), contracts=pr.get("contracts"), **extra)
     kwargs = {"budget": budget} if budget is not None else {}
     text = chat(messages, settings, chat_version, **kwargs)
     raw_findings = _parse_versioned(kind, text, pr)
@@ -498,18 +539,25 @@ def review_pr_experts(pr: dict, settings: Settings, *, budget=None) -> list[Comm
             memory=pr.get("feedback_memory"), contracts=pr.get("contracts"),
         )
         kwargs = {"budget": batch_budget} if budget is not None else {}
+        # Parse inside the same try as the transport call (#654): a
+        # parse-time crash (deep nesting, giant ints) from one expert
+        # counts as that pass failing under the quorum rule below,
+        # rather than propagating and killing the remaining passes.
         try:
             text = chat(messages, settings, settings.prompt_version, **kwargs)
+            findings = parse_findings_v8(text, pr)
+            comments = [
+                replace(c, expert_origin=category)
+                for c in (to_comment(f) for f in findings)
+                if c is not None
+            ]
         except SpendAttemptUnsettled:
             raise
         except Exception as exc:  # noqa: BLE001 — one specialist down ≠ review down
             logger.warning("expert pass %s failed (%s)", category, type(exc).__name__)
             failures.append(exc)
             continue
-        for finding in parse_findings_v8(text, pr):
-            comment = to_comment(finding)
-            if comment is not None:
-                union.append(replace(comment, expert_origin=category))
+        union.extend(comments)
     if len(categories) - len(failures) < 2:
         # Below the agreement quorum every attributed finding would be
         # dropped anyway — surface the failure instead of a false-clean.

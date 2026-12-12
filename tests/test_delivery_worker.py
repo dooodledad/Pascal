@@ -1591,12 +1591,18 @@ def test_review_body_includes_addressed_section_and_keeps_default(tmp_path):
         {"summary": "Update.", "addressed": addressed}, "COMMENT"
     )
     assert body == (
-        "Update.\n\nAddressed in aaaaaaa:\n- `src/a.py:50` Old bug\n\n"
+        "## Intent\n\nUpdate.\n\n"
+        "## Proof\n\nNo proof attached in the PR description.\n\n"
+        "### Addressed in aaaaaaa:\n\n"
+        "- `src/a.py:50` Old bug\n\n"
         "Pascal at your service 🐶\n\n"
     )
-    # No addressed entries: body composition is unchanged.
+    # No addressed entries: body composition is unchanged apart from
+    # the section heading (#635 readable formatting).
     assert worker._review_body({"summary": "Update."}, "COMMENT") == (
-        "Update.\n\nPascal at your service 🐶\n\n"
+        "## Intent\n\nUpdate.\n\n"
+        "## Proof\n\nNo proof attached in the PR description.\n\n"
+        "Pascal at your service 🐶\n\n"
     )
     assert worker._review_body({}, "COMMENT") == "Pascal at your service 🐶\n\n"
 
@@ -1932,18 +1938,28 @@ def test_review_body_renders_walkthrough_extras(tmp_path):
         {"summary": "Update.", "effort": 3, "merge_risk": "HIGH"}, "COMMENT"
     )
     assert body == (
-        "Update.\n\n**Review effort:** 3/5 · **Merge risk:** high\n\n"
+        "## Intent\n\nUpdate.\n\n"
+        "## Proof\n\nNo proof attached in the PR description.\n\n"
+        "## Review details\n\n"
+        "- **Review effort:** 3/5\n- **Merge risk:** high\n\n"
         "Pascal at your service 🐶\n\n"
     )
     # Invalid stored values never render.
     body = worker._review_body(
         {"summary": "Update.", "effort": 9, "merge_risk": "scary"}, "COMMENT"
     )
-    assert body == "Update.\n\nPascal at your service 🐶\n\n"
+    assert body == (
+        "## Intent\n\nUpdate.\n\n"
+        "## Proof\n\nNo proof attached in the PR description.\n\n"
+        "Pascal at your service 🐶\n\n"
+    )
     body = worker._review_body(
         {"effort": True, "merge_risk": "low"}, "COMMENT"
     )
-    assert body == "**Merge risk:** low\n\nPascal at your service 🐶\n\n"
+    assert body == (
+        "## Review details\n\n- **Merge risk:** low\n\n"
+        "Pascal at your service 🐶\n\n"
+    )
 
 
 class CrossRepoGitHub(RepoRulesGitHub):
@@ -2076,7 +2092,7 @@ def test_worker_prepends_summary_to_posted_review_body(tmp_path, monkeypatch):
 
     assert result is not None and result["status"] == "posted"
     body = github.bodies[0]
-    assert body.startswith("Adds the refund flow and tightens auth.\n\n")
+    assert body.startswith("## Intent\n\nAdds the refund flow and tightens auth.\n\n## Proof\n\n")
     assert "Pascal at your service 🐶\n\n" in body
     assert "<!-- pascal:" in body  # idempotency marker preserved
 
@@ -2531,3 +2547,250 @@ def test_definite_validation_rejection_blocks_immediately(tmp_path, monkeypatch,
     second = worker.run_once(worker_id="second", now=now + 11)
     assert second is None
     assert github.create_count == 1
+
+
+class _UpdateFakeGitHub(FakeGitHub):
+    def __init__(self, head_sha="a" * 40, update_files=None, compare_error=None):
+        super().__init__(head_sha)
+        self.update_files = update_files or []
+        self.compare_error = compare_error
+        self.compare_calls = []
+
+    def compare_pull_files(self, repo, number, installation_id, prev_head_sha, head_sha):
+        self.compare_calls.append((prev_head_sha, head_sha))
+        if self.compare_error is not None:
+            raise self.compare_error
+        return self.update_files
+
+
+def _seed_prior_posted(store, prior_head="b" * 40):
+    prior_job = store.enqueue_review(
+        delivery_id="delivery-prior",
+        payload_sha256="f" * 64,
+        repo="owner/repo",
+        number=17,
+        head_sha=prior_head,
+        installation_id=3,
+        prompt_version=PROMPT_VERSION,
+    )
+    store.save_review_result(
+        prior_job.job_id, "marker-prior",
+        {"summary": "old", "comments": []}, state="ready",
+    )
+    store.mark_review_posted(prior_job.job_id, "marker-prior", 7)
+    return prior_job
+
+
+def _capturing_review(store, seen):
+    def review(pr, _settings, *, budget):
+        seen.append(dict(pr))
+        return _fake_review(store)(pr, _settings, budget=budget)
+
+    return review
+
+
+def test_followup_review_scopes_summary_to_update_diff(tmp_path, monkeypatch):
+    """Regression #634: a second round hands the engine the
+    incremental diff since the last posted head plus the prior
+    head SHA, and stores the update file list for rendering."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    _seed_prior_posted(store)
+    update = [{"filename": "src/a.py", "patch": "@@ -1 +1 @@\n-x\n+y"}]
+    github = _UpdateFakeGitHub(update_files=update)
+    seen = []
+    monkeypatch.setattr(
+        "delivery.worker.review_pr", _capturing_review(store, seen)
+    )
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, github), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "dry_run"
+    assert github.compare_calls == [("b" * 40, "a" * 40)]
+    assert seen and seen[0].get("update_diff") == update
+    assert seen[0].get("previous_head_sha") == "b" * 40
+    stored = store.get_review_result(job.job_id)
+    assert stored["result"]["previous_head_sha"] == "b" * 40
+    assert stored["result"]["update_files"] == ["src/a.py"]
+
+
+def test_followup_compare_failure_falls_back_to_full_summary(tmp_path, monkeypatch):
+    """Regression #634: a compare failure must not sink the review —
+    the engine gets no update_diff and the result carries none."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    _seed_prior_posted(store)
+    github = _UpdateFakeGitHub(compare_error=RuntimeError("compare down"))
+    seen = []
+    monkeypatch.setattr(
+        "delivery.worker.review_pr", _capturing_review(store, seen)
+    )
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, github), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "dry_run"
+    assert seen and "update_diff" not in seen[0]
+    stored = store.get_review_result(job.job_id)
+    assert "previous_head_sha" not in stored["result"]
+    assert "update_files" not in stored["result"]
+
+
+def test_first_round_review_has_no_update_scope(tmp_path, monkeypatch):
+    """Regression #634: no prior posted review means no compare
+    call, no update_diff, and no stored update metadata."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    github = _UpdateFakeGitHub(
+        update_files=[{"filename": "src/a.py", "patch": "@@ -1 +1 @@\n-x\n+y"}]
+    )
+    seen = []
+    monkeypatch.setattr(
+        "delivery.worker.review_pr", _capturing_review(store, seen)
+    )
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, github), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "dry_run"
+    assert github.compare_calls == []
+    assert seen and "update_diff" not in seen[0]
+    stored = store.get_review_result(job.job_id)
+    assert "previous_head_sha" not in stored["result"]
+
+
+def test_review_body_lists_changed_files_since_last_review():
+    """Regression #634: the posted body names the actual incremental
+    changes instead of re-narrating the whole PR."""
+    worker = DeliveryWorker.__new__(DeliveryWorker)
+    worker.review_body = "Approved."
+    worker.comment_body = "Review posted."
+    body = worker._review_body(
+        {
+            "summary": "Guarded the retry path.",
+            "previous_head_sha": "b" * 40,
+            "update_files": ["src/a.py", "src/b.py"],
+        },
+        "COMMENT",
+    )
+    assert body.startswith("## Intent\n\nGuarded the retry path.")
+    assert "## Changes since last review" in body
+    assert "- `src/a.py`" in body
+    assert "- `src/b.py`" in body
+
+
+def test_review_body_renders_intent_and_proof_sections():
+    """Regression #659: distinct Intent/Proof sections at the top;
+    legacy summary renders as Intent; malformed stored fields drop;
+    missing proof renders the explicit line without findings."""
+    worker = DeliveryWorker.__new__(DeliveryWorker)
+    worker.review_body = "Approved."
+    worker.comment_body = "Review posted."
+    body = worker._review_body(
+        {
+            "intent": "Fixes the refund double-submit.",
+            "proof": "- e2e `tests/test_refunds.py`",
+            "summary": "Legacy blob.",
+        },
+        "COMMENT",
+    )
+    assert body.startswith("## Intent\n\nFixes the refund double-submit.")
+    assert "## Proof\n\n- e2e `tests/test_refunds.py`" in body
+    assert "Legacy blob." not in body
+    # Legacy stored result (summary only) renders as Intent.
+    legacy = worker._review_body({"summary": "Legacy blob."}, "COMMENT")
+    assert legacy.startswith("## Intent\n\nLegacy blob.")
+    assert "No proof attached in the PR description." in legacy
+    # Malformed stored values never inject free text.
+    bad = worker._review_body(
+        {"intent": 42, "proof": True, "summary": ["x"]}, "APPROVE"
+    )
+    assert "## Intent" not in bad
+    assert "## Proof" not in bad
+    assert bad.startswith("Approved.")
+    # Malformed proof under a valid intent must not leak either.
+    bad2 = worker._review_body(
+        {"intent": "Real intent.", "proof": True}, "COMMENT"
+    )
+    assert "True" not in bad2
+    assert "No proof attached in the PR description." in bad2
+    # Proof without intent still renders (reviewer finding).
+    proof_only = worker._review_body(
+        {"intent": "", "proof": "- screenshot attached"}, "COMMENT"
+    )
+    assert "## Intent" not in proof_only
+    assert "## Proof\n\n- screenshot attached" in proof_only
+    assert "No proof attached" not in proof_only
+
+
+def test_worker_stores_intent_and_proof_with_caps(tmp_path, monkeypatch):
+    """Regression #659: worker stores validated intent/proof from
+    the engine extras, each under its own cap."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+
+    def intent_review(pr, settings, *, budget):
+        pr["intent"] = "i" * 900
+        pr["proof"] = "p" * 3000
+        return _fake_review(store)(pr, settings, budget=budget)
+
+    monkeypatch.setattr("delivery.worker.review_pr", intent_review)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "dry_run"
+    stored = store.get_review_result(job.job_id)["result"]
+    assert len(stored["intent"]) == 600
+    assert len(stored["proof"]) == 1200
+
+
+def test_label_skipped_pr_pays_only_for_the_config_fetch(tmp_path, monkeypatch):
+    """Regression #652: the skip decision needs only review.toml.
+    A label-skipped PR must not pay for the rules listing, rule
+    files, auto files, or contracts — those fetches happen only
+    for PRs that will actually be reviewed."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+
+    def fail_review(pr, settings, *, budget):
+        raise AssertionError("label-skipped PR must not be reviewed")
+
+    monkeypatch.setattr("delivery.worker.review_pr", fail_review)
+    fetched = []
+    listed = []
+
+    class RecordingGitHub(RepoRulesGitHub):
+        def get_file_contents(self, repo, path, ref, installation_id):
+            fetched.append(path)
+            return super().get_file_contents(repo, path, ref, installation_id)
+
+        def list_directory(self, repo, path, ref, installation_id):
+            listed.append(path)
+            return super().list_directory(repo, path, ref, installation_id)
+
+    github = RecordingGitHub(
+        files={
+            ".pascal/review.toml": 'skip_labels = ["skip-review"]\ncontext_files = ["CONTRACT.md"]\n',
+            ".pascal/rules/db.md": "Never raw SQL.\n",
+            "AGENTS.md": "Always add tests.\n",
+            "CONTRACT.md": "Contract text.\n",
+        },
+        labels=["skip-review"],
+    )
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, github), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "skipped"
+    assert fetched == [".pascal/review.toml"]
+    assert listed == []

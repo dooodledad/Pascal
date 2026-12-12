@@ -25,9 +25,14 @@ from engine.config import KNOWN_PASS_MODES, Settings, configure_logging, load_do
 from engine.prompt import PROMPT_VERSION
 from engine.reviewer import review_pr
 from engine.linked_issues import fetch_linked_issues, parse_linked_issue_numbers
-from engine.rules import effective_settings, fetch_repo_rules, rules_for_files
+from engine.rules import (
+    effective_settings,
+    fetch_repo_config,
+    fetch_repo_rules,
+    rules_for_files,
+)
 
-from engine.budget import ReviewBudget, RpcBudgetExceeded, SpendAttemptUnsettled
+from engine.budget import ReviewBudget, RpcBudgetExceeded, SpendAttemptUnsettled, SpendBreachError
 from .github import GitHubApp
 from .gitlab import GitLabClient
 from .platform import DeliveryClient
@@ -93,6 +98,13 @@ def _retention_days_seconds_finite(retention_days: int | float) -> bool:
     except OverflowError:
         return False
 _SUMMARY_MAX_CHARS = 1500
+# Per-field caps for the structured walkthrough fields (#659): intent
+# stays a short plain-language problem statement; proof may carry
+# test names/media links/log excerpts but stays bounded so long logs
+# cannot crowd out the rest of the posted body.
+_INTENT_MAX_CHARS = 600
+_PROOF_MAX_CHARS = 1200
+_NO_PROOF_LINE = "No proof attached in the PR description."
 
 
 def _valid_spend_attempt(attempt: dict) -> bool:
@@ -586,11 +598,14 @@ class DeliveryWorker:
             RpcBudgetExceeded,
             OverBudgetError,
             UnpriceableRoute,
+            SpendBreachError,
         ) as exc:
-            # All four are deterministic pre-send refusals (zero spend,
-            # zero reservations): retrying the lease burns every attempt
-            # at ``pending`` before dead-lettering, so block now with a
-            # failure status like the store-side budget refusal (#360).
+            # All five are deterministic refusals: retrying the lease
+            # burns every attempt at ``pending`` before dead-lettering,
+            # so block now with a failure status like the store-side
+            # budget refusal (#360). SpendBreachError (#655) differs
+            # only in that spend WAS committed (as a durable breach) —
+            # still terminal, still not retryable.
             logger.warning(
                 "review job %s blocked before a billable send (%s)",
                 claim.job_id,
@@ -601,6 +616,7 @@ class DeliveryWorker:
                 RpcBudgetExceeded: "budget exceeded",
                 OverBudgetError: "budget exceeded",
                 UnpriceableRoute: "unpriceable route",
+                SpendBreachError: "budget exceeded",
             }.get(type(exc), type(exc).__name__)
             self._post_review_status(
                 claim, "failure", f"Pascal review blocked: {reason}"
@@ -952,7 +968,11 @@ class DeliveryWorker:
         # Per-repo config/rules come from the PR's base SHA: a PR author
         # must not be able to weaken their own review (or inject rules)
         # by editing .pascal/ files in the same PR. Best-effort inside.
-        repo_config, repo_rules, repo_contracts = self._repo_config_and_rules(claim, pull)
+        # The label-skip decision needs only the config (#652): fetch
+        # review.toml first, decide, and fetch rules/contracts only
+        # for PRs that will actually be reviewed — a skipped WIP PR
+        # re-queued on every push otherwise burns ~15-54 API calls.
+        repo_config = self._repo_config(claim, pull)
         labels = _label_names(pull)
         # always_review wins over skip when both match. Label
         # matching is case-insensitive on both sides (#604): GitHub
@@ -967,6 +987,9 @@ class DeliveryWorker:
             if not self._finish(claim, now=now, state="complete"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "skipped"}
+        repo_rules, repo_contracts = self._repo_rules_and_contracts(
+            claim, pull, repo_config
+        )
         self._poll_reaction_feedback(claim)
         files = self.github.list_pull_files(
             claim.repo, claim.number, claim.installation_id
@@ -1022,9 +1045,22 @@ class DeliveryWorker:
             prompt_version=claim.prompt_version,
             pass_mode=resolved_mode,
         )
+        # Follow-up rounds (#634): when a prior review was posted for
+        # a different head, scope the summary to the incremental diff
+        # since that head. Findings still anchor to the full PR diff.
+        previous_head_sha, update_files = self._update_scope(claim)
+        if update_files:
+            pr["update_diff"] = update_files
+            pr["previous_head_sha"] = previous_head_sha
         findings = review_pr(pr, run_settings, budget=budget)
         summary = pr.get("summary")
         summary = summary.strip()[:_SUMMARY_MAX_CHARS] if isinstance(summary, str) else ""
+        # Structured intent/proof (#659), capped per field at storage;
+        # re-validated again at render time in _review_body.
+        _intent = pr.get("intent")
+        intent = _intent.strip()[:_INTENT_MAX_CHARS] if isinstance(_intent, str) else ""
+        _proof = pr.get("proof")
+        proof = _proof.strip()[:_PROOF_MAX_CHARS] if isinstance(_proof, str) else ""
         inline, rejected = build_inline_comments(findings, files)
         addressed = self._addressed_findings(claim, inline)
         attestation = self._attestation(claim)
@@ -1055,9 +1091,16 @@ class DeliveryWorker:
             "outcome": outcome,
             "addressed": addressed,
             "verify_failed": bool(pr.get("verify_failed")),
+            **({"intent": intent} if intent else {}),
+            **({"proof": proof} if proof else {}),
             "effort": pr.get("effort"),
             "merge_risk": pr.get("merge_risk"),
         }
+        if update_files:
+            result["previous_head_sha"] = previous_head_sha
+            result["update_files"] = [
+                f["filename"] for f in update_files[:50]
+            ]
         self.store.save_review_result(claim.job_id, marker, result, state=state)
         if state == "blocked":
             if not self._finish(claim, now=now, state="blocked"):
@@ -1089,13 +1132,26 @@ class DeliveryWorker:
             }
         return self._deliver(claim, marker, result, "ready", now)
 
-    def _repo_config_and_rules(self, claim: JobClaim, pull: dict):
-        """Repo .pascal config + rules at the base SHA (never the PR head)."""
+    def _repo_base_sha(self, pull: dict):
         base = pull.get("base") if isinstance(pull, dict) else None
-        base_sha = base.get("sha") if isinstance(base, dict) else None
-        return fetch_repo_rules(
-            self.github, claim.repo, base_sha, claim.installation_id
+        return base.get("sha") if isinstance(base, dict) else None
+
+    def _repo_config(self, claim: JobClaim, pull: dict):
+        """Repo .pascal config at the base SHA (never the PR head)."""
+        return fetch_repo_config(
+            self.github, claim.repo, self._repo_base_sha(pull), claim.installation_id
         )
+
+    def _repo_rules_and_contracts(self, claim: JobClaim, pull: dict, config):
+        """Repo rules + contracts at the base SHA, config pre-fetched."""
+        _config, rules, contracts = fetch_repo_rules(
+            self.github,
+            claim.repo,
+            self._repo_base_sha(pull),
+            claim.installation_id,
+            config=config,
+        )
+        return rules, contracts
 
     def _cross_repo_context(self, claim: JobClaim, files: list[dict], config) -> list[dict]:
         """Call-site context from config-linked sibling repos (#30 v1).
@@ -1242,6 +1298,53 @@ class DeliveryWorker:
             f["context"] = kept
             budget -= len(kept)
 
+    def _update_scope(self, claim: JobClaim) -> tuple[str, list[dict]]:
+        """Follow-up scope (#634): (previous_head_sha, update_files).
+
+        Best-effort like the addressed annotation: any failure (no
+        prior posted review, client without compare, compare error,
+        malformed rows) degrades to ("", []) so the review falls back
+        to the full-PR summary instead of failing.
+        """
+        try:
+            prior = self.store.previous_review_result(
+                claim.repo, claim.number, exclude_head_sha=claim.head_sha
+            )
+        except Exception:  # noqa: BLE001 — follow-up scope is best-effort
+            logger.debug("follow-up scope lookup skipped for %s#%s", claim.repo, claim.number)
+            return "", []
+        if not prior:
+            return "", []
+        prev_sha = prior.get("head_sha")
+        compare = getattr(self.github, "compare_pull_files", None)
+        if not isinstance(prev_sha, str) or not prev_sha or compare is None:
+            return "", []
+        try:
+            files = compare(
+                claim.repo, claim.number, claim.installation_id,
+                prev_sha, claim.head_sha,
+            )
+        except Exception:  # noqa: BLE001 — compare failure must not sink the review
+            logger.debug("update diff compare skipped for %s#%s", claim.repo, claim.number)
+            return "", []
+        if not isinstance(files, list):
+            return "", []
+        clean = []
+        for f in files:
+            if not isinstance(f, dict):
+                continue
+            name = f.get("filename") or f.get("path")
+            if not isinstance(name, str) or not name:
+                continue
+            patch_text = f.get("patch")
+            clean.append({
+                "filename": name,
+                "patch": patch_text if isinstance(patch_text, str) else "",
+            })
+        if not clean:
+            return "", []
+        return prev_sha, clean
+
     def _addressed_findings(self, claim: JobClaim, inline: list[dict]) -> list[dict]:
         """Prior-head findings no longer present in this review (#21).
 
@@ -1263,22 +1366,65 @@ class DeliveryWorker:
         return find_addressed(prior_comments, inline, claim.head_sha)
 
     def _review_body(self, result: dict, event: str) -> str:
+        # Readable sectioned layout (#635): headings with bullet
+        # paragraphs replace the old single-paragraph concatenation,
+        # which rendered summary + effort/risk + addressed findings
+        # as one wall of text. Section content and validation are
+        # unchanged — only the presentation differs.
         base = self.review_body if event == "APPROVE" else self.comment_body
         segments: list[str] = []
-        summary = result.get("summary")
-        if isinstance(summary, str) and summary.strip():
-            segments.append(summary.strip())
+        # Intent/Proof first (#659): structured fields win; the legacy
+        # summary renders as Intent for back-compat. Proof renders
+        # independently whenever a valid proof string is stored
+        # (intent is explicitly optional in the prompt, so coupling
+        # would silently drop extracted evidence); the explicit
+        # no-proof line appears only when Intent is shown
+        # (informational only — never a finding). Everything is
+        # re-validated here so legacy/hand-edited stored results
+        # cannot inject free text.
+        _intent = result.get("intent")
+        _summary = result.get("summary")
+        intent_text = ""
+        if isinstance(_intent, str) and _intent.strip():
+            intent_text = _intent.strip()
+        elif isinstance(_summary, str) and _summary.strip():
+            intent_text = _summary.strip()
+        _proof = result.get("proof")
+        proof_text = (
+            _proof.strip() if isinstance(_proof, str) and _proof.strip() else ""
+        )
+        if intent_text:
+            segments.append(f"## Intent\n\n{intent_text}")
+        if proof_text:
+            segments.append(f"## Proof\n\n{proof_text}")
+        elif intent_text:
+            segments.append(f"## Proof\n\n{_NO_PROOF_LINE}")
+        # Follow-up rounds (#634): name the files that changed since
+        # the last reviewed head so the reader sees the increment
+        # instead of a fresh whole-PR narrative. Validated at render
+        # time like every other stored field.
+        update_files = result.get("update_files")
+        if isinstance(update_files, list) and update_files:
+            names = [
+                name for name in update_files[:50]
+                if isinstance(name, str) and name
+            ]
+            if names:
+                segments.append(
+                    "## Changes since last review\n\n"
+                    + "\n".join(f"- `{name}`" for name in names)
+                )
         # Walkthrough extras (#28): validated again at render time so
         # legacy/hand-edited stored results cannot inject free text.
         walk_parts = []
         effort = result.get("effort")
         if isinstance(effort, int) and not isinstance(effort, bool) and 1 <= effort <= 5:
-            walk_parts.append(f"**Review effort:** {effort}/5")
+            walk_parts.append(f"- **Review effort:** {effort}/5")
         risk = result.get("merge_risk")
         if isinstance(risk, str) and risk.strip().lower() in ("low", "medium", "high"):
-            walk_parts.append(f"**Merge risk:** {risk.strip().lower()}")
+            walk_parts.append(f"- **Merge risk:** {risk.strip().lower()}")
         if walk_parts:
-            segments.append(" · ".join(walk_parts))
+            segments.append("## Review details\n\n" + "\n".join(walk_parts))
         addressed = result.get("addressed")
         if isinstance(addressed, list) and addressed:
             lines = []
@@ -1297,10 +1443,10 @@ class DeliveryWorker:
                     head_sha = entry["head_sha"]
             if lines:
                 heading = (
-                    f"Addressed in {head_sha[:7]}:" if head_sha
-                    else "Addressed in this update:"
+                    f"### Addressed in {head_sha[:7]}:" if head_sha
+                    else "### Addressed in this update:"
                 )
-                segments.append(heading + "\n" + "\n".join(lines))
+                segments.append(heading + "\n\n" + "\n".join(lines))
         segments.append(base)
         return "\n\n".join(segments)
 
