@@ -50,6 +50,20 @@ def test_dockerfile_runs_nonroot_with_deps_split():
     assert "httpx2" in Path("requirements-dev.txt").read_text()
 
 
+def test_both_loopback_curls_bypass_proxy():
+    """Regression #701 (+ #531 follow-up): both loopback curl probes —
+    the Dockerfile HEALTHCHECK and the entrypoint's readiness wait —
+    must bypass any http_proxy from the environment, or a proxied
+    deployment routes the health probe to the proxy and fails
+    against a healthy server."""
+    from pathlib import Path
+
+    dockerfile = Path("Dockerfile").read_text()
+    assert 'curl -fsS --noproxy "127.0.0.1" http://127.0.0.1:' in dockerfile
+    entrypoint = Path("delivery/entrypoint.sh").read_text()
+    assert 'curl -fsS --noproxy "127.0.0.1" http://127.0.0.1:' in entrypoint
+
+
 def test_healthz_ok(tmp_path):
     """The health endpoint the entrypoint waits on returns 200."""
     store = DeliveryStore(str(tmp_path / "delivery.sqlite3"))

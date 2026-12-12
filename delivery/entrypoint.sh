@@ -34,6 +34,9 @@ trap '_shutdown' TERM INT
 SERVER_PID=$!
 
 # Wait for the server to be ready before starting the worker.
+# (--noproxy: curl honours http_proxy; in proxied environments the
+# loopback probe would otherwise be routed to the proxy and fail
+# against a healthy server — #701, same flaw class as #531.)
 # A server that died at startup can never answer /healthz: stop waiting
 # immediately and surface its exit code instead of spinning 30s (#94).
 # True if PID $1 is gone or a zombie. A zombie still answers kill -0,
@@ -58,7 +61,7 @@ _server_exited() {
 }
 
 i=0
-while ! curl -fsS http://127.0.0.1:${GITHUB_WEBHOOK_PORT:-8765}/healthz >/dev/null 2>&1; do
+while ! curl -fsS --noproxy "127.0.0.1" http://127.0.0.1:${GITHUB_WEBHOOK_PORT:-8765}/healthz >/dev/null 2>&1; do
     if _server_exited; then
         SERVER_RC=0
         wait "$SERVER_PID" || SERVER_RC=$?
