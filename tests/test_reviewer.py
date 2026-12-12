@@ -595,3 +595,40 @@ def test_verify_weird_digit_string_indices_skipped(monkeypatch, caplog):
     assert titles == ["KeepMe"]  # uncovered -> kept; refuted dropped
     assert pr.get("verify_failed") is True
     assert "malformed" in caplog.text
+
+
+def test_review_pr_experts_parse_crash_counts_as_failed_pass(monkeypatch):
+    """Regression #654: a parse-time crash (deeply nested JSON →
+    RecursionError) from one expert must count as that pass failing
+    under the quorum rule — not propagate and kill the review
+    before the remaining specialists run."""
+    deep = "[" * 2000 + "]" * 2000
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        system = messages[0]["content"]
+        if "specializing in CORRECTNESS" in system:
+            return deep
+        if "specializing in SECURITY" in system:
+            return _finding(10, "same bug", 0.9)
+        return _finding(10, "same bug", 0.85)
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    out = reviewer.review_pr(_expert_pr(), _settings(pass_mode="experts"))
+    assert [c.title for c in out] == ["same bug"]
+    assert [(c.title, c.expert_origin) for c in out] == [("same bug", "security")]
+
+
+def test_review_pr_experts_parse_crashes_below_quorum_propagate(monkeypatch):
+    """Regression #654: when parse crashes leave fewer than two
+    successful passes, the first parse failure propagates instead
+    of a false-clean empty review."""
+    deep = "[" * 2000 + "]" * 2000
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        if "specializing in PERFORMANCE" in messages[0]["content"]:
+            return deep
+        raise RuntimeError("route down")
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    with __import__("pytest").raises(RuntimeError, match="route down"):
+        reviewer.review_pr(_expert_pr(), _settings(pass_mode="experts"))
