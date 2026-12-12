@@ -401,26 +401,54 @@ def _apply_verification(
         return fail("invalid JSON in verify output")
     if not isinstance(data, list):
         return fail("verify verdicts not a list")
+    # Per-item tolerance (#656): a cosmetic deviation in one
+    # verdict (capitalized "Confirmed", digit-string index) must
+    # not discard valid verdicts for the others — in particular an
+    # explicit refutation. Parse tolerantly, skip only the
+    # malformed item, and fail open (keep, flagged) solely for
+    # indices with no usable verdict.
     verdicts = {}
+    malformed = 0
     for item in data:
         if not isinstance(item, dict):
-            return fail("malformed verdict item")
+            malformed += 1
+            continue
         idx = item.get("index")
+        if isinstance(idx, str) and idx.strip().removeprefix("-").isdecimal():
+            # removeprefix/isdecimal (not lstrip/isdigit): "--1"
+            # and non-decimal digits like "²" must not reach int().
+            idx = int(idx.strip())
         if isinstance(idx, bool) or not isinstance(idx, int):
-            return fail("malformed verdict index")
+            malformed += 1
+            continue
+        if not 0 <= idx < len(comments):
+            malformed += 1
+            continue
         v = item.get("verdict")
         ev = item.get("evidence")
+        v = v.strip().lower() if isinstance(v, str) else v
         if v not in ("confirmed", "refuted") or not isinstance(ev, str) or not ev.strip():
-            return fail("malformed verdict")
+            malformed += 1
+            continue
         verdicts[idx] = (v, ev)
-    if set(verdicts.keys()) != set(range(len(comments))):
-        return fail("verdict index mismatch")
+    uncovered = [i for i in range(len(comments)) if i not in verdicts]
+    if malformed or uncovered:
+        pr["verify_failed"] = True
+        logger.warning(
+            "verification partial (%d malformed verdict(s), %d "
+            "finding(s) with no usable verdict); refutations honored, "
+            "uncovered findings kept unverified",
+            malformed, len(uncovered),
+        )
     kept = []
     for i, c in enumerate(comments):
-        v, ev = verdicts[i]
-        if v == "confirmed":
+        verdict = verdicts.get(i)
+        if verdict is None or verdict[0] == "confirmed":
             kept.append(c)
     if not kept:
+        # Every finding explicitly refuted (or none uncovered and
+        # none confirmed): fail open as before (#148) — an
+        # all-refuted pass returning [] hid a broken verifier.
         return fail("all findings refuted")
     return kept
 
