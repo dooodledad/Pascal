@@ -1591,12 +1591,14 @@ def test_review_body_includes_addressed_section_and_keeps_default(tmp_path):
         {"summary": "Update.", "addressed": addressed}, "COMMENT"
     )
     assert body == (
-        "Update.\n\nAddressed in aaaaaaa:\n- `src/a.py:50` Old bug\n\n"
+        "## Summary\n\nUpdate.\n\n### Addressed in aaaaaaa:\n\n"
+        "- `src/a.py:50` Old bug\n\n"
         "Pascal at your service 🐶\n\n"
     )
-    # No addressed entries: body composition is unchanged.
+    # No addressed entries: body composition is unchanged apart from
+    # the section heading (#635 readable formatting).
     assert worker._review_body({"summary": "Update."}, "COMMENT") == (
-        "Update.\n\nPascal at your service 🐶\n\n"
+        "## Summary\n\nUpdate.\n\nPascal at your service 🐶\n\n"
     )
     assert worker._review_body({}, "COMMENT") == "Pascal at your service 🐶\n\n"
 
@@ -1932,18 +1934,22 @@ def test_review_body_renders_walkthrough_extras(tmp_path):
         {"summary": "Update.", "effort": 3, "merge_risk": "HIGH"}, "COMMENT"
     )
     assert body == (
-        "Update.\n\n**Review effort:** 3/5 · **Merge risk:** high\n\n"
+        "## Summary\n\nUpdate.\n\n## Review details\n\n"
+        "- **Review effort:** 3/5\n- **Merge risk:** high\n\n"
         "Pascal at your service 🐶\n\n"
     )
     # Invalid stored values never render.
     body = worker._review_body(
         {"summary": "Update.", "effort": 9, "merge_risk": "scary"}, "COMMENT"
     )
-    assert body == "Update.\n\nPascal at your service 🐶\n\n"
+    assert body == "## Summary\n\nUpdate.\n\nPascal at your service 🐶\n\n"
     body = worker._review_body(
         {"effort": True, "merge_risk": "low"}, "COMMENT"
     )
-    assert body == "**Merge risk:** low\n\nPascal at your service 🐶\n\n"
+    assert body == (
+        "## Review details\n\n- **Merge risk:** low\n\n"
+        "Pascal at your service 🐶\n\n"
+    )
 
 
 class CrossRepoGitHub(RepoRulesGitHub):
@@ -2076,7 +2082,7 @@ def test_worker_prepends_summary_to_posted_review_body(tmp_path, monkeypatch):
 
     assert result is not None and result["status"] == "posted"
     body = github.bodies[0]
-    assert body.startswith("Adds the refund flow and tightens auth.\n\n")
+    assert body.startswith("## Summary\n\nAdds the refund flow and tightens auth.\n\n")
     assert "Pascal at your service 🐶\n\n" in body
     assert "<!-- pascal:" in body  # idempotency marker preserved
 
