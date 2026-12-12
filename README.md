@@ -242,7 +242,7 @@ RouteSpec("nvidia",    "https://integrate.api.nvidia.com/v1", "z-ai/glm-5.3-flas
 ```
 
 **Selection priority:**
-1. `REVIEW_BASE_URL` + `REVIEW_API_KEY` → explicit single route (experiment hatch)
+1. `REVIEW_BASE_URL` + `REVIEW_API_KEY` → explicit single route (experiment hatch); no `REVIEW_MODEL` → inherits the endpoint's ROUTES candidate (chain head off-table)
 2. `REVIEW_MODEL` → matches any model id inside a route, promotes that route
 3. Default → first keyed route in chain order
 

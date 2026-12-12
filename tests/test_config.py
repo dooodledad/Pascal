@@ -272,6 +272,33 @@ def test_explicit_base_url_pins_single_route(tmp_path, monkeypatch):
     assert len(s.routes) == 1
 
 
+def test_explicit_hatch_without_model_defaults_to_endpoint_routestable_model(tmp_path, monkeypatch):
+    """Regression #746: the documented two-variable hatch (REVIEW_BASE_URL +
+    REVIEW_API_KEY, no REVIEW_MODEL) used to fall back to the paid
+    DEFAULT_MODEL (z-ai/glm-5.3, ~$0.73/Mtok) and die on its own
+    guardrail at the default 0.3 cap. It must instead inherit the first
+    candidate of the ROUTES entry serving that endpoint."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("REVIEW_BASE_URL", "https://openrouter.ai/api/v1")
+    monkeypatch.setenv("REVIEW_API_KEY", "k")
+    s = Settings.from_env()
+    assert s.model == config._models_of(config.ROUTES[0])[0]
+    assert s.model != "z-ai/glm-5.3"
+
+
+def test_explicit_hatch_without_model_defaults_to_first_routestable_model_offtable(tmp_path, monkeypatch):
+    """Regression #746: an endpoint outside the ROUTES table still gets
+    the chain HEAD's first candidate, not a paid hardcoded fallback."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("REVIEW_BASE_URL", "https://example.invalid/v1")
+    monkeypatch.setenv("REVIEW_API_KEY", "k")
+    s = Settings.from_env()
+    assert s.model == config._models_of(config.ROUTES[0])[0]
+    assert s.model != "z-ai/glm-5.3"
+
+
 def test_settings_scalar_overrides(tmp_path, monkeypatch):
     _clear_route_env(monkeypatch)
     monkeypatch.chdir(tmp_path)
