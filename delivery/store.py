@@ -547,6 +547,10 @@ class DeliveryStore:
         conn.execute("PRAGMA busy_timeout=10000")
         return conn
 
+    def _ensure_writable(self):
+        if self.read_only:
+            raise ValueError("store is read-only")
+            
     @staticmethod
     def _validate(
         delivery_id: str,
@@ -605,6 +609,7 @@ class DeliveryStore:
         received_at: float | None = None,
     ) -> EnqueueResult:
         """Persist a webhook delivery and one job per PR head/prompt version."""
+        self._ensure_writable()
         if pass_mode not in KNOWN_PASS_MODES:
             raise ValueError(
                 f"unknown pass_mode {pass_mode!r}: expected one of "
@@ -713,6 +718,7 @@ class DeliveryStore:
         are NOT appended: their review is live (or deliberately
         unposted), so a failure status would contradict it.
         """
+        self._ensure_writable()
         if not isinstance(worker_id, str) or not worker_id.strip():
             raise ValueError("worker_id is required")
         if (
@@ -1664,6 +1670,7 @@ class DeliveryStore:
 
     def begin_review_post(self, job_id: str, marker: str) -> bool:
         """Atomically claim the only POST; an uncertain claim is never resent."""
+        self._ensure_writable()
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -1868,6 +1875,7 @@ class DeliveryStore:
         source_kind: str | None = None,
     ) -> str:
         """Durably queue one @pascal command for the worker to drain."""
+        self._ensure_writable()
         self._validate_command(repo, number, installation_id)
         if command not in {"review", "explain"}:
             raise ValueError("unknown pascal command")
@@ -2015,6 +2023,7 @@ class DeliveryStore:
         explain/feedback/previous-review tracking, and spend rows
         back the shared caps. Returns the deleted row counts.
         """
+        self._ensure_writable()
         if isinstance(max_age_seconds, bool) or not isinstance(
             max_age_seconds, (int, float)
         ):
@@ -2129,6 +2138,7 @@ class DeliveryStore:
         across PRs (issue #18) so signal aggregates per finding, not
         just per GitHub comment.
         """
+        self._ensure_writable()
         self._validate_command(repo, number)
         if sentiment not in {"positive", "negative"}:
             raise ValueError("sentiment must be positive or negative")
@@ -2373,6 +2383,7 @@ class DeliveryStore:
         pipeline's liveness signal. Refuses blank ids and non-finite
         times so a corrupt tick can never masquerade as fresh.
         """
+        self._ensure_writable()
         if not isinstance(worker_id, str) or not worker_id.strip():
             raise ValueError("worker_id is required")
         current = time.time() if now is None else _to_float(now)
