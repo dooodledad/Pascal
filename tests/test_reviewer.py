@@ -1,4 +1,6 @@
 """TDD for engine.reviewer: parse robustness, clamping, gate integration."""
+import json
+
 import pytest
 
 from engine import reviewer
@@ -494,3 +496,85 @@ def test_parse_review_v16_intent_proof_validated():
     blank = '{"summary": "s", "intent": "   ", "proof": "", "findings": []}'
     _s, _r, extras = reviewer.parse_review_v15(blank, _pr())
     assert extras == {}
+
+
+def _two_findings(monkeypatch, verdicts_json):
+    """Two findings through review_pr with a scripted verify pass."""
+    # Distinct lines: same path+line findings dedupe before verify.
+    payload = json.dumps([
+        {"path": "a.py", "line": 10, "severity": "major",
+         "category": "correctness", "title": "KeepMe", "body": "b",
+         "confidence": 0.9},
+        {"path": "a.py", "line": 20, "severity": "major",
+         "category": "correctness", "title": "RefutedOne", "body": "b",
+         "confidence": 0.8},
+    ])
+    responses = iter([payload, verdicts_json])
+    monkeypatch.setattr(reviewer, "chat", lambda *a, **k: next(responses))
+    pr = _pr()
+    # Lines 10 and 20 (both added, >3 apart so neither the
+    # added-line filter nor gate dedupe drops one).
+    pr["files"] = [{"path": "a.py", "patch": "@@ -9,12 +10,12 @@\n+x\n+y\n+z\n+a\n+b\n+c\n+d\n+e\n+f\n+g\n+h\n+i"}]
+    out = reviewer.review_pr(pr, _settings(verify=True), budget=object())
+    return pr, [c.title for c in out]
+
+
+def test_verify_malformed_item_does_not_discard_refutation(monkeypatch, caplog):
+    """Regression #656: one malformed verdict (capitalized
+    "Confirmed") must not fail the whole pass. The explicit
+    refutation for finding 1 is honored; the malformed item's
+    finding fails open (kept, flagged)."""
+    import logging
+    verdicts = json.dumps([
+        {"index": 0, "verdict": "Confirmed", "evidence": "yes"},
+        {"index": 1, "verdict": "refuted", "evidence": "guard exists"},
+    ])
+    with caplog.at_level(logging.WARNING, logger="engine.reviewer"):
+        pr, titles = _two_findings(monkeypatch, verdicts)
+    assert titles == ["KeepMe"]  # refuted dropped despite sibling defect
+    # "Confirmed" case-folds to a usable verdict, so nothing is
+    # malformed and no fail-open flag is set.
+    assert not pr.get("verify_failed")
+
+
+def test_verify_tolerant_parsing_keeps_valid_verdicts(monkeypatch):
+    """Regression #656: digit-string indices coerce and verdict
+    case-folds; a fully usable (if sloppy) verdict set applies
+    cleanly with no fail-open flag."""
+    verdicts = json.dumps([
+        {"index": "0", "verdict": "CONFIRMED", "evidence": "yes"},
+        {"index": 1, "verdict": "Refuted", "evidence": "guard exists"},
+    ])
+    pr, titles = _two_findings(monkeypatch, verdicts)
+    assert titles == ["KeepMe"]
+    assert not pr.get("verify_failed")
+
+
+def test_verify_missing_verdict_fails_open_only_that_finding(monkeypatch, caplog):
+    """Regression #656: an index with no verdict is kept unverified
+    (fail-open per item) while a sibling refutation still applies."""
+    import logging
+    verdicts = json.dumps([
+        {"index": 1, "verdict": "refuted", "evidence": "guard exists"},
+    ])
+    with caplog.at_level(logging.WARNING, logger="engine.reviewer"):
+        pr, titles = _two_findings(monkeypatch, verdicts)
+    assert titles == ["KeepMe"]
+    assert pr.get("verify_failed") is True
+    assert "no usable verdict" in caplog.text
+
+
+def test_verify_truly_malformed_item_skipped_not_fatal(monkeypatch, caplog):
+    """Regression #656: a genuinely unusable verdict (evidence not
+    a string) is skipped per-item: its finding fails open flagged,
+    while the sibling refutation still applies."""
+    import logging
+    verdicts = json.dumps([
+        {"index": 0, "verdict": "confirmed", "evidence": 42},
+        {"index": 1, "verdict": "refuted", "evidence": "guard exists"},
+    ])
+    with caplog.at_level(logging.WARNING, logger="engine.reviewer"):
+        pr, titles = _two_findings(monkeypatch, verdicts)
+    assert titles == ["KeepMe"]
+    assert pr.get("verify_failed") is True
+    assert "malformed" in caplog.text
