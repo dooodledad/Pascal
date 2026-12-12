@@ -27,7 +27,7 @@ from engine.reviewer import review_pr
 from engine.linked_issues import fetch_linked_issues, parse_linked_issue_numbers
 from engine.rules import effective_settings, fetch_repo_rules, rules_for_files
 
-from engine.budget import ReviewBudget, RpcBudgetExceeded, SpendAttemptUnsettled
+from engine.budget import ReviewBudget, RpcBudgetExceeded, SpendAttemptUnsettled, SpendBreachError
 from .github import GitHubApp
 from .gitlab import GitLabClient
 from .platform import DeliveryClient
@@ -593,11 +593,14 @@ class DeliveryWorker:
             RpcBudgetExceeded,
             OverBudgetError,
             UnpriceableRoute,
+            SpendBreachError,
         ) as exc:
-            # All four are deterministic pre-send refusals (zero spend,
-            # zero reservations): retrying the lease burns every attempt
-            # at ``pending`` before dead-lettering, so block now with a
-            # failure status like the store-side budget refusal (#360).
+            # All five are deterministic refusals: retrying the lease
+            # burns every attempt at ``pending`` before dead-lettering,
+            # so block now with a failure status like the store-side
+            # budget refusal (#360). SpendBreachError (#655) differs
+            # only in that spend WAS committed (as a durable breach) —
+            # still terminal, still not retryable.
             logger.warning(
                 "review job %s blocked before a billable send (%s)",
                 claim.job_id,
@@ -608,6 +611,7 @@ class DeliveryWorker:
                 RpcBudgetExceeded: "budget exceeded",
                 OverBudgetError: "budget exceeded",
                 UnpriceableRoute: "unpriceable route",
+                SpendBreachError: "budget exceeded",
             }.get(type(exc), type(exc).__name__)
             self._post_review_status(
                 claim, "failure", f"Pascal review blocked: {reason}"

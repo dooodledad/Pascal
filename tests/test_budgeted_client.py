@@ -13,7 +13,7 @@ import openai
 
 from delivery.store import DeliveryStore, SpendSettlementConflict
 from engine import client as client_mod
-from engine.budget import ReviewBudget, RpcBudgetExceeded, SpendAttemptUnsettled
+from engine.budget import ReviewBudget, RpcBudgetExceeded, SpendAttemptUnsettled, SpendBreachError
 from engine.config import Route, Settings
 from engine.providers import ProviderCostBounds, UnpriceableRoute
 
@@ -2548,3 +2548,82 @@ def test_budgeted_openai_recovers_journaled_usage_without_resending(
             budget=budget,
         )
     assert len(sends) == 1
+
+
+def test_budgeted_settle_breach_propagates_as_breach_not_retryable(
+    tmp_path, monkeypatch
+):
+    """Regression #655: actual cost above the reservation commits a
+    `breach` in the store and raises BudgetExceeded. The budgeted
+    route must surface that breach as itself (SpendBreachError) —
+    not as a retryable SpendAttemptUnsettled claiming the
+    reservation is retained."""
+    monkeypatch.chdir(tmp_path)
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = store.enqueue_review(
+        delivery_id="breach-delivery-1",
+        payload_sha256="e" * 64,
+        repo="owner/repo",
+        number=7,
+        head_sha="d" * 40,
+        installation_id=1,
+        prompt_version="openai-v1",
+    )
+    store.set_review_budget(job.job_id, "0.10")
+    budget = ReviewBudget(ledger=store, job_id=job.job_id, max_completion_tokens=1024)
+    route = Route(
+        provider="openai",
+        base_url="https://api.openai.com/v1",
+        api_key="test-key",
+        models=("gpt-6-luna",),
+    )
+    settings = Settings(
+        base_url=route.base_url,
+        api_key=route.api_key,
+        model=route.model,
+        min_confidence=0.5,
+        allow_nits=False,
+        routes=(route,),
+    )
+
+    class FakeHTTPClient:
+        def __init__(self, **kwargs):
+            assert kwargs["follow_redirects"] is False
+
+    class FakeCompletion:
+        def create(self, **kwargs):
+            # Usage priced far above the reservation bound: the
+            # settle commits a breach and raises.
+            return types.SimpleNamespace(
+                id="chatcmpl-breach",
+                model="gpt-6-luna",
+                choices=[
+                    types.SimpleNamespace(
+                        message=types.SimpleNamespace(content="[]")
+                    )
+                ],
+                usage=types.SimpleNamespace(
+                    prompt_tokens=100,
+                    completion_tokens=99999,
+                ),
+            )
+
+    class FakeOpenAI:
+        def __init__(self, **kwargs):
+            self.chat = types.SimpleNamespace(completions=FakeCompletion())
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(openai, "DefaultHttpxClient", FakeHTTPClient)
+    monkeypatch.setattr(openai, "OpenAI", FakeOpenAI)
+
+    with pytest.raises(SpendBreachError):
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}],
+            settings,
+            "openai-v1",
+            budget=budget,
+        )
+    attempts = store.spend_attempts(job.job_id)
+    assert [a["state"] for a in attempts] == ["breach"]

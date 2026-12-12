@@ -91,7 +91,7 @@ import uuid
 from decimal import Decimal, InvalidOperation, ROUND_DOWN
 
 from . import batch, cache, providers
-from .budget import ReviewBudget, SpendAttemptUnsettled
+from .budget import ReviewBudget, SpendAttemptUnsettled, SpendBreachError
 from .config import Route, Settings
 
 logger = logging.getLogger(__name__)
@@ -931,7 +931,10 @@ def _call_budgeted_route(
                 reason = "served model/provider/usage differs from the priced request"
             raise SpendAttemptUnsettled(reason, recoverable=False)
         return content
-    except SpendAttemptUnsettled:
+    except (SpendAttemptUnsettled, SpendBreachError):
+        # A committed breach (#655) is terminal and accounted for —
+        # it must never be rewritten as a retryable unsettled attempt
+        # claiming the reservation is retained.
         raise
     except Exception as e:  # noqa: BLE001 — preserve the reservation on any uncertain send
         status = getattr(e, "status_code", None)
@@ -1129,7 +1132,7 @@ def _recover_budgeted_response(
                 if recovered_cost is None:
                     raise ValueError("no reportable cost in the journalled response")
                 budget.settle(attempt["attempt_id"], recovered_cost, details=details)
-            except SpendAttemptUnsettled:
+            except (SpendAttemptUnsettled, SpendBreachError):
                 raise
             except Exception:  # noqa: BLE001 — never release or resend unresolved spend
                 raise SpendAttemptUnsettled(
@@ -1195,7 +1198,7 @@ def _recover_budgeted_response(
                     actual_cost = saved_cost
                 details = identity
                 budget.settle(attempt["attempt_id"], actual_cost, details=details)
-            except SpendAttemptUnsettled:
+            except (SpendAttemptUnsettled, SpendBreachError):
                 raise
             except Exception:  # noqa: BLE001 — never release or resend unresolved spend
                 raise SpendAttemptUnsettled(
