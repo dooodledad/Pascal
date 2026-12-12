@@ -243,10 +243,10 @@ def _run_git_diff(args, *, cwd, runner) -> str:
 def _head_resolves(runner, cwd) -> bool:
     """True iff HEAD names a commit (False on an unborn HEAD, #694).
 
-    OSError (git missing / cwd gone) is NOT conflated with a probe
-    failure: the subsequent diff raises the real error. Timeout maps
-    to False so a slow probe cannot hang the CLI — the empty-tree
-    diff then fails on its own if the repo is actually broken.
+    Only a clean non-zero exit means unborn. OSError (git missing /
+    cwd gone) and TimeoutExpired (a hanging git on a committed repo
+    must not silently switch to the empty-tree surface) propagate
+    to the caller as the same RuntimeError the diff path raises.
     """
     try:
         probe = runner(
@@ -254,8 +254,10 @@ def _head_resolves(runner, cwd) -> bool:
             capture_output=True, text=True, errors="replace", cwd=cwd,
             check=False, timeout=_FETCH_DIFF_TIMEOUT_S, stdin=subprocess.DEVNULL,
         )
-    except subprocess.TimeoutExpired:
-        return False
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            f"git diff timed out after {_FETCH_DIFF_TIMEOUT_S}s"
+        ) from exc
     return probe.returncode == 0
 
 

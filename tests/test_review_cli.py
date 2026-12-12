@@ -337,6 +337,19 @@ def test_fetch_diff_unborn_head_real_repo(tmp_path):
     assert "+x = 1" in files[0]["patch"]
 
 
+def test_fetch_diff_probe_timeout_is_an_error_not_unborn():
+    """Review finding on #694: a timed-out HEAD probe must NOT be
+    read as unborn HEAD — silently diffing the empty tree would
+    review the wrong surface. It surfaces as a RuntimeError."""
+    def runner(args, **kwargs):
+        if args[:2] == ["git", "rev-parse"]:
+            raise subprocess.TimeoutExpired(args, kwargs.get("timeout"))
+        return _FakeResult(stdout=SAMPLE_DIFF)
+
+    with pytest.raises(RuntimeError, match="timed out"):
+        cli.fetch_diff(runner=runner)
+
+
 def test_fetch_diff_raises_with_stderr_on_git_failure():
     def runner(args, **kwargs):
         return _FakeResult(returncode=128, stderr="fatal: not a git repository\n")
