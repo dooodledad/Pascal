@@ -619,15 +619,20 @@ def test_review_pr_experts_parse_crash_counts_as_failed_pass(monkeypatch):
 
 
 def test_review_pr_experts_parse_crashes_below_quorum_propagate(monkeypatch):
-    """Regression #654: when parse crashes leave fewer than two
-    successful passes, the first parse failure propagates instead
-    of a false-clean empty review."""
+    """Regression #654: 1 success + 1 route-down + 1 parse crash is
+    below the 2-quorum, so the first failure propagates instead of
+    a false-clean empty review. The parse crash is decisive: if it
+    were swallowed as a successful empty pass, quorum would be met
+    and this would return [] instead of raising."""
     deep = "[" * 2000 + "]" * 2000
 
     def fake_chat(messages, settings, prompt_version, **kwargs):
-        if "specializing in PERFORMANCE" in messages[0]["content"]:
-            return deep
-        raise RuntimeError("route down")
+        system = messages[0]["content"]
+        if "specializing in CORRECTNESS" in system:
+            return _finding(10, "lone finding", 0.9)
+        if "specializing in SECURITY" in system:
+            raise RuntimeError("route down")
+        return deep
 
     monkeypatch.setattr(reviewer, "chat", fake_chat)
     with __import__("pytest").raises(RuntimeError, match="route down"):
