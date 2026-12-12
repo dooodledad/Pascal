@@ -437,7 +437,10 @@ def review_pr(pr: dict, settings: Settings, *, budget=None) -> list[Comment]:
         build, kind = build_messages_checklist, "v8"
         chat_version = PROMPT_VERSION_CHECKLIST
 
-    messages = build(pr.get("title", ""), pr.get("body") or "", pr.get("files", []), rules=pr.get("rules"), linked_issues=pr.get("linked_issues"), memory=pr.get("feedback_memory"), contracts=pr.get("contracts"))
+    extra = {}
+    if chat_version == "v15" and pr.get("update_diff"):
+        extra["update_diff"] = pr["update_diff"]
+    messages = build(pr.get("title", ""), pr.get("body") or "", pr.get("files", []), rules=pr.get("rules"), linked_issues=pr.get("linked_issues"), memory=pr.get("feedback_memory"), contracts=pr.get("contracts"), **extra)
     kwargs = {"budget": budget} if budget is not None else {}
     text = chat(messages, settings, chat_version, **kwargs)
     raw_findings = _parse_versioned(kind, text, pr)

@@ -448,3 +448,20 @@ def test_compute_caps_redistributes_unused_cap_from_tiny_patches():
     # Lines actually sent: tiny patches fully, big file up to cap.
     sent = sum(min(c, n) for c, n in zip(caps, counts))
     assert sent >= 1400
+
+
+def test_v15_followup_summary_scoped_to_update_diff():
+    """Regression #634: follow-up rounds summarize only the
+    incremental diff since the last reviewed head, not the whole
+    PR — instruction and diff travel together, and neither appears
+    on a first-round (no update_diff) build."""
+    files = [{"path": "src/a.py", "patch": "@@ -1 +1 @@\n-old\n+new"}]
+    update = [{"path": "src/a.py", "patch": "@@ -1 +1 @@\n-x\n+y"}]
+    first = build_messages_v15("t", "b", files)
+    assert "update_diff" not in first[1]["content"]
+    assert "instead summarize" not in first[0]["content"]
+    follow = build_messages_v15("t", "b", files, update_diff=update)
+    payload = _payload(follow[1]["content"])
+    assert payload["update_diff"] == [{"path": "src/a.py", "patch": "@@ -1 +1 @@\n-x\n+y"}]
+    assert "instead summarize" in follow[0]["content"]
+    assert "update_diff" in follow[0]["content"]

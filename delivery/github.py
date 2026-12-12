@@ -260,6 +260,39 @@ class GitHubApp:
                 return files
         raise ValueError("pull request exceeds the supported 3000-file page bound")
 
+    def compare_pull_files(
+        self, repo: str, number: int, installation_id: int,
+        prev_head_sha: str, head_sha: str,
+    ) -> list[dict]:
+        """Changed files between two pinned heads (incremental diff, #634).
+
+        Uses the compare endpoint; both SHAs are validated hex refs so
+        a stored or crafted value cannot wander the URL path.
+        """
+        self._validate_pr_number(number)
+        for sha in (prev_head_sha, head_sha):
+            if not isinstance(sha, str) or not re.fullmatch(
+                r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", sha
+            ):
+                raise ValueError("compare ref must be a 40- or 64-character hex SHA")
+        result = self._api_json(
+            "GET",
+            f"{self._repo_path(repo)}/compare/{prev_head_sha}...{head_sha}",
+            installation_id,
+        )
+        if not isinstance(result, dict) or not isinstance(result.get("files"), list):
+            raise ValueError("GitHub returned an invalid compare record")
+        files = []
+        for f in result["files"]:
+            if not isinstance(f, dict):
+                raise ValueError("GitHub returned an invalid compare record")
+            patch = f.get("patch")
+            files.append({
+                "filename": f.get("filename") if isinstance(f.get("filename"), str) else "",
+                "patch": patch if isinstance(patch, str) else "",
+            })
+        return files
+
     def get_file_contents(
         self, repo: str, path: str, ref: str, installation_id: int
     ) -> str | None:

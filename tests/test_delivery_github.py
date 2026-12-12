@@ -621,3 +621,34 @@ def test_github_app_expands_tilde_in_private_key_path(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(home))
     app = GitHubApp(app_id="123", private_key_path="~/key.pem")
     assert app._private_key == b"fake-key-bytes"
+
+
+def test_github_compare_pull_files_maps_and_validates(tmp_path, monkeypatch):
+    """Regression #634: incremental diff is the compare endpoint
+    between the two pinned heads; invalid SHAs are rejected."""
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    calls = []
+
+    def fake_api(method, api_path, installation_id, payload=None):
+        calls.append(api_path)
+        assert method == "GET"
+        return {"files": [
+            {"filename": "src/a.py", "patch": "@@ -1 +1 @@\n-x\n+y"},
+            {"filename": "src/z.py", "patch": None},
+        ]}
+
+    monkeypatch.setattr(app, "_api_json", fake_api)
+    files = app.compare_pull_files("owner/repo", 17, 3, "b" * 40, "a" * 40)
+    assert files == [
+        {"filename": "src/a.py", "patch": "@@ -1 +1 @@\n-x\n+y"},
+        {"filename": "src/z.py", "patch": ""},
+    ]
+    assert calls == ["/repos/owner/repo/compare/" + "b" * 40 + "..." + "a" * 40]
+    for bad in ("nope", "", None, 42):
+        try:
+            app.compare_pull_files("owner/repo", 17, 3, bad, "a" * 40)
+            raised = False
+        except ValueError:
+            raised = True
+        assert raised, bad
