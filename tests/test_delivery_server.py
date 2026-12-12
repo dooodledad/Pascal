@@ -431,3 +431,19 @@ def test_status_surfaces_worker_liveness(tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_set_env_model_preserves_line_terminators_byte_for_byte(tmp_path):
+    """Regression #755: _set_env_model promises every non-REVIEW_MODEL
+    line byte-for-byte, but read_text().splitlines() rewrites CRLF, lone
+    CR, VT, FF, FS, NEL, LS and PS terminators to \\n on write-back."""
+    from delivery.server import _set_env_model
+
+    separators = ["\n", "\r\n", "\r", "\x0b", "\x0c", "\x1c", "\x85", "\u2028", "\u2029"]
+    for sep in separators:
+        env_path = tmp_path / "env.bin"
+        env_path.write_bytes(
+            f"A=1{sep}REVIEW_MODEL=model-a{sep}".encode("utf-8")
+        )
+        _set_env_model(env_path, "model-b")
+        assert env_path.read_bytes() == f"A=1{sep}REVIEW_MODEL=model-b{sep}".encode("utf-8"), repr(sep)

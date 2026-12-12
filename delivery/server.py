@@ -68,28 +68,45 @@ def _set_env_model(env_path: str | Path, model: str) -> None:
     resolved at process start) — callers surface that honestly.
     """
     path = Path(env_path)
-    lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    raw_pieces = (
+        path.read_bytes().decode("utf-8").splitlines(keepends=True)
+        if path.exists()
+        else []
+    )
     out: list[str] = []
     replaced = False
-    for line in lines:
-        stripped = line.strip()
+    last_terminator = "\n"
+    for piece in raw_pieces:
+        if piece.endswith("\r\n"):
+            content, terminator = piece[:-2], "\r\n"
+        elif piece and piece[-1] in "\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029":
+            content, terminator = piece[:-1], piece[-1]
+        else:
+            content, terminator = piece, ""
+        if terminator:
+            last_terminator = terminator
+        stripped = content.strip()
         if stripped.startswith("export "):
             stripped = stripped[len("export "):].lstrip()
         if stripped.startswith("REVIEW_MODEL="):
-            out.append(f"REVIEW_MODEL={model}")
+            out.append(f"REVIEW_MODEL={model}{terminator}")
             replaced = True
         else:
-            out.append(line)
+            out.append(piece)
     if not replaced:
-        out.append(f"REVIEW_MODEL={model}")
+        if out and not out[-1].endswith(
+            ("\n", "\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029")
+        ):
+            out[-1] += "\n"
+        out.append(f"REVIEW_MODEL={model}{last_terminator}" if out[:-1] or raw_pieces else f"REVIEW_MODEL={model}\n")
     path.parent.mkdir(parents=True, exist_ok=True)
     # mkstemp creates 0600; preserve the existing file's mode so other
     # principals that read .env (e.g. the worker) keep working (#76 review).
     existing_mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else None
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".env.", suffix=".tmp")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write("\n".join(out) + "\n")
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+            fh.write("".join(out))
         if existing_mode is not None:
             os.chmod(tmp, existing_mode)
         os.replace(tmp, path)
