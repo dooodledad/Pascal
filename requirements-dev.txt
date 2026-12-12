@@ -1,6 +1,6 @@
 # Development-only dependencies (tests + lint), not needed at runtime.
 -r requirements.txt
-pytest>=8.0
+pytest>=9.2.0
 ruff==0.12.9
 # Test-only HTTP fakes (MockTransport); production uses classic httpx
 # transitively via openai (#112).
