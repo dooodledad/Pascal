@@ -193,7 +193,12 @@ def _handle_comment_event(
     if not isinstance(comment, dict):
         return _response(202, "ignored")
     user = comment.get("user")
-    if isinstance(user, dict) and user.get("type") == "Bot":
+    # Default-deny (#703): only a well-shaped human record queues a
+    # command. "Bot" authors are ignored so Pascal can never command
+    # itself, and every unrecognized user shape (missing/non-dict
+    # user, missing or unknown type, lowercase "bot") is treated as
+    # untrusted noise rather than a command with actor=None.
+    if not isinstance(user, dict) or user.get("type") != "User":
         return _response(202, "ignored")
     text = comment.get("body")
     if not isinstance(text, str):

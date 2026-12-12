@@ -184,3 +184,42 @@ def test_reused_delivery_id_with_different_signed_payload_conflicts(tmp_path):
         409,
         {"status": "delivery_conflict"},
     )
+
+
+def test_comment_command_ignores_malformed_user_shapes(tmp_path):
+    """Regression #703: the self-command guard must default-deny.
+    A missing/non-dict user, a missing or unrecognized type, or a
+    lowercase 'bot' must be ignored — never queued as a command
+    (with actor=None)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+
+    def with_user(user):
+        payload = _comment_payload()
+        payload["comment"]["user"] = user
+        return payload
+
+    cases = [
+        with_user(None),
+        with_user({}),
+        with_user({"login": "alice"}),
+        with_user({"login": "alice", "type": "bot"}),
+        with_user({"login": "alice", "type": "Robot"}),
+        with_user("whoever"),
+    ]
+    for i, payload in enumerate(cases):
+        headers, raw = _request(payload, delivery=f"shape-{i}", event="issue_comment")
+        assert handle_webhook(headers, raw, SECRET, store) == (
+            202,
+            {"status": "ignored"},
+        ), payload["comment"]["user"]
+    assert store.pending_commands() == []
+
+    # Control: a well-shaped human user still queues.
+    headers, raw = _request(
+        _comment_payload(), delivery="shape-ok", event="issue_comment"
+    )
+    assert handle_webhook(headers, raw, SECRET, store) == (
+        202,
+        {"status": "command_queued"},
+    )
+    assert len(store.pending_commands()) == 1
