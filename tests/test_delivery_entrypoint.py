@@ -392,7 +392,10 @@ def test_entrypoint_health_wait_bypasses_proxy(tmp_path):
         f": >> {log}\n"
         f"if [ \"$1\" = \"-m\" ] && [ \"$2\" = \"delivery.server\" ]; then\n"
         f"  printf 'server\\n' >> {log}\n"
-        f"  exec {sys.executable} \"$@\" > {tmp_path}/server-out.txt 2>&1\n"
+        # Run the fake server SCRIPT directly: via -m, cwd (repo root)
+        # shadows PYTHONPATH and the real delivery.server would run
+        # instead of the fake (observed on CI: missing secret env).
+        f"  exec {sys.executable} {server_py} > {tmp_path}/server-out.txt 2>&1\n"
         f"fi\n"
         f"printf 'other:%s\\n' \"$*\" >> {log}\n"
         f"printf '%s\\n' \"$*\" > {tmp_path}/other-args.txt\n"
@@ -416,20 +419,6 @@ def test_entrypoint_health_wait_bypasses_proxy(tmp_path):
             "PYTHONPATH": str(REPO_ROOT) + os.pathsep + env.get("PYTHONPATH", ""),
         }
     )
-    # The fake server runs under the real interpreter; the entrypoint
-    # spawns it via the PYTHON shim. Point the shim's re-exec at the
-    # fake server script by overriding the -m module resolution is
-    # overkill — instead make delivery.server importable as the fake
-    # by putting the fake's directory first on PYTHONPATH with a
-    # delivery/server.py shadow? Simpler: the shim execs real python
-    # -m delivery.server, but we replace that module via sitecustomize-
-    # free approach: write the fake into a temp package dir ahead of
-    # the repo on PYTHONPATH.
-    pkg = tmp_path / "fakepkg" / "delivery"
-    pkg.mkdir(parents=True)
-    (pkg / "__init__.py").write_text("")
-    (pkg / "server.py").write_text(server_py.read_text())
-    env["PYTHONPATH"] = str(tmp_path / "fakepkg") + os.pathsep + env["PYTHONPATH"]
 
     proc = subprocess.Popen(
         ["sh", str(ENTRYPOINT)],
