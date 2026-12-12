@@ -597,12 +597,31 @@ def test_verify_weird_digit_string_indices_skipped(monkeypatch, caplog):
     assert "malformed" in caplog.text
 
 
+def _deep_json_crashes(monkeypatch):
+    """Make parsing of the deep-nesting payload crash deterministically.
+
+    json.loads recursion limits vary by interpreter (CI's 3.12 parses
+    2000-deep nesting without RecursionError), so inject the crash at
+    the parser boundary: any text starting with the deep payload
+    raises RecursionError, everything else parses for real."""
+    real_parse = reviewer.parse_findings_v8
+    deep = "[" * 2000 + "]" * 2000
+
+    def crashing_parse(text, pr):
+        if text == deep:
+            raise RecursionError("maximum recursion depth exceeded")
+        return real_parse(text, pr)
+
+    monkeypatch.setattr(reviewer, "parse_findings_v8", crashing_parse)
+    return deep
+
+
 def test_review_pr_experts_parse_crash_counts_as_failed_pass(monkeypatch):
     """Regression #654: a parse-time crash (deeply nested JSON →
     RecursionError) from one expert must count as that pass failing
     under the quorum rule — not propagate and kill the review
     before the remaining specialists run."""
-    deep = "[" * 2000 + "]" * 2000
+    deep = _deep_json_crashes(monkeypatch)
 
     def fake_chat(messages, settings, prompt_version, **kwargs):
         system = messages[0]["content"]
@@ -624,7 +643,7 @@ def test_review_pr_experts_parse_crashes_below_quorum_propagate(monkeypatch):
     a false-clean empty review. The parse crash is decisive: if it
     were swallowed as a successful empty pass, quorum would be met
     and this would return [] instead of raising."""
-    deep = "[" * 2000 + "]" * 2000
+    deep = _deep_json_crashes(monkeypatch)
 
     def fake_chat(messages, settings, prompt_version, **kwargs):
         system = messages[0]["content"]
