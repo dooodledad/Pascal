@@ -1,7 +1,7 @@
 # Development-only dependencies (tests + lint), not needed at runtime.
 -r requirements.txt
 pytest>=9.2.0
-ruff==0.12.9
+ruff==0.17.6
 # Test-only HTTP fakes (MockTransport); production uses classic httpx
 # transitively via openai (#112).
 httpx2>=2.18.1,<3
