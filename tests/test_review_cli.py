@@ -273,10 +273,94 @@ def test_fetch_diff_builds_expected_git_args():
     cli.fetch_diff(staged=True, runner=runner)
     cli.fetch_diff(base="main", runner=runner)
     assert seen == [
+        # Default surface probes for unborn HEAD first (#694); the
+        # fake runner resolves it, so the diff itself is unchanged.
+        ["git", "rev-parse", "--verify", "HEAD"],
         ["git", "diff", "HEAD"],
         ["git", "diff", "--staged"],
         ["git", "diff", "main...HEAD"],
     ]
+
+
+def test_fetch_diff_unborn_head_diffs_against_empty_tree():
+    """Regression #694: in a repo with no commits, `git diff HEAD`
+    errors ('unknown revision') — the default surface must fall
+    back to the well-known empty tree so a first-commit review
+    works. HEAD present -> unchanged args (probe runs first)."""
+    calls = []
+
+    def runner(args, **kwargs):
+        calls.append(args)
+        if args[:2] == ["git", "rev-parse"]:
+            return _FakeResult(returncode=128, stderr="fatal: Needed a single revision")
+        return _FakeResult(stdout=SAMPLE_DIFF)
+
+    assert cli.fetch_diff(runner=runner) == SAMPLE_DIFF
+    assert calls == [
+        ["git", "rev-parse", "--verify", "HEAD"],
+        ["git", "diff", cli._EMPTY_TREE_HASH],
+    ]
+
+
+def test_fetch_diff_existing_head_keeps_default_surface():
+    """#694 guard: committed repos keep `git diff HEAD` — the probe
+    runs, HEAD resolves, and no empty-tree diff replaces it."""
+    calls = []
+
+    def runner(args, **kwargs):
+        calls.append(args)
+        if args[:2] == ["git", "rev-parse"]:
+            return _FakeResult(stdout="abc123\n")
+        return _FakeResult(stdout=SAMPLE_DIFF)
+
+    assert cli.fetch_diff(runner=runner) == SAMPLE_DIFF
+    assert calls == [
+        ["git", "rev-parse", "--verify", "HEAD"],
+        ["git", "diff", "HEAD"],
+    ]
+
+
+def test_fetch_diff_unborn_head_real_repo(tmp_path):
+    """#694 end-to-end (real git): fresh repo, staged new file, no
+    commit — the default surface parses the staged addition."""
+    def git(*args):
+        subprocess.run(["git", *args], cwd=tmp_path, check=True,
+                       capture_output=True, text=True)
+
+    git("init", "-q")
+    git("config", "user.email", "t@example.com")
+    git("config", "user.name", "T")
+    (tmp_path / "new.py").write_text("x = 1\n")
+    git("add", "new.py")
+    files = cli.parse_unified_diff(cli.fetch_diff(cwd=str(tmp_path)))
+    assert [f["filename"] for f in files] == ["new.py"]
+    assert "+x = 1" in files[0]["patch"]
+
+
+def test_fetch_diff_probe_timeout_is_an_error_not_unborn():
+    """Review finding on #694: a timed-out HEAD probe must NOT be
+    read as unborn HEAD — silently diffing the empty tree would
+    review the wrong surface. It surfaces as a RuntimeError."""
+    def runner(args, **kwargs):
+        if args[:2] == ["git", "rev-parse"]:
+            raise subprocess.TimeoutExpired(args, kwargs.get("timeout"))
+        return _FakeResult(stdout=SAMPLE_DIFF)
+
+    with pytest.raises(RuntimeError, match="timed out"):
+        cli.fetch_diff(runner=runner)
+
+
+def test_fetch_diff_probe_oserror_is_runtime_error():
+    """Review finding on #694: a missing git binary (OSError from
+    the probe) must surface as RuntimeError like every other
+    fetch_diff failure, not leak raw."""
+    def runner(args, **kwargs):
+        if args[:2] == ["git", "rev-parse"]:
+            raise FileNotFoundError("git")
+        return _FakeResult(stdout=SAMPLE_DIFF)
+
+    with pytest.raises(RuntimeError):
+        cli.fetch_diff(runner=runner)
 
 
 def test_fetch_diff_raises_with_stderr_on_git_failure():
