@@ -736,3 +736,25 @@ def test_parse_unified_diff_mixed_quoted_pure_renames():
         "é-new.bin",
         "plain-b.txt",
     ]
+
+
+def test_parse_unified_diff_bare_bside_prefix_and_quoted_boundary():
+    """Review findings on #697: (1) the bare-bare branch's partition
+    already consumes the b/ prefix, so a filename that itself starts
+    b/ must not lose a second b/; (2) the quoted ` "b/` boundary must
+    be found before the bare ` b/` partition, or a ` b/` inside the
+    bare a-path hijacks the parse."""
+    diff = (
+        # Bare filename starting with b/ (header-less binary).
+        "diff --git a/b/foo.bin b/b/foo.bin\n"
+        "index 1111111..2222222 100644\n"
+        "Binary files differ\n"
+        # Bare a-path containing " b/", quoted b-side.
+        'diff --git a/has b/sep.txt "b/\\303\\251-hijack.txt"\n'
+        "similarity index 100%\n"
+    )
+    files = cli.parse_unified_diff(diff)
+    assert [f["filename"] for f in files] == [
+        "b/foo.bin",
+        "é-hijack.txt",
+    ]

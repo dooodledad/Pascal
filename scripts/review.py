@@ -143,46 +143,43 @@ def parse_unified_diff(diff: str) -> list[dict]:
             # Git quotes each token independently (#697): a non-ASCII
             # side is C-quoted while the ASCII side stays bare, so
             # parse the two tokens one at a time rather than assuming
-            # both-quoted or neither. A bare token ends at the next
-            # space — a filename containing a space is always quoted
-            # by git, so bare tokens never contain one. No .strip()
-            # (#352): after the prefix is removed, the remainder is
-            # the filename verbatim (spaces included).
+            # both-quoted or neither. "fallback" is the bare filename
+            # (b/ prefix removed exactly once, where the prefix is
+            # consumed); a bare filename may itself start with b/
+            # and must keep it. No .strip() (#352): remainder verbatim.
             def _quoted_token(s: str) -> tuple[str, str]:
                 m = re.match(r'"(?:\\.|[^"\\])*"', s)
                 if m:
                     return _unquote_git_path(m.group(0)), s[m.end():].lstrip(" ")
                 return "", s
+
+            def _bare_name(s: str) -> str:
+                return s[2:] if s.startswith("b/") else s
+
             if rest.startswith('"'):
                 # Quoted a-side: quoted token, then the b-side token.
                 _a_side, rest = _quoted_token(rest)
                 if rest.startswith('"'):
                     b_side, _ = _quoted_token(rest)
+                    fallback = _bare_name(b_side)
                 else:
-                    # Bare b-side is the remainder, spaces included
-                    # (#352).
-                    b_side = rest.strip('"')
+                    # Bare b-side is the remainder, ``b/`` prefix and
+                    # all (spaces preserved, #352).
+                    fallback = _bare_name(rest.strip('"'))
             else:
-                # Bare a-side: b/ boundary delimits it (a bare token
-                # may itself contain spaces, #352/#207). The b-side
-                # is then a quoted token or the bare remainder.
-                _head, sep, b_rest = rest.partition(" b/")
-                if not sep and ' "b/' in rest:
-                    # Bare a-side, quoted b-side (#697): the boundary
-                    # is the space before the quoted b/ token. Keep
-                    # the quote on the b-side so _quoted_token sees a
-                    # properly quoted token to unquote.
+                # Bare a-side. A quoted b-side boundary is found
+                # FIRST: a bare ` b/` partition could match inside
+                # the a-path or the quoted token and hijack the name.
+                if ' "b/' in rest:
                     _head, _sep, _tail = rest.partition(' "')
-                    b_rest = '"' + _tail
-                    sep = _sep
-                rest = b_rest
-                if not sep:
-                    b_side = ""
-                elif rest.startswith('"'):
-                    b_side, _ = _quoted_token(rest)
+                    b_side, _ = _quoted_token('"' + _tail)
+                    fallback = _bare_name(b_side)
                 else:
-                    b_side = rest.strip('"')
-            fallback = b_side[2:] if b_side.startswith("b/") else b_side
+                    # Bare token may itself contain spaces (#352/#207):
+                    # the ` b/` boundary delimits it, and partition
+                    # already consumed that one prefix.
+                    _head, sep, b_rest = rest.partition(" b/")
+                    fallback = b_rest.strip('"') if sep else ""
             current = {"filename": fallback, "patch": ""}
             files.append(current)
             old_path = ""
