@@ -2511,14 +2511,15 @@ def test_worker_skip_and_always_review_labels_match_case_insensitively(tmp_path,
     assert result2 is not None and result2["status"] == "dry_run"
 
 
-@pytest.mark.parametrize("code", [400, 422])
+@pytest.mark.parametrize("code", [400, 401, 404, 422])
 def test_definite_validation_rejection_blocks_immediately(tmp_path, monkeypatch, code):
-    """Regression #603: a definite 4xx validation rejection of the
-    review POST (400/422: the stored payload can never post) fell
-    through to post_uncertain, left the result in posting, and then
-    blocked on reclaim after burning a full lease while logs claimed
-    an uncertain outcome for a definitively answered response. It now
-    blocks immediately with the HTTP status persisted."""
+    """Regression #603 (+ #698): a definite 4xx rejection of the
+    review POST (400/422 validation; 401/404 — the API definitively
+    answered and no review was created) fell through to
+    post_uncertain, left the result in posting, and then blocked on
+    reclaim after burning a full lease with a false "outcome
+    unresolved" reason. It now blocks immediately with the HTTP
+    status persisted."""
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     job = _job(store)
 
