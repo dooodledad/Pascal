@@ -15,6 +15,7 @@ import os
 import signal
 import socket
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -391,7 +392,7 @@ def test_entrypoint_health_wait_bypasses_proxy(tmp_path):
         f": >> {log}\n"
         f"if [ \"$1\" = \"-m\" ] && [ \"$2\" = \"delivery.server\" ]; then\n"
         f"  printf 'server\\n' >> {log}\n"
-        f"  exec python \"$@\" > {tmp_path}/server-out.txt 2>&1\n"
+        f"  exec {sys.executable} \"$@\" > {tmp_path}/server-out.txt 2>&1\n"
         f"fi\n"
         f"printf 'other:%s\\n' \"$*\" >> {log}\n"
         f"printf '%s\\n' \"$*\" > {tmp_path}/other-args.txt\n"
@@ -448,7 +449,9 @@ def test_entrypoint_health_wait_bypasses_proxy(tmp_path):
         )
         assert ok, (
             "entrypoint never spawned the worker under a blackhole "
-            f"http_proxy; log={log.read_text() if log.exists() else '<none>'!r}"
+            "http_proxy; "
+            f"log={log.read_text() if log.exists() else '<none>'!r} "
+            f"server_out={(tmp_path / 'server-out.txt').read_text(errors='replace')[:500]!r}"
         )
     finally:
         if proc.poll() is None:
