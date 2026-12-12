@@ -160,6 +160,52 @@ def test_parse_unified_diff_preserves_significant_filename_spaces():
     assert "+new" in files[0]["patch"]
 
 
+def test_parse_unified_diff_crlf_headers():
+    """#696: CRLF diff text — quote-pair guard, /dev/null sentinel,
+    and combined-header path must not see the trailing \\r. Also
+    guards #352: a real trailing space before the \\r survives."""
+    diff = (
+        "diff --git a/a.py b/a.py\r\n"
+        "--- a/a.py\r\n"
+        "+++ b/a.py\r\n"
+        "@@ -1 +1 @@\r\n"
+        "-old\r\n"
+        "+new\r\n"
+        'diff --git "a/\\303\\251.txt" "b/\\303\\251.txt"\r\n'
+        '--- "a/\\303\\251.txt"\r\n'
+        '+++ "b/\\303\\251.txt"\r\n'
+        "@@ -1 +1 @@\r\n"
+        "-old\r\n"
+        "+new\r\n"
+        "diff --git a/gone.py b/gone.py\r\n"
+        "deleted file mode 100644\r\n"
+        "--- a/gone.py\r\n"
+        "+++ /dev/null\r\n"
+        "@@ -1 +0,0 @@\r\n"
+        "-x\r\n"
+        "diff --cc f.py\r\n"
+        "@@@ -1,1 -1,1 +1,1 @@@\r\n"
+        "- old1\r\n"
+        "++new\r\n"
+        # Significant trailing space + CRLF: space kept, \r gone.
+        "diff --git a/t.txt  b/t.txt \r\n"
+        "--- a/t.txt \r\n"
+        "+++ b/t.txt \t2026-01-01 00:00:00 +0000\r\n"
+        "@@ -1 +1 @@\r\n"
+        "-old\r\n"
+        "+new\r\n"
+    )
+    files = cli.parse_unified_diff(diff)
+    assert [f["filename"] for f in files] == [
+        "a.py",
+        "é.txt",
+        "gone.py",
+        "f.py",
+        "t.txt ",
+    ]
+    assert "+new\r\n" in files[0]["patch"]
+
+
 def test_fetch_diff_passes_errors_replace_to_runner():
     seen = {}
 

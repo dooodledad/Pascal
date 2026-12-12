@@ -98,6 +98,11 @@ def _diff_target_path(line: str, fallback: str) -> str:
     findings and making `--fix` silently skip the real file.
     """
     raw = line[4:].split("\t", 1)[0]
+    # CRLF diff text (#696): the line's trailing \r is line ending,
+    # not filename — drop exactly one (spaces preserved, #352) so
+    # the /dev/null sentinel, quote guard, and a//b/ strips see the
+    # real token.
+    raw = raw.removesuffix("\r")
     if raw == "/dev/null":
         return fallback
     raw = _unquote_git_path(raw)
@@ -131,6 +136,7 @@ def parse_unified_diff(diff: str) -> list[dict]:
             # file — ignoring it merged its text into the previous
             # file's patch or dropped the file entirely.
             rest = line.split(" ", 2)[2] if line.count(" ") >= 2 else ""
+            rest = rest.removesuffix("\r")  # CRLF line ending (#696)
             fallback = _unquote_git_path(rest) if rest.startswith('"') else rest.strip('"')
             current = {"filename": fallback, "patch": ""}
             files.append(current)
@@ -139,7 +145,7 @@ def parse_unified_diff(diff: str) -> list[dict]:
         if line.startswith("diff --git "):
             # Fallback name for files without ---/+++ headers (binary,
             # mode-only): the b-side of `diff --git a/<path> b/<path>`.
-            rest = line[len("diff --git "):]
+            rest = line[len("diff --git "):].removesuffix("\r")  # CRLF (#696)
             # Git quotes each token independently (#697): a non-ASCII
             # side is C-quoted while the ASCII side stays bare, so
             # parse the two tokens one at a time rather than assuming
