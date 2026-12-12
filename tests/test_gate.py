@@ -114,6 +114,24 @@ def test_dedupe_keeps_most_confident_on_same_line():
     assert out == [a]
 
 
+def test_dedupe_keeps_most_confident_when_emitted_last_on_same_line():
+    """#750: the confidence sort must pin even when the most-confident
+    duplicate is emitted last — without it, first-in-iteration wins."""
+    lo = _c(line=100, confidence=0.7, title="first")
+    hi = _c(line=102, confidence=0.9, title="second")   # within ±3
+    out = apply_gate([lo, hi], min_confidence=0.7, allow_nits=False)
+    assert out == [hi]
+
+
+def test_dedupe_keeps_most_confident_when_emitted_last_on_same_title():
+    """#750: identical-title duplicates also resolve to the most
+    confident regardless of emission order (clash branch 2)."""
+    lo = _c(line=100, confidence=0.7, title="Same Bug")
+    hi = _c(line=200, confidence=0.9, title="same bug")   # distant line
+    out = apply_gate([lo, hi], min_confidence=0.7, allow_nits=False)
+    assert out == [hi]
+
+
 def test_apply_gate_filters_then_dedupes():
     keep = _c(severity="blocker", confidence=0.95, line=1, title="real bug")
     drop = _c(confidence=0.5, line=2, title="noise")
