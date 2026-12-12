@@ -547,11 +547,11 @@ class DeliveryStore:
         conn.execute("PRAGMA busy_timeout=10000")
         return conn
 
-        def _ensure_writable(self):
+    def _ensure_writable(self):
         if self.read_only:
             raise ValueError("store is read-only")
             
-@staticmethod
+    @staticmethod
     def _validate(
         delivery_id: str,
         payload_sha256: str,
