@@ -3,7 +3,12 @@ import hmac
 import json
 
 from delivery.store import DeliveryStore
-from delivery.webhook import MAX_BODY_BYTES, handle_webhook
+from delivery.webhook import (
+    ALLOWED_INSTALLATIONS_ENV,
+    MAX_BODY_BYTES,
+    allowed_installations,
+    handle_webhook,
+)
 
 SECRET = "webhook-secret-for-tests"
 
@@ -42,6 +47,52 @@ def _comment_payload(body="@pascal review", *, number=17, user_type="User", acti
         "issue": {"number": number, "pull_request": {"url": "https://api.github.com/x/pulls/17"}},
         "comment": {"id": 555, "body": body, "user": {"login": "alice", "type": user_type}},
     }
+
+
+def test_allowed_installations_env_parsing(monkeypatch):
+    monkeypatch.delenv(ALLOWED_INSTALLATIONS_ENV, raising=False)
+    assert allowed_installations() is None  # unset = unrestricted
+    monkeypatch.setenv(ALLOWED_INSTALLATIONS_ENV, "  ")
+    assert allowed_installations() is None
+    monkeypatch.setenv(ALLOWED_INSTALLATIONS_ENV, "186743631, 192542383")
+    assert allowed_installations() == frozenset({186743631, 192542383})
+    # A set-but-unusable value must deny everything, never widen access.
+    monkeypatch.setenv(ALLOWED_INSTALLATIONS_ENV, "not-an-id")
+    assert allowed_installations() == frozenset()
+
+
+def test_disallowed_installation_is_rejected_before_queueing(tmp_path, monkeypatch):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    monkeypatch.setenv(ALLOWED_INSTALLATIONS_ENV, "192542383")
+    headers, raw = _request(_payload())  # payload installs as id 3
+    assert handle_webhook(headers, raw, SECRET, store) == (403, {"status": "installation_not_allowed"})
+    assert store.claim_next(worker_id="test") is None
+
+    # Comment commands are gated at the same boundary, not just PR events.
+    headers, raw = _request(_comment_payload(), event="issue_comment", delivery="delivery-cmd")
+    assert handle_webhook(headers, raw, SECRET, store) == (403, {"status": "installation_not_allowed"})
+    assert store.pending_commands() == []
+
+
+def test_unparsable_allowlist_denies_every_delivery(tmp_path, monkeypatch):
+    """Fail-closed through the handler, not just the parser: an empty set is
+    falsy, so a truthiness test here would allow everything."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    monkeypatch.setenv(ALLOWED_INSTALLATIONS_ENV, "not-an-id")
+    headers, raw = _request(_payload())
+    assert handle_webhook(headers, raw, SECRET, store) == (403, {"status": "installation_not_allowed"})
+    assert store.claim_next(worker_id="test") is None
+    headers, raw = _request(_comment_payload(), event="issue_comment", delivery="d-fc")
+    assert handle_webhook(headers, raw, SECRET, store) == (403, {"status": "installation_not_allowed"})
+    assert store.pending_commands() == []
+
+
+def test_allowed_installation_still_queues(tmp_path, monkeypatch):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    monkeypatch.setenv(ALLOWED_INSTALLATIONS_ENV, "3")
+    headers, raw = _request(_payload())
+    assert handle_webhook(headers, raw, SECRET, store) == (202, {"status": "queued"})
+    assert store.claim_next(worker_id="test") is not None
 
 
 def test_issue_comment_review_command_is_queued_for_worker(tmp_path):

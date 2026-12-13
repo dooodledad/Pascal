@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 import re
 import sqlite3
 from collections.abc import Mapping
@@ -16,10 +17,54 @@ from .store import DeliveryConflict, DeliveryStore
 
 logger = logging.getLogger(__name__)
 
+ALLOWED_INSTALLATIONS_ENV = "PASCAL_ALLOWED_INSTALLATIONS"
+
 MAX_BODY_BYTES = 1_048_576
 SUPPORTED_ACTIONS = {"opened", "reopened", "synchronize", "ready_for_review"}
 COMMENT_EVENTS = {"issue_comment", "pull_request_review_comment"}
 _COMMAND_RE = re.compile(r"@pascal\s+(review|explain)\b(?:\s+(\S+))?", re.IGNORECASE)
+
+
+def allowed_installations() -> frozenset[int] | None:
+    """Installation ids this deployment will act for.
+
+    ``None`` means unrestricted (the pre-existing behavior, and the default
+    when the env var is unset). Any non-empty value restricts: a *set but
+    unparsable* value yields an empty set, so a typo denies everything
+    rather than silently widening an authorization boundary.
+    """
+    raw = os.environ.get(ALLOWED_INSTALLATIONS_ENV, "")
+    if not raw.strip():
+        return None
+    ids: set[int] = set()
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            value = int(part)
+        except ValueError:
+            value = 0
+        if value <= 0:
+            logger.warning(
+                "%s: ignoring unusable entry %r (expected a positive integer)",
+                ALLOWED_INSTALLATIONS_ENV,
+                part,
+            )
+            continue
+        ids.add(value)
+    return frozenset(ids)
+
+
+def _installation_id_of(payload: dict) -> int | None:
+    """The delivery's installation id, or None when absent/malformed."""
+    installation = payload.get("installation")
+    if not isinstance(installation, dict):
+        return None
+    value = installation.get("id")
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
 
 
 def parse_pascal_command(text: str) -> tuple[str, str | None] | None:
@@ -89,6 +134,23 @@ def handle_webhook(
     if not isinstance(payload, dict):
         logger.warning("webhook %s event=%s rejected: invalid_payload", delivery_id, event)
         return _response(400, "invalid_payload")
+
+    # Installations this deployment may act for. Unset = every installation
+    # (the pre-existing behavior); set = default-deny, so a public App cannot
+    # be used by a stranger's install to run reviews under this bot's
+    # identity and budget. Checked above the event fan-out so comment
+    # commands are covered, not just pull_request deliveries.
+    allowed = allowed_installations()
+    # `is not None`, not truthiness: an empty set (unparsable value) must deny
+    # every delivery, and `not frozenset()` is True — truthiness here fails open.
+    if allowed is not None and _installation_id_of(payload) not in allowed:
+        logger.warning(
+            "webhook %s event=%s rejected: installation_not_allowed id=%r",
+            delivery_id,
+            event,
+            _installation_id_of(payload),
+        )
+        return _response(403, "installation_not_allowed")
 
     if event in COMMENT_EVENTS:
         return _handle_comment_event(event, delivery_id, payload, store)

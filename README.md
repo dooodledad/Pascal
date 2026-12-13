@@ -281,6 +281,7 @@ RouteSpec("nvidia",    "https://integrate.api.nvidia.com/v1", "z-ai/glm-5.3-flas
 | `GITHUB_APP_ID` | — | GitHub App id (worker, required on the GitHub platform) |
 | `GITHUB_APP_PRIVATE_KEY_PATH` | — | Path to the GitHub App private key (worker) |
 | `GITHUB_WEBHOOK_SECRET` | — | Webhook signing secret (server refuses to start without it) |
+| `PASCAL_ALLOWED_INSTALLATIONS` | — | Comma-separated installation ids the server will act for. Unset = all (pre-existing behavior); set = default-deny, so a public App installed by another account cannot queue reviews on this deployment |
 | `PASCAL_PLATFORM` | github | Delivery platform: `github` \| `gitlab` (must match on server and worker) |
 | `GITLAB_TOKEN` | — | GitLab API token (required when `PASCAL_PLATFORM=gitlab`) |
 | `GITLAB_API_URL` | https://gitlab.com/api/v4 | GitLab API base URL |
