@@ -3,7 +3,7 @@ import hmac
 import json
 
 from delivery.store import DeliveryStore
-from delivery.webhook import MAX_BODY_BYTES, handle_webhook
+from delivery.webhook import MAX_BODY_BYTES, handle_webhook, parse_pascal_command
 
 SECRET = "webhook-secret-for-tests"
 
@@ -42,6 +42,18 @@ def _comment_payload(body="@pascal review", *, number=17, user_type="User", acti
         "issue": {"number": number, "pull_request": {"url": "https://api.github.com/x/pulls/17"}},
         "comment": {"id": 555, "body": body, "user": {"login": "alice", "type": user_type}},
     }
+
+
+def test_parse_command_accepts_the_apps_own_bot_handle():
+    # The handle GitHub autocompletes is @pascal-review, and bots are Mentioned
+    # as @pascal-review[bot]; the bare @pascal alias stays supported.
+    assert parse_pascal_command("@pascal review") == ("review", None)
+    assert parse_pascal_command("@pascal-review review") == ("review", None)
+    assert parse_pascal_command("@pascal-review[bot] explain 2") == ("explain", "2")
+    assert parse_pascal_command("@Pascal-Review Review") == ("review", None)
+    # Not commands: near-miss handles and prose without a verb.
+    assert parse_pascal_command("@pascal-reviewer review") is None
+    assert parse_pascal_command("hey @pascal-review, look at this") is None
 
 
 def test_issue_comment_review_command_is_queued_for_worker(tmp_path):

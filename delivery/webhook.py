@@ -19,11 +19,17 @@ logger = logging.getLogger(__name__)
 MAX_BODY_BYTES = 1_048_576
 SUPPORTED_ACTIONS = {"opened", "reopened", "synchronize", "ready_for_review"}
 COMMENT_EVENTS = {"issue_comment", "pull_request_review_comment"}
-_COMMAND_RE = re.compile(r"@pascal\s+(review|explain)\b(?:\s+(\S+))?", re.IGNORECASE)
+_COMMAND_RE = re.compile(
+    r"@pascal(?:-review)?(?:\[bot\])?\s+(review|explain)\b(?:\s+(\S+))?", re.IGNORECASE
+)
 
 
 def parse_pascal_command(text: str) -> tuple[str, str | None] | None:
     """Extract an `@pascal review|explain [arg]` command from a comment.
+
+    Accepts the app's own bot handle (`@pascal-review`, `@pascal-review[bot]`)
+    as well as the bare `@pascal` alias — the handle GitHub autocompletes is
+    not the one the product name suggests.
 
     Comment bodies are untrusted input — this only recognizes the
     mention; the worker re-validates everything against current PR
