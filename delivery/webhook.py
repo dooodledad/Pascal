@@ -41,6 +41,16 @@ def allowed_installations() -> frozenset[int] | None:
         part = part.strip()
         if not part:
             continue
+        # Only the plain decimal ids the operator sees (#1252):
+        # int() also accepts underscores (1_000), signs (+42) and
+        # Unicode digits, silently naming a different installation.
+        if not (part.isascii() and part.isdecimal()):
+            logger.warning(
+                "%s: ignoring unusable entry %r (expected a positive integer)",
+                ALLOWED_INSTALLATIONS_ENV,
+                part[:50],
+            )
+            continue
         try:
             value = int(part)
         except ValueError:

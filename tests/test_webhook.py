@@ -61,6 +61,17 @@ def test_allowed_installations_env_parsing(monkeypatch):
     assert allowed_installations() == frozenset()
 
 
+def test_allowed_installations_rejects_int_spellings(monkeypatch):
+    """#1252: int() spellings (1_000, +42, Unicode digits) must not
+    silently name a different installation than the one shown."""
+    monkeypatch.setenv(ALLOWED_INSTALLATIONS_ENV, "1_000, 42")
+    assert allowed_installations() == frozenset({42})
+    monkeypatch.setenv(ALLOWED_INSTALLATIONS_ENV, "+42, ٠١٢٣")
+    assert allowed_installations() == frozenset()
+    monkeypatch.setenv(ALLOWED_INSTALLATIONS_ENV, "9" * 5000)
+    assert allowed_installations() == frozenset()
+
+
 def test_disallowed_installation_is_rejected_before_queueing(tmp_path, monkeypatch):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     monkeypatch.setenv(ALLOWED_INSTALLATIONS_ENV, "192542383")
