@@ -2322,3 +2322,67 @@ def test_normalize_detail_keys_shared_tuple_dag_is_linear():
     cyc.append(tup)
     out2 = _normalize_detail_keys({"x": tup})
     assert out2["x"][0][0] is out2["x"]
+
+
+def _seed_posted_numbers(store, entries):
+    """Load synthetic review history without exercising the delivery path."""
+    with sqlite3.connect(store.path) as conn:
+        conn.executemany(
+            "INSERT INTO review_jobs "
+            "(job_id, repo, number, head_sha, installation_id, prompt_version, pass_mode, "
+            "state, created_at, updated_at) VALUES (?, ?, ?, ?, 1, 'v1', 'single', 'complete', ?, ?)",
+            ((str(i), repo, number, f"{i:040x}", at, at)
+             for i, (repo, number, at, _) in enumerate(entries)),
+        )
+        conn.executemany(
+            "INSERT INTO review_results "
+            "(job_id, marker, result_json, state, created_at, updated_at) "
+            "VALUES (?, ?, '{}', ?, ?, ?)",
+            ((str(i), str(i), state, at, at) for i, (_, _, at, state) in enumerate(entries)),
+        )
+
+
+def test_recent_posted_numbers_stops_before_old_history(tmp_path, monkeypatch):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _seed_posted_numbers(
+        store,
+        [("owner/repo", i + 1, i, "posted") for i in range(8_000)]
+        + [("owner/repo", 8_000, 8_000, "posted"),
+           ("owner/repo", 1, 8_001, "dry_run"),
+           ("owner/else", 1, 8_002, "posted")],
+    )
+    connect = store._connect
+
+    def limited_connect():
+        conn = connect()
+        # VM instructions, not wall time: scanning the history breaches this budget.
+        conn.set_progress_handler(lambda: 1, 2_000)
+        return conn
+
+    monkeypatch.setattr(store, "_connect", limited_connect)
+    assert store.recent_posted_numbers("owner/repo", limit=3) == [8_000, 7_999, 7_998]
+
+
+def test_recent_posted_numbers_falls_back_when_other_repos_fill_window(tmp_path):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _seed_posted_numbers(
+        store,
+        [("owner/else", i + 1, i + 100, "posted") for i in range(300)]
+        + [("owner/repo", 6, 10, "posted"),
+           ("owner/repo", 5, 20, "posted"),
+           ("owner/repo", 6, 20, "posted"),
+           ("owner/repo", 1, 50, "ready")],
+    )
+    assert store.recent_posted_numbers("owner/repo", limit=1) == [5]
+    assert store.recent_posted_numbers("owner/repo", limit=3) == [5, 6]
+    assert store.recent_posted_numbers("owner/empty", limit=3) == []
+
+
+def test_recent_posted_numbers_handles_ties_at_the_window_boundary(tmp_path):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _seed_posted_numbers(
+        store,
+        [("owner/repo", i, 10, "posted") for i in range(300, 0, -1)]
+        + [("owner/repo", 301, 12, "posted"), ("owner/repo", 300, 5, "posted")],
+    )
+    assert store.recent_posted_numbers("owner/repo", limit=4) == [301, 1, 2, 3]

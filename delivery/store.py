@@ -288,6 +288,8 @@ CREATE TABLE IF NOT EXISTS review_results (
     created_at   REAL NOT NULL,
     updated_at   REAL NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_review_results_recent_posted
+    ON review_results(created_at DESC, job_id) WHERE state = 'posted';
 CREATE TABLE IF NOT EXISTS benchmark_spend_experiments (
     experiment_id TEXT PRIMARY KEY,
     scope_sha256  TEXT NOT NULL,
@@ -2424,12 +2426,41 @@ class DeliveryStore:
             or not 0 < limit <= _SQLITE_INT64_MAX
         ):
             raise ValueError("limit must be a positive integer")
+        walk_limit = 256
         with closing(self._connect()) as conn:
+            if limit < walk_limit:
+                # CROSS JOIN keeps the indexed result scan outermost: the cap
+                # counts all repos, including rows skipped for this repo.
+                rows = conn.execute(
+                    "SELECT r.created_at, j.number, j.repo FROM review_results r "
+                    "CROSS JOIN review_jobs j ON j.job_id = r.job_id "
+                    "WHERE r.state = 'posted' ORDER BY r.created_at DESC LIMIT ?",
+                    (walk_limit,),
+                )
+                newest: dict[int, float] = {}
+                cutoff: float | None = None
+                scanned = 0
+                for created_at, number, result_repo in rows:
+                    scanned += 1
+                    # Finish the full timestamp cohort before picking ties.
+                    if cutoff is not None and created_at < cutoff:
+                        window_complete = True
+                        break
+                    if result_repo == repo and number not in newest:
+                        newest[number] = created_at
+                        if len(newest) == limit:
+                            cutoff = created_at
+                else:
+                    # At the cap, we may have missed either a PR or a tie.
+                    window_complete = scanned < walk_limit
+                if window_complete:
+                    return sorted(newest, key=lambda n: (-newest[n], n))[:limit]
+
             rows = conn.execute(
                 "SELECT j.number FROM review_results r "
                 "JOIN review_jobs j ON j.job_id = r.job_id "
                 "WHERE j.repo = ? AND r.state = 'posted' "
-                "GROUP BY j.number ORDER BY MAX(r.created_at) DESC LIMIT ?",
+                "GROUP BY j.number ORDER BY MAX(r.created_at) DESC, j.number LIMIT ?",
                 (repo, limit),
             ).fetchall()
         return [row[0] for row in rows]
