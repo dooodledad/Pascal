@@ -14,6 +14,8 @@ from urllib.parse import quote, urlencode
 
 import jwt
 
+from engine.gate import path_skipped
+
 GITHUB_API = "https://api.github.com"
 GITHUB_API_VERSION = "2022-11-28"
 _TOKEN_SKEW_S = 60.0
@@ -242,7 +244,8 @@ class GitHubApp:
         return result
 
     def list_pull_files(
-        self, repo: str, number: int, installation_id: int
+        self, repo: str, number: int, installation_id: int,
+        skip_globs: tuple[str, ...] = (),
     ) -> list[dict]:
         """Fetch every changed file, failing rather than silently truncating."""
         self._validate_pr_number(number)
@@ -263,6 +266,8 @@ class GitHubApp:
             # Fail closed when a counted change has no patch; legit
             # patchless entries (binary/rename/mode-only) have zero
             # counts and pass, with patch normalized to "".
+            # Files the repo's skip_globs exclude are never reviewed, so
+            # their withheld patch cannot make the diff incomplete (#186).
             for f in result:
                 patch = f.get("patch")
                 if isinstance(patch, str):
@@ -270,7 +275,9 @@ class GitHubApp:
                 def _count(key, _f=f):
                     v = _f.get(key)
                     return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else 0
-                if _count("additions") + _count("deletions") > 0:
+                if _count("additions") + _count("deletions") > 0 and not path_skipped(
+                    f, skip_globs
+                ):
                     raise ValueError(
                         "GitHub omitted patch for a changed text file "
                         f"({f.get('filename')!r}): additions/deletions > 0 "

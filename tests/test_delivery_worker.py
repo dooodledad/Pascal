@@ -72,7 +72,7 @@ class FakeGitHub:
             "head": {"sha": self.head_sha},
         }
 
-    def list_pull_files(self, repo, number, installation_id):
+    def list_pull_files(self, repo, number, installation_id, skip_globs=()):
         return [{"filename": "src/a.py", "patch": "@@ -1 +1 @@\n-old\n+new"}]
 
     def list_reviews(self, repo, number, installation_id):
@@ -958,10 +958,12 @@ class RepoRulesGitHub(FakeGitHub):
         pull["labels"] = self._labels
         return pull
 
-    def list_pull_files(self, repo, number, installation_id):
+    def list_pull_files(self, repo, number, installation_id, skip_globs=()):
         if self._pull_files is not None:
             return self._pull_files
-        return super().list_pull_files(repo, number, installation_id)
+        return super().list_pull_files(
+            repo, number, installation_id, skip_globs=skip_globs
+        )
 
     def get_file_contents(self, repo, path, ref, installation_id):
         self.refs.append(ref)

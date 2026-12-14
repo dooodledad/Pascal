@@ -405,6 +405,46 @@ def test_list_pull_files_rejects_omitted_patch_with_changes(tmp_path, monkeypatc
     assert app.list_pull_files("owner/repo", 17, 3)[0]["patch"] == good[0]["patch"]
 
 
+def test_list_pull_files_exempts_skipped_paths_from_patch_guard(tmp_path, monkeypatch):
+    """Regression #186: GitHub withholds the patch for large generated /
+    vendored files. A panicking client would fail the whole PR even
+    though `skip_paths` excludes those bytes from review entirely —
+    the guard must only fail closed for files that WILL be reviewed."""
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    payload = [
+        # Vendored bundle: counted change, no patch (the real #186 shape).
+        {"filename": "web/assets/vendor/chart.min.js", "additions": 14,
+         "deletions": 0, "changes": 14, "patch": None},
+        # A real source change that must still be reviewable.
+        {"filename": "web/routes/assets.py", "additions": 22, "deletions": 0,
+         "changes": 22, "patch": "@@ -1 +1 @@\n-a\n+b"},
+    ]
+    monkeypatch.setattr(app, "_api_json", lambda *a, **k: list(payload))
+
+    # Without the globs the guard still fails closed (#968 intact).
+    with pytest.raises(ValueError, match="omitted patch"):
+        app.list_pull_files("owner/repo", 17, 3)
+
+    # With the file skipped the fetch succeeds; worker filters it later.
+    out = app.list_pull_files(
+        "owner/repo", 17, 3, skip_globs=("web/assets/vendor/**",)
+    )
+    assert [f["filename"] for f in out] == [
+        "web/assets/vendor/chart.min.js",
+        "web/routes/assets.py",
+    ]
+
+    # The exemption is scoped to matching paths: a non-skipped patchless
+    # text change still refuses.
+    monkeypatch.setattr(app, "_api_json", lambda *a, **k: [
+        {"filename": "src/big.py", "additions": 50, "deletions": 2,
+         "changes": 52, "patch": None},
+    ])
+    with pytest.raises(ValueError, match="omitted patch"):
+        app.list_pull_files("owner/repo", 17, 3, skip_globs=("web/assets/vendor/**",))
+
+
 def test_get_file_contents_decodes_base64_at_pinned_ref(tmp_path, monkeypatch):
     path, _ = _key_file(tmp_path)
     app = GitHubApp(app_id="12345", private_key_path=path)

@@ -195,6 +195,21 @@ def test_list_pull_files_rejects_too_large_or_collapsed():
     ]
 
 
+def test_skipped_paths_guard_is_gitlab_only_scope_check():
+    """A skipped path's withheld diff passes the guard; a non-skipped one
+    still fails closed."""
+    client = _client([("/diffs", [
+        {"new_path": "vendor/big.js", "old_path": "vendor/big.js",
+         "diff": None, "too_large": True},
+    ])])
+    assert client.list_pull_files(
+        "g/p", 7, 1, skip_globs=("vendor/**",)
+    ) == [{"filename": "vendor/big.js", "patch": ""}]
+    # Same payload, different globs: still fails closed (#967 intact).
+    with pytest.raises(ValueError, match="diff incomplete"):
+        client.list_pull_files("g/p", 7, 1, skip_globs=("other/**",))
+
+
 def test_get_file_contents_decodes_and_404_is_none():
     body = {
         "encoding": "base64",

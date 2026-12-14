@@ -17,6 +17,7 @@ Everything downstream (eval, reports) sees only gated comments.
 
 from __future__ import annotations
 
+import fnmatch
 import re
 from collections.abc import Iterable
 from pathlib import PurePosixPath
@@ -43,6 +44,21 @@ def file_path_key(file) -> str | None:
         return filename
     path = file.get("path")
     return path if isinstance(path, str) else None
+
+
+def path_skipped(file, globs) -> bool:
+    """True when this file's path matches one of the repo's skip globs.
+
+    Shared by the worker's review scope and the adapters' incomplete-diff
+    guard (#968/#1331): a file the repo excluded is never reviewed, so a
+    diff GitHub/GitLab withheld for it must not fail the whole fetch.
+    """
+    if not globs or not isinstance(file, dict):
+        return False
+    path = file_path_key(file)
+    return path is not None and any(fnmatch.fnmatch(path, g) for g in globs)
+
+
 _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 # Combined (diff --cc) header: one -start,count per parent, then the
 # new side — `@@@ -1,2 -1,2 +1,3 @@@`. Body lines carry TWO prefix

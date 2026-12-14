@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import fnmatch
 import hashlib
 import json
 import logging
@@ -21,7 +20,7 @@ from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
 from urllib.error import HTTPError
 
-from engine.gate import file_path_key
+from engine.gate import file_path_key, path_skipped
 from engine.config import KNOWN_PASS_MODES, Settings, configure_logging, load_dotenv
 from engine.prompt import PROMPT_VERSION
 from engine.reviewer import review_pr
@@ -216,8 +215,7 @@ def _label_names(pull: dict) -> set[str]:
 
 
 def _path_skipped(file: dict, globs: tuple[str, ...]) -> bool:
-    path = file_path_key(file)
-    return isinstance(path, str) and any(fnmatch.fnmatch(path, g) for g in globs)
+    return path_skipped(file, globs)
 
 
 _TITLE_LINE_RE = re.compile(r"^\*\*\[[^\]]*\]\s*(.*?)\*\*\s*$")
@@ -1154,7 +1152,8 @@ class DeliveryWorker:
         )
         self._poll_reaction_feedback(claim)
         files = self.github.list_pull_files(
-            claim.repo, claim.number, claim.installation_id
+            claim.repo, claim.number, claim.installation_id,
+            skip_globs=repo_config.skip_paths,
         )
         if not isinstance(files, list):
             raise ValueError("invalid pull request file response")

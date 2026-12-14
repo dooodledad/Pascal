@@ -34,6 +34,7 @@ import urllib.error
 import urllib.request
 from urllib.parse import quote, urlencode
 
+from engine.gate import path_skipped
 from engine.prompt import PROMPT_VERSION
 
 from .github import MAX_CONTENT_BYTES, _NoRedirectHandler, _read_bounded
@@ -157,7 +158,7 @@ class GitLabClient:
         }
 
     @staticmethod
-    def _diffs_to_files(diffs: list[dict]) -> list[dict]:
+    def _diffs_to_files(diffs: list[dict], skip_globs: tuple[str, ...] = ()) -> list[dict]:
         files = []
         for diff in diffs:
             # #967: too_large/collapsed mean GitLab withheld this
@@ -165,7 +166,11 @@ class GitLabClient:
             # oversized text change as clean. Fail closed (strict
             # True only, mirroring compare_timeout #804); binary
             # files (diff None, flags absent) still map to "".
-            if diff.get("too_large") is True or diff.get("collapsed") is True:
+            # Skipped paths are never reviewed, so their withheld diff
+            # must not fail the fetch (#186, the GitHub twin).
+            if (diff.get("too_large") is True or diff.get("collapsed") is True) and not path_skipped(
+                {"filename": diff.get("new_path"), "path": diff.get("old_path")}, skip_globs
+            ):
                 raise ValueError(
                     "GitLab diff incomplete for "
                     f"{diff.get('new_path') or diff.get('old_path')!r} "
@@ -197,14 +202,15 @@ class GitLabClient:
         return files
 
     def list_pull_files(
-        self, repo: str, number: int, installation_id: int
+        self, repo: str, number: int, installation_id: int,
+        skip_globs: tuple[str, ...] = (),
     ) -> list[dict]:
         self._validate_number(number)
         diffs = self._paged_dicts(
             f"/projects/{self._project_path(repo)}/merge_requests/{number}/diffs",
             {},
         )
-        return self._diffs_to_files(diffs)
+        return self._diffs_to_files(diffs, skip_globs)
 
     def compare_pull_files(
         self, repo: str, number: int, installation_id: int,
