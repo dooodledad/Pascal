@@ -230,6 +230,15 @@ def test_cache_key_unkeyable_messages_raise_typed():
     assert cache.cache_key("m", "v1", None, [{"content": "hi"}])
 
 
+@pytest.mark.parametrize("model,content", [
+    ("m", "bad \ud800 text"),
+    ("model\udfff", "normal text"),
+])
+def test_cache_key_lone_surrogates_are_unkeyable(model, content):
+    with pytest.raises(cache.UnkeyableMessages):
+        cache.cache_key(model, "v1", None, [{"role": "user", "content": content}])
+
+
 def test_cache_key_seed_has_no_field_boundary_collisions():
     """#1301: the old "::"-joined seed let values containing "::"
     shift a field boundary and collide with a different request,

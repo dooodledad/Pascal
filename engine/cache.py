@@ -174,10 +174,10 @@ def cache_key(model: str, prompt_version: str, reasoning: str | None,
             separators=(",", ":"),
             ensure_ascii=False,
         )
+        return hashlib.sha1(seed.encode("utf-8")).hexdigest()
     except (TypeError, ValueError, RecursionError) as exc:
         raise UnkeyableMessages(
             f"messages are not JSON-keyable: {exc}") from exc
-    return hashlib.sha1(seed.encode("utf-8")).hexdigest()
 
 
 def read(key: str) -> str | None:
