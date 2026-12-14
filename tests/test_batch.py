@@ -907,3 +907,29 @@ def test_extract_still_returns_text_and_an_empty_string():
         )
         == ""
     )
+
+
+@pytest.mark.parametrize(
+    ("model", "request_body"),
+    [
+        (None, BODY),
+        ("m/x", {"messages": [{"role": "user", "content": {"not JSON"}}]}),
+    ],
+    ids=["invalid-model", "non-json-body"],
+)
+def test_invalid_batch_request_does_not_reserve_key(
+    tmp_path, monkeypatch, model, request_body
+):
+    monkeypatch.chdir(tmp_path)
+
+    def no_transport(*args, **kwargs):
+        pytest.fail("an invalid request must not reach the transport")
+
+    monkeypatch.setattr(batch.providers, "open_no_redirect", no_transport)
+    with pytest.raises((AttributeError, TypeError, batch.BatchError)):
+        batch.call(OR, "test-key", model, KEY, request_body)
+
+    assert not (tmp_path / "data" / "batch" / f"{KEY}.json").exists()
+    fake = _install(monkeypatch, [_submitted(), _completed(KEY)])
+    assert batch.call(OR, "test-key", "m/x", KEY, BODY) == "batch-answer"
+    assert [method for method, _, _ in fake.calls] == ["POST", "GET"]
