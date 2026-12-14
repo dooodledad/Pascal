@@ -453,6 +453,8 @@ def _apply_verification(
             continue
         v = item.get("verdict")
         ev = item.get("evidence")
+        if not isinstance(ev, str) or not ev.strip():
+            ev = item.get("evidence_quote")
         v = v.strip().lower() if isinstance(v, str) else v
         if v not in ("confirmed", "refuted") or not isinstance(ev, str) or not ev.strip():
             malformed += 1

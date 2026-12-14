@@ -761,6 +761,32 @@ def test_per_file_v7_evidence_quote_must_be_in_batch(monkeypatch):
     assert [c.title for c in out] == ["OwnQuote"]
 
 
+@pytest.mark.parametrize("fields", [
+    {"evidence_quote": "guard exists at line 20"},
+    {"evidence": "  ", "evidence_quote": "guard exists at line 20"},
+    {"evidence": "guard exists at line 20", "evidence_quote": []},
+])
+def test_verify_accepts_nonblank_evidence_from_either_key(monkeypatch, fields):
+    verdicts = json.dumps([
+        {"index": 0, "verdict": "confirmed", "evidence": "yes"},
+        {"index": 1, "verdict": "refuted", **fields},
+    ])
+    pr, titles = _two_findings(monkeypatch, verdicts)
+    assert titles == ["KeepMe"]
+    assert not pr.get("verify_failed")
+
+
+@pytest.mark.parametrize("alias", ["  ", ["not text"], None])
+def test_verify_does_not_treat_blank_or_nontext_alias_as_evidence(monkeypatch, alias):
+    verdicts = json.dumps([
+        {"index": 0, "verdict": "confirmed", "evidence": "yes"},
+        {"index": 1, "verdict": "refuted", "evidence_quote": alias},
+    ])
+    pr, titles = _two_findings(monkeypatch, verdicts)
+    assert titles == ["KeepMe", "RefutedOne"]
+    assert pr.get("verify_failed") is True
+
+
 def test_verify_bool_index_is_malformed(monkeypatch, caplog):
     """#926: a bool verdict index is malformed, never coerced to 1 —
     {\"index\": true} must NOT refute finding 1, and the pass flags
