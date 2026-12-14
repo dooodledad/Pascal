@@ -528,9 +528,9 @@ def fetch_repo_rules(github, repo: str, ref: str | None, installation_id: int, c
     ``list_directory``). A missing/invalid ref or any fetch failure yields
     defaults for that piece — repo config must never block a review.
     Contracts are the config-named in-repo files (#27), capped at
-    MAX_CONTRACT_CHARS total, as {"source", "text"} dicts. ``config``
-    may be pre-fetched via fetch_repo_config (#652) to avoid a
-    second review.toml read.
+    MAX_CONTRACT_CHARS total, as {"source", "text"} dicts with a
+    "truncated" flag on partial text. ``config`` may be pre-fetched via
+    fetch_repo_config (#652) to avoid a second review.toml read.
     """
     if not isinstance(ref, str) or not _REF_RE.fullmatch(ref):
         return RepoConfig(), [], []
@@ -586,5 +586,8 @@ def fetch_repo_rules(github, repo: str, ref: str | None, installation_id: int, c
             continue
         kept = text[:contract_budget]
         contract_budget -= len(kept)
-        contracts.append({"source": contract_path, "text": kept})
+        contract: dict[str, str | bool] = {"source": contract_path, "text": kept}
+        if len(kept) < len(text):
+            contract["truncated"] = True
+        contracts.append(contract)
     return config, rules, contracts

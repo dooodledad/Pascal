@@ -420,6 +420,27 @@ def test_contracts_payload_enforces_total_budget():
     )
 
 
+def test_contract_context_reports_truncation_at_both_prompt_caps():
+    contracts = [
+        {"source": "short.md", "text": "a", "truncated": "not a boolean"},
+        {"source": "first.md", "text": "b" * (MAX_CONTRACT_ENTRY_CHARS + 7)},
+        {"source": "next.md", "text": "c" * MAX_CONTRACT_ENTRY_CHARS},
+    ]
+    payload = _payload(build_messages_v16("t", "", [], contracts=contracts)[1]["content"])
+    first, entry_capped, total_capped = payload["contract_context"]
+    assert first == {"source": "short.md", "text": "a"}
+    assert entry_capped == {
+        "source": "first.md",
+        "text": "b" * MAX_CONTRACT_ENTRY_CHARS,
+        "truncated": True,
+    }
+    assert total_capped == {
+        "source": "next.md",
+        "text": "c" * (MAX_CONTRACTS_TOTAL_CHARS - MAX_CONTRACT_ENTRY_CHARS - 1),
+        "truncated": True,
+    }
+
+
 def test_contracts_payload_matches_worker_upstream_budgets():
     """In-repo (<=8000 total) + cross-repo (<=4000) pass untruncated."""
     from engine.prompt import _contracts_payload

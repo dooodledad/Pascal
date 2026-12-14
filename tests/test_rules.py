@@ -1,4 +1,6 @@
 """TDD for engine.rules: .pascal/review.toml + .pascal/rules/*.md (issue #14)."""
+import json
+
 import pytest
 
 from engine.config import Settings
@@ -79,6 +81,25 @@ def test_fetch_repo_rules_fetches_contracts_capped(tmp_path):
     assert contracts[0] == {"source": "openapi.yaml", "text": "openapi: 3.0\n"}
     assert len(contracts[1]["text"]) == MAX_CONTRACT_CHARS - len("openapi: 3.0\n")
     assert sum(len(c["text"]) for c in contracts) <= MAX_CONTRACT_CHARS
+    assert all(ref == BASE_SHA for ref in github.refs)
+
+
+def test_contract_context_preserves_truncation_from_base_file_fetch():
+    from engine.prompt import build_messages_v16
+    from engine.rules import MAX_CONTRACT_CHARS
+
+    github = FakeRulesGitHub(files={
+        ".pascal/review.toml": 'context_files = ["docs/contract.md"]',
+        "docs/contract.md": "内容" * MAX_CONTRACT_CHARS,
+    })
+    _, _, contracts = fetch_repo_rules(github, "owner/repo", BASE_SHA, 3)
+    user_message = build_messages_v16("t", "", [], contracts=contracts)[1]["content"]
+    payload = json.loads(user_message.split("\n", 1)[1])
+    assert payload["contract_context"] == [{
+        "source": "docs/contract.md",
+        "text": "内容" * (MAX_CONTRACT_CHARS // 2),
+        "truncated": True,
+    }]
     assert all(ref == BASE_SHA for ref in github.refs)
 
 
