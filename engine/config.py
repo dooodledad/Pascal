@@ -471,13 +471,21 @@ def configure_logging(log_to: Path | None = None) -> None:
     """
     handlers = None
     if log_to is not None:
-        log_to.parent.mkdir(parents=True, exist_ok=True)
-        handlers = [
-            logging.StreamHandler(),
-            logging.handlers.RotatingFileHandler(
-                log_to, maxBytes=5 * 1024 * 1024, backupCount=3
-            ),
-        ]
+        try:
+            log_to.parent.mkdir(parents=True, exist_ok=True)
+            handlers = [
+                logging.StreamHandler(),
+                logging.handlers.RotatingFileHandler(
+                    log_to, maxBytes=5 * 1024 * 1024, backupCount=3
+                ),
+            ]
+        except OSError:
+            # #1746: a broken log path (parent component is a file, the
+            # target is a directory, logs/ exists as a regular file)
+            # must never kill worker/server intake at boot. Fall back
+            # to stderr-only — the no-log_to behavior — and let the
+            # entry point proceed degraded.
+            handlers = None
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s %(message)s",

@@ -249,6 +249,7 @@ CREATE TABLE IF NOT EXISTS review_jobs (
     lease_owner     TEXT,
     lease_token     TEXT,
     lease_until     REAL,
+    allow_draft     INTEGER NOT NULL DEFAULT 0 CHECK (allow_draft IN (0, 1)),
     UNIQUE (repo, number, head_sha, prompt_version, pass_mode)
 );
 CREATE TABLE IF NOT EXISTS webhook_deliveries (
@@ -413,6 +414,7 @@ class JobClaim:
     lease_token: str
     lease_until: float
     pass_mode: str = "single"
+    allow_draft: bool = False
     # The job's durably registered spend ceiling, attached by the
     # worker after set_review_budget/spend_state (#358); None until
     # then. The store never reads it — _review derives the split-mode
@@ -530,6 +532,18 @@ class DeliveryStore:
                 conn.execute(
                     "UPDATE spend_caps SET status = 'open' WHERE status IS NULL"
                 )
+                # #1747: jobs queued from an explicit @pascal review on
+                # a draft PR carry allow_draft=1 so _current_pr admits
+                # exactly those (webhook ingestion stays draft-blind).
+                # ALTER appends at the end; every read names columns.
+                job_scalar_columns = {
+                    row[1] for row in conn.execute("PRAGMA table_info(review_jobs)")
+                }
+                if "allow_draft" not in job_scalar_columns:
+                    conn.execute(
+                        "ALTER TABLE review_jobs ADD COLUMN "
+                        "allow_draft INTEGER NOT NULL DEFAULT 0"
+                    )
                 command_columns = {
                     row[1] for row in conn.execute("PRAGMA table_info(pascal_commands)")
                 }
@@ -724,7 +738,7 @@ class DeliveryStore:
                             "installation_id", "prompt_version", "pass_mode",
                             "state", "created_at", "updated_at",
                             "attempt_count", "lease_owner", "lease_token",
-                            "lease_until",
+                            "lease_until", "allow_draft",
                         ]
                         columns = [
                             row[1]
@@ -757,7 +771,7 @@ class DeliveryStore:
                                 "installation_id", "prompt_version", "pass_mode",
                                 "state", "created_at", "updated_at",
                                 "attempt_count", "lease_owner", "lease_token",
-                                "lease_until",
+                                "lease_until", "allow_draft",
                             ]:
                                 logger.warning(
                                     "dropping stale review_jobs_new with "
@@ -783,6 +797,8 @@ class DeliveryStore:
                             "lease_owner TEXT, "
                             "lease_token TEXT, "
                             "lease_until REAL, "
+                            "allow_draft INTEGER NOT NULL DEFAULT 0 "
+                            "CHECK (allow_draft IN (0, 1)), "
                             "UNIQUE (repo, number, head_sha, prompt_version, pass_mode)"
                             ")"
                         )
@@ -905,6 +921,7 @@ class DeliveryStore:
         installation_id: int,
         prompt_version: str,
         pass_mode: str = "single",
+        allow_draft: bool = False,
         received_at: float | None = None,
     ) -> EnqueueResult:
         """Persist a webhook delivery and one job per PR head/prompt version."""
@@ -914,6 +931,8 @@ class DeliveryStore:
                 f"unknown pass_mode {pass_mode!r}: expected one of "
                 f"{sorted(KNOWN_PASS_MODES)}"
             )
+        if not isinstance(allow_draft, bool):
+            raise ValueError("allow_draft must be a bool")
         self._validate(
             delivery_id,
             payload_sha256,
@@ -943,7 +962,8 @@ class DeliveryStore:
                 return EnqueueResult(prior[1], created=False, duplicate_delivery=True)
 
             row = conn.execute(
-                "SELECT job_id FROM review_jobs WHERE repo = ? AND number = ? "
+                "SELECT job_id, allow_draft, state FROM review_jobs "
+                "WHERE repo = ? AND number = ? "
                 "AND head_sha = ? AND prompt_version = ? AND pass_mode = ?",
                 (repo, number, head_sha, prompt_version, pass_mode),
             ).fetchone()
@@ -953,7 +973,8 @@ class DeliveryStore:
                 conn.execute(
                     "INSERT INTO review_jobs "
                     "(job_id, repo, number, head_sha, installation_id, prompt_version, pass_mode, "
-                    "state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "allow_draft, state, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         job_id,
                         repo,
@@ -962,6 +983,7 @@ class DeliveryStore:
                         installation_id,
                         prompt_version,
                         pass_mode,
+                        1 if allow_draft else 0,
                         "queued",
                         now,
                         now,
@@ -974,6 +996,26 @@ class DeliveryStore:
                     "WHERE job_id = ?",
                     (installation_id, now, job_id),
                 )
+                if allow_draft:
+                    # #1747 (Pascal review): an explicit @pascal review
+                    # on a draft whose head already has a queued
+                    # webhook job must upgrade that job's tag, else
+                    # _current_pr drops it as stale. A draft-blocked
+                    # job (blocked before any result) is requeued;
+                    # terminal/posted jobs stay untouched.
+                    conn.execute(
+                        "UPDATE review_jobs SET allow_draft = 1, updated_at = ? "
+                        "WHERE job_id = ?",
+                        (now, job_id),
+                    )
+                    if row[2] == "blocked":
+                        conn.execute(
+                            "UPDATE review_jobs SET state = 'queued', "
+                            "lease_owner = NULL, lease_token = NULL, "
+                            "lease_until = NULL, updated_at = ? "
+                            "WHERE job_id = ?",
+                            (now, job_id),
+                        )
             conn.execute(
                 "INSERT INTO webhook_deliveries VALUES (?, ?, ?, ?)",
                 (delivery_id, payload_sha256, job_id, now),
@@ -1046,7 +1088,7 @@ class DeliveryStore:
             while True:
                 row = conn.execute(
                     "SELECT job_id, repo, number, head_sha, installation_id, "
-                    "prompt_version, pass_mode, attempt_count FROM review_jobs "
+                    "prompt_version, pass_mode, attempt_count, allow_draft FROM review_jobs "
                     "WHERE state = 'queued' OR "
                     "(state = 'processing' AND lease_until <= ?) "
                     "ORDER BY created_at, job_id LIMIT 1",
@@ -1121,6 +1163,7 @@ class DeliveryStore:
                     token,
                     until,
                     pass_mode=row[6],
+                    allow_draft=bool(row[8]),
                 )
         except Exception:
             conn.rollback()

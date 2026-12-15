@@ -449,6 +449,14 @@ def apply_suggestions(
                         text = fh.read()
                 except (OSError, UnicodeDecodeError):
                     text = None
+                if text is not None and not (
+                    stat.S_IMODE(target.stat().st_mode) & stat.S_IWUSR
+                ):
+                    # A read-only target is inapplicable at selection
+                    # time (#1689):
+                    # its candidates must not spend the #1244 cap.
+                    # The write-time check stays as TOCTOU backstop.
+                    text = None
                 if text is not None:
                     has_bom = text.startswith("\ufeff")
                     if has_bom:

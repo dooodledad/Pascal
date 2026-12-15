@@ -586,6 +586,37 @@ def test_apply_suggestions_skips_unwritable_file():
             target.chmod(0o644)
 
 
+@pytest.mark.skipif(
+    getattr(os, "geteuid", lambda: -1)() == 0,
+    reason="root ignores read-only file permissions",
+)
+def test_read_only_targets_do_not_spend_fix_cap(tmp_path):
+    """#1689 (#1244 residual): writability is selection-time
+    applicability — high-confidence suggestions on a read-only
+    file must not crowd lower-confidence writable ones out of
+    the cap. The write-time guard stays as TOCTOU backstop."""
+    ro = tmp_path / "ro.py"
+    ro.write_text("\n".join(f"r{i}" for i in range(25)) + "\n")
+    ro.chmod(0o444)
+    ok = tmp_path / "ok.py"
+    ok.write_text("\n".join(f"o{i}" for i in range(25)) + "\n")
+    try:
+        comments = (
+            [_comment(path="ro.py", line=i + 1, confidence=0.99 - i * 0.001,
+                      suggestion=f"R{i}") for i in range(5)]
+            + [_comment(path="ok.py", line=i + 1, confidence=0.50 + i * 0.001,
+                        suggestion=f"S{i}") for i in range(25)]
+        )
+        applied = cli.apply_suggestions(
+            comments, tmp_path, allowed_paths={"ro.py", "ok.py"})
+        assert len(applied) == 20  # CAP filled entirely by writable ok.py
+        assert {a["path"] for a in applied} == {"ok.py"}
+        assert ro.read_text().startswith("r0\n")
+        assert ro.stat().st_mode & 0o777 == 0o444
+    finally:
+        ro.chmod(0o644)
+
+
 def test_apply_suggestions_restores_indent_on_whitespace_only_line(tmp_path):
     """Regression #695: a suggestion landing on a whitespace-only
     line inside a block must inherit that line's (entire) indent;

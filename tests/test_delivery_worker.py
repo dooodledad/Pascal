@@ -4099,3 +4099,162 @@ def test_attestation_sanitizes_top_level_non_finite_details(tmp_path):
     # save path uses — appending the result marker fields mirrors
     # _finish's save_review_result call shape.
     json.dumps(attestation, allow_nan=False)
+
+
+class _DraftGitHub(FakeGitHub):
+    def __init__(self, draft, sha="a" * 40):
+        super().__init__(sha)
+        self._draft = draft
+
+    def get_pull_request(self, repo, number, installation_id):
+        pull = super().get_pull_request(repo, number, installation_id)
+        pull["draft"] = self._draft
+        return pull
+
+
+def test_review_command_on_draft_pr_enqueues_allow_draft_job(tmp_path):
+    """#1747: explicit @pascal review on a draft PR is a billed
+    opt-in — it enqueues tagged allow_draft and _current_pr admits
+    that job at the draft head. A webhook-origin job (allow_draft
+    False) on the same draft head stays stale."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    store.record_command(
+        repo="owner/repo", number=17, installation_id=3,
+        command="review", actor="alice",
+    )
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, _DraftGitHub(True)), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    # Drain via the same path run_once uses for commands (claim_next
+    # would otherwise claim the enqueued job in the same drain).
+    worker._drain_commands(limit=5)
+    assert store.pending_commands() == []
+    claim = store.claim_next(worker_id="probe")
+    assert claim is not None and claim.allow_draft is True
+    pull = worker._current_pr(claim)
+    assert pull["draft"] is True
+
+
+def test_webhook_job_on_draft_pr_stays_stale(tmp_path):
+    """#1747: without the explicit-command tag, a draft head is
+    still not reviewable (webhook ingestion stays draft-blind)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    store.enqueue_review(
+        delivery_id="d1", payload_sha256="0" * 64, repo="owner/repo",
+        number=17, head_sha="a" * 40, installation_id=3,
+        prompt_version="v-test",
+    )
+    claim = store.claim_next(worker_id="probe")
+    assert claim is not None and claim.allow_draft is False
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, _DraftGitHub(True)), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    try:
+        worker._current_pr(claim)
+    except Exception as exc:
+        assert type(exc).__name__ == "_StalePullRequest"
+    else:
+        raise AssertionError("draft webhook job must stay stale")
+
+
+def test_explicit_draft_review_upgrades_deduped_webhook_job(tmp_path):
+    """#1747 (Pascal review): dedup hit must upgrade allow_draft
+    0->1 when an explicit command re-enqueues the same head, and
+    requeue a draft-blocked job."""
+    import sqlite3
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    first = store.enqueue_review(
+        delivery_id="d1", payload_sha256="0" * 64, repo="owner/repo",
+        number=17, head_sha="b" * 40, installation_id=3,
+        prompt_version="v-test",
+    )
+    # Simulate draft-blocked terminal state for the webhook job.
+    conn = sqlite3.connect(store.path)
+    conn.execute(
+        "UPDATE review_jobs SET state = 'blocked' WHERE job_id = ?",
+        (first.job_id,),
+    )
+    conn.commit()
+    conn.close()
+    second = store.enqueue_review(
+        delivery_id="command:c1", payload_sha256="1" * 64,
+        repo="owner/repo", number=17, head_sha="b" * 40,
+        installation_id=3, prompt_version="v-test", allow_draft=True,
+    )
+    assert second.job_id == first.job_id and second.created is False
+    claim = store.claim_next(worker_id="probe")
+    assert claim is not None and claim.allow_draft is True
+
+
+def test_explicit_draft_review_requeues_already_tagged_blocked_job(tmp_path):
+    """#1747 (Pascal review): a blocked job already tagged
+    allow_draft=1 must still requeue on a subsequent explicit
+    enqueue — the upgrade guard must not skip it."""
+    import sqlite3
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    first = store.enqueue_review(
+        delivery_id="d1", payload_sha256="0" * 64, repo="owner/repo",
+        number=17, head_sha="c" * 40, installation_id=3,
+        prompt_version="v-test", allow_draft=True,
+    )
+    conn = sqlite3.connect(store.path)
+    conn.execute(
+        "UPDATE review_jobs SET state = 'blocked' WHERE job_id = ?",
+        (first.job_id,),
+    )
+    conn.commit()
+    conn.close()
+    store.enqueue_review(
+        delivery_id="command:c2", payload_sha256="2" * 64,
+        repo="owner/repo", number=17, head_sha="c" * 40,
+        installation_id=3, prompt_version="v-test", allow_draft=True,
+    )
+    claim = store.claim_next(worker_id="probe")
+    assert claim is not None and claim.job_id == first.job_id
+    assert claim.allow_draft is True
+
+
+def test_review_command_with_non_bool_draft_is_dropped(tmp_path):
+    """#1747 (Pascal review): draft=1 (int, == True) must be
+    rejected by identity, not equality — no doomed job enqueued."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    store.record_command(
+        repo="owner/repo", number=17, installation_id=3,
+        command="review", actor="alice",
+    )
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, _DraftGitHub(1)), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    worker._drain_commands(limit=5)
+    assert store.pending_commands() == []
+    assert store.claim_next(worker_id="probe") is None
+
+
+def test_changed_symbols_dedupes_caps_and_skips_malformed_entries():
+    """#1699: _changed_symbols had no direct coverage — its dedupe,
+    cap, and shape guards were deletable with the suite green.
+    Pin: first-seen dedupe order, cap (incl. 0/negative -> []),
+    non-dict/non-str-patch skips, multi-file accumulation, and
+    added-line-only matching."""
+    from delivery.worker import _changed_symbols
+
+    files = [
+        {"patch": "+def a():\n+def a():\n+class B:\n def ignored():\n+x"},
+        {"patch": "+async def c():\n+def a():"},
+        "junk",
+        {"patch": 123},
+        {},
+        {"patch": None},
+    ]
+    assert _changed_symbols(files) == ["a", "B", "c"]
+    assert _changed_symbols(files, cap=2) == ["a", "B"]
+    assert _changed_symbols(files, cap=1) == ["a"]
+    assert _changed_symbols(files, cap=0) == []
+    assert _changed_symbols(files, cap=-3) == []
+    assert _changed_symbols([]) == []
+    assert _changed_symbols([{"patch": "+no def here\n-removed\n+ x = 1"}]) == []

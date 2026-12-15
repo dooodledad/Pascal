@@ -367,6 +367,8 @@ def _changed_symbols(files: list[dict], *, cap: int = 10) -> list[str]:
     Regex-scoped to added def/class lines (the changed definitions);
     deduped in first-seen order, capped.
     """
+    if cap <= 0:
+        return []
     symbols: list[str] = []
     seen: set[str] = set()
     for f in files:
@@ -891,19 +893,25 @@ class DeliveryWorker:
         # at enqueue_review, releasing the command into a
         # permanent poison retry. Invalid heads drop the command
         # as "no longer reviewable", like the closed/draft case.
-        if (
-            not isinstance(pull, dict)
-            or isinstance(pull.get("number"), bool)
-            or not isinstance(pull.get("number"), int)
-            or pull.get("number") != command["number"]
-            or pull.get("state") != "open"
-            or pull.get("draft") is not False
-            or not isinstance(head, dict)
-            or not isinstance(head.get("sha"), str)
-            or not _SHA_RE.fullmatch(head["sha"])
-        ):
+        reviewable = (
+            isinstance(pull, dict)
+            and not isinstance(pull.get("number"), bool)
+            and isinstance(pull.get("number"), int)
+            and pull.get("number") == command["number"]
+            and pull.get("state") == "open"
+            and (pull.get("draft") is False or pull.get("draft") is True)
+            and isinstance(head, dict)
+            and isinstance(head.get("sha"), str)
+            and _SHA_RE.fullmatch(head["sha"])
+        )
+        if not reviewable:
             logger.info("review command %s: PR no longer open at a reviewable head", command["command_id"])
             return
+        # #1747: an explicit @pascal review on a draft PR is a billed
+        # opt-in — enqueue tagged allow_draft so _current_pr admits
+        # that job (and only that job) at the same head. A malformed
+        # draft value (non-bool) was rejected above as unreviewable.
+        is_draft = pull.get("draft") is True
         # Same-head re-review dedups inside enqueue_review (one job per
         # repo/number/head/version) — a command on an already-reviewed
         # head is therefore a no-op, matching webhook idempotency.
@@ -918,6 +926,7 @@ class DeliveryWorker:
             installation_id=command["installation_id"],
             prompt_version=PROMPT_VERSION,
             pass_mode="single",
+            allow_draft=is_draft,
         )
 
     def _handle_explain(self, command: dict) -> None:
@@ -1097,13 +1106,16 @@ class DeliveryWorker:
             claim.repo, claim.number, claim.installation_id
         )
         head = pull.get("head") if isinstance(pull, dict) else None
+        draft_ok = pull.get("draft") is False or (
+            getattr(claim, "allow_draft", False) and pull.get("draft") is True
+        ) if isinstance(pull, dict) else False
         if (
             not isinstance(pull, dict)
             or isinstance(pull.get("number"), bool)
             or not isinstance(pull.get("number"), int)
             or pull.get("number") != claim.number
             or pull.get("state") != "open"
-            or pull.get("draft") is not False
+            or not draft_ok
             or not isinstance(head, dict)
             or head.get("sha") != claim.head_sha
         ):

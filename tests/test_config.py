@@ -1179,3 +1179,38 @@ def test_timeout_rejects_values_too_large_for_the_sdk(tmp_path, monkeypatch):
     monkeypatch.setenv("REVIEW_TIMEOUT_S", "86401")
     with pytest.raises(ValueError, match="timeout_s"):
         Settings.from_env()
+
+
+def test_configure_logging_falls_back_to_stderr_on_broken_log_path(tmp_path):
+    """#1746: mkdir/RotatingFileHandler OSError (parent is a file,
+    target is a directory, logs/ is a regular file) used to kill
+    worker/server intake at boot with a raw traceback. configure_
+    logging now falls back to stderr-only and does not raise."""
+    import logging
+
+    from engine.config import configure_logging
+
+    root = logging.getLogger()
+    old_level, old_handlers = root.level, root.handlers[:]
+    root.handlers.clear()
+    root.setLevel(logging.WARNING)
+    try:
+        blocker = tmp_path / "afile"
+        blocker.write_text("x")
+        configure_logging(log_to=blocker / "sub" / "worker.log")
+        configure_logging(log_to=tmp_path)  # existing directory as file
+        logs_file = tmp_path / "data"
+        logs_file.mkdir()
+        (logs_file / "logs").write_text("x")
+        configure_logging(log_to=logs_file / "logs" / "worker.log")
+        # stderr fallback installed INFO (the no-log_to behavior).
+        assert logging.getLogger("delivery.worker").isEnabledFor(logging.INFO)
+        assert root.handlers  # a handler exists to report through
+    finally:
+        for handler in root.handlers:
+            try:
+                handler.close()
+            except Exception:
+                pass
+        root.handlers[:] = old_handlers
+        root.setLevel(old_level)
