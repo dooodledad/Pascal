@@ -736,7 +736,8 @@ def test_config_fetch_failures_classified_at_warning_1674(caplog):
         assert fetch_repo_config(
             _RaisingGitHub(_HttpError(404)), "o/r", BASE_SHA, 3
         ) == RepoConfig()
-        assert "skipped (404)" in caplog.text
+        assert any(r.levelno == logging.DEBUG and "skipped (404)" in r.getMessage() for r in caplog.records)
+        assert not any(r.levelno == logging.WARNING for r in caplog.records)
         assert "fetch failed" not in caplog.text
         # 401/500 -> warning with code
         for code in (401, 500):
@@ -744,18 +745,18 @@ def test_config_fetch_failures_classified_at_warning_1674(caplog):
             assert fetch_repo_config(
                 _RaisingGitHub(_HttpError(code)), "o/r", BASE_SHA, 3
             ) == RepoConfig()
-            assert f"HTTP {code}" in caplog.text
+            assert any(r.levelno == logging.WARNING and f"HTTP {code}" in r.getMessage() for r in caplog.records)
         # Non-HTTP exception -> warning with type only
         caplog.clear()
         assert fetch_repo_config(
             _RaisingGitHub(RuntimeError("secret-token-body")), "o/r", BASE_SHA, 3
         ) == RepoConfig()
-        assert "RuntimeError" in caplog.text
+        assert any(r.levelno == logging.WARNING and "RuntimeError" in r.getMessage() for r in caplog.records)
         assert "secret-token-body" not in caplog.text
         # Invalid ref -> debug log (previously silent), defaults
         caplog.clear()
         assert fetch_repo_config(_RaisingGitHub(RuntimeError("x")), "o/r", "main", 3) == RepoConfig()
-        assert "invalid ref" in caplog.text
+        assert any(r.levelno == logging.DEBUG and "invalid ref" in r.getMessage() for r in caplog.records)
 
 
 def test_malformed_toml_warns_1674(caplog):
@@ -765,7 +766,7 @@ def test_malformed_toml_warns_1674(caplog):
 
     with caplog.at_level(logging.DEBUG, logger="engine.rules"):
         assert parse_repo_config("min_confidence = [unterminated") == RepoConfig()
-        assert "not valid TOML" in caplog.text
+        assert any(r.levelno == logging.WARNING and 'not valid TOML' in r.getMessage() for r in caplog.records)
 
 
 def test_rules_fetch_failures_warn_1674(caplog):
@@ -779,11 +780,12 @@ def test_rules_fetch_failures_warn_1674(caplog):
             _RaisingGitHub(_HttpError(401)), "o/r", BASE_SHA, 3
         )
         assert (config, rules, contracts) == (RepoConfig(), [], [])
-        assert "HTTP 401" in caplog.text
+        assert any(r.levelno == logging.WARNING and "HTTP 401" in r.getMessage() for r in caplog.records)
         caplog.clear()
         config, rules, contracts = fetch_repo_rules(
             _RaisingGitHub(_HttpError(404)), "o/r", BASE_SHA, 3
         )
         assert (config, rules, contracts) == (RepoConfig(), [], [])
-        assert "skipped (404)" in caplog.text
+        assert any(r.levelno == logging.DEBUG and "skipped (404)" in r.getMessage() for r in caplog.records)
+        assert not any(r.levelno == logging.WARNING for r in caplog.records)
         assert "fetch failed" not in caplog.text
