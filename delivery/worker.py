@@ -1058,7 +1058,12 @@ class DeliveryWorker:
         is_draft = pull.get("draft") is True
         # Same-head re-review dedups inside enqueue_review (one job per
         # repo/number/head/version) — a command on an already-reviewed
-        # head is therefore a no-op, matching webhook idempotency.
+        # (complete/posted) head is therefore a no-op, matching webhook
+        # idempotency. explicit_retry (#189) is the one exception: a
+        # command resurrects a dead-lettered (failed) or blocked-
+        # without-result job at this head with a fresh attempt budget,
+        # so an explicit retrigger is never a silent no-op (live
+        # #1778/#1818). A job with a stored result is never resurrected.
         self.store.enqueue_review(
             delivery_id=f"command:{command['command_id']}",
             payload_sha256=hashlib.sha256(
@@ -1071,6 +1076,7 @@ class DeliveryWorker:
             prompt_version=PROMPT_VERSION,
             pass_mode="single",
             allow_draft=is_draft,
+            explicit_retry=True,
         )
 
     def _handle_explain(self, command: dict) -> None:

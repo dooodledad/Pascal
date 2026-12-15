@@ -4265,6 +4265,47 @@ def test_explicit_draft_review_requeues_already_tagged_blocked_job(tmp_path):
     assert claim.allow_draft is True
 
 
+def test_review_command_resurrects_blocked_no_result_head(tmp_path):
+    """#189: an explicit @pascal review resurrects a blocked-
+    without-result job at the current head with a fresh attempt
+    budget (the command passes explicit_retry) — without it the
+    dedupe branch no-ops and the head is never reviewed again
+    (live #1818 shape). The store-level failed-state resurrection
+    on any new delivery is covered in test_delivery_store.py."""
+    import sqlite3
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    first = store.enqueue_review(
+        delivery_id="d1", payload_sha256="0" * 64, repo="owner/repo",
+        number=17, head_sha="a" * 40, installation_id=3,
+        prompt_version=PROMPT_VERSION,
+    )
+    conn = sqlite3.connect(store.path)
+    conn.execute(
+        "UPDATE review_jobs SET state = 'blocked', attempt_count = 5 "
+        "WHERE job_id = ?",
+        (first.job_id,),
+    )
+    conn.commit()
+    conn.close()
+    assert store.claim_next(worker_id="probe") is None
+    store.record_command(
+        repo="owner/repo", number=17, installation_id=3,
+        command="review", actor="alice",
+    )
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, FakeGitHub()), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    worker._drain_commands(limit=5)
+    assert store.pending_commands() == []
+    claim = store.claim_next(worker_id="probe")
+    assert claim is not None and claim.job_id == first.job_id
+    assert claim.attempt == 1
+    assert claim.allow_draft is False
+    assert worker._current_pr(claim)["head"]["sha"] == "a" * 40
+
+
 def test_review_command_with_non_bool_draft_is_dropped(tmp_path):
     """#1747 (Pascal review): draft=1 (int, == True) must be
     rejected by identity, not equality — no doomed job enqueued."""

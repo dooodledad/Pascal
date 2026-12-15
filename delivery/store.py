@@ -932,8 +932,15 @@ class DeliveryStore:
         pass_mode: str = "single",
         allow_draft: bool = False,
         received_at: float | None = None,
+        explicit_retry: bool = False,
     ) -> EnqueueResult:
-        """Persist a webhook delivery and one job per PR head/prompt version."""
+        """Persist a webhook delivery and one job per PR head/prompt version.
+
+        ``explicit_retry`` (an explicit ``@pascal review`` command, never
+        a webhook or the reconcile sweep) additionally resurrects a
+        ``blocked`` job that has no stored result — see the dedupe
+        branch (#189).
+        """
         self._ensure_writable()
         if pass_mode not in KNOWN_PASS_MODES:
             raise ValueError(
@@ -942,6 +949,8 @@ class DeliveryStore:
             )
         if not isinstance(allow_draft, bool):
             raise ValueError("allow_draft must be a bool")
+        if not isinstance(explicit_retry, bool):
+            raise ValueError("explicit_retry must be a bool")
         self._validate(
             delivery_id,
             payload_sha256,
@@ -1010,21 +1019,50 @@ class DeliveryStore:
                     # on a draft whose head already has a queued
                     # webhook job must upgrade that job's tag, else
                     # _current_pr drops it as stale. A draft-blocked
-                    # job (blocked before any result) is requeued;
-                    # terminal/posted jobs stay untouched.
+                    # job (blocked before any result) is requeued by
+                    # the resurrection below; terminal/posted jobs
+                    # stay untouched.
                     conn.execute(
                         "UPDATE review_jobs SET allow_draft = 1, updated_at = ? "
                         "WHERE job_id = ?",
                         (now, job_id),
                     )
-                    if row[2] == "blocked":
-                        conn.execute(
-                            "UPDATE review_jobs SET state = 'queued', "
-                            "lease_owner = NULL, lease_token = NULL, "
-                            "lease_until = NULL, updated_at = ? "
-                            "WHERE job_id = ?",
-                            (now, job_id),
-                        )
+                # #189: a dead-lettered job (failed, attempts exhausted,
+                # no stored result) resurrects on any NEW delivery_id
+                # — this branch is unreachable for exact replays, which
+                # return above — reset to queued with a fresh attempt
+                # budget instead of leaving the head permanently
+                # unreviewable (live #1778: pre-#1796 adapter errors
+                # dead-lettered the head, after which reconcile and
+                # @pascal review deduped onto the failed row forever).
+                # A blocked job with no result (a deterministic
+                # pre-result refusal: withheld diff, unpriceable
+                # route) resurrects only on an explicit command
+                # (explicit_retry / the #1747 allow_draft opt-in) —
+                # webhook redeliveries and the sweep must not loop it.
+                # Jobs with a stored result stay untouched: results
+                # are immutable and _resume would only re-block them
+                # (#1798). The attempt_count reset also covers the
+                # #1747 draft requeue, which used to re-dead-letter
+                # at once with the count still at the cap (#1798).
+                has_result = (
+                    conn.execute(
+                        "SELECT 1 FROM review_results WHERE job_id = ?",
+                        (job_id,),
+                    ).fetchone()
+                    is not None
+                )
+                if not has_result and (
+                    row[2] == "failed"
+                    or (row[2] == "blocked" and (explicit_retry or allow_draft))
+                ):
+                    conn.execute(
+                        "UPDATE review_jobs SET state = 'queued', "
+                        "attempt_count = 0, lease_owner = NULL, "
+                        "lease_token = NULL, lease_until = NULL, "
+                        "updated_at = ? WHERE job_id = ?",
+                        (now, job_id),
+                    )
             conn.execute(
                 "INSERT INTO webhook_deliveries VALUES (?, ?, ?, ?)",
                 (delivery_id, payload_sha256, job_id, now),

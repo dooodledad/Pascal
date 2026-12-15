@@ -415,6 +415,106 @@ def test_claim_next_carries_pass_mode(tmp_path):
     assert claim.prompt_version == "v5"
 
 
+def _dead_letter(store, job_id):
+    """Claim+expire until the job dead-letters to failed (no result)."""
+    import time
+
+    now = time.time()
+    for _ in range(10):
+        if store.claim_next(worker_id="w", now=now, lease_seconds=10) is None:
+            break
+        now += 11
+    conn = sqlite3.connect(store.path)
+    row = conn.execute(
+        "SELECT state, attempt_count FROM review_jobs WHERE job_id = ?",
+        (job_id,),
+    ).fetchone()
+    conn.close()
+    return row
+
+
+def test_failed_job_resurrects_on_new_delivery(tmp_path):
+    """#189: a dead-lettered job (failed, no result) resurrects on a
+    new delivery_id with a fresh attempt budget — re-delivery/reopen
+    of the same head is not a permanent no-op."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    first = _enqueue(store)
+    assert _dead_letter(store, first.job_id) == ("failed", 5)
+    # Exact replay (same delivery_id + digest) stays a duplicate.
+    replay = _enqueue(store)
+    assert replay.duplicate_delivery is True
+    assert store.claim_next(worker_id="w") is None
+    # A new delivery_id resurrects the same job row.
+    again = _enqueue(store, delivery_id="delivery-2", digest="b" * 64)
+    assert again.job_id == first.job_id and again.created is False
+    claim = store.claim_next(worker_id="w")
+    assert claim is not None and claim.job_id == first.job_id
+    assert claim.attempt == 1
+
+
+def test_blocked_no_result_job_resurrects_only_on_explicit_retry(tmp_path):
+    """#189 sibling: a blocked job with no stored result (deterministic
+    pre-result refusal) resurrects only on an explicit retry, never
+    on a plain webhook/reconcile redelivery."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    first = _enqueue(store)
+    conn = sqlite3.connect(store.path)
+    conn.execute(
+        "UPDATE review_jobs SET state = 'blocked', attempt_count = 5 "
+        "WHERE job_id = ?",
+        (first.job_id,),
+    )
+    conn.commit()
+    conn.close()
+    plain = _enqueue(store, delivery_id="delivery-2", digest="b" * 64)
+    assert plain.job_id == first.job_id
+    assert store.claim_next(worker_id="w") is None
+    explicit = store.enqueue_review(
+        delivery_id="command:c1", payload_sha256="c" * 64,
+        repo="owner/repo", number=17, head_sha="a" * 40,
+        installation_id=3, prompt_version="v5", explicit_retry=True,
+    )
+    assert explicit.job_id == first.job_id and explicit.created is False
+    claim = store.claim_next(worker_id="w")
+    assert claim is not None and claim.job_id == first.job_id
+    assert claim.attempt == 1
+
+
+def test_blocked_job_with_result_never_resurrects(tmp_path):
+    """A blocked job with a stored result stays terminal even on an
+    explicit retry: results are immutable and _resume would only
+    re-block it (#1798)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    first = _enqueue(store)
+    store.save_review_result(
+        first.job_id, "marker-1", {"comments": []}, state="blocked"
+    )
+    conn = sqlite3.connect(store.path)
+    conn.execute(
+        "UPDATE review_jobs SET state = 'blocked', attempt_count = 5 "
+        "WHERE job_id = ?",
+        (first.job_id,),
+    )
+    conn.commit()
+    conn.close()
+    store.enqueue_review(
+        delivery_id="command:c1", payload_sha256="c" * 64,
+        repo="owner/repo", number=17, head_sha="a" * 40,
+        installation_id=3, prompt_version="v5", explicit_retry=True,
+    )
+    assert store.claim_next(worker_id="w") is None
+
+
+def test_enqueue_rejects_non_bool_explicit_retry(tmp_path):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    with pytest.raises(ValueError):
+        store.enqueue_review(
+            delivery_id="d1", payload_sha256="a" * 64, repo="owner/repo",
+            number=17, head_sha="a" * 40, installation_id=3,
+            prompt_version="v5", explicit_retry=1,
+        )
+
+
 def test_benchmark_experiment_registration_and_binding(tmp_path):
     """Regression #51: register+bind against a store-created DB, no fixtures."""
     store = DeliveryStore(tmp_path / "delivery.sqlite3")

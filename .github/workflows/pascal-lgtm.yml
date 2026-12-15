@@ -26,10 +26,17 @@ name: pascal-lgtm
 # before Pascal approved) blocks merge even after a later run posts
 # a success status — that is why approved PRs stayed BLOCKED (#1458,
 # #1819). The posted StatusContext is the required context; the job
-# stays a neutral reporter and always exits 0. If a status POST
-# fails (e.g. fork heads where the token cannot write statuses,
-# HTTP 403), that is a gate failure: the step fails loudly instead
-# of silently reporting success with no required status (#1812).
+# stays a neutral reporter and exits 0 after a successful POST.
+# If a status POST fails, that is a gate failure: the step exits 1
+# instead of silently reporting success with no required status
+# (#1812). One exception: fork PRs. `pull_request_target` runs this
+# workflow in the base repo, but ``statuses: write`` on its token
+# cannot create a status on a fork-head commit (HTTP 403, seen on
+# #1458), so no StatusContext can ever land there. For fork heads
+# the job's own CheckRun (also named `pascal-lgtm`, also GitHub
+# Actions) is the only signal the ruleset can read, so the POST
+# result is ignored for forks and the job result follows the
+# verdict itself (pass exits 0, fail exits 1).
 
 on:
   pull_request_target:
@@ -56,6 +63,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           REPO: ${{ github.repository }}
         run: |
           set -u
@@ -82,18 +90,26 @@ jobs:
             DESC="No Pascal approval on ${HEAD_SHA} yet"
           fi
           echo "pascal-lgtm: ${STATE} — ${DESC}"
-          # The POST result decides the job result. A failed POST
-          # means the required status never landed (e.g. fork-head
-          # 403), so fail loudly rather than green-with-no-status
-          # (#1812). But a *posted failure* verdict is a successful
-          # report — exit 0. Mirroring the verdict with exit 1 would
-          # leave a permanently failing `pascal-lgtm` CheckRun on
-          # the head, blocking merge after a later approval (#1458).
-          if ! gh api -X POST "${API}/statuses/${HEAD_SHA}" \
+          # Post the verdict as the required StatusContext. A failed
+          # POST on a same-repo head means the required status never
+          # landed, so fail loudly rather than green-with-no-status
+          # (#1812). On a fork head the token cannot post statuses at
+          # all (HTTP 403), so no StatusContext can land; the job's
+          # own CheckRun is then the ruleset signal, and the job
+          # result follows the verdict (pass exits 0, fail exits 1).
+          if gh api -X POST "${API}/statuses/${HEAD_SHA}" \
             -f state="${STATE}" \
             -f context="pascal-lgtm" \
             -f description="${DESC}" \
             -f target_url="https://github.com/${REPO}/pull/${PR_NUMBER}"; then
-            echo "pascal-lgtm: status POST failed — required status not posted for ${HEAD_SHA}" >&2
+            exit 0
+          fi
+          echo "pascal-lgtm: status POST failed for ${HEAD_SHA} (head repo: ${HEAD_REPO})" >&2
+          if [ "${HEAD_REPO}" != "${REPO}" ]; then
+            # Fork head: job result follows the verdict.
+            if [ "${STATE}" = "success" ]; then
+              exit 0
+            fi
             exit 1
           fi
+          exit 1
