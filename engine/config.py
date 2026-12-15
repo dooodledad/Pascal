@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import logging.handlers
 import math
 import os
 from dataclasses import dataclass
@@ -444,17 +445,51 @@ def _resolve_routes(
     return tuple(chain)
 
 
-def configure_logging() -> None:
+def log_file(role: str) -> Path:
+    """Where ``role`` ("worker"/"server") writes its log file.
+
+    Anchored beside ``REVIEW_DELIVERY_DB`` — the ledger already names the
+    deployment's data dir, so the logs need no second knob; ``data/`` is
+    gitignored. Both processes log here because a review that blocks in
+    the worker is only explicable next to the delivery the server took.
+    """
+    db = Path(os.environ.get("REVIEW_DELIVERY_DB", "data/delivery.sqlite3"))
+    return db.parent / "logs" / f"{role}.log"
+
+
+def configure_logging(log_to: Path | None = None) -> None:
     """Configure root logging once for a long-lived entrypoint (#386).
 
     Shared by the server and worker mains so the two processes cannot
     drift: without this the worker's INFO logs hit the WARNING default
     and are silently dropped. basicConfig is a no-op if the root
     logger already has handlers (e.g. under a test harness).
+
+    ``log_to`` adds a rotating file handler alongside stderr. stdout
+    alone lost the 10:33 blocked-review traceback when the process was
+    started from a terminal that later closed; the file survives.
     """
+    handlers = None
+    if log_to is not None:
+        try:
+            log_to.parent.mkdir(parents=True, exist_ok=True)
+            handlers = [
+                logging.StreamHandler(),
+                logging.handlers.RotatingFileHandler(
+                    log_to, maxBytes=5 * 1024 * 1024, backupCount=3
+                ),
+            ]
+        except OSError:
+            # #1746: a broken log path (parent component is a file, the
+            # target is a directory, logs/ exists as a regular file)
+            # must never kill worker/server intake at boot. Fall back
+            # to stderr-only — the no-log_to behavior — and let the
+            # entry point proceed degraded.
+            handlers = None
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
+        handlers=handlers,
     )
 
 
@@ -489,11 +524,24 @@ def load_dotenv(path: str | Path = ".env", *, install_dir: bool = False) -> None
     # like a missing file instead of raising IsADirectoryError (#451).
     if not p.is_file():
         return
+    # An existing-but-unreadable .env (chmod 000, ACL-denied, EIO)
+    # must not escape as a raw PermissionError/OSError: every caller
+    # invokes load_dotenv unguarded at startup, so one unreadable
+    # file would traceback every entrypoint (#1693). No-op with a
+    # warning, matching the missing-file/directory posture above;
+    # real vars still take precedence and unset keys fall through.
+    try:
+        text = p.read_text(encoding="utf-8-sig")
+    except OSError:
+        logging.getLogger(__name__).warning(
+            "could not read .env at %s; starting without it", p
+        )
+        return
     # utf-8-sig strips a leading BOM (#345) that plain utf-8 leaves on
     # the first key, where .strip() cannot remove it (U+FEFF is not
     # whitespace): a BOM'd first line was silently stored under a
     # "\ufeffKEY" name nothing reads. No-BOM files decode identically.
-    for raw in p.read_text(encoding="utf-8-sig").splitlines():
+    for raw in text.splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -532,7 +580,7 @@ class Settings:
     model: str
     min_confidence: float
     allow_nits: bool
-    reasoning: str | None = None  # low|medium|high; None = provider default
+    reasoning: str | None = None  # low|medium|high|none; None = provider default
     timeout_s: float = 1200.0  # per-request LLM timeout; see client.py
     routes: tuple[Route, ...] = ()
     max_blended_rate: float = DEFAULT_MAX_BLENDED_RATE  # $/Mtok; see client.py
@@ -579,7 +627,7 @@ class Settings:
         # which range-checks min_confidence to [0, 1].
         bounds = (
             ("min_confidence", 0.0, 1.0),
-            ("timeout_s", 0.0, None, True),  # > 0 (exclusive low)
+            ("timeout_s", 0.0, 86400.0, True),  # > 0, at most one day
             ("max_blended_rate", 0.0, None),
             ("batch_wait_s", 0.0, None),
         )
@@ -591,7 +639,8 @@ class Settings:
                 high is not None and value > high
             ):
                 msg = (
-                    f"{name} must be in ({low}, +inf)" if exclusive
+                    f"{name} must be in ({low}, {high}]" if exclusive and high is not None
+                    else f"{name} must be in ({low}, +inf)" if exclusive
                     else f"{name} must be in [{low}, {high}]"
                     if high is not None
                     else f"{name} must be >= {low}"
@@ -650,7 +699,18 @@ class Settings:
         if self.reasoning is not None:
             if not isinstance(self.reasoning, str) or not self.reasoning.strip():
                 raise ValueError("reasoning must be a non-empty string or None")
-            object.__setattr__(self, "reasoning", self.reasoning.strip())
+            stripped = self.reasoning.strip()
+            # #1597: enforce the documented vocabulary so garbage
+            # (REVIEW_REASONING=banana) fails fast at startup instead
+            # of being forwarded verbatim as the provider effort.
+            # "none" stays valid: providers.py special-cases it as the
+            # reasoning-disabled sentinel (pinned-route temperature).
+            if stripped not in ("low", "medium", "high", "none"):
+                raise ValueError(
+                    "reasoning must be 'low', 'medium', 'high', or 'none' "
+                    "(or None for the provider default)"
+                )
+            object.__setattr__(self, "reasoning", stripped)
         if self.verify_exec_cmd is not None and (
             not isinstance(self.verify_exec_cmd, str)
             or not self.verify_exec_cmd.strip()

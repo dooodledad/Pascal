@@ -255,32 +255,40 @@ def parse_review_v15(text: str, pr: dict) -> tuple[str, list[dict], dict]:
         except (json.JSONDecodeError, ValueError, RecursionError):  # #1240 deep/huge-int model output degrades to no-findings
             data = None
         if isinstance(data, dict):
+            # Walkthrough fields are computed from the parsed dict
+            # first (#1671): findings absent/non-list must not discard
+            # an already-parsed summary/effort/merge_risk/intent/proof
+            # — the identical envelope with findings=[] keeps them.
+            summary = data.get("summary")
+            extras: dict = {}
+            effort = data.get("effort")
+            if isinstance(effort, int) and not isinstance(effort, bool) \
+                    and 1 <= effort <= 5:
+                extras["effort"] = effort
+            risk = data.get("merge_risk")
+            if isinstance(risk, str) and risk.strip().lower() in (
+                "low", "medium", "high",
+            ):
+                extras["merge_risk"] = risk.strip().lower()
+            # Structured intent/proof (#659): same validation
+            # posture — strings only (bools are not str, so the
+            # isinstance check drops them), stripped, non-blank.
+            # Caps are applied again at storage in the worker.
+            for field in ("intent", "proof"):
+                value = data.get(field)
+                if isinstance(value, str) and value.strip():
+                    extras[field] = value.strip()
+            summary = summary if isinstance(summary, str) else ""
             raw = data.get("findings")
             if isinstance(raw, list):
-                summary = data.get("summary")
-                extras: dict = {}
-                effort = data.get("effort")
-                if isinstance(effort, int) and not isinstance(effort, bool) \
-                        and 1 <= effort <= 5:
-                    extras["effort"] = effort
-                risk = data.get("merge_risk")
-                if isinstance(risk, str) and risk.strip().lower() in (
-                    "low", "medium", "high",
-                ):
-                    extras["merge_risk"] = risk.strip().lower()
-                # Structured intent/proof (#659): same validation
-                # posture — strings only (bools are not str, so the
-                # isinstance check drops them), stripped, non-blank.
-                # Caps are applied again at storage in the worker.
-                for field in ("intent", "proof"):
-                    value = data.get(field)
-                    if isinstance(value, str) and value.strip():
-                        extras[field] = value.strip()
                 return (
-                    summary if isinstance(summary, str) else "",
+                    summary,
                     [d for d in raw if isinstance(d, dict)],
                     extras,
                 )
+            # Valid envelope, unusable findings shape: keep the
+            # walkthrough, fall back to the v8 parser for findings.
+            return summary, parse_findings_v8(text, pr), extras
     return "", parse_findings_v8(text, pr), {}
 
 
@@ -318,18 +326,38 @@ def to_comment(d: dict) -> Comment | None:
         # boundary; the payload builder emits them verbatim into the PR body.
         if len(suggestion) > 500 or "```" in suggestion:
             suggestion = ""
+    # Present-but-non-str text fields degrade like ``suggestion``
+    # above instead of str()-coercing unvalidated values (#1694):
+    # str() on a huge int from model JSON raises the CPython
+    # digit-limit ValueError, which escaped to_comment and killed
+    # the whole review. The isinstance guard makes that crash
+    # unreachable; small ints/floats keep their old coercion (#363
+    # tracks the garbage-text arm for containers separately).
+    def _text(key, fallback=""):
+        value = d.get(key)
+        if value is None:
+            return fallback
+        if isinstance(value, str):
+            return value
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            try:
+                return str(value)
+            except ValueError:
+                return fallback
+        return fallback
+
     return Comment(
         path=path,
         line=max(line, 0),
         severity=severity,
-        category=str(d.get("category") or "correctness"),
+        category=_text("category", "correctness") or "correctness",
         # Missing/blank title stays "" (#866): the old "untitled"
         # fallback fabricated a shared title that dedupe and
         # expert-agreement treated as genuine agreement.
-        title=str(d.get("title") or "").strip(),
-        body=str(d.get("body") or "").strip(),
+        title=_text("title").strip(),
+        body=_text("body").strip(),
         confidence=min(max(confidence, 0.0), 1.0),
-        reasoning=str(d.get("reasoning") or "").strip(),
+        reasoning=_text("reasoning").strip(),
         suggestion=suggestion,
     )
 

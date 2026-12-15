@@ -586,6 +586,37 @@ def test_apply_suggestions_skips_unwritable_file():
             target.chmod(0o644)
 
 
+@pytest.mark.skipif(
+    getattr(os, "geteuid", lambda: -1)() == 0,
+    reason="root ignores read-only file permissions",
+)
+def test_read_only_targets_do_not_spend_fix_cap(tmp_path):
+    """#1689 (#1244 residual): writability is selection-time
+    applicability — high-confidence suggestions on a read-only
+    file must not crowd lower-confidence writable ones out of
+    the cap. The write-time guard stays as TOCTOU backstop."""
+    ro = tmp_path / "ro.py"
+    ro.write_text("\n".join(f"r{i}" for i in range(25)) + "\n")
+    ro.chmod(0o444)
+    ok = tmp_path / "ok.py"
+    ok.write_text("\n".join(f"o{i}" for i in range(25)) + "\n")
+    try:
+        comments = (
+            [_comment(path="ro.py", line=i + 1, confidence=0.99 - i * 0.001,
+                      suggestion=f"R{i}") for i in range(5)]
+            + [_comment(path="ok.py", line=i + 1, confidence=0.50 + i * 0.001,
+                        suggestion=f"S{i}") for i in range(25)]
+        )
+        applied = cli.apply_suggestions(
+            comments, tmp_path, allowed_paths={"ro.py", "ok.py"})
+        assert len(applied) == 20  # CAP filled entirely by writable ok.py
+        assert {a["path"] for a in applied} == {"ok.py"}
+        assert ro.read_text().startswith("r0\n")
+        assert ro.stat().st_mode & 0o777 == 0o444
+    finally:
+        ro.chmod(0o644)
+
+
 def test_apply_suggestions_restores_indent_on_whitespace_only_line(tmp_path):
     """Regression #695: a suggestion landing on a whitespace-only
     line inside a block must inherit that line's (entire) indent;
@@ -1138,3 +1169,36 @@ def test_apply_suggestions_cap_selects_in_confidence_order():
         assert ("z.py", 1) in got
         assert len(applied) == 20
         assert (root / "z.py").read_text().splitlines()[0] == "HIGH"
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_prompt_only_refuses_non_finite_confidence(bad):
+    """Regression #1712: --prompt-only emitted bare NaN/Infinity
+    literals (invalid JSON) for a directly-constructed Comment with
+    non-finite confidence. allow_nan=False must raise loudly instead
+    of serializing raw; finite output stays byte-identical."""
+    with pytest.raises(ValueError):
+        cli.format_findings([_comment(confidence=bad)], prompt_only=True)
+    finite = cli.format_findings([_comment(confidence=0.9)], prompt_only=True)
+    assert json.loads(finite)[0]["confidence"] == 0.9
+    assert "NaN" not in finite and "Infinity" not in finite
+
+
+def test_format_findings_degrades_huge_int_line_and_confidence():
+    """#1738: huge-int line/confidence crashed both output arms
+    with the raw 4300-digit ValueError after the billed review.
+    Both arms degrade past-sane magnitudes instead of raising;
+    ordinary output is unchanged."""
+    huge = 10**5000
+    for prompt_only in (True, False):
+        out = cli.format_findings(
+            [_comment(line=huge)], prompt_only=prompt_only)
+        assert "Exceeds the limit" not in out
+        out = cli.format_findings(
+            [_comment(confidence=huge)], prompt_only=prompt_only)
+        assert "Exceeds the limit" not in out
+    payload = json.loads(cli.format_findings(
+        [_comment(line=huge, confidence=huge)], prompt_only=True))
+    assert payload[0]["line"] is None and payload[0]["confidence"] is None
+    finite = cli.format_findings([_comment()], prompt_only=False)
+    assert finite.startswith("src/a.py:2 [minor/correctness] Issue")
