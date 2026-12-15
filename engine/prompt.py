@@ -385,6 +385,28 @@ MAX_TOTAL_LINES = (
 )
 MAX_CONTEXT_LINES = 600
 MIN_FILE_LINES = 15  # every changed file keeps at least this much review surface
+# Character budgets (#151): line caps alone let one 200k-char line
+# (minified/generated) sail through a 1500-line budget. Per-line,
+# per-file, and total character caps sit alongside the line caps in
+# build_payload_files; MAX_TOTAL_PATCH_CHARS keeps the whole diff
+# near the ~10k-token intent of MAX_TOTAL_LINES for typical lines
+# while bounding pathological ones.
+MAX_LINE_CHARS = 2000
+MAX_PATCH_CHARS = 60_000
+MAX_TOTAL_PATCH_CHARS = 150_000
+MAX_CONTEXT_CHARS = 60_000
+# Total source_context chars across ALL files (#1755 Pascal): the
+# per-file 60k cap alone let N files each ship 60k — up to
+# MAX_CONTEXT_LINES(600) x MAX_LINE_CHARS(2000) per file by lines is
+# already bounded, but 60k x 20 files = 1.2M chars is not. The total
+# mirrors MAX_TOTAL_PATCH_CHARS so context cannot dwarf the diff it
+# supports; a per-file floor keeps small files' context alive.
+MAX_TOTAL_CONTEXT_CHARS = 150_000
+MIN_FILE_CONTEXT_CHARS = 500
+MIN_FILE_CHARS = 500  # every changed file keeps at least this many
+# chars of review surface under total char pressure, mirroring
+# MIN_FILE_LINES for lines (scaled down when the file count is high
+# so the floor reservations always fit the total budget).
 
 
 def _truncate(patch: str, max_lines: int = MAX_PATCH_LINES) -> str:
@@ -406,6 +428,192 @@ def _truncate(patch: str, max_lines: int = MAX_PATCH_LINES) -> str:
     # keep == 0: joining would emit a leading blank line; the
     # marker alone is the one line the cap allows.
     return marker if keep == 0 else "\n".join(lines[:keep]) + "\n" + marker
+
+
+def _cap_line_chars(text: str, source: str = "patch") -> str:
+    """Truncate over-long lines to MAX_LINE_CHARS chars (#151).
+
+    The leading diff marker (+/-/space) is preserved; a marker line
+    is signalled with a trailing ellipsis instead of a line marker
+    (it displaced no lines). Normal lines pass through untouched,
+    so ordinary payloads stay byte-identical.
+    """
+    if not any(len(line) > MAX_LINE_CHARS for line in text.splitlines()):
+        return text  # fast path: ordinary text byte-identical
+    out = []
+    for line in text.splitlines():
+        if len(line) <= MAX_LINE_CHARS:
+            out.append(line)
+        else:
+            out.append(line[:MAX_LINE_CHARS] + "…")
+    result = "\n".join(out)
+    return result + "\n" if text.endswith("\n") else result
+
+
+def _cap_patch_chars(patch: str, char_cap: int) -> str:
+    """Bound one patch to char_cap chars (#151).
+
+    Whole lines are kept while they fit; the first over-budget line
+    is cut mid-line (tail cut, so its diff marker survives) instead
+    of being dropped, so a single huge line still contributes its
+    head. Room for the truncation marker is reserved when cutting,
+    so char-truncation is visibly signalled within the cap instead
+    of silently filling it (Pascal, PR #1755 round 3) — including
+    when the _truncate marker line itself is cut off. The
+    line-count invariant (total <= MAX_TOTAL_LINES, #658) holds
+    because the marker replaces the dropped/cut content rather
+    than adding lines beyond what _truncate may have emitted.
+    """
+    if len(patch) <= char_cap:
+        return patch
+    lines = patch.splitlines()
+    if not lines:
+        return ""
+    dropped_marker = "... [truncated %d more lines]"
+    # Marker length depends on the dropped count (1-2 digits change
+    # it by a char); estimate with the full line count so the
+    # reservation is always sufficient, then recompute exactly.
+    reserve = 1 + len(dropped_marker % len(lines))
+    kept: list[str] = []
+    used = 0
+    for line in lines:
+        need = len(line) + (1 if kept else 0)
+        if used + need <= char_cap - reserve:
+            kept.append(line)
+            used += need
+            continue
+        # First line that does not fit with the marker reserved:
+        # cut it to the remaining (reserved) budget when anything
+        # is left, then stop — later lines are dropped.
+        remaining = char_cap - reserve - used - (1 if kept else 0)
+        if remaining > 0:
+            kept.append(line[:remaining])
+            used += remaining + (1 if kept[:-1] else 0)
+        break
+    dropped = len(lines) - len(kept)
+    # The cut line counts as partially dropped content: if we cut a
+    # line mid-way, the marker must still report the truncation
+    # (dropped == lines after the cut point, which is >= 0; when the
+    # cut line is the last line, dropped can be 0 — the marker then
+    # still signals the mid-line cut because `used` hit the reserve
+    # boundary by construction).
+    if not kept:
+        # Single line longer than the whole cap: head + marker.
+        head_len = max(char_cap - reserve, 0)
+        head = lines[0][:head_len]
+        marker = dropped_marker % max(len(lines) - 1, 1)
+        return (head + marker)[:char_cap]  # tiny cap: head is "" — no leading blank line (#1755 Pascal)
+    result = "\n".join(kept)
+    marker = dropped_marker % max(dropped, 1)
+    if dropped == 0:
+        # Cut line is the last line and was kept whole-ish: adding a
+        # marker LINE would exceed the line cap the caller budgeted
+        # for (Pascal #1755). Signal on the same line instead.
+        room = char_cap - len(result) - len(marker)
+        if room < 0:
+            result = result[: max(char_cap - len(marker), 0)]
+        return result + marker
+    if len(result) + 1 + len(marker) > char_cap:
+        # Marker larger than the estimate (digit-count edge): trim
+        # the last kept line's tail so the marker still fits.
+        result = result[: max(char_cap - 1 - len(marker), 0)].rstrip("\n")
+    return result + "\n" + marker
+
+
+def _char_caps(files: list[dict], total_chars: int) -> list[int]:
+    """Per-file char caps summing to at most total_chars (#151).
+
+    Mirrors _compute_caps: every file gets the full per-file cap
+    when the total fits; over budget, a proportional share by char
+    count with water-filling (a small file's unused share flows to
+    larger files). Counts are post-line-cap char counts.
+    """
+    counts = [len(f["patch"]) for f in files]
+    total = sum(counts)
+    if total <= total_chars:
+        return [min(MAX_PATCH_CHARS, n) for n in counts]
+    global_cap = total_chars
+    # Per-file floor (Pascal, PR #1755): without one, a tiny file
+    # among megabytes of post-line-cap chars floors to cap 0 and
+    # ships as '' — silently dropped from the review. The floor is
+    # scaled down when the file count is high so reservations fit.
+    floor = min(MIN_FILE_CHARS, global_cap // len(files)) if files else 0
+    caps = [min(MAX_PATCH_CHARS, floor, n) for n in counts]
+    caps = [c + (global_cap - sum(caps)) * n // total for c, n in zip(caps, counts)]
+    caps = [min(MAX_PATCH_CHARS, c, n) for c, n in zip(caps, counts)]
+    while True:
+        freed = global_cap - sum(caps)
+        over = [i for i, n in enumerate(counts) if caps[i] < n]
+        if freed <= 0 or not over:
+            break
+        over_total = sum(counts[i] for i in over)
+        if not over_total:
+            break
+        progressed = False
+        for i in over:
+            add = min(freed * counts[i] // over_total, counts[i] - caps[i],
+                      MAX_PATCH_CHARS - caps[i])
+            if add > 0:
+                caps[i] += add
+                progressed = True
+        if not progressed:
+            for i in sorted(over, key=lambda i: -(counts[i] - caps[i])):
+                if sum(caps) >= global_cap or caps[i] >= MAX_PATCH_CHARS:
+                    continue
+                caps[i] += 1
+            break
+    return caps
+
+
+def _context_allocation(files: list[dict], total_chars: int):
+    """(line_caps, char_caps) per context-bearing file.
+
+    Line caps come from _compute_context_caps (total <= MAX_CONTEXT_
+    LINES); char caps sum to <= total_chars over the post-line-cap
+    texts, mirroring _char_caps (floor + proportional + water-fill)
+    with MAX_CONTEXT_CHARS as the per-file ceiling. Both caps are
+    computed from the exact texts build_payload_files emits, so the
+    shipped context honours the line and char budgets together.
+    """
+    line_caps = _compute_context_caps(files)
+    texts = [
+        "\n".join(_cap_line_chars(f["context"]).splitlines()[:cap])
+        for f, cap in zip(files, line_caps)
+    ]
+    counts = [len(t) for t in texts]
+    if sum(counts) <= total_chars:
+        return line_caps, [min(MAX_CONTEXT_CHARS, n) for n in counts]
+    global_cap = total_chars
+    floor = min(MIN_FILE_CONTEXT_CHARS, global_cap // len(files)) if files else 0
+    caps = [min(MAX_CONTEXT_CHARS, floor, n) for n in counts]
+    caps = [c + (global_cap - sum(caps)) * n // sum(counts) for c, n in zip(caps, counts)]
+    caps = [min(MAX_CONTEXT_CHARS, c, n) for c, n in zip(caps, counts)]
+    while True:
+        freed = global_cap - sum(caps)
+        over = [i for i, n in enumerate(counts) if caps[i] < n]
+        if freed <= 0 or not over:
+            break
+        over_total = sum(counts[i] for i in over)
+        if not over_total:
+            break
+        progressed = False
+        for i in over:
+            add = min(freed * counts[i] // over_total, counts[i] - caps[i],
+                      MAX_CONTEXT_CHARS - caps[i])
+            if add > 0:
+                caps[i] += add
+                progressed = True
+        if not progressed:
+            for i in sorted(over, key=lambda i: -(counts[i] - caps[i])):
+                if sum(caps) >= global_cap or caps[i] >= MAX_CONTEXT_CHARS:
+                    continue
+                caps[i] += 1
+            break
+    return line_caps, caps
+
+
+def _context_char_caps(files: list[dict], total_chars: int) -> list[int]:
+    return _context_allocation(files, total_chars)[1]
 
 
 def _rules_payload(rules: list | None) -> list[dict]:
@@ -1099,16 +1307,43 @@ def build_payload_files(files: list[dict]) -> list[dict]:
     entries = [_payload_entry(f) for f in files or []]
     with_patch = [e for e in entries if e is not None and e["patch"]]
     with_context = [e for e in with_patch if e["context"]]
-    context_caps = iter(_compute_context_caps(with_context))
+    _line_caps, _ctx_char_caps = _context_allocation(
+        with_context, MAX_TOTAL_CONTEXT_CHARS
+    )
+    context_caps = iter(zip(_line_caps, _ctx_char_caps))
+    # Character budgets (#151): per-line cap first (bounds any single
+    # line), then the existing line caps, then per-file/total char
+    # caps over the line-capped text. Entries handed to _char_caps
+    # carry their line-capped patch so counts match what ships.
+    line_capped = [
+        {**f, "patch": _cap_line_chars(f["patch"])} for f in with_patch
+    ]
     payload_files = []
-    for f, cap in zip(with_patch, _compute_caps(with_patch)):
-        entry = {"path": f["path"], "patch": _truncate(f["patch"], cap)}
+    char_caps = _char_caps(
+        [
+            {"patch": _truncate(f["patch"], cap)}
+            for f, cap in zip(line_capped, _compute_caps(line_capped))
+        ],
+        MAX_TOTAL_PATCH_CHARS,
+    )
+    for f, cap, char_cap in zip(
+        line_capped, _compute_caps(line_capped), char_caps
+    ):
+        entry = {
+            "path": f["path"],
+            "patch": _cap_patch_chars(_truncate(f["patch"], cap), char_cap),
+        }
         if f.get("context"):
-            context_cap = next(context_caps)
-            if context_cap:
-                entry["source_context"] = "\n".join(
-                    f["context"].splitlines()[:context_cap]
+            line_cap, char_cap = next(context_caps)
+            if line_cap and char_cap:
+                ctx = "\n".join(
+                    _cap_line_chars(f["context"]).splitlines()[:line_cap]
                 )
+                # Char cap second (total-context budget, #1755): the
+                # total across files stays within
+                # MAX_TOTAL_CONTEXT_CHARS, each file within its cap.
+                ctx = ctx[:char_cap]
+                entry["source_context"] = ctx
         payload_files.append(entry)
     return payload_files
 

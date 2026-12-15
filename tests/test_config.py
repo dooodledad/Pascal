@@ -1263,6 +1263,26 @@ def test_operator_base_url_valid_forms_still_resolve(tmp_path, monkeypatch):
     assert s.base_url == config.DEFAULT_LOCAL_BASE_URL
 
 
+def test_category_thresholds_normalize_keys_before_the_gate(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from engine.gate import passes_gate
+    from engine.schema import Comment
+
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv(
+        "REVIEW_CATEGORY_THRESHOLDS", '{" Correctness ": 0.9, "correctness": 0.6}'
+    )
+    settings = Settings.from_env()
+    assert settings.category_thresholds == {"correctness": 0.9}
+    comment = Comment(path="a.py", line=1, severity="major", category="correctness",
+                      title="t", body="b", confidence=0.7)
+    assert not passes_gate(comment, 0.3, False, settings.category_thresholds)
+    direct = replace(settings, category_thresholds={" SECURITY ": 0.95})
+    assert direct.category_thresholds == {"security": 0.95}
+    
+    
 def test_timeout_rejects_values_too_large_for_the_sdk(tmp_path, monkeypatch):
     """Reject an unsendable request before a budget reservation is made."""
     _clear_route_env(monkeypatch)

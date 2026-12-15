@@ -689,6 +689,7 @@ class Settings:
         if self.category_thresholds is not None:
             if not isinstance(self.category_thresholds, dict):
                 raise ValueError("category_thresholds must be a dict or None")
+            normalized_thresholds: dict[str, float] = {}
             for cat, thresh in self.category_thresholds.items():
                 # float(10**400) raises OverflowError, not ValueError
                 # (#1348, #477/#608 shape) — guard the conversion the
@@ -706,6 +707,10 @@ class Settings:
                         f"category_thresholds[{cat!r}] must be a finite "
                         f"number in [0, 1], got {thresh!r}"
                     )
+                key = str(cat).strip().lower()
+                # If spellings collide, retain the stricter threshold.
+                normalized_thresholds[key] = max(normalized_thresholds.get(key, 0), thresh)
+            object.__setattr__(self, "category_thresholds", normalized_thresholds)
         if self.max_comments is not None and (
             isinstance(self.max_comments, bool)
             or not isinstance(self.max_comments, int)
