@@ -194,3 +194,5 @@ between cycles, reports mislabeling what actually ran, a guard that
 lies. Technical correctness and service viability are separate
 verdicts; a change can be correct and still not worth its operational
 risk.
+
+Draft pull requests are not queued by Pascal webhooks. Mark the PR ready for review to queue it, or comment `@pascal review` on the draft to explicitly queue a review of that draft head (#1747).

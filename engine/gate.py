@@ -32,8 +32,10 @@ def file_path_key(file) -> str | None:
 
     Only a non-empty *string* ``filename`` may shadow ``path``; any
     other ``filename`` value (truthy non-string such as an int, or an
-    empty string) defers to ``path``, and only a string ``path`` is
-    usable. The old ``file.get("filename") or file.get("path")`` picked
+    empty string) defers to ``path``, and only a non-empty string
+    ``path`` is usable (#1690: an empty ``path`` previously propagated
+    as "" and matched catch-all rules / counted as skip_paths-skipped).
+    The old ``file.get("filename") or file.get("path")`` picked
     the first truthy value regardless of type, so a malformed
     ``filename`` silently discarded a valid ``path``.
     """
@@ -43,7 +45,7 @@ def file_path_key(file) -> str | None:
     if isinstance(filename, str) and filename:
         return filename
     path = file.get("path")
-    return path if isinstance(path, str) else None
+    return path if isinstance(path, str) and path else None
 
 
 def path_skipped(file, globs) -> bool:
@@ -267,7 +269,15 @@ def filter_expert_agreement(comments: list[Comment], min_experts: int = 2) -> li
     Only comments with non-empty expert_origin are counted; unattributed
     comments pass through.
     """
-    if min_experts <= 1:
+    # Named ValueError for every non-int / non-positive threshold,
+    # mirroring apply_gate's max_comments validation (#1724): a str or
+    # None previously crashed raw TypeError at the comparison below,
+    # while float/NaN/inf thresholds silently dropped every finding.
+    if isinstance(min_experts, bool) or not isinstance(min_experts, int):
+        raise ValueError("min_experts must be a positive integer")
+    if min_experts < 1:
+        raise ValueError("min_experts must be a positive integer")
+    if min_experts == 1:
         return list(comments)
 
     attributed = [c for c in comments if c.expert_origin]

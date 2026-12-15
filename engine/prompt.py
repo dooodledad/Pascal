@@ -415,18 +415,35 @@ def _rules_payload(rules: list | None) -> list[dict]:
     Rule text is repo-controlled input, so it rides inside the JSON
     payload under the banner that all values are untrusted data — never
     in the system prompt.
+
+    Defensive re-validation at the prompt boundary for the dict shape,
+    which bypasses Rule's guarded construction (#1662): ``paths`` must be
+    a list/tuple of non-empty strings, capped in count and per-glob
+    length, so a bare string cannot iterate per character into the
+    payload. Text is checked before the paths list is built, so a
+    discarded (empty-text) rule pays no expansion cost.
     """
     if not rules:
         return []
     payload = []
     for rule in rules:
         if isinstance(rule, dict):
+            text = str(rule.get("text") or "")
+            if not text:
+                continue
             entry = {
                 "source": str(rule.get("source") or ""),
-                "text": str(rule.get("text") or ""),
+                "text": text,
             }
-            if rule.get("paths"):
-                entry["paths"] = [str(p) for p in rule["paths"]]
+            raw_paths = rule.get("paths")
+            if isinstance(raw_paths, (list, tuple)):
+                paths = [
+                    p[:MAX_RULE_PATH_CHARS]
+                    for p in raw_paths[:MAX_RULE_PATHS]
+                    if isinstance(p, str) and p
+                ]
+                if paths:
+                    entry["paths"] = paths
             if rule.get("severity"):
                 entry["severity"] = str(rule["severity"])
         else:
@@ -543,6 +560,13 @@ def _memory_payload(memory: list | None) -> list[dict]:
 MAX_CONTRACT_ENTRY_CHARS = 8000
 MAX_CONTRACTS_TOTAL_CHARS = 12000
 MAX_CONTRACT_SOURCE_CHARS = 500
+
+# Prompt-boundary caps for rule paths (#1662): the dict shape bypasses
+# Rule's guarded construction, so a bare-string ``paths`` would iterate
+# per character and an uncapped list would inflate the payload. Mirror
+# engine.rules._MAX_PATH_GLOBS and keep each glob short.
+MAX_RULE_PATHS = 100
+MAX_RULE_PATH_CHARS = 500
 
 
 def _contracts_payload(contracts: list | None) -> list[dict]:

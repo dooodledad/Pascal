@@ -85,3 +85,5 @@ See [SECURITY.md](SECURITY.md) for how to report potential vulnerabilities.
 
 By contributing, you agree that your contributions will be licensed under the
 MIT License (see [LICENSE](LICENSE)).
+
+Draft pull requests are not queued by Pascal webhooks. Mark the PR ready for review to queue it, or comment `@pascal review` on the draft to explicitly queue a review of that draft head (#1747).

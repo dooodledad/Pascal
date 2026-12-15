@@ -7,6 +7,8 @@ from engine.prompt import (
     MAX_CONTEXT_LINES,
     MAX_CONTRACT_ENTRY_CHARS,
     MAX_CONTRACTS_TOTAL_CHARS,
+    MAX_RULE_PATH_CHARS,
+    MAX_RULE_PATHS,
     MAX_TOTAL_LINES,
     PROMPT_VERSION,
     SYSTEM_V15,
@@ -294,6 +296,39 @@ def test_review_rules_are_injected_as_untrusted_payload_data():
         build_messages("t", "b", [{"path": "a.py", "patch": "+x"}])[1]["content"]
     )
     assert "review_rules" not in plain
+
+
+def test_rules_payload_caps_dict_paths_and_requires_a_list():
+    """The dict shape bypasses Rule's path guard (#1662): a bare-string
+    ``paths`` must not iterate per character, and neither the entry count
+    nor a glob's length may inflate the payload."""
+
+    def rules_payload(rules):
+        msgs = build_messages(
+            "t", "b", [{"path": "a.py", "patch": "+x"}], rules=rules
+        )
+        return _payload(msgs[1]["content"]).get("review_rules")
+
+    # A bare string is not iterated per character; the entry keeps its text.
+    entry = rules_payload(
+        [{"source": "r.md", "text": "Never raw SQL.", "paths": "x" * 200_000}]
+    )[0]
+    assert "paths" not in entry
+    assert entry["text"] == "Never raw SQL."
+
+    # Count and per-glob length are capped, as in the Rule shape.
+    entry = rules_payload(
+        [{"source": "r.md", "text": "t", "paths": ["p" * 100] * 100_000}]
+    )[0]
+    assert len(entry["paths"]) == MAX_RULE_PATHS
+    assert all(len(p) == 100 for p in entry["paths"])
+    entry = rules_payload([{"source": "r.md", "text": "t", "paths": ["q" * 2_000]}])[0]
+    assert entry["paths"] == ["q" * MAX_RULE_PATH_CHARS]
+
+    # Empty-text rules are dropped before their paths are built.
+    assert rules_payload(
+        [{"source": "r.md", "text": "", "paths": "x" * 200_000}]
+    ) is None
 
 
 def test_linked_issues_are_injected_as_untrusted_payload_data():

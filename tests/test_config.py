@@ -93,6 +93,24 @@ def test_load_dotenv_directory_path_is_noop(tmp_path, monkeypatch):
     load_dotenv(tmp_path)  # must not raise
 
 
+def test_load_dotenv_unreadable_file_is_noop_with_warning(tmp_path, monkeypatch, caplog):
+    """Regression #1693: an existing-but-unreadable .env (chmod 000)
+    must no-op with a warning like a missing file, not escape a raw
+    PermissionError/OSError that traceback-tops every entrypoint."""
+    import logging
+
+    target = tmp_path / "noaccess.env"
+    target.write_text("X1693=1\n")
+    target.chmod(0)
+    try:
+        with caplog.at_level(logging.WARNING, logger="engine.config"):
+            load_dotenv(target)  # must not raise
+    finally:
+        target.chmod(0o644)
+    assert "X1693" not in os.environ
+    assert "could not read .env" in caplog.text
+
+
 def test_load_dotenv_missing_file_is_noop(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("REVIEW_BASE_URL", raising=False)
@@ -219,6 +237,15 @@ def test_settings_reject_unknown_pass_mode_and_prompt_version(tmp_path, monkeypa
     for bad_reasoning in (123, b"high", ["high"], "   ", ""):
         with pytest.raises(ValueError, match="reasoning must be a non-empty"):
             Settings(**base, reasoning=bad_reasoning)
+    # Regression #1597: the documented vocabulary is enforced —
+    # garbage like "banana" fails fast at startup instead of being
+    # forwarded verbatim as the provider effort param. "none" stays
+    # valid: it is the deliberate sentinel engine/providers.py
+    # special-cases (pinned-route temperature), pinned above.
+    assert Settings(**base, reasoning="low").reasoning == "low"
+    for garbage in ("banana", "LOW", "medium-high", "minimal"):
+        with pytest.raises(ValueError, match="reasoning must be"):
+            Settings(**base, reasoning=garbage)
     monkeypatch.setenv("REVIEW_REASONING", "   ")
     assert Settings.from_env().reasoning is None
     monkeypatch.setenv("REVIEW_REASONING", " high ")
@@ -557,6 +584,40 @@ def test_configure_logging_enables_info():
     finally:
         root.handlers[:] = old_handlers
         root.setLevel(old_level)
+
+
+def test_configure_logging_writes_the_log_file(tmp_path, monkeypatch):
+    """A blocked review must leave a trace on disk, not only on a stdout
+    that died with the terminal: the file handler has to exist and be
+    flushed by the same record path INFO logs use."""
+    import logging
+
+    from engine.config import configure_logging, log_file
+
+    opened = []
+    root = logging.getLogger()
+    old_level, old_handlers = root.level, root.handlers[:]
+    root.handlers.clear()
+    try:
+        configure_logging(log_to=tmp_path / "logs" / "worker.log")
+        opened = list(root.handlers)
+        logging.getLogger("delivery.worker").warning("blocked review trace")
+        for handler in root.handlers:
+            handler.flush()
+    finally:
+        root.handlers[:] = old_handlers
+        root.setLevel(old_level)
+        for handler in opened:
+            handler.close()
+
+    assert (tmp_path / "logs" / "worker.log").is_file()
+    assert "blocked review trace" in (tmp_path / "logs" / "worker.log").read_text()
+
+    # Both processes log beside the ledger, so a deployment needs no
+    # second knob for rotation: REVIEW_DELIVERY_DB names the data dir.
+    monkeypatch.setenv("REVIEW_DELIVERY_DB", str(tmp_path / "db" / "delivery.sqlite3"))
+    assert log_file("worker") == tmp_path / "db" / "logs" / "worker.log"
+    assert log_file("server") == tmp_path / "db" / "logs" / "server.log"
 
 
 def test_batch_wait_s_default_env_and_arg(tmp_path, monkeypatch):
@@ -1104,3 +1165,52 @@ def test_operator_base_url_valid_forms_still_resolve(tmp_path, monkeypatch):
     s = Settings.from_env()
     assert s.routes[0].provider == "local"
     assert s.base_url == config.DEFAULT_LOCAL_BASE_URL
+
+
+def test_timeout_rejects_values_too_large_for_the_sdk(tmp_path, monkeypatch):
+    """Reject an unsendable request before a budget reservation is made."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("REVIEW_TIMEOUT_S", "1e20")
+    with pytest.raises(ValueError, match="timeout_s"):
+        Settings.from_env()
+    monkeypatch.setenv("REVIEW_TIMEOUT_S", "86400")
+    assert Settings.from_env().timeout_s == 86400
+    monkeypatch.setenv("REVIEW_TIMEOUT_S", "86401")
+    with pytest.raises(ValueError, match="timeout_s"):
+        Settings.from_env()
+
+
+def test_configure_logging_falls_back_to_stderr_on_broken_log_path(tmp_path):
+    """#1746: mkdir/RotatingFileHandler OSError (parent is a file,
+    target is a directory, logs/ is a regular file) used to kill
+    worker/server intake at boot with a raw traceback. configure_
+    logging now falls back to stderr-only and does not raise."""
+    import logging
+
+    from engine.config import configure_logging
+
+    root = logging.getLogger()
+    old_level, old_handlers = root.level, root.handlers[:]
+    root.handlers.clear()
+    root.setLevel(logging.WARNING)
+    try:
+        blocker = tmp_path / "afile"
+        blocker.write_text("x")
+        configure_logging(log_to=blocker / "sub" / "worker.log")
+        configure_logging(log_to=tmp_path)  # existing directory as file
+        logs_file = tmp_path / "data"
+        logs_file.mkdir()
+        (logs_file / "logs").write_text("x")
+        configure_logging(log_to=logs_file / "logs" / "worker.log")
+        # stderr fallback installed INFO (the no-log_to behavior).
+        assert logging.getLogger("delivery.worker").isEnabledFor(logging.INFO)
+        assert root.handlers  # a handler exists to report through
+    finally:
+        for handler in root.handlers:
+            try:
+                handler.close()
+            except Exception:
+                pass
+        root.handlers[:] = old_handlers
+        root.setLevel(old_level)

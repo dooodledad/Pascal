@@ -255,32 +255,40 @@ def parse_review_v15(text: str, pr: dict) -> tuple[str, list[dict], dict]:
         except (json.JSONDecodeError, ValueError, RecursionError):  # #1240 deep/huge-int model output degrades to no-findings
             data = None
         if isinstance(data, dict):
+            # Walkthrough fields are computed from the parsed dict
+            # first (#1671): findings absent/non-list must not discard
+            # an already-parsed summary/effort/merge_risk/intent/proof
+            # — the identical envelope with findings=[] keeps them.
+            summary = data.get("summary")
+            extras: dict = {}
+            effort = data.get("effort")
+            if isinstance(effort, int) and not isinstance(effort, bool) \
+                    and 1 <= effort <= 5:
+                extras["effort"] = effort
+            risk = data.get("merge_risk")
+            if isinstance(risk, str) and risk.strip().lower() in (
+                "low", "medium", "high",
+            ):
+                extras["merge_risk"] = risk.strip().lower()
+            # Structured intent/proof (#659): same validation
+            # posture — strings only (bools are not str, so the
+            # isinstance check drops them), stripped, non-blank.
+            # Caps are applied again at storage in the worker.
+            for field in ("intent", "proof"):
+                value = data.get(field)
+                if isinstance(value, str) and value.strip():
+                    extras[field] = value.strip()
+            summary = summary if isinstance(summary, str) else ""
             raw = data.get("findings")
             if isinstance(raw, list):
-                summary = data.get("summary")
-                extras: dict = {}
-                effort = data.get("effort")
-                if isinstance(effort, int) and not isinstance(effort, bool) \
-                        and 1 <= effort <= 5:
-                    extras["effort"] = effort
-                risk = data.get("merge_risk")
-                if isinstance(risk, str) and risk.strip().lower() in (
-                    "low", "medium", "high",
-                ):
-                    extras["merge_risk"] = risk.strip().lower()
-                # Structured intent/proof (#659): same validation
-                # posture — strings only (bools are not str, so the
-                # isinstance check drops them), stripped, non-blank.
-                # Caps are applied again at storage in the worker.
-                for field in ("intent", "proof"):
-                    value = data.get(field)
-                    if isinstance(value, str) and value.strip():
-                        extras[field] = value.strip()
                 return (
-                    summary if isinstance(summary, str) else "",
+                    summary,
                     [d for d in raw if isinstance(d, dict)],
                     extras,
                 )
+            # Valid envelope, unusable findings shape: keep the
+            # walkthrough, fall back to the v8 parser for findings.
+            return summary, parse_findings_v8(text, pr), extras
     return "", parse_findings_v8(text, pr), {}
 
 
@@ -318,18 +326,38 @@ def to_comment(d: dict) -> Comment | None:
         # boundary; the payload builder emits them verbatim into the PR body.
         if len(suggestion) > 500 or "```" in suggestion:
             suggestion = ""
+    # Present-but-non-str text fields degrade like ``suggestion``
+    # above instead of str()-coercing unvalidated values (#1694):
+    # str() on a huge int from model JSON raises the CPython
+    # digit-limit ValueError, which escaped to_comment and killed
+    # the whole review. The isinstance guard makes that crash
+    # unreachable; small ints/floats keep their old coercion (#363
+    # tracks the garbage-text arm for containers separately).
+    def _text(key, fallback=""):
+        value = d.get(key)
+        if value is None:
+            return fallback
+        if isinstance(value, str):
+            return value
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            try:
+                return str(value)
+            except ValueError:
+                return fallback
+        return fallback
+
     return Comment(
         path=path,
         line=max(line, 0),
         severity=severity,
-        category=str(d.get("category") or "correctness"),
+        category=_text("category", "correctness") or "correctness",
         # Missing/blank title stays "" (#866): the old "untitled"
         # fallback fabricated a shared title that dedupe and
         # expert-agreement treated as genuine agreement.
-        title=str(d.get("title") or "").strip(),
-        body=str(d.get("body") or "").strip(),
+        title=_text("title").strip(),
+        body=_text("body").strip(),
         confidence=min(max(confidence, 0.0), 1.0),
-        reasoning=str(d.get("reasoning") or "").strip(),
+        reasoning=_text("reasoning").strip(),
         suggestion=suggestion,
     )
 
@@ -418,6 +446,8 @@ def _apply_verification(
     # malformed item, and fail open (keep, flagged) solely for
     # indices with no usable verdict.
     verdicts = {}
+    seen: set[int] = set()
+    duplicated: set[int] = set()
     malformed = 0
     for item in data:
         if not isinstance(item, dict):
@@ -451,6 +481,20 @@ def _apply_verification(
         if not 0 <= idx < len(comments):
             malformed += 1
             continue
+        if idx in seen:
+            # Duplicate indices are malformed (#148): the earlier
+            # last-win dict assignment silently kept whichever verdict
+            # came last. Drop the index's verdict so its finding fails
+            # open (kept, flagged) instead of trusting either copy.
+            # `seen` is tracked for every in-range index BEFORE
+            # verdict/evidence validation: an invalid first copy never
+            # reaches `verdicts`, so checking only `verdicts` would let
+            # a second valid copy through as if it were the sole verdict.
+            duplicated.add(idx)
+            verdicts.pop(idx, None)
+            malformed += 1
+            continue
+        seen.add(idx)
         v = item.get("verdict")
         ev = item.get("evidence")
         v = v.strip().lower() if isinstance(v, str) else v
@@ -473,10 +517,14 @@ def _apply_verification(
         if verdict is None or verdict[0] == "confirmed":
             kept.append(c)
     if not kept:
-        # Every finding explicitly refuted (or none uncovered and
-        # none confirmed): fail open as before (#148) — an
-        # all-refuted pass returning [] hid a broken verifier.
-        return fail("all findings refuted")
+        # Every finding explicitly refuted with evidence and none
+        # uncovered: a correct outcome (verify.py documents
+        # all-refuted), not a verifier failure — return [] without
+        # flagging (#148). Uncovered/malformed indices keep their
+        # findings above, so kept is non-empty whenever coverage is
+        # incomplete; fail-open remains for those cases only.
+        logger.info("verification refuted all %d finding(s)", len(comments))
+        return []
     return kept
 
 

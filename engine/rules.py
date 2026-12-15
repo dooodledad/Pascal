@@ -238,11 +238,16 @@ def _clean_linked_repos(value: object) -> tuple[str, ...]:
     """Validated owner/repo strings for cross-repo symbol search (#30).
 
     Invalid entries are filtered BEFORE the cap so malformed values
-    cannot evict valid repos from the bounded list.
+    cannot evict valid repos from the bounded list. Duplicates are
+    dropped case-insensitively (keeping the first spelling): GitHub and
+    GitLab repo names are case-insensitive, so ``"o/r"`` and ``"O/R"``
+    are the same project and must not spend a cap slot or a search
+    (#1675).
     """
     if not isinstance(value, list):
         return ()
     valid: list[str] = []
+    seen: set[str] = set()
     for raw in value:
         if not isinstance(raw, str):
             continue
@@ -250,9 +255,10 @@ def _clean_linked_repos(value: object) -> tuple[str, ...]:
         if (
             _LINKED_REPO_RE.fullmatch(repo)
             and not any(part in (".", "..") for part in repo.split("/"))
-            and repo not in valid
+            and repo.casefold() not in seen
         ):
             valid.append(repo)
+            seen.add(repo.casefold())
             if len(valid) >= _MAX_LINKED_REPOS:
                 break
     return tuple(valid)
