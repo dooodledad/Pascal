@@ -916,3 +916,91 @@ def test_parse_review_v15_keeps_walkthrough_when_findings_missing_or_nonlist():
         assert summary == "did things", variant
         assert findings == [], variant
         assert extras == expected_extras, variant
+
+
+def _one_finding_verify(monkeypatch, verdicts_json):
+    payload = json.dumps([
+        {"path": "a.py", "line": 10, "severity": "major",
+         "category": "correctness", "title": "OnlyOne", "body": "b",
+         "confidence": 0.9},
+    ])
+    responses = iter([payload, verdicts_json])
+    monkeypatch.setattr(reviewer, "chat", lambda *a, **k: next(responses))
+    pr = _pr()
+    pr["files"] = [{"path": "a.py", "patch": "@@ -9 +10 @@\n+x"}]
+    out = reviewer.review_pr(pr, _settings(verify=True), budget=object())
+    return pr, [c.title for c in out]
+
+
+def test_verify_all_refuted_complete_returns_empty_not_fail_open(monkeypatch):
+    """Regression #148: a complete, well-formed verdict set refuting
+    every finding returns [] with no verify_failed flag — the old
+    fail-open posted refuted findings anyway."""
+    verdicts = json.dumps([
+        {"index": 0, "verdict": "refuted", "evidence": "guard exists"},
+    ])
+    pr, titles = _one_finding_verify(monkeypatch, verdicts)
+    assert titles == []
+    assert not pr.get("verify_failed")
+
+
+def test_verify_all_refuted_two_findings_returns_empty(monkeypatch):
+    """#148 multi-finding arm: both refuted, complete -> []."""
+    verdicts = json.dumps([
+        {"index": 0, "verdict": "refuted", "evidence": "g0"},
+        {"index": 1, "verdict": "refuted", "evidence": "g1"},
+    ])
+    pr, titles = _two_findings(monkeypatch, verdicts)
+    assert titles == []
+    assert not pr.get("verify_failed")
+
+
+@pytest.mark.parametrize("order", ["refuted_then_confirmed", "confirmed_then_refuted", "dup_refuted_refuted"])
+def test_verify_duplicate_index_treated_malformed_finding_kept(monkeypatch, caplog, order):
+    """Regression #148 secondary: duplicate verdict indices are not
+    silently last-win. The duplicated index is malformed — its finding
+    is kept unverified and the pass flags verify_failed."""
+    import logging
+    if order == "refuted_then_confirmed":
+        items = [
+            {"index": 0, "verdict": "refuted", "evidence": "g"},
+            {"index": 0, "verdict": "confirmed", "evidence": "y"},
+            {"index": 1, "verdict": "confirmed", "evidence": "y"},
+        ]
+    elif order == "confirmed_then_refuted":
+        items = [
+            {"index": 0, "verdict": "confirmed", "evidence": "y"},
+            {"index": 0, "verdict": "refuted", "evidence": "g"},
+            {"index": 1, "verdict": "confirmed", "evidence": "y"},
+        ]
+    else:
+        items = [
+            {"index": 0, "verdict": "refuted", "evidence": "g"},
+            {"index": 0, "verdict": "refuted", "evidence": "g2"},
+            {"index": 1, "verdict": "confirmed", "evidence": "y"},
+        ]
+    with caplog.at_level(logging.WARNING, logger="engine.reviewer"):
+        pr, titles = _two_findings(monkeypatch, json.dumps(items))
+    assert titles == ["KeepMe", "RefutedOne"] if order != "off" else titles
+    # Finding 0 duplicated -> uncovered -> kept; finding 1 confirmed -> kept.
+    assert "KeepMe" in titles and "RefutedOne" in titles
+    assert pr.get("verify_failed") is True
+    assert "malformed" in caplog.text
+
+
+@pytest.mark.parametrize("order", ["invalid_first", "valid_first"])
+def test_verify_duplicate_with_invalid_copy_still_malformed(monkeypatch, caplog, order):
+    """Pascal review defect on #148: duplicate detection must track
+    seen indices before verdict validation. An invalid first copy
+    (evidence not a string) must not let a second valid refuted copy
+    through unchecked — the duplicated finding fails open flagged."""
+    import logging
+    invalid = {"index": 0, "verdict": "refuted", "evidence": 42}
+    valid = {"index": 0, "verdict": "refuted", "evidence": "guard exists"}
+    confirmed1 = {"index": 1, "verdict": "confirmed", "evidence": "yes"}
+    items = [invalid, valid, confirmed1] if order == "invalid_first" else [valid, invalid, confirmed1]
+    with caplog.at_level(logging.WARNING, logger="engine.reviewer"):
+        pr, titles = _two_findings(monkeypatch, json.dumps(items))
+    assert titles == ["KeepMe", "RefutedOne"]
+    assert pr.get("verify_failed") is True
+    assert "malformed" in caplog.text
