@@ -48,8 +48,8 @@ jobs:
         run: |
           set -u
           API="https://api.github.com/repos/${REPO}"
-          REVIEWS=$(gh api --paginate "${API}/pulls/${PR_NUMBER}/reviews?per_page=100" \
-            | python3 -c 'import json,sys; d=json.load(sys.stdin); d=d if isinstance(d,list) else [d]; print(json.dumps([r for r in d if r["user"]["login"]=="pascal-review[bot]"]))')
+          REVIEWS=$(gh api --paginate --slurp "${API}/pulls/${PR_NUMBER}/reviews?per_page=100" \
+            | python3 -c 'import json,sys; pages=json.load(sys.stdin); allr=[r for pg in pages for r in (pg if isinstance(pg,list) else [pg])]; print(json.dumps([r for r in allr if r["user"]["login"]=="pascal-review[bot]"]))')
           VERDICT=$(printf '%s' "$REVIEWS" | python3 -c '
           import json, os, re, sys
           reviews = json.load(sys.stdin)
