@@ -18,6 +18,18 @@ name: pascal-lgtm
 # A new push invalidates the approval: the new head has no
 # `pascal-lgtm` status until Pascal reviews it, and this workflow
 # posts failure for it immediately.
+#
+# The job itself must NOT mirror the verdict with exit 1: the job
+# name is also `pascal-lgtm`, so a failed job leaves a *failing
+# CheckRun of the required name* on the head forever. GitHub counts
+# every check-run of a required context, so one red run (posted
+# before Pascal approved) blocks merge even after a later run posts
+# a success status — that is why approved PRs stayed BLOCKED (#1458,
+# #1819). The posted StatusContext is the required context; the job
+# stays a neutral reporter and always exits 0. If a status POST
+# fails (e.g. fork heads where the token cannot write statuses,
+# HTTP 403), that is a gate failure: the step fails loudly instead
+# of silently reporting success with no required status (#1812).
 
 on:
   pull_request_target:
@@ -70,13 +82,18 @@ jobs:
             DESC="No Pascal approval on ${HEAD_SHA} yet"
           fi
           echo "pascal-lgtm: ${STATE} — ${DESC}"
-          gh api -X POST "${API}/statuses/${HEAD_SHA}" \
+          # The POST result decides the job result. A failed POST
+          # means the required status never landed (e.g. fork-head
+          # 403), so fail loudly rather than green-with-no-status
+          # (#1812). But a *posted failure* verdict is a successful
+          # report — exit 0. Mirroring the verdict with exit 1 would
+          # leave a permanently failing `pascal-lgtm` CheckRun on
+          # the head, blocking merge after a later approval (#1458).
+          if ! gh api -X POST "${API}/statuses/${HEAD_SHA}" \
             -f state="${STATE}" \
             -f context="pascal-lgtm" \
             -f description="${DESC}" \
-            -f target_url="https://github.com/${REPO}/pull/${PR_NUMBER}"
-          # Mirror the verdict as this job result too, so the run
-          # itself reads red/green in the Actions tab.
-          if [ "$STATE" != "success" ]; then
+            -f target_url="https://github.com/${REPO}/pull/${PR_NUMBER}"; then
+            echo "pascal-lgtm: status POST failed — required status not posted for ${HEAD_SHA}" >&2
             exit 1
           fi

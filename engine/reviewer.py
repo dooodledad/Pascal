@@ -29,7 +29,7 @@ def _estimate_tokens(text: str) -> int:
     tokens by chars but cost ~8000 real tokens (3-byte UTF-8). The
     byte-based figure is a floor — ASCII text is unchanged
     (1 byte/char), so ordinary batches group exactly as before."""
-    return len(text.encode("utf-8")) // 4
+    return len(text.encode("utf-8", "surrogatepass")) // 4  # lone surrogates (#1799): estimate, never raise
 
 
 # Fixed per-call prompt overhead reserved against max_tokens_per_call

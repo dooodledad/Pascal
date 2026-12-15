@@ -1323,3 +1323,14 @@ def test_parse_findings_v8_no_files_no_join_crash(caplog):
         out = reviewer.parse_findings_v8(finding, {"files": []})
     assert out == [{"path": "a.py", "line": 1, "evidence_quote": "some code"}]
     assert [r for r in caplog.records if r.levelno == logging.DEBUG] == []
+
+
+def test_estimate_tokens_lone_surrogate_never_raises_1799():
+    """Regression #1799: a lone surrogate in patch/context must not
+    crash per-file grouping with UnicodeEncodeError."""
+    from engine.reviewer import _estimate_tokens, _group_files_for_review
+
+    bad = "+x = '\ud800'"
+    assert _estimate_tokens(bad) >= 0
+    files = [{"filename": "a.py", "patch": bad}]
+    assert _group_files_for_review(files) == [files]
