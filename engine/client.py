@@ -1597,17 +1597,26 @@ def chat(
             logger.warning("route %s@%s failed (%s) — trying next route",
                            route.model, route.provider, e)
             continue
-        write_pin = ""
         if budget is None:
+            # Only the legacy path writes the ordinary response cache
+            # (#164): a budgeted _call_route may have fallen back
+            # through routes internally and answered with a later
+            # route's model, while `model` here is the FIRST route's
+            # resolved target — filing that content under this key
+            # poisoned the cache (a later legacy call for model-a
+            # would serve model-b's answer at $0). Budgeted recovery
+            # is durable via the budget ledger's attested response
+            # (_recover_budgeted_response), which never touches this
+            # cache; unkeyable messages simply never cache (#1243).
             write_pin = sweep_pin or _pin_slug(route, model, settings,
                                                messages, slug)
-        try:
-            cache.write(cache.cache_key(model, prompt_version,
-                                        settings.reasoning, messages,
-                                        route=_route_cache_identity(
-                                            route, model, settings.reasoning),
-                                        pin=write_pin), content)
-        except cache.UnkeyableMessages:
-            pass  # unkeyable messages simply never cache (#1243)
+            try:
+                cache.write(cache.cache_key(model, prompt_version,
+                                            settings.reasoning, messages,
+                                            route=_route_cache_identity(
+                                                route, model, settings.reasoning),
+                                            pin=write_pin), content)
+            except cache.UnkeyableMessages:
+                pass
         return content
     raise last_err if last_err else RuntimeError("no routes configured")

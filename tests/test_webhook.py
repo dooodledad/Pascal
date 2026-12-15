@@ -8,6 +8,7 @@ from delivery.webhook import (
     MAX_BODY_BYTES,
     allowed_installations,
     handle_webhook,
+    parse_pascal_command,
 )
 
 SECRET = "webhook-secret-for-tests"
@@ -117,6 +118,101 @@ def test_issue_comment_review_command_is_queued_for_worker(tmp_path):
     assert pending[0]["source_comment_id"] == 555
     # Nothing is enqueued as a review job by the webhook itself.
     assert store.claim_next(worker_id="test") is None
+
+
+def test_parse_pascal_command_argument_stays_on_command_line():
+    r"""Regression #1474: \s separators span newlines, so a comment
+    that ends its command line captured the next line's first token
+    as the argument ("@pascal explain\nsee above" -> ('explain',
+    'see')). Separators are horizontal-only now: the argument is
+    captured from the command's own line or not at all. Explicit
+    decision: "@pascal explain\n2" (number on the next line) is a
+    bare explain — the next-line number is not captured; same-line
+    behaviour ("@pascal explain 2") is unchanged."""
+    cases = [
+        ("@pascal review\n@gh-approve", ("review", None)),
+        ("@pascal review\nplease re-review", ("review", None)),
+        ("@pascal explain\nsee above", ("explain", None)),
+        ("@pascal explain\n2", ("explain", None)),
+        # Controls (same-line behaviour byte-identical):
+        ("@pascal explain 2", ("explain", "2")),
+        ("see @pascal explain 2\nthanks", ("explain", "2")),
+        ("@pascal review, now", ("review", None)),
+        ("@pascal\treview", ("review", None)),
+        ("@pascal explain\t2", ("explain", "2")),
+    ]
+    for text, expected in cases:
+        assert parse_pascal_command(text) == expected, text
+
+
+def test_parse_pascal_command_accepts_app_slug_mention():
+    """Regression #397: the deployed bot login is ``<app_slug>[bot]``,
+    so users nudge it by that name — those mentions must queue a
+    command instead of being silently ignored. The alias comes from
+    the payload's ``installation.app_slug``, never a hard-coded slug."""
+    slug = "pascal-review"
+    cases = [
+        ("@Pascal-Review review this PR", ("review", "this")),
+        ("@pascal-review review", ("review", None)),
+        ("@pascal-review[bot] review", ("review", None)),
+        ("@pascal-review[bot] explain 2", ("explain", "2")),
+        ("@pascal-review explain\t3", ("explain", "3")),
+        # Controls: the plain mention still works beside the alias.
+        ("@pascal review", ("review", None)),
+        ("@pascal[bot] review", ("review", None)),
+        # A different slug (or none) does not alias this deployment.
+        ("@pascal-reviewer review", None),
+        ("@pascal-reviewing review", None),
+        # #1474 horizontal-separator rule holds for the alias too.
+        ("@pascal-review explain\n2", ("explain", None)),
+    ]
+    for text, expected in cases:
+        assert parse_pascal_command(text, app_slug=slug) == expected, text
+    # Without a payload slug the bot-login form stays a no-op.
+    assert parse_pascal_command("@pascal-review review") is None
+    # The previous deployment's login works under its own slug.
+    assert parse_pascal_command(
+        "@pascal-reviewer[bot] review", app_slug="pascal-reviewer"
+    ) == ("review", None)
+
+
+def test_parse_pascal_command_rejects_malformed_app_slug():
+    """The payload slug is validated before it reaches the regex: a
+    hostile or malformed slug widens nothing, and the plain mention
+    keeps working."""
+    for slug in [
+        "pascal-review|pascal", "pascal.*", "pascal-review[bot]", "a b",
+        "-pascal-review", "pascal_review", "p" * 100, "", "\u00e9",
+        123, None, ["pascal-review"],
+    ]:
+        assert parse_pascal_command("@pascal-review review", app_slug=slug) is None, slug
+        assert parse_pascal_command("@pascal review", app_slug=slug) == ("review", None), slug
+    # Case/padding normalize into the same valid slug.
+    assert parse_pascal_command(
+        "@pascal-review review", app_slug=" PASCAL-REVIEW "
+    ) == ("review", None)
+    # Non-string comment bodies are untrusted noise, never a crash.
+    assert parse_pascal_command(None) is None
+    assert parse_pascal_command(b"@pascal review") is None
+
+
+def test_bot_login_mention_queues_command_through_webhook(tmp_path):
+    """End to end (#397): an ``@pascal-review review`` comment queues
+    a command when the payload carries the matching app_slug, and
+    is ignored when it does not."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    payload = _comment_payload(body="@Pascal-Review review this PR")
+    payload["installation"]["app_slug"] = "pascal-review"
+    headers, raw = _request(payload, event="issue_comment")
+    assert handle_webhook(headers, raw, SECRET, store) == (202, {"status": "command_queued"})
+    pending = store.pending_commands()
+    assert len(pending) == 1
+    assert pending[0]["command"] == "review"
+
+    payload = _comment_payload(body="@Pascal-Review review this PR")
+    headers, raw = _request(payload, delivery="d-noslug", event="issue_comment")
+    assert handle_webhook(headers, raw, SECRET, store) == (202, {"status": "ignored"})
+    assert len(store.pending_commands()) == 1
 
 
 def test_review_comment_explain_command_carries_argument(tmp_path):

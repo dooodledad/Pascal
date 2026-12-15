@@ -16,6 +16,60 @@ def test_main_empty_list_is_usage_error_regardless_of_sys_argv(monkeypatch, caps
     assert "Usage:" in capsys.readouterr().err
 
 
+def test_main_extra_args_are_usage_error_and_never_review(tmp_path, monkeypatch, capsys):
+    """#1723: arguments after the PR path were silently ignored and
+    the billed review ran anyway. Any extra arg is the same usage
+    error (exit 2) as empty argv, and review_pr is never called."""
+    pr_file = tmp_path / "pr.jsonl"
+    pr_file.write_text('{"title": "t", "files": []}\n')
+
+    calls = []
+    monkeypatch.setattr(simple_review, "review_pr", lambda *a, **k: calls.append(1) or [])
+
+    for extra in (["--bogus"], ["--help"], ["extra"], ["--bogus", "more"]):
+        assert simple_review.main([str(pr_file), *extra]) == 2
+        assert "Usage:" in capsys.readouterr().err
+    assert calls == []
+
+
+def test_serialize_comments_rejects_non_finite_confidence():
+    """#1725: non-finite confidence serialized to bare NaN/Infinity
+    (invalid strict JSON) -- the #1712 allow_nan=False fix missed
+    this sibling runner. Raises loudly; finite output unchanged."""
+    from engine.schema import Comment
+
+    def comment(confidence):
+        return Comment(path="a.py", line=1, severity="major",
+                       category="correctness", title="t", body="b",
+                       confidence=confidence)
+
+    for bad in (float("inf"), float("-inf"), float("nan")):
+        with pytest.raises(ValueError):
+            simple_review._serialize_comments([comment(bad)])
+    finite = simple_review._serialize_comments([comment(0.5)])
+    assert json.loads(finite)[0]["confidence"] == 0.5
+
+
+def test_main_non_finite_confidence_is_clean_error(tmp_path, monkeypatch, capsys):
+    """#1725: the print of serialized comments sat outside any try,
+    so a non-finite confidence tracebacks after the billed review.
+    It now exits 1 with the clean error line and no traceback."""
+    from engine.schema import Comment
+
+    pr_file = tmp_path / "pr.jsonl"
+    pr_file.write_text('{"title": "t", "files": []}\n')
+    bad = Comment(path="a.py", line=1, severity="major", category="correctness",
+                  title="t", body="b", confidence=float("inf"))
+    monkeypatch.setattr(simple_review, "review_pr", lambda pr, settings: [bad])
+    monkeypatch.setattr(
+        simple_review.Settings, "from_env", staticmethod(lambda **kw: object())
+    )
+    assert simple_review.main([str(pr_file)]) == 1
+    err = capsys.readouterr().err
+    assert "Error reviewing PR" in err
+    assert "Traceback" not in err
+
+
 def test_main_settings_failure_is_clean_error(tmp_path, monkeypatch, capsys):
     """Regression #93: settings load failure exits 1, no traceback."""
     pr_file = tmp_path / "pr.jsonl"
@@ -157,3 +211,46 @@ def test_simple_review_uses_the_worker_prompt_unless_overridden(monkeypatch, ove
         monkeypatch.setenv("REVIEW_PROMPT_VERSION", override)
 
     assert simple_review._settings().prompt_version == expected
+
+
+def test_serialize_comments_degrades_huge_int_line_and_confidence():
+    """#1739: huge-int line/confidence crashed json.dumps with the
+    raw 4300-digit ValueError after the billed review. The
+    serializer degrades them to None (worker _bounded_int twin);
+    ordinary findings serialize byte-identically."""
+    from engine.schema import Comment
+
+    def comment(**kw):
+        base = dict(path="a.py", line=1, severity="major",
+                    category="correctness", title="t", body="b",
+                    confidence=0.9)
+        base.update(kw)
+        return Comment(**base)
+
+    huge = 10**5000
+    out = json.loads(simple_review._serialize_comments(
+        [comment(line=huge), comment(confidence=huge)]))
+    assert out[0]["line"] is None and out[0]["confidence"] == 0.9
+    assert out[1]["line"] == 1 and out[1]["confidence"] is None
+    finite = json.loads(simple_review._serialize_comments([comment()]))
+    assert finite[0]["line"] == 1 and finite[0]["confidence"] == 0.9
+
+
+def test_main_huge_int_line_is_clean_not_traceback(tmp_path, monkeypatch, capsys):
+    """#1739: findings must print (degraded) instead of dying with
+    a post-billing traceback at the serialize/print site."""
+    from engine.schema import Comment
+
+    pr_file = tmp_path / "pr.jsonl"
+    pr_file.write_text('{"title": "t", "files": []}\n')
+    bad = Comment(path="a.py", line=10**5000, severity="major",
+                  category="correctness", title="t", body="b",
+                  confidence=0.9)
+    monkeypatch.setattr(simple_review, "review_pr", lambda pr, settings: [bad])
+    monkeypatch.setattr(
+        simple_review.Settings, "from_env", staticmethod(lambda **kw: object())
+    )
+    assert simple_review.main([str(pr_file)]) == 0
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.err
+    assert json.loads(captured.out)[0]["line"] is None

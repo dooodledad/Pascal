@@ -29,10 +29,26 @@ class DeliveryClient(Protocol):
         head {sha}, base {sha, ref}, labels [{name}]."""
         ...
 
+    def list_open_pull_requests(self, repo: str, installation_id: int) -> list[dict]:
+        """Open PR/MR heads ({number, draft, head {sha}, ...}) for reconciliation (#1772).
+
+        Same normalized shape as get_pull_request. May raise; the
+        worker's reconciliation sweep logs and skips a sick repo.
+        """
+        ...
+
     def list_pull_files(
-        self, repo: str, number: int, installation_id: int
+        self, repo: str, number: int, installation_id: int,
+        skip_globs: tuple[str, ...] = (),
     ) -> list[dict]:
-        """Changed files as {"filename": ..., "patch": ...} dicts."""
+        """Changed files as {"filename": ..., "patch": ...} dicts.
+
+        `skip_globs` are the repo's excluded paths: a diff withheld for a
+        path matching one of them must not fail the fetch (#186). A
+        counted change whose patch the platform withheld carries
+        "patch_omitted": True instead of raising (#1218) — the worker
+        blocks on it deterministically; compare_pull_files still raises.
+        """
         ...
 
     def compare_pull_files(

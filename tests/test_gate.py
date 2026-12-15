@@ -1,4 +1,6 @@
 """TDD for engine.gate: the precision rules."""
+import pytest
+
 from engine.gate import apply_gate, changed_right_lines, dedupe, filter_added_line_comments, passes_gate
 from engine.schema import Comment
 
@@ -301,6 +303,22 @@ def test_expert_agreement_min_experts_one_is_identity():
     assert filter_expert_agreement([a], min_experts=1) == [a]
 
 
+def test_expert_agreement_rejects_unvalidated_min_experts():
+    """#1724: str/None crashed raw TypeError; float/NaN/inf/bool
+    silently mis-gated (dropping every attributed finding or acting
+    as 1). Every unvalidated threshold now raises the named
+    ValueError, mirroring apply_gate's max_comments contract."""
+    from engine.gate import filter_expert_agreement
+
+    a = _c(line=10, title="bug", expert_origin="correctness")
+    for bad in ("2", None, 2.5, 0.5, True, False, float("nan"), float("inf"), 0, -1):
+        with pytest.raises(ValueError, match="min_experts must be a positive integer"):
+            filter_expert_agreement([a], min_experts=bad)
+    # Valid thresholds are unaffected.
+    assert filter_expert_agreement([a], min_experts=1) == [a]
+    assert filter_expert_agreement([a], min_experts=2) == []
+
+
 def test_expert_agreement_passes_unattributed_comments_through():
     """Comments with no expert_origin (single-review path) are unaffected."""
     from engine.gate import filter_expert_agreement
@@ -390,6 +408,23 @@ def test_added_line_filter_rejects_non_int_lines_without_raising():
     assert all(r["reason"] == "line_not_added" for r in rejected)
 
 
+def test_dedupe_identical_titles_across_files_both_survive():
+    """Regression #154: the identical-title clause must require the
+    same path (mirroring filter_expert_agreement.agrees). "Add tests"
+    on a.py:10 (0.9) and b.py:20 (0.85) are distinct findings; the old
+    cross-file title clause silently dropped the b.py one."""
+    from engine.gate import dedupe
+
+    a = _c(path="a.py", line=10, confidence=0.9, title="Add tests")
+    b = _c(path="b.py", line=20, confidence=0.85, title="Add tests")
+    out = dedupe([a, b])
+    assert {c.path for c in out} == {"a.py", "b.py"}
+    # Control: identical title in the SAME file at a distant line
+    # still collapses to the most confident (#750 intended behavior).
+    a2 = _c(path="a.py", line=200, confidence=0.8, title="add tests")
+    assert dedupe([a, a2]) == [a]
+
+
 def test_missing_title_findings_do_not_collapse_or_forge_agreement():
     """Regression #866: title-less findings (title="") on distant
     lines of the same file must neither collapse in dedupe via
@@ -432,3 +467,98 @@ def test_dedupe_keeps_a_blocker_near_a_more_confident_minor():
 
     assert dedupe([minor, blocker]) == [blocker]
     assert apply_gate([minor, blocker], 0.7, False) == [blocker]
+
+def test_duplicate_file_entries_union_added_lines():
+    """Regression #157: duplicate file entries for one path assigned
+    (not unioned) into added_by_path, so only the last entry's hunks
+    survived and a finding on line 1 (first entry) was rejected
+    line_not_added. Added-line sets union across duplicate entries."""
+    from engine.gate import filter_added_line_comments
+
+    files = [
+        {"path": "a.py", "patch": "@@ -0,0 +1,1 @@\n+one"},
+        {"path": "a.py", "patch": "@@ -9,0 +10,1 @@\n+ten"},
+    ]
+    c1 = _c(path="a.py", line=1, title="first")
+    c10 = _c(path="a.py", line=10, title="tenth")
+    c5 = _c(path="a.py", line=5, title="never added")
+    valid, rejected = filter_added_line_comments([c1, c10, c5], files)
+    assert valid == [c1, c10]
+    assert rejected == [{"title": "never added", "reason": "line_not_added"}]
+def test_dedupe_and_agreement_match_naive_reference_on_random_inputs():
+    """Regression #160 (equivalence): bucketed dedupe /
+    filter_expert_agreement must match the naive O(n^2) reference
+    clause-for-clause on seeded random inputs (line-window ±3 and
+    identical-title clauses, same-file title agreement)."""
+    import random
+
+    from engine.gate import dedupe, filter_expert_agreement
+
+    def naive_dedupe(comments):
+        kept = []
+        for c in sorted(comments, key=lambda c: c.sort_key()):
+            c_title = c.title.strip().lower()
+            clash = any(o.path == c.path and abs(o.line - c.line) <= 3 for o in kept) or (
+                bool(c_title) and any(o.path == c.path and o.title.strip().lower() == c_title for o in kept)
+            )
+            if not clash:
+                kept.append(c)
+        return kept
+
+    rng = random.Random(160)
+    titles = ["", "Add tests", "fix bug", "Same", "x"]
+    for trial in range(6):
+        cs = [
+            _c(path=f"f{rng.randint(1, 3)}.py", line=rng.randint(1, 40),
+               title=rng.choice(titles), confidence=rng.choice([0.7, 0.8, 0.9, 0.95]),
+               expert_origin=rng.choice(["", "correctness", "security"]))
+            for _ in range(60)
+        ]
+        assert dedupe(cs) == naive_dedupe(cs), f"dedupe mismatch trial {trial}"
+        # Expert agreement: bucketed result must equal naive quorum.
+        attr = [c for c in cs if c.expert_origin]
+        def agrees(a, b):
+            if a.path != b.path:
+                return False
+            if abs(a.line - b.line) <= 3:
+                return True
+            ta = a.title.strip().lower()
+            return bool(ta) and ta == b.title.strip().lower()
+        naive = [c for c in attr if len({o.expert_origin for o in attr if agrees(c, o)}) >= 2]
+        naive += [c for c in cs if not c.expert_origin]
+        assert filter_expert_agreement(cs, min_experts=2) == dedupe(naive)
+
+
+def test_dedupe_large_input_completes_quickly():
+    """#160 arm: 5000 distinct findings dedupe fast (the quadratic
+    scan took ~1.9s); a generous bound keeps CI non-flaky while
+    still failing the old algorithm class on slow runners."""
+    import time
+
+    from engine.gate import dedupe
+
+    cs = [_c(path=f"f{i % 50}.py", line=10 + i * 7, title=f"t{i}", confidence=0.8)
+          for i in range(5000)]
+    t0 = time.perf_counter()
+    out = dedupe(cs)
+    assert time.perf_counter() - t0 < 1.0
+    assert len(out) == 5000
+
+
+def test_nit_gate_applies_per_category_threshold():
+    """Regression #156: the nit early-return bypassed
+    category_thresholds — nit/correctness/0.95 with threshold
+    {correctness: 0.99} passed. The stricter category bar must
+    apply to nits too, without lowering the fixed 0.9 nit floor."""
+    from engine.gate import passes_gate
+
+    nit = _c(severity="nit", category="correctness", confidence=0.95)
+    assert passes_gate(nit, 0.7, True, {"correctness": 0.99}) is False
+    # Control: threshold satisfied -> nit passes as before.
+    assert passes_gate(nit, 0.7, True, {"correctness": 0.9}) is True
+    assert passes_gate(nit, 0.7, True, None) is True
+    # A LOWER category threshold does not admit a sub-0.9 nit.
+    weak_nit = _c(severity="nit", category="correctness", confidence=0.85)
+    assert passes_gate(weak_nit, 0.7, True, {"correctness": 0.5}) is False
+    # allow_nits=False still blocks regardless of thresholds.
+    assert passes_gate(nit, 0.7, False, {"correctness": 0.9}) is False

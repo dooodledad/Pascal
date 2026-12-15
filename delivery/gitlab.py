@@ -34,6 +34,7 @@ import urllib.error
 import urllib.request
 from urllib.parse import quote, urlencode
 
+from engine.gate import path_skipped
 from engine.prompt import PROMPT_VERSION
 
 from .github import MAX_CONTENT_BYTES, _NoRedirectHandler, _read_bounded
@@ -135,8 +136,8 @@ class GitLabClient:
 
     # ── DeliveryClient protocol ────────────────────────────────────────
 
-    def get_pull_request(self, repo: str, number: int, installation_id: int) -> dict:
-        mr = self._get_mr(repo, number)
+    @staticmethod
+    def _mr_to_pr(mr: dict) -> dict:
         diff_refs = mr.get("diff_refs") if isinstance(mr.get("diff_refs"), dict) else {}
         labels = mr.get("labels") if isinstance(mr.get("labels"), list) else []
         state = mr.get("state") if isinstance(mr.get("state"), str) else ""
@@ -145,7 +146,7 @@ class GitLabClient:
             "title": mr.get("title") if isinstance(mr.get("title"), str) else "",
             "body": mr.get("description") if isinstance(mr.get("description"), str) else "",
             "state": {"opened": "open"}.get(state, state),
-            "draft": bool(mr.get("draft", mr.get("work_in_progress", False))),
+            "draft": mr.get("draft") is True or mr.get("work_in_progress") is True,
             "head": {"sha": diff_refs.get("head_sha") or mr.get("sha") or ""},
             "base": {
                 "sha": diff_refs.get("base_sha") or "",
@@ -156,47 +157,122 @@ class GitLabClient:
             ],
         }
 
+    def get_pull_request(self, repo: str, number: int, installation_id: int) -> dict:
+        return self._mr_to_pr(self._get_mr(repo, number))
+
+    def list_open_pull_requests(
+        self, repo: str, installation_id: int
+    ) -> list[dict]:
+        """Fetch every opened MR (#1772 reconciliation), protocol-shaped.
+
+        Paging is inline rather than via `_paged_dicts` so the query
+        rides in the same literal as the path: a bare .../merge_requests
+        literal is the MR-creation shape the capability boundary bans
+        (#1772 review).
+        """
+        project = self._project_path(repo)
+        mrs: list[dict] = []
+
+        def fetch(page: int) -> list[dict]:
+            query = urlencode({"state": "opened", "per_page": 100, "page": page})
+            result = self._api_json(
+                "GET", f"/projects/{project}/merge_requests?{query}"
+            )
+            if not isinstance(result, list) or any(
+                not isinstance(item, dict) for item in result
+            ):
+                raise ValueError("GitLab returned an invalid list response")
+            return result
+
+        for page in range(1, _MAX_PAGES + 1):
+            result = fetch(page)
+            mrs.extend(result)
+            if len(result) < 100:
+                return [self._mr_to_pr(mr) for mr in mrs]
+        # Exactly _MAX_PAGES full pages: probe one more page to tell
+        # "exactly at the bound" (success) from "exceeds it" (raise).
+        result = fetch(_MAX_PAGES + 1)
+        if len(result) < 100:
+            mrs.extend(result)
+            return [self._mr_to_pr(mr) for mr in mrs]
+        raise ValueError("GitLab response exceeds the supported page bound")
+
     @staticmethod
-    def _diffs_to_files(diffs: list[dict]) -> list[dict]:
+    def _diffs_to_files(
+        diffs: list[dict], skip_globs: tuple[str, ...] = (),
+        mark_omitted: bool = True,
+    ) -> list[dict]:
         files = []
         for diff in diffs:
-            # #967: too_large/collapsed mean GitLab withheld this
-            # file's diff content; mapping it to "" would review an
-            # oversized text change as clean. Fail closed (strict
-            # True only, mirroring compare_timeout #804); binary
-            # files (diff None, flags absent) still map to "".
-            if diff.get("too_large") is True or diff.get("collapsed") is True:
-                raise ValueError(
-                    "GitLab diff incomplete for "
-                    f"{diff.get('new_path') or diff.get('old_path')!r} "
-                    "(too_large/collapsed): refusing empty patch"
-                )
-            filename = diff.get("new_path") or diff.get("old_path") or ""
+            # #967/#1218: too_large/collapsed mean GitLab withheld
+            # this file's diff content; mapping it to "" would review
+            # an oversized text change as clean. Fail closed (strict
+            # True only, mirroring compare_timeout #804); binary files
+            # (diff None, flags absent) still map to "". Listing marks
+            # the row patch_omitted so the worker blocks at once
+            # (raising burned every attempt as transient); compare
+            # passes mark_omitted=False and keeps raising, since the
+            # worker degrades to full-PR scope on a compare failure.
+            # Skipped paths are never reviewed, so their withheld diff
+            # must not block the fetch (#186, the GitHub twin).
+            withheld = (
+                diff.get("too_large") is True or diff.get("collapsed") is True
+            ) and not path_skipped(
+                {"filename": diff.get("new_path"), "path": diff.get("old_path")}, skip_globs
+            )
+            # #1731 (#1685 _project_file twin): only a non-empty str
+            # filename may pass; a truthy non-str would vanish (or,
+            # for a list, crash unhashable consumers) downstream.
+            new_path = diff.get("new_path")
+            old_path = diff.get("old_path")
+            filename = (
+                new_path if isinstance(new_path, str) and new_path
+                else old_path if isinstance(old_path, str) and old_path
+                else ""
+            )
             patch = diff.get("diff")
             if isinstance(patch, str):
                 # GitLab diffs include ---/+++ file headers; the protocol
                 # (and the gate's patch parser) expects GitHub-shaped
-                # patches starting at the first hunk header.
+                # patches starting at the first hunk header. Combined
+                # (diff --cc) headers start with @@@ and never matched
+                # "@@ ", dropping the whole change to an empty patch
+                # reviewed as clean (#1473); the gate already reads
+                # @@@ hunks, so carry them through unchanged.
                 lines = patch.splitlines(keepends=True)
                 first_hunk = next(
-                    (i for i, line in enumerate(lines) if line.startswith("@@ ")),
+                    (
+                        i
+                        for i, line in enumerate(lines)
+                        if line.startswith(("@@ ", "@@@ "))
+                    ),
                     None,
                 )
                 patch = "".join(lines[first_hunk:]) if first_hunk is not None else ""
             else:
                 patch = ""
-            files.append({"filename": filename, "patch": patch})
+            record = {"filename": filename, "patch": patch}
+            if withheld:
+                if not mark_omitted:
+                    raise ValueError(
+                        "GitLab diff incomplete for "
+                        f"{diff.get('new_path') or diff.get('old_path')!r} "
+                        "(too_large/collapsed): refusing empty patch"
+                    )
+                record["patch_omitted"] = True
+            files.append(record)
         return files
 
     def list_pull_files(
-        self, repo: str, number: int, installation_id: int
+        self, repo: str, number: int, installation_id: int,
+        skip_globs: tuple[str, ...] = (),
     ) -> list[dict]:
         self._validate_number(number)
         diffs = self._paged_dicts(
             f"/projects/{self._project_path(repo)}/merge_requests/{number}/diffs",
             {},
         )
-        return self._diffs_to_files(diffs)
+        return self._diffs_to_files(diffs, skip_globs)
 
     def compare_pull_files(
         self, repo: str, number: int, installation_id: int,
@@ -227,7 +303,7 @@ class GitLabClient:
             raise ValueError("GitLab compare result incomplete (compare_timeout)")
         if any(not isinstance(d, dict) for d in result["diffs"]):
             raise ValueError("GitLab returned an invalid compare record")
-        return self._diffs_to_files(result["diffs"])
+        return self._diffs_to_files(result["diffs"], mark_omitted=False)
 
     def get_file_contents(
         self, repo: str, path: str, ref: str, installation_id: int
@@ -409,6 +485,7 @@ class GitLabClient:
                     or any(part in (".", "..") for part in path.split("/"))
                     or isinstance(line, bool) or not isinstance(line, int) or line <= 0
                     or not isinstance(comment.get("body"), str)
+                    or not comment.get("body").strip()
                     or side not in ("RIGHT", "LEFT")
                 ):
                     raise ValueError("inline comment is invalid for GitLab discussion")
@@ -482,13 +559,21 @@ class GitLabClient:
             raise ValueError("GitLab returned an invalid search response")
         return [
             {
-                "path": entry.get("path") if isinstance(entry.get("path"), str) else "",
+                "path": (
+                    entry.get("path")[:500]
+                    if isinstance(entry.get("path"), str)
+                    else ""
+                ),
                 "snippet": (
                     entry["data"][:500] if isinstance(entry.get("data"), str) else ""
                 ),
             }
-            for entry in results
+            for entry in results[:10]  # #1676: enforce per_page=10 on the way in
             if isinstance(entry, dict)
+            # #1732 (#1684 GitHub twin): skip path-less hits instead of
+            # manufacturing {"path": ""} entries that spend the
+            # worker's cross-repo budget/slots uncited.
+            and isinstance(entry.get("path"), str) and entry["path"]
         ]
 
     def create_issue_comment(

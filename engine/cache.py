@@ -174,10 +174,14 @@ def cache_key(model: str, prompt_version: str, reasoning: str | None,
             separators=(",", ":"),
             ensure_ascii=False,
         )
+        # The encode must be inside the guard (#1347): with
+        # ensure_ascii=False a lone surrogate passes dumps untouched
+        # and explodes here; UnicodeEncodeError is a ValueError, so
+        # the existing clause converts it to UnkeyableMessages.
+        return hashlib.sha1(seed.encode("utf-8")).hexdigest()
     except (TypeError, ValueError, RecursionError) as exc:
         raise UnkeyableMessages(
             f"messages are not JSON-keyable: {exc}") from exc
-    return hashlib.sha1(seed.encode("utf-8")).hexdigest()
 
 
 def read(key: str) -> str | None:

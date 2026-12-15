@@ -1,0 +1,82 @@
+name: pascal-lgtm
+
+# Merge gate: this check passes only when Pascal approved the exact
+# current PR head. The branch ruleset on `main` requires the
+# `pascal-lgtm` context, so no PR can merge to `main` without a
+# Pascal LGTM on its current head + green `test` + up-to-date branch.
+#
+# `pull_request_target` runs the workflow file from the base branch
+# (trusted), not from the PR head — a fork author cannot weaken this
+# check by editing the workflow in their PR. The job never checks
+# out PR code; it only reads the review list via the API and posts a
+# status for the exact head SHA.
+#
+# Runs:
+# - on every push / PR update: posts failure until Pascal approves,
+#   so the gate is visibly red (and satisfied-check cannot go stale);
+# - on Pascal review submission: recomputes and posts the verdict.
+# A new push invalidates the approval: the new head has no
+# `pascal-lgtm` status until Pascal reviews it, and this workflow
+# posts failure for it immediately.
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, edited]
+  pull_request_review:
+    types: [submitted, dismissed]
+
+permissions:
+  statuses: write
+  pull-requests: read
+
+concurrency:
+  group: pascal-lgtm-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    name: pascal-lgtm
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require Pascal approval on the exact head SHA
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -u
+          API="https://api.github.com/repos/${REPO}"
+          REVIEWS=$(gh api --paginate --slurp "${API}/pulls/${PR_NUMBER}/reviews?per_page=100" \
+            | python3 -c 'import json,sys; pages=json.load(sys.stdin); allr=[r for pg in pages for r in (pg if isinstance(pg,list) else [pg])]; print(json.dumps([r for r in allr if r["user"]["login"]=="pascal-review[bot]"]))')
+          VERDICT=$(printf '%s' "$REVIEWS" | python3 -c '
+          import json, os, re, sys
+          reviews = json.load(sys.stdin)
+          head = os.environ["HEAD_SHA"]
+          pr = os.environ["PR_NUMBER"]
+          ok = False
+          decisive = [r for r in reviews if r.get("commit_id") == head and r.get("state") in ("APPROVED", "CHANGES_REQUESTED")]
+          if decisive and decisive[-1].get("state") == "APPROVED":
+              m = re.search(r"pascal:lgtm:[^\s#]+#(\d+):([0-9a-f]{40})", decisive[-1].get("body") or "")
+              ok = bool(m and m.group(1) == pr and m.group(2) == head)
+          print("pass" if ok else "fail")
+          ')
+          if [ "$VERDICT" = "pass" ]; then
+            STATE=success
+            DESC="Pascal approved ${HEAD_SHA}"
+          else
+            STATE=failure
+            DESC="No Pascal approval on ${HEAD_SHA} yet"
+          fi
+          echo "pascal-lgtm: ${STATE} — ${DESC}"
+          gh api -X POST "${API}/statuses/${HEAD_SHA}" \
+            -f state="${STATE}" \
+            -f context="pascal-lgtm" \
+            -f description="${DESC}" \
+            -f target_url="https://github.com/${REPO}/pull/${PR_NUMBER}"
+          # Mirror the verdict as this job result too, so the run
+          # itself reads red/green in the Actions tab.
+          if [ "$STATE" != "success" ]; then
+            exit 1
+          fi

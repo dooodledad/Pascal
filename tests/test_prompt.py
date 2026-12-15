@@ -7,6 +7,8 @@ from engine.prompt import (
     MAX_CONTEXT_LINES,
     MAX_CONTRACT_ENTRY_CHARS,
     MAX_CONTRACTS_TOTAL_CHARS,
+    MAX_RULE_PATH_CHARS,
+    MAX_RULE_PATHS,
     MAX_TOTAL_LINES,
     PROMPT_VERSION,
     SYSTEM_V15,
@@ -294,6 +296,39 @@ def test_review_rules_are_injected_as_untrusted_payload_data():
         build_messages("t", "b", [{"path": "a.py", "patch": "+x"}])[1]["content"]
     )
     assert "review_rules" not in plain
+
+
+def test_rules_payload_caps_dict_paths_and_requires_a_list():
+    """The dict shape bypasses Rule's path guard (#1662): a bare-string
+    ``paths`` must not iterate per character, and neither the entry count
+    nor a glob's length may inflate the payload."""
+
+    def rules_payload(rules):
+        msgs = build_messages(
+            "t", "b", [{"path": "a.py", "patch": "+x"}], rules=rules
+        )
+        return _payload(msgs[1]["content"]).get("review_rules")
+
+    # A bare string is not iterated per character; the entry keeps its text.
+    entry = rules_payload(
+        [{"source": "r.md", "text": "Never raw SQL.", "paths": "x" * 200_000}]
+    )[0]
+    assert "paths" not in entry
+    assert entry["text"] == "Never raw SQL."
+
+    # Count and per-glob length are capped, as in the Rule shape.
+    entry = rules_payload(
+        [{"source": "r.md", "text": "t", "paths": ["p" * 100] * 100_000}]
+    )[0]
+    assert len(entry["paths"]) == MAX_RULE_PATHS
+    assert all(len(p) == 100 for p in entry["paths"])
+    entry = rules_payload([{"source": "r.md", "text": "t", "paths": ["q" * 2_000]}])[0]
+    assert entry["paths"] == ["q" * MAX_RULE_PATH_CHARS]
+
+    # Empty-text rules are dropped before their paths are built.
+    assert rules_payload(
+        [{"source": "r.md", "text": "", "paths": "x" * 200_000}]
+    ) is None
 
 
 def test_linked_issues_are_injected_as_untrusted_payload_data():
@@ -825,3 +860,278 @@ def test_build_payload_files_still_uses_filename_and_truncates():
     files = [{"filename": "a.py", "patch": "+x", "context": "one\ntwo\nthree"}]
     (entry,) = build_payload_files(files)
     assert entry["path"] == "a.py" and "source_context" in entry
+
+
+def test_payload_canonical_path_matches_gate_for_renamed_file():
+    """Regression #152: prompt identity must match the gate's
+    file_path_key (filename-first for non-empty strings). A renamed
+    file {path: old.py, filename: new.py} told the model 'old.py',
+    whose findings the gate then rejected file_not_changed."""
+    from engine.gate import file_path_key
+    from engine.prompt import build_payload_files
+
+    f = {"path": "old.py", "filename": "new.py", "patch": "@@ -1 +1 @@\n+x"}
+    out = build_payload_files([f])
+    assert out[0]["path"] == file_path_key(f) == "new.py"
+
+
+def test_payload_canonical_path_malformed_filename_defers_to_path():
+    """#152 arm: a truthy non-string filename must not shadow a valid
+    path (gate #1040 idiom) — prompt and gate agree on path."""
+    from engine.gate import file_path_key
+    from engine.prompt import build_payload_files
+
+    f = {"path": "a.py", "filename": 123, "patch": "@@ -1 +1 @@\n+x"}
+    out = build_payload_files([f])
+    assert out[0]["path"] == file_path_key(f) == "a.py"
+
+
+def test_payload_pathless_patched_file_dropped():
+    """#152 arm: patched files with neither usable path nor filename
+    are dropped from the payload (they consumed caps and could
+    never pass the gate), not shipped with a null path."""
+    from engine.prompt import build_payload_files
+
+    files = [
+        {"patch": "@@ -1 +1 @@\n+x"},
+        {"path": "ok.py", "patch": "@@ -1 +1 @@\n+y"},
+        {"path": "", "filename": "", "patch": "@@ -1 +1 @@\n+z"},
+        {"path": 42, "patch": "@@ -1 +1 @@\n+w"},
+    ]
+    out = build_payload_files(files)
+    assert [e["path"] for e in out] == ["ok.py"]
+def test_rules_payload_skips_malformed_non_dict_entries():
+    """Regression #153 arm: entries that are neither dicts nor Rule
+    objects (plain string/int/None, or an object whose as_payload
+    raises or returns a non-dict) are skipped — the old else-branch
+    called rule.as_payload() unguarded and AttributeError/TypeError
+    propagated out of build_messages, killing the review."""
+    from engine.prompt import _rules_payload
+
+    class Boom:
+        def as_payload(self):
+            raise RuntimeError("junk")
+
+    class NotADict:
+        def as_payload(self):
+            return ["not-a-dict"]
+
+    good = {"source": "r.md", "text": "be nice"}
+    out = _rules_payload(["plain string", 123, None, Boom(), NotADict(), good])
+    assert out == [{"source": "r.md", "text": "be nice"}]
+
+
+def test_rules_payload_caps_text_per_entry_and_total():
+    """Regression #153 arm: rule text is unbounded at the prompt
+    boundary (the fetch-side 8k cap covers only fetched rules, not
+    pr["rules"] records). Texts are capped per-entry and in total,
+# mirroring _contracts_payload's sequential fill."""
+    from engine.prompt import MAX_RULES_TOTAL_CHARS, MAX_RULE_TEXT_CHARS, _rules_payload
+
+    huge = {"source": "a.md", "text": "x" * 50_000}
+    out = _rules_payload([huge])
+    assert len(out[0]["text"]) == MAX_RULE_TEXT_CHARS
+
+    many = [{"source": f"r{i}.md", "text": "y" * MAX_RULE_TEXT_CHARS} for i in range(6)]
+    out = _rules_payload(many)
+    total = sum(len(e["text"]) for e in out)
+    assert total <= MAX_RULES_TOTAL_CHARS
+    assert out[0]["text"] == "y" * MAX_RULE_TEXT_CHARS  # earlier entries keep full text
+
+
+def test_rules_payload_caps_rule_object_text():
+    """#153 arm: a real Rule object with huge text (constructed
+    directly, bypassing the fetch cap) is capped identically."""
+    from engine.prompt import MAX_RULE_TEXT_CHARS, _rules_payload
+    from engine.rules import Rule
+
+    out = _rules_payload([Rule(source="a.md", text="z" * 50_000)])
+    assert len(out[0]["text"]) == MAX_RULE_TEXT_CHARS
+
+
+
+
+def test_build_messages_equivalence_and_shared_assembly():
+    """Regression #162: build_messages and _build_messages_with_system
+    duplicated payload assembly (drift class #45/#64). build_messages
+    now delegates to the shared builder; outputs must be identical
+    (incl. the update_diff arm, which only build_messages had), and
+    the shared builder must itself carry update_diff so delegation
+    loses nothing."""
+    import json
+
+    from engine.prompt import SYSTEM, _build_messages_with_system, build_messages
+
+    files = [{"path": "a.py", "patch": "@@ -1 +1 @@\n+x"}]
+    ud = [{"path": "a.py", "patch": "@@ -1 +1 @@\n+y"}]
+    rules = [{"source": "r.md", "text": "be nice"}]
+    kw = dict(rules=rules, update_diff=ud)
+    a = build_messages("t", "b", files, **kw)
+    b = _build_messages_with_system(SYSTEM, "t", "b", files, rules=rules, update_diff=ud)
+    # Same system, same user JSON payload (byte-identical).
+    assert a[0] == b[0] == {"role": "system", "content": SYSTEM}
+    assert a[1]["content"] == b[1]["content"]
+    payload = json.loads(a[1]["content"].split("\n", 1)[1])
+    assert payload["update_diff"][0]["patch"] == "@@ -1 +1 @@\n+y"
+    assert payload["review_rules"] == [{"source": "r.md", "text": "be nice"}]
+    # v15/v16 still route through the same payload (system swapped).
+    from engine.prompt import build_messages_v15, build_messages_v16
+
+    for builder in (build_messages_v15, build_messages_v16):
+        msgs = builder("t", "b", files, rules=rules, update_diff=ud)
+        assert json.loads(msgs[1]["content"].split("\n", 1)[1]) == payload
+
+
+
+
+def test_payload_caps_huge_single_line_patch_chars():
+    """Regression #151: line caps don't bound characters — a 200k-char
+    single-line patch (minified/generated) must be character-capped
+    at the prompt boundary, per-line and in total."""
+    from engine.prompt import MAX_TOTAL_PATCH_CHARS, build_payload_files
+
+    files = [{"path": "big.js", "patch": "+" + "x" * 200_000}]
+    out = build_payload_files(files)
+    total = sum(len(e["patch"]) for e in out)
+    assert total <= MAX_TOTAL_PATCH_CHARS
+    assert len(out[0]["patch"]) < 200_000
+
+
+def test_payload_caps_huge_single_line_context_chars():
+    """Regression #151 (context arm): a 200k-char single-line source
+    context is character-capped the same way patches are."""
+    from engine.prompt import MAX_CONTEXT_CHARS, build_payload_files
+
+    files = [{"path": "big.js", "patch": "@@ -1 +1 @@\n+x",
+              "context": "y = " + "z" * 200_000}]
+    out = build_payload_files(files)
+    ctx = out[0].get("source_context", "")
+    assert len(ctx) <= MAX_CONTEXT_CHARS
+
+
+def test_payload_total_patch_chars_bounded_across_files():
+    """Regression #151 (total arm): many moderately-huge files cannot
+    sum past the overall character budget even when each file is
+    under the per-file line cap."""
+    from engine.prompt import MAX_TOTAL_PATCH_CHARS, build_payload_files
+
+    files = [
+        {"path": f"f{i}.js", "patch": ("+" + "x" * 5000 + "\n") * 30}
+        for i in range(6)
+    ]
+    out = build_payload_files(files)
+    total = sum(len(e["patch"]) for e in out)
+    assert total <= MAX_TOTAL_PATCH_CHARS
+    assert len(out) == 6  # files capped, not dropped
+
+
+def test_payload_normal_patch_unchanged_by_char_caps():
+    """Control for #151: ordinary patches pass through byte-identical
+    (char caps bite only over-long lines/files)."""
+    from engine.prompt import build_payload_files
+
+    patch = "@@ -1,2 +1,2 @@\n-old line\n+new line here\n ctx"
+    out = build_payload_files([{"path": "a.py", "patch": patch}])
+    assert out[0]["patch"] == patch
+
+
+def test_cap_patch_chars_cuts_over_budget_line_instead_of_dropping():
+    """Regression #151 fix round (Pascal inline): _cap_patch_chars
+    dropped the first over-budget line entirely whenever an earlier
+    line was kept, so 100 header+huge-line files each shipped
+    header+marker with no +line. The over-budget line is now cut
+    mid-line to the remaining budget (marker preserved)."""
+    from engine.prompt import _cap_patch_chars
+
+    patch = "@@ -1 +1 @@\n+" + "x" * 5000
+    out = _cap_patch_chars(patch, 100)
+    assert len(out) <= 100
+    lines = out.splitlines()
+    assert lines[0] == "@@ -1 +1 @@"
+    assert lines[1].startswith("+x")
+    assert len(lines[1]) > 50  # head of the huge line survived
+
+
+def test_char_caps_floor_keeps_tiny_file_visible_under_pressure():
+    """Regression #151 fix round (Pascal inline): _char_caps had no
+    per-file floor, so a 15-char file among ~3M chars got cap 0 and
+    shipped as ''. It now gets a MIN_FILE_CHARS floor (scaled down
+    when the file count is high), mirroring MIN_FILE_LINES."""
+    from engine.prompt import MIN_FILE_CHARS, _char_caps
+
+    files = [{"patch": "y" * 15}] + [{"patch": "z" * 500_000} for _ in range(6)]
+    caps = _char_caps(files, 150_000)
+    # Floor clamped to the file's own size: it keeps all 15 chars
+    # (pre-fix proportional share floored to 0 and shipped '').
+    assert caps[0] == 15
+    assert sum(caps) <= 150_000
+    # A bigger small file keeps at least the floor under pressure
+    # (the pre-fix proportional share gave it ~0 too).
+    files = [{"patch": "y" * 40_000}] + [{"patch": "z" * 500_000} for _ in range(6)]
+    caps = _char_caps(files, 150_000)
+    assert caps[0] >= MIN_FILE_CHARS
+    assert sum(caps) <= 150_000
+
+def test_total_source_context_chars_are_bounded_1755():
+    """Pascal on #1755: MAX_CONTEXT_CHARS was per-file only, so N
+    files each shipped 60k context chars (20 files = 1.2M). The total
+    across files is now bounded by MAX_TOTAL_CONTEXT_CHARS, each file
+    keeps a small floor, and line caps still hold."""
+    from engine import prompt as _p
+
+    files = [
+        {
+            "path": f"f{i}.py",
+            "patch": "+x = 1",
+            "context": "\n".join("x" * 1999 for _ in range(300)),
+        }
+        for i in range(20)
+    ]
+    out = _p.build_payload_files(files)
+    contexts = [f.get("source_context", "") for f in out]
+    assert sum(len(c) for c in contexts) <= _p.MAX_TOTAL_CONTEXT_CHARS
+    assert all(len(c) <= _p.MAX_CONTEXT_CHARS for c in contexts)
+    # Per-file floor: every file keeps some context under pressure.
+    assert all(len(c) >= _p.MIN_FILE_CONTEXT_CHARS for c in contexts)
+    # Line invariant still holds.
+    total_lines = sum(len(c.splitlines()) for c in contexts)
+    assert total_lines <= _p.MAX_CONTEXT_LINES
+
+
+def test_cap_patch_chars_cut_last_line_no_extra_line_151():
+    """Pascal #1755: when the cut line is the last line, the marker
+    must not add a payload line beyond the caller's line budget."""
+    from engine.prompt import _cap_patch_chars
+
+    out = _cap_patch_chars("a" * 50 + "\n" + "b" * 100, 60)
+    assert len(out) <= 60
+    assert out.count("\n") + 1 <= 2
+    assert "truncated" in out
+
+
+def test_contracts_payload_restores_truncated_flag_151():
+    """Pascal #1755: entry-capped or budget-capped contract text
+    carries truncated=True, as on main before the polluted stack."""
+    from engine.prompt import MAX_CONTRACT_ENTRY_CHARS, _contracts_payload
+
+    long_text = "x" * (MAX_CONTRACT_ENTRY_CHARS + 10)
+    payload = _contracts_payload([{"source": "c.py", "text": long_text}])
+    assert payload and payload[0].get("truncated") is True
+    payload2 = _contracts_payload(
+        [{"source": "c.py", "text": "short", "truncated": True}]
+    )
+    assert payload2 and payload2[0].get("truncated") is True
+    assert _contracts_payload([{"source": "c.py", "text": "short"}])[0].get(
+        "truncated"
+    ) is None
+
+
+def test_cap_patch_chars_tiny_cap_no_blank_line_151():
+    """Pascal #1755: tiny-cap branch must stay one line (no leading
+    blank line from head + "\\n" + marker when head is empty)."""
+    from engine.prompt import _cap_patch_chars
+
+    out = _cap_patch_chars("x" * 500, 10)
+    assert not out.startswith("\n")
+    assert out.count("\n") == 0
+    assert len(out) <= 10

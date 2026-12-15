@@ -213,6 +213,25 @@ def test_prune_ignores_unrelated_json_in_shared_cache_dir(tmp_path):
     assert fresh.exists() and not second.exists()
 
 
+def test_cache_key_lone_surrogates_raise_unkeyable_not_encode_error():
+    """Regression #1347: with ensure_ascii=False a lone surrogate
+    passes json.dumps untouched and exploded at seed.encode() —
+    outside the guard — as a raw UnicodeEncodeError instead of the
+    typed UnkeyableMessages every caller catches."""
+    import pytest as _pytest
+
+    with _pytest.raises(cache.UnkeyableMessages):
+        cache.cache_key(
+            "m", "v", None,
+            [{"role": "user", "content": "bad \ud800 x"}],
+        )
+    with _pytest.raises(cache.UnkeyableMessages):
+        cache.cache_key(
+            "m\ud800", "v", None,
+            [{"role": "user", "content": "ok"}],
+        )
+
+
 def test_cache_key_unkeyable_messages_raise_typed():
     """Regression #1243: deep/unserializable messages raised raw
     RecursionError/TypeError out of cache_key, killing chat() before

@@ -1,4 +1,6 @@
 """TDD for engine.rules: .pascal/review.toml + .pascal/rules/*.md (issue #14)."""
+import json
+
 import pytest
 
 from engine.config import Settings
@@ -82,6 +84,25 @@ def test_fetch_repo_rules_fetches_contracts_capped(tmp_path):
     assert all(ref == BASE_SHA for ref in github.refs)
 
 
+def test_contract_context_preserves_truncation_from_base_file_fetch():
+    from engine.prompt import build_messages_v16
+    from engine.rules import MAX_CONTRACT_CHARS
+
+    github = FakeRulesGitHub(files={
+        ".pascal/review.toml": 'context_files = ["docs/contract.md"]',
+        "docs/contract.md": "内容" * MAX_CONTRACT_CHARS,
+    })
+    _, _, contracts = fetch_repo_rules(github, "owner/repo", BASE_SHA, 3)
+    user_message = build_messages_v16("t", "", [], contracts=contracts)[1]["content"]
+    payload = json.loads(user_message.split("\n", 1)[1])
+    assert payload["contract_context"] == [{
+        "source": "docs/contract.md",
+        "text": "内容" * (MAX_CONTRACT_CHARS // 2),
+        "truncated": True,
+    }]
+    assert all(ref == BASE_SHA for ref in github.refs)
+
+
 def test_parse_repo_config_linked_repos_validated():
     config = parse_repo_config(
         """
@@ -96,6 +117,25 @@ def test_parse_repo_config_linked_repos_validated():
         """
     )
     assert config.linked_repos == ("owner/a", "owner/b", "owner/c")
+
+
+def test_parse_repo_config_linked_repos_dedups_case_insensitively():
+    """Repo identity is case-insensitive (#1675): a case variant is the
+    same project, so it must not spend one of the three cap slots nor a
+    second cross-repo search."""
+    config = parse_repo_config(
+        """
+        linked_repos = ["o/r", "O/R", "a/b", "c/d"]
+        """
+    )
+    assert config.linked_repos == ("o/r", "a/b", "c/d")
+    # The first spelling wins, whichever case it uses.
+    config = parse_repo_config(
+        """
+        linked_repos = ["O/R", "o/r"]
+        """
+    )
+    assert config.linked_repos == ("O/R",)
 
 
 def test_parse_repo_config_defaults_on_missing_or_invalid_toml():
@@ -599,3 +639,67 @@ def test_rules_for_files_tolerates_malformed_file_containers():
         for r in rules_for_files(rules, [{"filename": "", "path": "main.py"}])
     ] == ["a.md", "c.md"]
     assert rules_for_files(rules, [{"filename": "x.txt"}])[0].source == "c.md"
+
+
+def test_empty_path_is_not_a_path():
+    """Regression #1690: file_path_key returned "" for an empty path,
+    so a catch-all rule matched a pathless file and path_skipped
+    counted it skipped. Only a non-empty string path is usable."""
+    from engine.gate import file_path_key, path_skipped
+    from engine.rules import Rule
+
+    assert file_path_key({"path": ""}) is None
+    assert file_path_key({"filename": "", "path": ""}) is None
+    assert file_path_key({"filename": "", "path": "main.py"}) == "main.py"
+    assert file_path_key({"filename": 123, "path": "main.py"}) == "main.py"
+    assert path_skipped({"filename": "", "path": ""}, ("*",)) is False
+    assert rules_for_files(
+        [Rule("s", "t", paths=("*",))], [{"filename": "", "path": ""}]
+    ) == []
+    # Control: a real path still matches the catch-all.
+    assert rules_for_files(
+        [Rule("s", "t", paths=("*",))], [{"filename": "a.py"}]
+    ) != []
+
+
+def test_rule_validation_refuses_unscoped_and_poisoned_fields():
+    """Regression #1328: Rule is the boundary type every consumer
+    trusts. A bare-string paths must refuse loudly instead of
+    iterating per-character into one glob per char (silently
+    unscoped rule); non-string source/text/globs and an off-set
+    severity must refuse at construction, not flow into payloads."""
+    import pytest as _pytest
+
+    from engine.rules import Rule as _Rule
+
+    with _pytest.raises(TypeError):
+        _Rule(source="s", text="t", paths="*.py")  # bare string
+    with _pytest.raises(TypeError):
+        _Rule(source="s", text="t", paths=123)  # non-iterable
+    with _pytest.raises(TypeError):
+        _Rule(source="s", text="t", paths=(123,))  # non-string glob
+    with _pytest.raises(TypeError):
+        _Rule(source=123, text="t")
+    with _pytest.raises(TypeError):
+        _Rule(source="s", text=None)
+    with _pytest.raises(ValueError):
+        _Rule(source="s", text="t", severity="bogus\ninjected")
+    with _pytest.raises(ValueError):
+        _Rule(source="s", text="t", severity=123)
+    # Valid constructions untouched: tuple paths + in-set severity.
+    ok = _Rule(source="s", text="t", paths=("*.py",), severity="major")
+    assert ok.applies_to("x.py") and not ok.applies_to("x.rs")
+    assert "severity" not in _Rule(source="s", text="t").as_payload()
+    assert _Rule(source="s", text="t", severity="nit").as_payload()["severity"] == "nit"
+
+def test_context_files_invalid_entries_do_not_evict_valid_tail():
+    """Regression #158: _clean_context_files capped (5) BEFORE
+    filtering invalid paths — five ../ entries evicted the valid
+    trailing good.yaml, yielding (). Filter-then-cap, mirroring
+    _clean_linked_repos: invalid entries never spend cap slots."""
+    toml = 'context_files = ["../a", "../b", "../c", "../d", "../e", "good.yaml", "later.yaml"]\n'
+    assert parse_repo_config(toml).context_files == ("good.yaml", "later.yaml")
+    # Duplicates likewise spend no slots (dedupe before the cap).
+    toml2 = ('context_files = ["dup.yaml", "dup.yaml", "dup.yaml", '
+             '"dup.yaml", "dup.yaml", "dup.yaml", "tail.yaml"]\n')
+    assert parse_repo_config(toml2).context_files == ("dup.yaml", "tail.yaml")

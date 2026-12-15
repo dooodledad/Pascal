@@ -17,6 +17,8 @@ Everything downstream (eval, reports) sees only gated comments.
 
 from __future__ import annotations
 
+import bisect
+import fnmatch
 import re
 from collections.abc import Iterable
 from pathlib import PurePosixPath
@@ -31,8 +33,10 @@ def file_path_key(file) -> str | None:
 
     Only a non-empty *string* ``filename`` may shadow ``path``; any
     other ``filename`` value (truthy non-string such as an int, or an
-    empty string) defers to ``path``, and only a string ``path`` is
-    usable. The old ``file.get("filename") or file.get("path")`` picked
+    empty string) defers to ``path``, and only a non-empty string
+    ``path`` is usable (#1690: an empty ``path`` previously propagated
+    as "" and matched catch-all rules / counted as skip_paths-skipped).
+    The old ``file.get("filename") or file.get("path")`` picked
     the first truthy value regardless of type, so a malformed
     ``filename`` silently discarded a valid ``path``.
     """
@@ -42,7 +46,22 @@ def file_path_key(file) -> str | None:
     if isinstance(filename, str) and filename:
         return filename
     path = file.get("path")
-    return path if isinstance(path, str) else None
+    return path if isinstance(path, str) and path else None
+
+
+def path_skipped(file, globs) -> bool:
+    """True when this file's path matches one of the repo's skip globs.
+
+    Shared by the worker's review scope and the adapters' incomplete-diff
+    guard (#968/#1331): a file the repo excluded is never reviewed, so a
+    diff GitHub/GitLab withheld for it must not fail the whole fetch.
+    """
+    if not globs or not isinstance(file, dict):
+        return False
+    path = file_path_key(file)
+    return path is not None and any(fnmatch.fnmatch(path, g) for g in globs)
+
+
 _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 # Combined (diff --cc) header: one -start,count per parent, then the
 # new side — `@@@ -1,2 -1,2 +1,3 @@@`. Body lines carry TWO prefix
@@ -140,7 +159,13 @@ def filter_added_line_comments(
         if path:
             patch = file.get("patch")
             if patch:
-                added_by_path[path] = changed_right_lines(patch)
+                # Union across duplicate entries for one path (#157):
+                # assignment kept only the last entry's hunks, so a
+                # finding on an earlier entry's added line was
+                # rejected line_not_added.
+                added_by_path.setdefault(path, set()).update(
+                    changed_right_lines(patch)
+                )
 
     valid = []
     rejected = []
@@ -175,40 +200,63 @@ def passes_gate(
 ) -> bool:
     if comment.confidence < min_confidence:
         return False
-    if comment.severity == "nit":
-        return allow_nits and comment.confidence >= 0.9
-    if comment.category in NIT_CATEGORIES and comment.confidence < 0.9:
-        return False
-    # Per-category confidence thresholds (e.g., style/formatting can be lower)
+    # Per-category confidence thresholds (e.g., style/formatting can
+    # be lower) — applied BEFORE the nit branch below (#156): the nit
+    # early-return used to skip this check, so an operator's stricter
+    # category bar silently did not apply to nits. A threshold stricter
+    # than the fixed bars rejects; a looser one never lowers them.
     if category_thresholds is not None:
         cat_thresh = category_thresholds.get(comment.category)
         if cat_thresh is not None and comment.confidence < cat_thresh:
             return False
+    if comment.severity == "nit":
+        return allow_nits and comment.confidence >= 0.9
+    if comment.category in NIT_CATEGORIES and comment.confidence < 0.9:
+        return False
     return True
 
 
 def dedupe(comments: Iterable[Comment]) -> list[Comment]:
-    """Same file + line within ±3, or identical title: keep the most severe, then the most confident.
+    """Same file + (line within ±3 or identical title): keep the most severe, then the most confident.
 
     Severity leads (#1229): a minor remark two lines above a blocker is a
     different problem, and keeping the more confident one alone hid the
     blocker from the reader. ``Comment.sort_key`` is that order (severity,
     then confidence, then location).
+
+    Bucketed (#160): kept lines per path stay sorted for a bisect
+    window check, and normalized titles live in a set, so the scan is
+    ~O(n log n) instead of O(n^2). Semantics are clause-identical to
+    the naive scan (incl. the #154 same-file title clause): insertion
+    happens in the same sort order and the ±3 / identical-title tests
+    read the same kept set.
     """
     kept: list[Comment] = []
+    kept_lines_by_path: dict[str, list[int]] = {}
+    kept_titles: set[tuple[str, str]] = set()
     for c in sorted(comments, key=lambda c: c.sort_key()):
-        # Identical-title clause (#866): empty titles never clash —
-        # "" == "" is not a shared title. (Cross-file identical real
-        # titles are #154's surface, untouched here.)
+        # Identical-title clause (#866 + #154): empty titles never
+        # clash ("" == "" is not a shared title), and the title must
+        # be on the SAME file — mirroring filter_expert_agreement
+        # .agrees. A generic title ("Add tests") in another file is a
+        # distinct finding, not a duplicate.
         c_title = c.title.strip().lower()
-        clash = any(
-            o.path == c.path and abs(o.line - c.line) <= 3 for o in kept
-        ) or (
-            bool(c_title)
-            and any(o.title.strip().lower() == c_title for o in kept)
-        )
-        if not clash:
-            kept.append(c)
+        lines = kept_lines_by_path.get(c.path)
+        line_clash = False
+        if lines:
+            i = bisect.bisect_left(lines, c.line - 3)
+            line_clash = i < len(lines) and lines[i] <= c.line + 3
+        # Title bucket is keyed by (path, title) (#154): an identical
+        # generic title in a DIFFERENT file is a distinct finding.
+        if line_clash or (bool(c_title) and (c.path, c_title) in kept_titles):
+            continue
+        kept.append(c)
+        if lines is None:
+            kept_lines_by_path[c.path] = [c.line]
+        else:
+            bisect.insort(lines, c.line)
+        if c_title:
+            kept_titles.add((c.path, c_title))
     return kept
 
 
@@ -250,26 +298,55 @@ def filter_expert_agreement(comments: list[Comment], min_experts: int = 2) -> li
     pairwise agreements does not carry a finding over the threshold.
     Only comments with non-empty expert_origin are counted; unattributed
     comments pass through.
+
+    Bucketed (#160): per-path sorted (line, expert) lists plus a
+    (path, title) -> experts map replace the O(n^2) pairwise scan;
+    the agreeing-expert set per comment is identical to the naive
+    definition (direct agreement only, no transitivity).
     """
-    if min_experts <= 1:
+    # Named ValueError for every non-int / non-positive threshold,
+    # mirroring apply_gate's max_comments validation (#1724): a str or
+    # None previously crashed raw TypeError at the comparison below,
+    # while float/NaN/inf thresholds silently dropped every finding.
+    if isinstance(min_experts, bool) or not isinstance(min_experts, int):
+        raise ValueError("min_experts must be a positive integer")
+    if min_experts < 1:
+        raise ValueError("min_experts must be a positive integer")
+    if min_experts == 1:
         return list(comments)
 
     attributed = [c for c in comments if c.expert_origin]
 
-    def agrees(a: Comment, b: Comment) -> bool:
-        if a.path != b.path:
-            return False
-        if abs(a.line - b.line) <= 3:
-            return True
-        title_a = a.title.strip().lower()
-        return bool(title_a) and title_a == b.title.strip().lower()
+    by_path: dict[str, list[tuple[int, str]]] = {}
+    by_title: dict[tuple[str, str], set[str]] = {}
+    for o in attributed:
+        by_path.setdefault(o.path, []).append((o.line, o.expert_origin))
+        t = o.title.strip().lower()
+        if t:
+            by_title.setdefault((o.path, t), set()).add(o.expert_origin)
+    path_lines: dict[str, list[int]] = {}
+    for path, pairs in by_path.items():
+        pairs.sort()
+        path_lines[path] = [ln for ln, _ in pairs]
+
+    def agreeing_experts(c: Comment) -> set[str]:
+        experts: set[str] = set()
+        pairs = by_path.get(c.path)
+        if pairs:
+            lines = path_lines[c.path]
+            lo = bisect.bisect_left(lines, c.line - 3)
+            hi = bisect.bisect_right(lines, c.line + 3)
+            experts.update(exp for _, exp in pairs[lo:hi])
+        t = c.title.strip().lower()
+        if t:
+            experts.update(by_title.get((c.path, t), ()))
+        return experts
 
     result = [
-        c
-        for c in attributed
-        if len({o.expert_origin for o in attributed if agrees(c, o)}) >= min_experts
+        c for c in attributed if len(agreeing_experts(c)) >= min_experts
     ]
     # Also keep comments without expert_origin (single-expert fallback)
     result.extend(c for c in comments if not c.expert_origin)
     # Dedupe result
     return dedupe(result)
+

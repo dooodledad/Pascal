@@ -9,7 +9,7 @@ from dataclasses import replace
 from .budget import SpendAttemptUnsettled
 from .client import chat
 from .config import Settings
-from .gate import apply_gate, filter_added_line_comments, filter_expert_agreement
+from .gate import apply_gate, file_path_key, filter_added_line_comments, filter_expert_agreement
 from .prompt import EXPERT_SYSTEMS, PROMPT_VERSION_CHECKLIST, build_messages, build_messages_expert, build_messages_v7, build_messages_v8, build_messages_v9, build_messages_v11, build_messages_v12, build_messages_v14, build_messages_v15, build_messages_v16, build_messages_checklist
 from .schema import Comment
 from .executor import ephemeral_workspace, parse_check_command, run_check
@@ -22,22 +22,44 @@ VALID_SEVERITIES = ("blocker", "major", "minor", "nit")
 
 
 
+def _estimate_tokens(text: str) -> int:
+    """Rough token estimate: UTF-8 byte length // 4 (#161).
+
+    Byte length, not char count: 8000 CJK chars estimate as 2000
+    tokens by chars but cost ~8000 real tokens (3-byte UTF-8). The
+    byte-based figure is a floor — ASCII text is unchanged
+    (1 byte/char), so ordinary batches group exactly as before."""
+    return len(text.encode("utf-8")) // 4
+
+
+# Fixed per-call prompt overhead reserved against max_tokens_per_call
+# (#161): the system prompt plus title/body/rules ride along with
+# every batch but were previously uncounted, so a batch could exceed
+# its token budget several-fold once overhead was added. 2000 tokens
+# ≈ 8000 chars of system/rules text at the 4-chars-per-token rate.
+PROMPT_OVERHEAD_TOKENS = 2000
+
+
 def _group_files_for_review(files: list[dict], max_files_per_call: int = 2, max_tokens_per_call: int = 8000) -> list[list[dict]]:
     """Group files into batches for per-file review.
     
     Strategy:
     - Large files (patch > max_tokens_per_call): one per batch
     - Small files: group up to max_files_per_call per batch
+    - Every batch reserves PROMPT_OVERHEAD_TOKENS for the system
+      prompt/title/body/rules that ride along with each call (#161),
+      so the file content budget is max_tokens_per_call minus the
+      reserve (never negative: a giant single file still batches
+      alone rather than vanishing).
     """
     files_with_patch = [f for f in files if f.get("patch")]
     if not files_with_patch:
         return []
     
-    # Estimate token count per file (rough approximation: 4 chars ≈ 1 token)
+    content_budget = max(max_tokens_per_call - PROMPT_OVERHEAD_TOKENS, 0)
+    
     def estimate_tokens(f):
-        patch = f.get("patch", "")
-        context = f.get("context", "")
-        return (len(patch) + len(context)) // 4
+        return _estimate_tokens(f.get("patch", "") + f.get("context", ""))
     
     batches = []
     current_batch = []
@@ -47,7 +69,7 @@ def _group_files_for_review(files: list[dict], max_files_per_call: int = 2, max_
         tokens = estimate_tokens(f)
         
         # If single file exceeds limit, put it in its own batch
-        if tokens > max_tokens_per_call:
+        if tokens > content_budget:
             if current_batch:
                 batches.append(current_batch)
                 current_batch = []
@@ -56,7 +78,7 @@ def _group_files_for_review(files: list[dict], max_files_per_call: int = 2, max_
             continue
         
         # Check if adding this file would exceed limits
-        if len(current_batch) >= max_files_per_call or current_tokens + tokens > max_tokens_per_call:
+        if len(current_batch) >= max_files_per_call or current_tokens + tokens > content_budget:
             if current_batch:
                 batches.append(current_batch)
             current_batch = [f]
@@ -201,9 +223,15 @@ def parse_findings_v7(text: str, pr: dict) -> list[dict]:
 def parse_findings_v8(text: str, pr: dict) -> list[dict]:
     """Parse v8 findings with optional evidence_quote validation (most permissive).
 
-    v8 accepts findings with or without evidence_quote. If a quote is provided,
-    it is validated verbatim against source; if it fails, the finding is still
-    accepted (warning logged). Findings without quotes are always accepted.
+    v8 accepts findings with or without evidence_quote. If a quote is
+    provided, it is checked verbatim against source for diagnostics
+    only (#159): a mismatch is debug-logged and the finding is still
+    accepted — v8 never discards (contrast parse_findings_v7, which
+    discards on mismatch). Findings without quotes are always accepted,
+    and with no files there is no source to check against, so nothing
+    is joined or logged. The old code built the joined source text and
+    then ``pass``ed on mismatch despite promising a warning — dead work
+    plus a false docstring.
     """
     start, end = text.find("["), text.rfind("]")
     if start == -1 or end <= start:
@@ -215,28 +243,27 @@ def parse_findings_v8(text: str, pr: dict) -> list[dict]:
     if not isinstance(data, list):
         return []
 
-    # Build source blobs from diff + context for verbatim check
     source_blobs = []
     for f in pr.get("files", []):
-        if f.get("patch"):
-            source_blobs.append(f["patch"])
-        if f.get("context"):
-            source_blobs.append(f["context"])
-    source_text = "\n".join(source_blobs)
+        if isinstance(f, dict):
+            if f.get("patch"):
+                source_blobs.append(f["patch"])
+            if f.get("context"):
+                source_blobs.append(f["context"])
+    source_text = "\n".join(source_blobs) if source_blobs else None
 
     valid = []
     for d in data:
         if not isinstance(d, dict):
             continue
         ev = d.get("evidence_quote")
-        # If quote provided, validate it verbatim but don't discard on failure
-        if isinstance(ev, str) and ev.strip():
+        if source_text is not None and isinstance(ev, str) and ev.strip():
             if ev not in source_text:
-                # Quote provided but not in source - log warning but accept anyway
-                pass  # Accept anyway, just log warning
+                logger.debug(
+                    "v8 evidence_quote not found verbatim in source; accepting anyway"
+                )
         valid.append(d)
     return valid
-
 
 def parse_review_v15(text: str, pr: dict) -> tuple[str, list[dict], dict]:
     """v15: object envelope {"summary", "effort"?, "merge_risk"?, "findings"}.
@@ -255,32 +282,40 @@ def parse_review_v15(text: str, pr: dict) -> tuple[str, list[dict], dict]:
         except (json.JSONDecodeError, ValueError, RecursionError):  # #1240 deep/huge-int model output degrades to no-findings
             data = None
         if isinstance(data, dict):
+            # Walkthrough fields are computed from the parsed dict
+            # first (#1671): findings absent/non-list must not discard
+            # an already-parsed summary/effort/merge_risk/intent/proof
+            # — the identical envelope with findings=[] keeps them.
+            summary = data.get("summary")
+            extras: dict = {}
+            effort = data.get("effort")
+            if isinstance(effort, int) and not isinstance(effort, bool) \
+                    and 1 <= effort <= 5:
+                extras["effort"] = effort
+            risk = data.get("merge_risk")
+            if isinstance(risk, str) and risk.strip().lower() in (
+                "low", "medium", "high",
+            ):
+                extras["merge_risk"] = risk.strip().lower()
+            # Structured intent/proof (#659): same validation
+            # posture — strings only (bools are not str, so the
+            # isinstance check drops them), stripped, non-blank.
+            # Caps are applied again at storage in the worker.
+            for field in ("intent", "proof"):
+                value = data.get(field)
+                if isinstance(value, str) and value.strip():
+                    extras[field] = value.strip()
+            summary = summary if isinstance(summary, str) else ""
             raw = data.get("findings")
             if isinstance(raw, list):
-                summary = data.get("summary")
-                extras: dict = {}
-                effort = data.get("effort")
-                if isinstance(effort, int) and not isinstance(effort, bool) \
-                        and 1 <= effort <= 5:
-                    extras["effort"] = effort
-                risk = data.get("merge_risk")
-                if isinstance(risk, str) and risk.strip().lower() in (
-                    "low", "medium", "high",
-                ):
-                    extras["merge_risk"] = risk.strip().lower()
-                # Structured intent/proof (#659): same validation
-                # posture — strings only (bools are not str, so the
-                # isinstance check drops them), stripped, non-blank.
-                # Caps are applied again at storage in the worker.
-                for field in ("intent", "proof"):
-                    value = data.get(field)
-                    if isinstance(value, str) and value.strip():
-                        extras[field] = value.strip()
                 return (
-                    summary if isinstance(summary, str) else "",
+                    summary,
                     [d for d in raw if isinstance(d, dict)],
                     extras,
                 )
+            # Valid envelope, unusable findings shape: keep the
+            # walkthrough, fall back to the v8 parser for findings.
+            return summary, parse_findings_v8(text, pr), extras
     return "", parse_findings_v8(text, pr), {}
 
 
@@ -308,28 +343,62 @@ def to_comment(d: dict) -> Comment | None:
         return None
     if not math.isfinite(confidence):
         return None
-    severity = d.get("severity") if d.get("severity") in VALID_SEVERITIES else "minor"
+    # Normalize case/padding before validation (#155): the model
+    # emits "BLOCKER"/" Style " freely; case-sensitive membership
+    # degraded BLOCKER to "minor" (wrong sort/cap priority) and let
+    # "Style" bypass the style confidence bar (case-sensitive NIT
+    # match in passes_gate). Non-str severity degrades to "minor"
+    # (also avoids unhashable-value TypeError on set membership).
+    _sev = d.get("severity")
+    _sev = _sev.strip().lower() if isinstance(_sev, str) else ""
+    severity = _sev if _sev in VALID_SEVERITIES else "minor"
     suggestion = d.get("suggestion")
     if not isinstance(suggestion, str):
         suggestion = ""
     else:
-        suggestion = suggestion.strip()
+        # Trim only surrounding newlines (#155): a full .strip()
+        # de-indented "    return x" and broke the GitHub
+        # suggestion block's suggested line.
+        suggestion = suggestion.strip("\n")
         # Fence injection and runaway suggestions are dropped at the trust
         # boundary; the payload builder emits them verbatim into the PR body.
         if len(suggestion) > 500 or "```" in suggestion:
             suggestion = ""
+    # Present-but-non-str text fields degrade like ``suggestion``
+    # above instead of str()-coercing unvalidated values (#1694):
+    # str() on a huge int from model JSON raises the CPython
+    # digit-limit ValueError, which escaped to_comment and killed
+    # the whole review. The isinstance guard makes that crash
+    # unreachable; small ints/floats keep their old coercion (#363
+    # tracks the garbage-text arm for containers separately).
+    def _text(key, fallback=""):
+        value = d.get(key)
+        if value is None:
+            return fallback
+        if isinstance(value, str):
+            return value
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            try:
+                return str(value)
+            except ValueError:
+                return fallback
+        return fallback
+
     return Comment(
         path=path,
         line=max(line, 0),
         severity=severity,
-        category=str(d.get("category") or "correctness"),
+        # Category normalized like severity (#155): stored
+        # lowercased+stripped so passes_gate's NIT_CATEGORIES match
+        # cannot be bypassed by case/padding.
+        category=_text("category", "correctness").strip().lower() or "correctness",
         # Missing/blank title stays "" (#866): the old "untitled"
         # fallback fabricated a shared title that dedupe and
         # expert-agreement treated as genuine agreement.
-        title=str(d.get("title") or "").strip(),
-        body=str(d.get("body") or "").strip(),
+        title=_text("title").strip(),
+        body=_text("body").strip(),
         confidence=min(max(confidence, 0.0), 1.0),
-        reasoning=str(d.get("reasoning") or "").strip(),
+        reasoning=_text("reasoning").strip(),
         suggestion=suggestion,
     )
 
@@ -354,7 +423,9 @@ def _exec_evidence(pr: dict, settings: Settings) -> str:
         return ""
     files = {}
     for f in pr.get("files", []):
-        path = f.get("path") or f.get("filename")
+        # Canonical identity (#152): same filename-first resolution
+        # the gate applies, via file_path_key (#1040).
+        path = file_path_key(f)
         context = f.get("context")
         if isinstance(path, str) and path and isinstance(context, str) and context:
             files[path] = context
@@ -418,6 +489,8 @@ def _apply_verification(
     # malformed item, and fail open (keep, flagged) solely for
     # indices with no usable verdict.
     verdicts = {}
+    seen: set[int] = set()
+    duplicated: set[int] = set()
     malformed = 0
     for item in data:
         if not isinstance(item, dict):
@@ -451,8 +524,24 @@ def _apply_verification(
         if not 0 <= idx < len(comments):
             malformed += 1
             continue
+        if idx in seen:
+            # Duplicate indices are malformed (#148): the earlier
+            # last-win dict assignment silently kept whichever verdict
+            # came last. Drop the index's verdict so its finding fails
+            # open (kept, flagged) instead of trusting either copy.
+            # `seen` is tracked for every in-range index BEFORE
+            # verdict/evidence validation: an invalid first copy never
+            # reaches `verdicts`, so checking only `verdicts` would let
+            # a second valid copy through as if it were the sole verdict.
+            duplicated.add(idx)
+            verdicts.pop(idx, None)
+            malformed += 1
+            continue
+        seen.add(idx)
         v = item.get("verdict")
         ev = item.get("evidence")
+        if not isinstance(ev, str) or not ev.strip():
+            ev = item.get("evidence_quote")
         v = v.strip().lower() if isinstance(v, str) else v
         if v not in ("confirmed", "refuted") or not isinstance(ev, str) or not ev.strip():
             malformed += 1
@@ -473,11 +562,41 @@ def _apply_verification(
         if verdict is None or verdict[0] == "confirmed":
             kept.append(c)
     if not kept:
-        # Every finding explicitly refuted (or none uncovered and
-        # none confirmed): fail open as before (#148) — an
-        # all-refuted pass returning [] hid a broken verifier.
-        return fail("all findings refuted")
+        # Every finding explicitly refuted with evidence and none
+        # uncovered: a correct outcome (verify.py documents
+        # all-refuted), not a verifier failure — return [] without
+        # flagging (#148). Uncovered/malformed indices keep their
+        # findings above, so kept is non-empty whenever coverage is
+        # incomplete; fail-open remains for those cases only.
+        logger.info("verification refuted all %d finding(s)", len(comments))
+        return []
     return kept
+
+
+def _maybe_verify(comments, pr, settings, budget):
+    """Run verification when requested (#150).
+
+    With a budget, delegate to _apply_verification. Without one,
+    flag + log that verification never ran so callers can tell
+    "verified clean" from "verification never ran" — silently
+    skipping hid the gap in per_file mode entirely and in
+    single/experts mode whenever no budget was supplied. A no-op
+    when verify is off or there is nothing to verify.
+    """
+    if not getattr(settings, "verify", False):
+        return comments
+    # Nothing to verify: no-op even without a budget (Pascal review
+    # on PR#1754) — a clean result must not be flagged/logged as
+    # "unverified findings".
+    if not comments:
+        return comments
+    if budget is None:
+        pr["verify_skipped"] = True
+        logger.warning(
+            "verification skipped (no budget); returning unverified findings"
+        )
+        return comments
+    return _apply_verification(comments, pr, settings, budget)
 
 
 def review_pr(pr: dict, settings: Settings, *, budget=None) -> list[Comment]:
@@ -515,9 +634,7 @@ def review_pr(pr: dict, settings: Settings, *, budget=None) -> list[Comment]:
         apply_gate(comments, settings.min_confidence, settings.allow_nits, settings.category_thresholds, max_comments=getattr(settings, "max_comments", None)),
         key=lambda c: c.sort_key(),
     )
-    if getattr(settings, "verify", False) and comments and budget is not None:
-        comments = _apply_verification(comments, pr, settings, budget)
-    return comments
+    return _maybe_verify(comments, pr, settings, budget)
 
 
 def _expert_categories(settings: Settings) -> list[str]:
@@ -604,9 +721,7 @@ def review_pr_experts(pr: dict, settings: Settings, *, budget=None) -> list[Comm
         ),
         key=lambda c: c.sort_key(),
     )
-    if getattr(settings, "verify", False) and comments and budget is not None:
-        comments = _apply_verification(comments, pr, settings, budget)
-    return comments
+    return _maybe_verify(comments, pr, settings, budget)
 
 
 def review_pr_per_file(pr: dict, settings: Settings, *, budget=None) -> list[Comment]:
@@ -630,5 +745,26 @@ def review_pr_per_file(pr: dict, settings: Settings, *, budget=None) -> list[Com
         batch_comments = _review_files_batch(pr, batch, settings, budget=batch_budget)
         all_comments.extend(batch_comments)
     
-    # Union + dedupe by (path, line), keeping highest confidence
-    return _dedupe_comments(all_comments)
+    # Union + dedupe by (path, line), keeping highest confidence,
+    # then re-apply the per-PR cap (#149), then verify the capped
+    # union (#150): the cap ran per batch in _review_files_batch, so
+    # without the re-cap the union multiplies it by the batch count;
+    # per_file mode previously never verified at all. The verify pass
+    # gets its own budget share -- batches+1 equal shares -- when the
+    # budget supports splitting.
+    comments = _dedupe_comments(all_comments)
+    max_comments = getattr(settings, "max_comments", None)
+    if max_comments is not None:
+        if (
+            isinstance(max_comments, bool)
+            or not isinstance(max_comments, int)
+            or max_comments <= 0
+        ):
+            raise ValueError("max_comments must be a positive integer or None")
+        if len(comments) > max_comments:
+            comments = sorted(comments, key=lambda c: c.sort_key())[:max_comments]
+    if budget is not None and hasattr(budget, "for_batch"):
+        verify_budget = budget.for_batch(len(batches) + 1)
+    else:
+        verify_budget = budget
+    return _maybe_verify(comments, pr, settings, verify_budget)

@@ -85,6 +85,36 @@ class Rule:
     _required_suffix: str = field(default="", init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        # Boundary validation (#1328): Rule is the type every consumer
+        # trusts (rules_for_files bucketing, _matches_normcased,
+        # as_payload). Refuse loudly here instead of letting a bare-
+        # string `paths` iterate per-character into one glob per char
+        # (silently unscoped rule), non-string globs die raw in
+        # os.path.normcase, and non-string source/text or an off-set
+        # severity flow unchecked into the prompt payload.
+        if not isinstance(self.source, str):
+            raise TypeError(f"Rule.source must be str, got {type(self.source).__name__}")
+        if not isinstance(self.text, str):
+            raise TypeError(f"Rule.text must be str, got {type(self.text).__name__}")
+        if isinstance(self.paths, str):
+            raise TypeError(
+                "Rule.paths must be a tuple of globs, not a bare string "
+                "(iterate-per-character would silently un-scope the rule)"
+            )
+        if not isinstance(self.paths, tuple):
+            raise TypeError(
+                f"Rule.paths must be a tuple, got {type(self.paths).__name__}"
+            )
+        for glob in self.paths:
+            if not isinstance(glob, str):
+                raise TypeError(
+                    f"Rule.paths entries must be str, got {type(glob).__name__}"
+                )
+        if self.severity is not None and self.severity not in _SEVERITIES:
+            raise ValueError(
+                f"Rule.severity must be one of {sorted(_SEVERITIES)} or None, "
+                f"got {self.severity!r}"
+            )
         # One combined regex per rule (#749): at the documented caps
         # (53 rules x 100 globs x 3000 files) per-glob fnmatch spent
         # ~8.5s per review matching. fnmatch.translate already emits
@@ -208,11 +238,16 @@ def _clean_linked_repos(value: object) -> tuple[str, ...]:
     """Validated owner/repo strings for cross-repo symbol search (#30).
 
     Invalid entries are filtered BEFORE the cap so malformed values
-    cannot evict valid repos from the bounded list.
+    cannot evict valid repos from the bounded list. Duplicates are
+    dropped case-insensitively (keeping the first spelling): GitHub and
+    GitLab repo names are case-insensitive, so ``"o/r"`` and ``"O/R"``
+    are the same project and must not spend a cap slot or a search
+    (#1675).
     """
     if not isinstance(value, list):
         return ()
     valid: list[str] = []
+    seen: set[str] = set()
     for raw in value:
         if not isinstance(raw, str):
             continue
@@ -220,26 +255,48 @@ def _clean_linked_repos(value: object) -> tuple[str, ...]:
         if (
             _LINKED_REPO_RE.fullmatch(repo)
             and not any(part in (".", "..") for part in repo.split("/"))
-            and repo not in valid
+            and repo.casefold() not in seen
         ):
             valid.append(repo)
+            seen.add(repo.casefold())
             if len(valid) >= _MAX_LINKED_REPOS:
                 break
     return tuple(valid)
 
 
 def _clean_context_files(value: object) -> tuple[str, ...]:
-    """Validate @file:/plain repo-relative contract paths (#27)."""
-    cleaned = []
-    for raw in _clean_str_list(value, _MAX_CONTEXT_FILES):
-        path = raw[len("@file:"):].strip() if raw.startswith("@file:") else raw
+    """Validate @file:/plain repo-relative contract paths (#27).
+
+    Filter-then-cap (#158, mirroring _clean_linked_repos): invalid
+    paths and duplicates are dropped BEFORE the _MAX_CONTEXT_FILES
+    cap, so five ../ entries (or repeated duplicates) cannot evict
+    a valid trailing entry from the bounded list. Dedupe happens on
+    the normalized path (@file: stripped), first occurrence wins —
+    "@file:openapi.yaml" and "openapi.yaml" are one entry.
+    """
+    if not isinstance(value, list):
+        return ()
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in value:
+        if not isinstance(raw, str):
+            continue
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        path = stripped[len("@file:"):].strip() if stripped.startswith("@file:") else stripped
         if (
-            path
-            and not path.startswith("/")
-            and all(part not in ("", ".", "..") for part in path.split("/"))
+            not path
+            or path.startswith("/")
+            or any(part in ("", ".", "..") for part in path.split("/"))
+            or path in seen
         ):
-            cleaned.append(path)
-    return tuple(dict.fromkeys(cleaned))
+            continue
+        seen.add(path)
+        cleaned.append(path)
+        if len(cleaned) >= _MAX_CONTEXT_FILES:
+            break
+    return tuple(cleaned)
 
 
 def effective_settings(settings, config: RepoConfig):
@@ -498,9 +555,9 @@ def fetch_repo_rules(github, repo: str, ref: str | None, installation_id: int, c
     ``list_directory``). A missing/invalid ref or any fetch failure yields
     defaults for that piece — repo config must never block a review.
     Contracts are the config-named in-repo files (#27), capped at
-    MAX_CONTRACT_CHARS total, as {"source", "text"} dicts. ``config``
-    may be pre-fetched via fetch_repo_config (#652) to avoid a
-    second review.toml read.
+    MAX_CONTRACT_CHARS total, as {"source", "text"} dicts with a
+    "truncated" flag on partial text. ``config`` may be pre-fetched via
+    fetch_repo_config (#652) to avoid a second review.toml read.
     """
     if not isinstance(ref, str) or not _REF_RE.fullmatch(ref):
         return RepoConfig(), [], []
@@ -556,5 +613,8 @@ def fetch_repo_rules(github, repo: str, ref: str | None, installation_id: int, c
             continue
         kept = text[:contract_budget]
         contract_budget -= len(kept)
-        contracts.append({"source": contract_path, "text": kept})
+        contract: dict[str, str | bool] = {"source": contract_path, "text": kept}
+        if len(kept) < len(text):
+            contract["truncated"] = True
+        contracts.append(contract)
     return config, rules, contracts

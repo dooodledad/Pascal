@@ -22,7 +22,38 @@ ALLOWED_INSTALLATIONS_ENV = "PASCAL_ALLOWED_INSTALLATIONS"
 MAX_BODY_BYTES = 1_048_576
 SUPPORTED_ACTIONS = {"opened", "reopened", "synchronize", "ready_for_review"}
 COMMENT_EVENTS = {"issue_comment", "pull_request_review_comment"}
-_COMMAND_RE = re.compile(r"@pascal\s+(review|explain)\b(?:\s+(\S+))?", re.IGNORECASE)
+# Horizontal separators only (#1474): \s spans newlines, so a
+# comment ending its command line captured the next line's first
+# token as the argument ("@pascal explain\nsee above" -> arg "see").
+# The argument comes from the command's own line or not at all, so
+# "@pascal explain\n2" is deliberately a bare explain.
+_COMMAND_RE = re.compile(r"@pascal[ \t]+(review|explain)\b(?:[ \t]+(\S+))?", re.IGNORECASE)
+
+# Valid GitHub App slug shape (lowercase alnum + hyphens, <=64 chars).
+# The deployed bot login is ``<app_slug>[bot]``, so users naturally
+# nudge it by that name ("@pascal-review review") — a silent no-op
+# until the payload's ``installation.app_slug`` is accepted as an
+# alias mention (#397). The slug is validated before it ever reaches
+# a regex: anything else (whitespace, metacharacters, lookalikes)
+# is just not an alias, never a pattern-string injection.
+_APP_SLUG_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
+
+
+def _command_re(app_slug: object = None) -> re.Pattern[str]:
+    """The command regex, optionally accepting the app's own slug.
+
+    ``@<app_slug>`` and the bot-login form ``@<app_slug>[bot]`` work
+    alongside ``@pascal``; ``[bot]`` is accepted after either mention
+    because that bracketed form is how GitHub renders this bot.
+    """
+    slug = app_slug.strip().lower() if isinstance(app_slug, str) else ""
+    if _APP_SLUG_RE.fullmatch(slug) is None:
+        slug = "pascal"  # unusable slug: plain mention only
+    alternatives = "pascal" if slug == "pascal" else rf"(?:pascal|{re.escape(slug)})"
+    mention = rf"{alternatives}(?:\[bot\])?"
+    return re.compile(
+        rf"@{mention}[ \t]+(review|explain)\b(?:[ \t]+(\S+))?", re.IGNORECASE
+    )
 
 
 def allowed_installations() -> frozenset[int] | None:
@@ -77,14 +108,21 @@ def _installation_id_of(payload: dict) -> int | None:
     return value
 
 
-def parse_pascal_command(text: str) -> tuple[str, str | None] | None:
+def parse_pascal_command(
+    text: str, *, app_slug: object = None
+) -> tuple[str, str | None] | None:
     """Extract an `@pascal review|explain [arg]` command from a comment.
+
+    ``app_slug`` (the webhook payload's ``installation.app_slug``)
+    additionally accepts the bot's own login as the mention (#397).
 
     Comment bodies are untrusted input — this only recognizes the
     mention; the worker re-validates everything against current PR
     state before acting. Returns (verb, argument-or-None) or None.
     """
-    match = _COMMAND_RE.search(text)
+    if not isinstance(text, str):
+        return None
+    match = _command_re(app_slug).search(text)
     if match is None:
         return None
     return match.group(1).lower(), match.group(2)
@@ -279,7 +317,12 @@ def _handle_comment_event(
     text = comment.get("body")
     if not isinstance(text, str):
         return _response(202, "ignored")
-    parsed = parse_pascal_command(text)
+    # #397: accept the bot's own login (``installation.app_slug``)
+    # as the mention, so nudging `@pascal-review review` queues a
+    # command instead of being silently ignored.
+    _inst = payload.get("installation")
+    app_slug = _inst.get("app_slug") if isinstance(_inst, dict) else None
+    parsed = parse_pascal_command(text, app_slug=app_slug)
     if parsed is None:
         return _response(202, "ignored")
     verb, argument = parsed

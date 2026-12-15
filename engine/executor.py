@@ -28,6 +28,7 @@ being run against anything outside the workspace.
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 import shlex
 import signal
@@ -49,18 +50,29 @@ class ExecutionResult:
     stderr_tail: str
     timed_out: bool
     error: str | None = None
+    capture_incomplete: bool = False
 
     def evidence_text(self) -> str:
         if self.error:
             return f"check command could not run: {self.error}"
         if self.timed_out:
             parts = ["check command timed out"]
+            if self.capture_incomplete:
+                parts.append(
+                    "capture incomplete: readers had to be forced off "
+                    "pipes still held by a descendant"
+                )
             if self.stdout_tail:
                 parts.append(f"stdout (tail before timeout):\n{self.stdout_tail}")
             if self.stderr_tail:
                 parts.append(f"stderr (tail before timeout):\n{self.stderr_tail}")
             return "\n".join(parts)
         parts = [f"check command exit {self.returncode}"]
+        if self.capture_incomplete:
+            parts.append(
+                "capture incomplete: a descendant held the output "
+                "pipes after the check exited; tails may omit its output"
+            )
         if self.stdout_tail:
             parts.append(f"stdout (tail):\n{self.stdout_tail}")
         if self.stderr_tail:
@@ -81,9 +93,7 @@ def _safe_path(raw: str | None) -> str:
     same name in the workspace root, fabricating verification
     evidence. Drop empty/relative segments; when nothing survives
     (or PATH is unset), pin the sane absolute default."""
-    segments = [
-        seg for seg in (raw or "").split(os.pathsep) if seg.startswith("/")
-    ]
+    segments = [seg for seg in (raw or "").split(os.pathsep) if seg.startswith("/")]
     return os.pathsep.join(segments) if segments else _DEFAULT_PATH
 
 
@@ -114,8 +124,38 @@ def _drain_stream(stream, sink: dict, key: str) -> None:
     sink[key] = "".join(chunks)[-MAX_OUTPUT_CHARS:]
 
 
-def run_check(argv: list[str], *, workspace: Path,
-              timeout_s: float = DEFAULT_TIMEOUT_S) -> ExecutionResult:
+def _usable_timeout(value: object) -> bool:
+    """True for a timeout that bounds the wait: a finite number above zero.
+
+    `NaN` and `inf` reach `proc.wait` and never fire; a string raises `TypeError`
+    from the deadline arithmetic and escapes the never-raises contract (#1284).
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        number = float(value)
+    except OverflowError:
+        # An int too large for a float: `math.isfinite` would raise it, which
+        # escapes the never-raises contract (#1284).
+        return False
+    return math.isfinite(number) and number > 0
+
+
+def _describe(value: object) -> str:
+    """A short repr, so a huge int does not put 400 digits in the message."""
+    try:
+        text = repr(value)
+    except Exception:
+        # repr() raises instead of printing for an int past int_max_str_digits
+        # (ValueError) and for a deeply nested list or dict (RecursionError),
+        # and a diagnostic must never escape the never-raises contract.
+        return "<unrepresentable value>"
+    return text if len(text) <= 40 else text[:37] + "..."
+
+
+def run_check(
+    argv: list[str], *, workspace: Path, timeout_s: float = DEFAULT_TIMEOUT_S
+) -> ExecutionResult:
     """Run `argv` (no shell) in `workspace` with a scrubbed env.
 
     Never raises for ordinary failures: spawn errors, timeouts, and
@@ -124,9 +164,32 @@ def run_check(argv: list[str], *, workspace: Path,
     timeout kills the child's whole process group so spawned
     grandchildren cannot outlive the check.
     """
+    if isinstance(argv, (str, bytes)):
+        return ExecutionResult(
+            (),
+            None,
+            "",
+            "",
+            False,
+            "argv must be a list of strings, not one bare string",
+        )
+    try:
+        argv = tuple(argv)
+    except TypeError:
+        return ExecutionResult(
+            (), None, "", "", False, "argv must be an iterable of strings"
+        )
     if not argv or not all(isinstance(a, str) and a for a in argv):
-        return ExecutionResult(tuple(argv or ()), None, "", "", False,
-                               "empty or invalid argv")
+        return ExecutionResult(argv, None, "", "", False, "empty or invalid argv")
+    if not _usable_timeout(timeout_s):
+        return ExecutionResult(
+            argv,
+            None,
+            "",
+            "",
+            False,
+            f"timeout_s must be a finite number above zero, got {_describe(timeout_s)}",
+        )
     try:
         proc = subprocess.Popen(
             argv,
@@ -144,8 +207,12 @@ def run_check(argv: list[str], *, workspace: Path,
     assert proc.stdout is not None and proc.stderr is not None
     sink: dict[str, str] = {}
     readers = [
-        threading.Thread(target=_drain_stream, args=(proc.stdout, sink, "out"), daemon=True),
-        threading.Thread(target=_drain_stream, args=(proc.stderr, sink, "err"), daemon=True),
+        threading.Thread(
+            target=_drain_stream, args=(proc.stdout, sink, "out"), daemon=True
+        ),
+        threading.Thread(
+            target=_drain_stream, args=(proc.stderr, sink, "err"), daemon=True
+        ),
     ]
     for reader in readers:
         reader.start()
@@ -168,9 +235,25 @@ def run_check(argv: list[str], *, workspace: Path,
         pass
     for reader in readers:
         reader.join(timeout=5)
+    # A setsid descendant that escaped the kill can keep the pipes
+    # open after the group is dead, leaving the readers blocked in
+    # read() past this return (#1329). Close the parent-side ends
+    # (safe now: the group is dead, and the only remaining writers
+    # are escapees we cannot kill anyway) so the readers unblock
+    # with ValueError — already swallowed in _drain_stream — then
+    # re-join briefly and flag the capture as incomplete instead of
+    # silently dropping the escapee's output.
+    capture_incomplete = any(reader.is_alive() for reader in readers)
+    if capture_incomplete:
+        for stream in (proc.stdout, proc.stderr):
+            with contextlib.suppress(OSError, ValueError):
+                stream.close()
+        for reader in readers:
+            reader.join(timeout=2)
     if timed_out:
         return ExecutionResult(
-            tuple(argv), None, sink.get("out", ""), sink.get("err", ""), True
+            tuple(argv), None, sink.get("out", ""), sink.get("err", ""), True,
+            capture_incomplete=capture_incomplete,
         )
     return ExecutionResult(
         tuple(argv),
@@ -178,6 +261,7 @@ def run_check(argv: list[str], *, workspace: Path,
         sink.get("out", ""),
         sink.get("err", ""),
         False,
+        capture_incomplete=capture_incomplete,
     )
 
 
@@ -202,7 +286,8 @@ def ephemeral_workspace(files: dict[str, str]):
     seen_targets: set[str] = set()
     for relative, content in files.items():
         if (
-            not isinstance(relative, str) or not relative
+            not isinstance(relative, str)
+            or not relative
             or relative.startswith("/")
             or any(part in ("", ".", "..") for part in relative.split("/"))
         ):
@@ -227,7 +312,8 @@ def ephemeral_workspace(files: dict[str, str]):
         root = Path(tmp).resolve()
         for relative, content in validated:
             if (
-                not isinstance(relative, str) or not relative
+                not isinstance(relative, str)
+                or not relative
                 or relative.startswith("/")
                 or any(part in ("", ".", "..") for part in relative.split("/"))
             ):

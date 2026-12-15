@@ -255,7 +255,12 @@ def _extract(body, batch_id: str, custom_id: str) -> str:
     retry allowed); plain BatchError → the completed batch has no result
     for us at all, a state that must not trigger a resubmit (claim kept).
     """
-    for r in _batch_of(body).get("results") or []:
+    results = _batch_of(body).get("results")
+    # A malformed result set cannot establish whether an answer was billed.
+    # Keep the claim and let reconciliation continue with the next batch.
+    if not isinstance(results, list):
+        results = []
+    for r in results:
         if not isinstance(r, dict) or r.get("custom_id") != custom_id:
             continue
         if r.get("error"):
@@ -353,19 +358,8 @@ def call(
         )
     batch_id = (claim or {}).get("batch_id")
     if batch_id is None:
-        if not _create_claim(custom_id, owner):
-            cached = cache.read(custom_id)
-            if cached is not None:
-                return cached
-            raise BatchError(
-                f"another process just claimed {custom_id} — standing down"
-            )
-        # Another caller may have finished and filed this request after our
-        # initial cache read but before we acquired the now-cleared claim.
-        cached = cache.read(custom_id)
-        if cached is not None:
-            _clear(custom_id)
-            return cached
+        if not isinstance(model, str):
+            raise TypeError("model must be a string")
         # Field order is load-bearing: the API stream-parses and rejects
         # a body whose `requests` array appears before endpoint/model.
         payload: dict = {
@@ -382,6 +376,25 @@ def call(
                 "allow_fallbacks": False,
             }
         payload["requests"] = [{"custom_id": custom_id, "body": request_body}]
+        # A local encoding error cannot have sent a request. Reject it
+        # before reserving the key; transport failures still keep the claim.
+        try:
+            json.dumps(payload)
+        except (TypeError, ValueError, RecursionError) as e:
+            raise BatchError(f"invalid batch request payload: {e}") from e
+        if not _create_claim(custom_id, owner):
+            cached = cache.read(custom_id)
+            if cached is not None:
+                return cached
+            raise BatchError(
+                f"another process just claimed {custom_id} — standing down"
+            )
+        # Another caller may have finished and filed this request after our
+        # initial cache read but before we acquired the now-cleared claim.
+        cached = cache.read(custom_id)
+        if cached is not None:
+            _clear(custom_id)
+            return cached
         try:
             status, body = _http("POST", base_url, api_key, "/batches", payload)
         except Exception as e:  # noqa: BLE001 — ambiguous fate: claim kept

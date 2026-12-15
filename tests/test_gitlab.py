@@ -100,6 +100,7 @@ def test_both_clients_satisfy_delivery_protocol(tmp_path):
             "get_pull_request", "list_pull_files", "get_file_contents",
             "list_directory", "get_issue", "list_reviews", "create_review",
             "create_issue_comment", "list_review_comments", "create_status",
+            "list_open_pull_requests",
         ):
             assert callable(getattr(client, method)), (type(client).__name__, method)
 
@@ -158,14 +159,52 @@ def test_list_pull_files_maps_diffs():
     ]
 
 
-def test_list_pull_files_rejects_too_large_or_collapsed():
-    """Regression #967: withheld diffs must fail closed, not map to ""."""
+def test_diffs_to_files_normalizes_non_string_filename():
+    """Regression #1731 (#1685 GitLab twin): non-str/empty new_path
+    falls back to a usable old_path, else "" — never passed through
+    verbatim (int/list filenames vanished or crashed downstream)."""
+    from delivery.gitlab import GitLabClient
+
+    files = GitLabClient._diffs_to_files([
+        {"new_path": 123, "old_path": "old.py", "diff": "@@ -1 +1 @@\n+x"},
+        {"new_path": ["x"], "diff": "@@ -1 +1 @@\n+x"},
+        {"new_path": "", "old_path": "gone.py", "diff": "@@ -1 +1 @@\n+x"},
+        {"new_path": "new.py", "old_path": "old.py", "diff": "@@ -1 +1 @@\n+x"},
+    ])
+    assert [f["filename"] for f in files] == ["old.py", "", "gone.py", "new.py"]
+    assert all(f["patch"] == "@@ -1 +1 @@\n+x" for f in files)
+
+
+def test_list_pull_files_keeps_combined_diff_hunks():
+    """Regression #1473: a combined (diff --cc / @@@) GitLab diff
+    must map to its hunks, not an empty patch reviewed as clean.
+    The gate's changed_right_lines already reads @@@ headers, so
+    the adapter patch must carry them through unchanged."""
+    from engine.gate import changed_right_lines
+
+    combined = (
+        "diff --cc a.py\nindex 1,2..3\n--- a/a.py\n+++ b/a.py\n"
+        "@@@ -1,1 -1,1 +1,1 @@@\n++x\n +y\n"
+    )
+    client = _client([("/diffs", [
+        {"new_path": "a.py", "old_path": "a.py", "diff": combined},
+    ])])
+    files = client.list_pull_files("g/p", 7, 1)
+    expected_patch = "@@@ -1,1 -1,1 +1,1 @@@\n++x\n +y\n"
+    assert files == [{"filename": "a.py", "patch": expected_patch}]
+    assert changed_right_lines(files[0]["patch"]) == {1}
+
+
+def test_list_pull_files_marks_too_large_or_collapsed():
+    """Regression #967/#1218: withheld diffs must fail closed, not map to "",
+    and are marked patch_omitted for a deterministic worker block ""."""
     for flags in ({"too_large": True}, {"collapsed": True}):
         client = _client([("/diffs", [
             {"new_path": "big.py", "old_path": "big.py", "diff": None, **flags},
         ])])
-        with pytest.raises(ValueError, match="diff incomplete"):
-            client.list_pull_files("g/p", 7, 1)
+        assert client.list_pull_files("g/p", 7, 1) == [
+            {"filename": "big.py", "patch": "", "patch_omitted": True},
+        ]
     # Non-strict-True oddities follow the normal mapping (cf. #804).
     client = _client([("/diffs", [
         {"new_path": "odd.py", "old_path": "odd.py", "diff": None, "too_large": 1},
@@ -173,6 +212,22 @@ def test_list_pull_files_rejects_too_large_or_collapsed():
     assert client.list_pull_files("g/p", 7, 1) == [
         {"filename": "odd.py", "patch": ""}
     ]
+
+
+def test_skipped_paths_guard_is_gitlab_only_scope_check():
+    """A skipped path's withheld diff passes the guard; a non-skipped one
+    is marked patch_omitted instead."""
+    client = _client([("/diffs", [
+        {"new_path": "vendor/big.js", "old_path": "vendor/big.js",
+         "diff": None, "too_large": True},
+    ])])
+    assert client.list_pull_files(
+        "g/p", 7, 1, skip_globs=("vendor/**",)
+    ) == [{"filename": "vendor/big.js", "patch": ""}]
+    # Same payload, different globs: still marked (#967 intact).
+    assert client.list_pull_files(
+        "g/p", 7, 1, skip_globs=("other/**",)
+    ) == [{"filename": "vendor/big.js", "patch": "", "patch_omitted": True}]
 
 
 def test_get_file_contents_decodes_and_404_is_none():
@@ -231,6 +286,34 @@ def test_search_code_maps_blob_hits():
     ]
     request = client._opener.requests[0]
     assert "scope=blobs" in request.full_url
+
+
+def test_search_code_skips_hits_without_usable_path():
+    """Regression #1732 (#1684 GitLab twin): path-less hits are
+    skipped instead of emitted as {"path": ""}."""
+    client = _client([("/search", [
+        {"path": 123, "data": "hit"},
+        {"path": "", "data": "hit2"},
+        {"data": "no-path"},
+        {"path": "ok.py", "data": "hit3"},
+    ])])
+    assert client.search_code("g/p", "sym", 1) == [
+        {"path": "ok.py", "snippet": "hit3"},
+    ]
+
+
+def test_search_code_caps_hits_to_requested_page():
+    """Regression #1676 (GitLab twin): per_page=10 enforced on the
+    way in; overlong path capped like the snippet."""
+    client = _client([("/search", [
+        {"path": f"src/{i}.py", "data": "x"} for i in range(25)
+    ])])
+    hits = client.search_code("g/p", "helper", 1)
+    assert len(hits) == 10
+    assert hits[0]["path"] == "src/0.py" and hits[-1]["path"] == "src/9.py"
+    client = _client([("/search", [{"path": "p" * 600, "data": "y" * 600}])])
+    hits = client.search_code("g/p", "helper", 1)
+    assert len(hits[0]["path"]) == 500 and len(hits[0]["snippet"]) == 500
 
 
 def test_get_issue_maps_opened_state():
@@ -600,6 +683,18 @@ def test_compare_pull_files_refuses_incomplete_timeout_result():
         ], flag
 
 
+def test_compare_pull_files_refuses_too_large_diff():
+    """#967/#1218: compare keeps failing closed on a withheld diff —
+    the worker degrades to full-PR scope on the raise, while a
+    marked row would silently under-scope the follow-up summary."""
+    client = _client([("/repository/compare", {
+        "diffs": [{"new_path": "big.py", "old_path": "big.py",
+                   "diff": None, "too_large": True}],
+    })])
+    with pytest.raises(ValueError, match="diff incomplete"):
+        client.compare_pull_files("g/p", 7, 1, "b" * 40, "a" * 40)
+
+
 def test_list_reviews_normalizes_nonstring_bodies():
     """Regression #700: truthy non-string note bodies (12345, a list
     carrying the marker, a missing body) must not pass through
@@ -833,3 +928,76 @@ def test_create_review_rejects_non_dict_inline_comments():
                 comments=bad_comments,
             )
     assert seen == []  # nothing posted: no marker note, no discussions
+
+
+def test_get_pull_request_draft_precedence_honors_work_in_progress():
+    """Regression #1672: draft=False + work_in_progress=True must
+    normalize to draft=True (webhook twin at :654 semantics).
+    dict.get's default only fires when the key is absent, so the
+    old bool(mr.get('draft', ...)) ignored work_in_progress."""
+    cases = [
+        ({"draft": True}, True),
+        ({"work_in_progress": True}, True),
+        ({"draft": False, "work_in_progress": True}, True),
+        ({"draft": True, "work_in_progress": False}, True),
+        ({}, False),
+        ({"draft": False, "work_in_progress": False}, False),
+        ({"draft": "false", "work_in_progress": False}, False),
+    ]
+    for extra, expected in cases:
+        mr = {k: v for k, v in MR.items() if k not in ("draft", "work_in_progress")}
+        mr.update(extra)
+        client = _client([("/merge_requests/7", mr)])
+        pr = client.get_pull_request("group/sub/proj", 7, 99)
+        assert pr["draft"] is expected, (extra, pr["draft"])
+
+
+@pytest.mark.parametrize("blank_body", ["", "   ", "\n\t"])
+def test_create_review_rejects_blank_inline_comment_bodies(blank_body):
+    """Regression #1762 (#1577 GitLab twin): a blank inline body was
+    accepted pre-flight; GitLab rejects the discussion, the failure
+    is swallowed after the marker note, and the finding is silently
+    lost while the job posts complete. Refuse pre-flight with the
+    loop's named ValueError, posting nothing."""
+    seen = []
+
+    def note(request):
+        seen.append("note")
+        return {"id": 77}
+
+    def discussion(request):
+        seen.append("discussion")
+        return {"id": "disc-1"}
+
+    client = _client([
+        ("merge_requests/7/discussions", discussion),
+        ("merge_requests/7/notes", note),
+        ("merge_requests/7", MR),
+    ])
+    comments = [{"path": "src/a.py", "line": 3, "body": blank_body, "side": "RIGHT"}]
+    with pytest.raises(
+        ValueError, match="inline comment is invalid for GitLab discussion"
+    ):
+        client.create_review(
+            "g/p", 7, 1, commit_id="a" * 40, body="summary <!-- marker -->",
+            comments=comments,
+        )
+    assert seen == []  # nothing posted: no marker note, no discussions
+
+
+def test_list_open_pull_requests_maps_opened_mrs():
+    """Regression #1772: GitLab adapter lists opened MRs in the
+    protocol shape (state=open, draft bool, head sha) for the
+    missed-webhook reconciliation sweep."""
+    client = _client([("/merge_requests", [
+        {"iid": 7, "title": "t", "state": "opened", "draft": False,
+         "diff_refs": {"head_sha": "a" * 40, "base_sha": "b" * 40},
+         "target_branch": "main", "labels": []},
+        {"iid": 8, "title": "d", "state": "opened", "work_in_progress": True,
+         "diff_refs": {"head_sha": "c" * 40}, "target_branch": "main"},
+    ])])
+    pulls = client.list_open_pull_requests("group/sub/proj", 99)
+    assert pulls[0]["number"] == 7 and pulls[0]["state"] == "open"
+    assert pulls[0]["draft"] is False and pulls[0]["head"]["sha"] == "a" * 40
+    assert pulls[1]["draft"] is True
+    assert "state=opened" in client._opener.requests[0].full_url

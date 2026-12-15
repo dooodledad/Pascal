@@ -311,6 +311,8 @@ A repository can override review behavior without touching the server env:
 min_confidence = 0.85        # 0..1 gate threshold (overrides REVIEW_MIN_CONFIDENCE)
 allow_nits = true
 skip_paths = ["generated/**", "*.lock"]   # changed files matching these globs are not reviewed
+                                            # (platforms withhold diffs for very large files: such a PR is
+                                            # blocked naming the file, unless the path is skipped here)
 skip_labels = ["skip-review"]              # PRs with this label are not reviewed...
 always_review_labels = ["must-review"]     # ...unless this label is also present (wins)
 max_comments = 10            # cap posted findings (blockers kept first)

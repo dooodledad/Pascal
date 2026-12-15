@@ -3815,3 +3815,80 @@ def test_journalled_inline_facts_strip_served_models_entries():
     facts = client_mod._journalled_inline_spend_facts(identity)
     assert facts["selected_model"] == "m/x-dated"
     assert facts["served_models"] == ["m/x-dated", "other/m"]
+
+
+def test_budgeted_fallback_does_not_poison_ordinary_cache(tmp_path, monkeypatch):
+    """Regression #164: a budgeted a->b fallback cached model-b's
+    content under cache_key(model-a). Route 1 (OpenRouter) fails
+    provably-not-sent 404; route 2 answers "B-content". The ordinary
+    cache write must be skipped on the budgeted path (recovery is
+    durable via the budget ledger), so model-a's key stays empty."""
+    from engine import cache as cache_mod
+
+    monkeypatch.chdir(tmp_path)
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = store.enqueue_review(
+        delivery_id="delivery-1",
+        payload_sha256="a" * 64,
+        repo="owner/repo",
+        number=1,
+        head_sha="b" * 40,
+        installation_id=1,
+        prompt_version="v5",
+    )
+    store.set_review_budget(job.job_id, "0.01")
+    budget = ReviewBudget(ledger=store, job_id=job.job_id, max_completion_tokens=100)
+    routes = (
+        Route(
+            provider="openrouter",
+            base_url="https://openrouter.ai/api/v1",
+            api_key="key",
+            models=("or-model",),
+        ),
+        Route(
+            provider="nvidia",
+            base_url="https://integrate.api.nvidia.com/v1",
+            api_key="key2",
+            models=("nv-model",),
+        ),
+    )
+    settings = Settings(
+        base_url=routes[0].base_url,
+        api_key="key",
+        model=routes[0].model,
+        min_confidence=0.5,
+        allow_nits=False,
+        routes=routes,
+        max_blended_rate=10.0,
+    )
+    monkeypatch.setattr(
+        client_mod.providers,
+        "select_target",
+        lambda _base, models, *_a, **_kw: ("or-model", "ProviderOR", 0.000001),
+    )
+    monkeypatch.setattr(
+        client_mod.providers, "direct_cost_bounds", lambda *_a, **_kw: _bound()
+    )
+    monkeypatch.setattr(client_mod.batch, "reconcile", lambda *a, **k: None)
+    monkeypatch.setattr(client_mod, "MAX_ATTEMPTS", 1)
+
+    def fake_budgeted_route(route, messages, settings_, model, slug,
+                            prompt_version, budget_, route_index):
+        if route.provider == "openrouter":
+            raise SpendAttemptUnsettled(
+                "not sent", status_code=404, not_sent_proof="proof-404"
+            )
+        return "B-content"
+
+    monkeypatch.setattr(client_mod, "_call_budgeted_route", fake_budgeted_route)
+
+    messages = [{"role": "user", "content": "hi"}]
+    result = client_mod.chat(messages, settings, "v5", budget=budget)
+    assert result == "B-content"
+    key_a = cache_mod.cache_key(
+        "or-model", "v5", settings.reasoning, messages,
+        route=client_mod._route_cache_identity(
+            routes[0], "or-model", settings.reasoning),
+        pin="",
+    )
+    assert cache_mod.read(key_a) is None  # pre-fix: "B-content" (poisoned)

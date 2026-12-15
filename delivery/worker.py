@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import fnmatch
 import hashlib
 import json
 import logging
@@ -21,8 +20,8 @@ from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
 from urllib.error import HTTPError
 
-from engine.gate import file_path_key
-from engine.config import KNOWN_PASS_MODES, Settings, configure_logging, load_dotenv
+from engine.gate import file_path_key, path_skipped
+from engine.config import KNOWN_PASS_MODES, Settings, configure_logging, load_dotenv, log_file
 from engine.prompt import PROMPT_VERSION
 from engine.reviewer import review_pr
 from engine.linked_issues import fetch_linked_issues, parse_linked_issue_numbers
@@ -39,7 +38,7 @@ from .gitlab import GitLabClient
 from .platform import DeliveryClient
 from engine.providers import OverBudgetError, UnpriceableRoute
 from .review_payload import build_inline_comments
-from .store import _SHA_RE, BudgetExceeded, DeadLetter, DeliveryStore, JobClaim
+from .store import _SHA_RE, BudgetExceeded, DeadLetter, DeliveryStore, JobClaim, SpendError
 
 logger = logging.getLogger(__name__)
 # Floor for the total lease-age cap in _renew_lease_loop: renewal never
@@ -53,6 +52,36 @@ _MAX_SANE_BUDGET_USD = Decimal("1e308")
 # 2**31 completion tokens: above every provider-advertised limit,
 # below absurd 10^20 values that poison reserve math.
 _MAX_SANE_COMPLETION_TOKENS = 2**31
+
+
+class _StalePullRequest(ValueError):
+    """The PR is permanently no longer the queued open head.
+
+    Raised only by DeliveryWorker._current_pr's shape guard, never by
+    the fetch itself: the GitHub client raises plain ValueError for a
+    malformed transport response, and conflating the two terminally
+    blocked jobs on a transient API failure instead of preserving
+    retry_later. Subclassing ValueError keeps existing handlers that
+    catch the guard's old type working.
+    """
+
+def _validate_stored_limit(stored_limit) -> Decimal:
+    """Parse a persisted budget limit for reclaim (#1727).
+
+    Raises ValueError for anything that is not a finite, non-negative
+    decimal -- including 'junk' (InvalidOperation is an
+    ArithmeticError, not a ValueError, so it must be translated here)
+    and 'Infinity'/'NaN', which Decimal parses cleanly but which must
+    never become an unbounded claim.budget_limit. Callers treat the
+    ValueError exactly like a missing budget row.
+    """
+    try:
+        amount = Decimal(str(stored_limit))
+    except (InvalidOperation, TypeError, ValueError) as exc:
+        raise ValueError("stored budget limit is not a finite amount") from exc
+    if not amount.is_finite() or amount < 0:
+        raise ValueError("stored budget limit is not a finite amount")
+    return amount
 # Repo-context fetch caps (best-effort; the prompt truncates context lines
 # anyway, these bound the GitHub API work and prompt payload size).
 _CONTEXT_MAX_FILES = 20
@@ -67,6 +96,15 @@ _CONTEXT_FETCH_WORKERS = 5
 # are cheap indexed scans, but there is no reason to take the write
 # lock more than hourly.
 _RETENTION_INTERVAL_S = 3600.0
+# Missed-webhook reconciliation sweep cadence (#1772): slow like the
+# retention sweep — minutes, not a poll interval — so a sick API
+# degrades to webhook-only behavior instead of a hot loop.
+_RECONCILE_INTERVAL_S = 300.0
+_RECONCILE_FAILURE_RETRY_S = 60.0
+# Per-sweep bounds: repos rescanned and PRs enqueued per pass, so a
+# huge install cannot monopolize a tick (the next pass continues).
+_RECONCILE_MAX_REPOS = 20
+_RECONCILE_MAX_ENQUEUES = 100
 # Heartbeat refresh slice inside the lease-renewal thread (#568 review):
 # half the store's 60s staleness threshold, so a worker busy on a long
 # review stays visibly alive instead of flapping worker_alive=false.
@@ -216,8 +254,7 @@ def _label_names(pull: dict) -> set[str]:
 
 
 def _path_skipped(file: dict, globs: tuple[str, ...]) -> bool:
-    path = file_path_key(file)
-    return isinstance(path, str) and any(fnmatch.fnmatch(path, g) for g in globs)
+    return path_skipped(file, globs)
 
 
 _TITLE_LINE_RE = re.compile(r"^\*\*\[[^\]]*\]\s*(.*?)\*\*\s*$")
@@ -339,6 +376,8 @@ def _changed_symbols(files: list[dict], *, cap: int = 10) -> list[str]:
     Regex-scoped to added def/class lines (the changed definitions);
     deduped in first-seen order, capped.
     """
+    if cap <= 0:
+        return []
     symbols: list[str] = []
     seen: set[str] = set()
     for f in files:
@@ -365,9 +404,24 @@ def compose_explain_reply(finding: dict, index: int, total: int) -> str:
     path = finding.get("path") if isinstance(finding.get("path"), str) else "?"
     line = finding.get("line")
     body = finding.get("body") if isinstance(finding.get("body"), str) else ""
-    where = f"{path}:{line}" if isinstance(line, int) and not isinstance(line, bool) else path
+    # #1700: a stored finding can carry a huge-int line (legacy/imported
+    # result_json row) whose str() raises ValueError past the int digit
+    # limit — degrade to the bare path so the reply still posts and the
+    # command is consumed, instead of fail-and-retry forever. The same
+    # bound guards index/total defensively.
+    def _bounded_int(value) -> str | None:
+        if isinstance(value, bool) or not isinstance(value, int):
+            return None
+        if abs(value) >= 10**18:
+            return None
+        return str(value)
+
+    line_text = _bounded_int(line)
+    where = f"{path}:{line_text}" if line_text is not None else path
+    index_text = _bounded_int(index) or "?"
+    total_text = _bounded_int(total) or "?"
     return (
-        f"Finding #{index} of {total} at `{where}`:\n\n{body}\n\n"
+        f"Finding #{index_text} of {total_text} at `{where}`:\n\n{body}\n\n"
         "— Pascal (push a new commit to re-run the review on the updated head)"
     )
 
@@ -446,6 +500,8 @@ class DeliveryWorker:
         self.comment_body = comment_body
         self.retention_days = retention_days
         self._last_retention_at: float | None = None
+        self._last_reconcile_at: float | None = None
+        self._reconcile_cursor: int = 0
 
     @staticmethod
     def _validate_budget(budget_usd) -> Decimal:
@@ -472,10 +528,16 @@ class DeliveryWorker:
         current = time.time() if now is None else float(now)
         self._record_heartbeat(worker_id, current)
         self._maybe_prune_retention(current)
+        self._maybe_reconcile(current)
         self._drain_commands()
         dead_lettered: list[DeadLetter] = []
+        # Claim with a fresh timestamp sampled AFTER the (unbounded)
+        # command drain (#980): reusing tick-start `current` would make
+        # lease_until = tick_start + lease_seconds, so a slow drain
+        # could leave the claim born expired and immediately reclaimable.
+        claim_now = time.time() if now is None else current
         claim = self.store.claim_next(
-            worker_id=worker_id, now=current, lease_seconds=self.lease_seconds,
+            worker_id=worker_id, now=claim_now, lease_seconds=self.lease_seconds,
             dead_lettered=dead_lettered,
         )
         # Jobs this scan dead-lettered exhausted their attempts without
@@ -536,6 +598,138 @@ class DeliveryWorker:
         self._last_retention_at = now
         if pruned["webhook_deliveries"] or pruned["pascal_commands"]:
             logger.info("ledger retention pruned %s", pruned)
+
+    def _maybe_reconcile(self, now: float) -> None:
+        """Periodic missed-webhook reconciliation (#1772), best-effort.
+
+        The review queue is fed exclusively by live webhooks, so a
+        lost opened/synchronize delivery (server down past GitHub's
+        redelivery window, app installed after the PR opened, a
+        deploy restarting the listener mid-delivery) leaves that PR
+        head unreviewed indefinitely with no symptom. On a slow
+        cadence this rescans the open PRs of every known repo and
+        re-enqueues each non-draft head through the store's idempotent
+        enqueue_review — already-reviewed heads dedupe to a no-op and
+        _current_pr re-validates draft/closed/head before any spend.
+
+        Like the retention sweep a failure is logged, never allowed
+        to stop the drain; a clean pass waits the full interval and a
+        pass with a failing repo waits a bounded retry delay instead
+        of being rescanned every tick against a sick API.
+        """
+        if (
+            self._last_reconcile_at is not None
+            and now - self._last_reconcile_at < _RECONCILE_INTERVAL_S
+        ):
+            return
+        list_open = getattr(self.github, "list_open_pull_requests", None)
+        if list_open is None:
+            return
+        try:
+            known = self.store.known_repos()
+        except Exception as exc:  # noqa: BLE001 — sweep must not block the drain
+            # A sick store gets the same bounded retry as a failing
+            # repo list, not an every-tick re-query (Pascal, PR #1774).
+            self._last_reconcile_at = self._reconcile_failed_at(now)
+            logger.warning("reconciliation sweep skipped (%s)", exc)
+            return
+        enqueued = 0
+        failed = False
+        # Rotating window (Pascal, PR #1774): the scan bound is
+        # per-pass, not a permanent cut-off — advance a cursor over
+        # the known-repo ordering so successive passes cover
+        # different repos and a dormant repo past the first window
+        # is still eventually scanned. Wraps when the tail is done.
+        total = len(known)
+        window = known[:_RECONCILE_MAX_REPOS]
+        if total > _RECONCILE_MAX_REPOS:
+            offset = self._reconcile_cursor % total
+            window = (known[offset:] + known[:offset])[:_RECONCILE_MAX_REPOS]
+            self._reconcile_cursor = (offset + _RECONCILE_MAX_REPOS) % total
+        for repo, installation_id in window:
+            # Enqueue budget spent: stop listing further repos too, not
+            # just enqueueing from them (each list_open is paginated).
+            if enqueued >= _RECONCILE_MAX_ENQUEUES:
+                break
+            try:
+                pulls = list_open(repo, installation_id)
+            except Exception as exc:  # noqa: BLE001 — per-repo degrade
+                failed = True
+                logger.warning(
+                    "reconciliation list failed for %s (%s); skipping repo",
+                    repo, exc,
+                )
+                continue
+            if not isinstance(pulls, list):
+                failed = True  # malformed response = failed pass (Pascal, PR #1774)
+                logger.warning("reconciliation list for %s was not a list; skipping", repo)
+                continue
+            for pull in pulls:
+                if enqueued >= _RECONCILE_MAX_ENQUEUES:
+                    break
+                if self._enqueue_reconciled(repo, installation_id, pull):
+                    enqueued += 1
+        # Cadence on every pass, failure or not (Pascal, PR #1774):
+        # a clean pass waits the full interval; a pass with a
+        # failing repo waits a bounded retry delay instead of being
+        # stale (= every-tick rescan of up to 20 repos against a
+        # permanently sick API, e.g. a revoked installation).
+        if failed:
+            self._last_reconcile_at = self._reconcile_failed_at(now)
+        else:
+            self._last_reconcile_at = now
+        if enqueued:
+            logger.info("reconciliation enqueued %s missed review(s)", enqueued)
+
+    @staticmethod
+    def _reconcile_failed_at(now: float) -> float:
+        """Retry-after mark for a failed pass: bounded delay, not a hot loop."""
+        return now - (_RECONCILE_INTERVAL_S - _RECONCILE_FAILURE_RETRY_S)
+
+    def _enqueue_reconciled(self, repo: str, installation_id: int, pull) -> bool:
+        """Enqueue one listed open head; True iff a job was created/reused.
+
+        The platform record is re-validated with the same shape guards
+        the command path uses (#874): a non-dict entry, a bool/float
+        number, a non-open/draft state, or a non-hex head SHA is
+        skipped — enqueue_review's own validation would raise and
+        poison the sweep. Delivery ids are deterministic per head so
+        a rescan dedupes at the delivery row too.
+        """
+        if not isinstance(pull, dict):
+            return False
+        number = pull.get("number")
+        head = pull.get("head")
+        if (
+            isinstance(number, bool)
+            or not isinstance(number, int)
+            or number <= 0
+            or pull.get("state") != "open"
+            or pull.get("draft") is not False
+            or not isinstance(head, dict)
+            or not isinstance(head.get("sha"), str)
+            or not _SHA_RE.fullmatch(head["sha"])
+        ):
+            return False
+        delivery_id = f"reconcile:{repo}#{number}:{head['sha']}:{PROMPT_VERSION}"
+        try:
+            result = self.store.enqueue_review(
+                delivery_id=delivery_id,
+                payload_sha256=hashlib.sha256(delivery_id.encode("utf-8")).hexdigest(),
+                repo=repo,
+                number=number,
+                head_sha=head["sha"],
+                installation_id=installation_id,
+                prompt_version=PROMPT_VERSION,
+                pass_mode="single",
+            )
+        except Exception as exc:  # noqa: BLE001 — one bad head must not wedge the sweep
+            logger.warning(
+                "reconciliation enqueue failed for %s#%s (%s); skipping",
+                repo, number, exc,
+            )
+            return False
+        return bool(result.created)
 
     def _renew_lease_loop(
         self, claim: JobClaim, stop: threading.Event,
@@ -657,15 +851,42 @@ class DeliveryWorker:
             # until it dead-letters. Only set the budget when absent;
             # the stored limit is then the job's ceiling (see _review:
             # the split-mode per-RPC cap derives from it).
+            # #1727: parse the stored limit INSIDE the guard. The
+            # conversion used to sit outside it, so a corrupt
+            # limit_usd escaped raw: 'junk' raised InvalidOperation
+            # (an ArithmeticError, NOT ValueError) past the clean
+            # handling into the retry path, burning attempts to
+            # dead-letter, and 'Infinity' became an unbounded
+            # claim.budget_limit. Both now degrade to the same
+            # ValueError arm as a missing/unconfigured budget row,
+            # but a corrupt row is NOT missing: it raises
+            # BudgetExceeded below, which the outer handlers block
+            # deterministically -- never a silent retry loop and
+            # never spending against an invented ceiling.
             try:
                 stored_limit = self.store.spend_state(claim.job_id)["limit_usd"]
+            except SpendError as exc:
+                # A corrupt stored limit already refused by the store
+                # (#1726's SpendError is a ValueError, but the plain
+                # ValueError below is the missing-row signal -- keep
+                # them apart): fail closed deterministically instead
+                # of re-asserting against the corrupt row forever.
+                raise BudgetExceeded(
+                    "stored budget limit is corrupt"
+                ) from exc
             except ValueError:
                 stored_limit = None
             if stored_limit is None:
                 self.store.set_review_budget(claim.job_id, self.budget_usd)
                 claim = replace(claim, budget_limit=self.budget_usd)
             else:
-                claim = replace(claim, budget_limit=Decimal(stored_limit))
+                try:
+                    stored_budget = _validate_stored_limit(stored_limit)
+                except ValueError as exc:
+                    raise BudgetExceeded(
+                        "stored budget limit is corrupt"
+                    ) from exc
+                claim = replace(claim, budget_limit=stored_budget)
             try:
                 prior = self.store.get_review_result(claim.job_id)
             except KeyError:
@@ -816,19 +1037,25 @@ class DeliveryWorker:
         # at enqueue_review, releasing the command into a
         # permanent poison retry. Invalid heads drop the command
         # as "no longer reviewable", like the closed/draft case.
-        if (
-            not isinstance(pull, dict)
-            or isinstance(pull.get("number"), bool)
-            or not isinstance(pull.get("number"), int)
-            or pull.get("number") != command["number"]
-            or pull.get("state") != "open"
-            or pull.get("draft") is not False
-            or not isinstance(head, dict)
-            or not isinstance(head.get("sha"), str)
-            or not _SHA_RE.fullmatch(head["sha"])
-        ):
+        reviewable = (
+            isinstance(pull, dict)
+            and not isinstance(pull.get("number"), bool)
+            and isinstance(pull.get("number"), int)
+            and pull.get("number") == command["number"]
+            and pull.get("state") == "open"
+            and (pull.get("draft") is False or pull.get("draft") is True)
+            and isinstance(head, dict)
+            and isinstance(head.get("sha"), str)
+            and _SHA_RE.fullmatch(head["sha"])
+        )
+        if not reviewable:
             logger.info("review command %s: PR no longer open at a reviewable head", command["command_id"])
             return
+        # #1747: an explicit @pascal review on a draft PR is a billed
+        # opt-in — enqueue tagged allow_draft so _current_pr admits
+        # that job (and only that job) at the same head. A malformed
+        # draft value (non-bool) was rejected above as unreviewable.
+        is_draft = pull.get("draft") is True
         # Same-head re-review dedups inside enqueue_review (one job per
         # repo/number/head/version) — a command on an already-reviewed
         # head is therefore a no-op, matching webhook idempotency.
@@ -843,6 +1070,7 @@ class DeliveryWorker:
             installation_id=command["installation_id"],
             prompt_version=PROMPT_VERSION,
             pass_mode="single",
+            allow_draft=is_draft,
         )
 
     def _handle_explain(self, command: dict) -> None:
@@ -1022,17 +1250,20 @@ class DeliveryWorker:
             claim.repo, claim.number, claim.installation_id
         )
         head = pull.get("head") if isinstance(pull, dict) else None
+        draft_ok = pull.get("draft") is False or (
+            getattr(claim, "allow_draft", False) and pull.get("draft") is True
+        ) if isinstance(pull, dict) else False
         if (
             not isinstance(pull, dict)
             or isinstance(pull.get("number"), bool)
             or not isinstance(pull.get("number"), int)
             or pull.get("number") != claim.number
             or pull.get("state") != "open"
-            or pull.get("draft") is not False
+            or not draft_ok
             or not isinstance(head, dict)
             or head.get("sha") != claim.head_sha
         ):
-            raise ValueError("pull request is no longer the queued open head")
+            raise _StalePullRequest("pull request is no longer the queued open head")
         return pull
 
     def _post_review_status(self, claim: JobClaim, state: str, description: str) -> None:
@@ -1119,7 +1350,7 @@ class DeliveryWorker:
             }
         try:
             pull = self._current_pr(claim)
-        except ValueError:
+        except _StalePullRequest:
             if not self._finish(claim, now=now, state="blocked"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {
@@ -1154,7 +1385,8 @@ class DeliveryWorker:
         )
         self._poll_reaction_feedback(claim)
         files = self.github.list_pull_files(
-            claim.repo, claim.number, claim.installation_id
+            claim.repo, claim.number, claim.installation_id,
+            skip_globs=repo_config.skip_paths,
         )
         if not isinstance(files, list):
             raise ValueError("invalid pull request file response")
@@ -1168,6 +1400,24 @@ class DeliveryWorker:
             if not self._finish(claim, now=now, state="complete"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "skipped"}
+        # #1218: adapters mark (never raise on) a counted file whose
+        # patch the platform withheld. That state is permanent for
+        # this head — block at once naming the file instead of
+        # deferring/retrying it as transient, and never review a
+        # silently incomplete diff. skip_paths filtering above has
+        # already removed excluded files, marked or not (#186).
+        omitted = [
+            name
+            for f in files
+            if f.get("patch_omitted") is True
+            for name in [file_path_key(f)]
+            if name
+        ]
+        if omitted:
+            reason = f"diff too large to review: {omitted[0]}"
+            if not self._finish(claim, now=now, state="blocked"):
+                return {"job_id": claim.job_id, "status": "lease_lost"}
+            return {"job_id": claim.job_id, "status": "blocked", "reason": reason}
         if self.settings.repo_context:
             self._add_repo_context(claim, files)
         pr = {
@@ -1343,11 +1593,19 @@ class DeliveryWorker:
                     continue
                 if not isinstance(hits, list):
                     continue
-                for hit in hits[:3]:
+                added = 0
+                for hit in hits:
+                    if added >= 3:
+                        break
                     if not isinstance(hit, dict):
                         continue
                     path = hit.get("path") if isinstance(hit.get("path"), str) else ""
                     snippet = hit.get("snippet") if isinstance(hit.get("snippet"), str) else ""
+                    # Content-free hits (both adapters manufacture them when
+                    # fields are missing/non-str) carry nothing and must not
+                    # spend the per-search cap (#1673).
+                    if not path and not snippet:
+                        continue
                     text = f"# {symbol} referenced in {linked_repo}:\n{path}: {snippet}"
                     entry = {"source": f"{linked_repo}:{path}", "text": text}
                     # Charge the serialized entry (#582): the source
@@ -1357,6 +1615,7 @@ class DeliveryWorker:
                         continue
                     budget -= cost
                     entries.append(entry)
+                    added += 1
         return entries
 
     def _linked_issues(self, claim: JobClaim, pull: dict) -> list[dict]:
@@ -1809,12 +2068,28 @@ class DeliveryWorker:
             }
         try:
             pull = self._current_pr(claim)
+        except _StalePullRequest:
+            # A PR that is no longer the queued open head (closed, merged,
+            # drafted, or the head moved) can never accept this POST: it is
+            # a permanent condition, not a transient API failure. Retrying
+            # only burns every attempt until the job dead-letters and posts
+            # a misleading "attempts exhausted" status on a dead PR. Mirror
+            # the identical guard at the head of _review.
+            self.store.block_review_result(
+                claim.job_id, marker, "PR head changed or no longer open"
+            )
+            if not self._finish(claim, now=now, state="blocked"):
+                return {"job_id": claim.job_id, "status": "lease_lost"}
+            return {
+                "job_id": claim.job_id,
+                "status": "blocked",
+                "reason": "PR head changed or no longer open",
+            }
+        try:
             remote_reviews = self.github.list_reviews(
                 claim.repo, claim.number, claim.installation_id
             )
-        except (
-            Exception
-        ) as exc:  # noqa: BLE001 — retry read-only reconciliation after lease expiry
+        except Exception as exc:  # noqa: BLE001 — a read-only fetch can retry safely
             logger.warning("review post preflight deferred (%s)", type(exc).__name__)
             return {"job_id": claim.job_id, "status": "retry_later"}
         # A missing/non-str stored head_sha can never equal the
@@ -2053,8 +2328,8 @@ def main() -> int:
     args = parser.parse_args()
     if not _poll_seconds_plausible(args.poll_seconds):
         parser.error("--poll-seconds must be finite, positive, and <= 3600")
-    configure_logging()  # without this every worker INFO log is dropped (#386)
     load_dotenv()
+    configure_logging(log_to=log_file("worker"))  # without this every worker INFO log is dropped (#386); after dotenv so REVIEW_DELIVERY_DB from .env anchors the log dir
     platform = os.environ.get("PASCAL_PLATFORM", "github").lower()
     if platform not in ("github", "gitlab"):
         raise SystemExit("PASCAL_PLATFORM must be 'github' or 'gitlab'")
