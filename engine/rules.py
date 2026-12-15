@@ -32,6 +32,29 @@ from dataclasses import dataclass, field, replace
 
 logger = logging.getLogger(__name__)
 
+
+def _log_fetch_failure(what: str, exc: BaseException) -> None:
+    """Classify a config/rules fetch failure for the log (#1674).
+
+    HTTP 404 means the file/dir is simply absent — normal, debug.
+    Everything else (401/403 auth, 5xx, transport, ValueError from a
+    misbehaving client) is a WARNING at production level so a token
+    that lost Contents:read is visible instead of silently degrading
+    to defaults. Only the HTTP status / exception TYPE is logged —
+    never the error body, which may echo response content.
+    """
+    code = getattr(exc, "code", None)
+    if isinstance(code, int) and not isinstance(code, bool) and code == 404:
+        logger.debug("repo %s skipped (404)", what)
+        return
+    if isinstance(code, int) and not isinstance(code, bool):
+        logger.warning("repo %s fetch failed (HTTP %s); using defaults", what, code)
+        return
+    logger.warning(
+        "repo %s fetch failed (%s); using defaults", what, type(exc).__name__
+    )
+
+
 CONFIG_PATH = ".pascal/review.toml"
 RULES_DIR = ".pascal/rules"
 AUTO_RULE_FILES = ("AGENTS.md", "CLAUDE.md", ".cursorrules")
@@ -184,7 +207,7 @@ def parse_repo_config(text: str | None) -> RepoConfig:
     try:
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError:
-        logger.debug("repo review.toml is not valid TOML; ignoring")
+        logger.warning("repo review.toml is not valid TOML; ignoring")
         return RepoConfig()
     if not isinstance(data, dict):
         return RepoConfig()
@@ -539,11 +562,12 @@ def fetch_repo_config(github, repo: str, ref: str | None, installation_id: int):
     missing/invalid ref or any fetch failure yields defaults.
     """
     if not isinstance(ref, str) or not _REF_RE.fullmatch(ref):
+        logger.debug("repo config skipped (invalid ref)")
         return RepoConfig()
     try:
         text = github.get_file_contents(repo, CONFIG_PATH, ref, installation_id)
-    except Exception:  # noqa: BLE001 — config is best-effort
-        logger.debug("repo config skipped")
+    except Exception as exc:  # noqa: BLE001 — config is best-effort
+        _log_fetch_failure("config", exc)
         return RepoConfig()
     return parse_repo_config(text if isinstance(text, str) and text else None)
 
@@ -560,13 +584,14 @@ def fetch_repo_rules(github, repo: str, ref: str | None, installation_id: int, c
     fetch_repo_config (#652) to avoid a second review.toml read.
     """
     if not isinstance(ref, str) or not _REF_RE.fullmatch(ref):
+        logger.debug("repo config/rules skipped (invalid ref)")
         return RepoConfig(), [], []
 
     def fetch(path: str) -> str | None:
         try:
             text = github.get_file_contents(repo, path, ref, installation_id)
-        except Exception:  # noqa: BLE001 — config/rules are best-effort
-            logger.debug("repo file %s skipped", path)
+        except Exception as exc:  # noqa: BLE001 — config/rules are best-effort
+            _log_fetch_failure(f"file {path}", exc)
             return None
         return text if isinstance(text, str) and text else None
 
@@ -595,8 +620,8 @@ def fetch_repo_rules(github, repo: str, ref: str | None, installation_id: int, c
         rule_names = sorted(
             n for n in names if isinstance(n, str) and n.endswith(".md")
         )[:_MAX_RULE_FILES]
-    except Exception:  # noqa: BLE001 — no rules dir is the common case
-        logger.debug("repo rules directory skipped")
+    except Exception as exc:  # noqa: BLE001 — no rules dir is the common case
+        _log_fetch_failure("rules directory", exc)
         rule_names = []
     for name in rule_names:
         add(f"{RULES_DIR}/{name}", fetch(f"{RULES_DIR}/{name}"))
