@@ -1130,6 +1130,53 @@ def test_worker_applies_repo_config_and_rules_from_base_sha(tmp_path, monkeypatc
     assert captured["settings"].allow_nits is False
 
 
+class OmittedPatchGitHub(RepoRulesGitHub):
+    """PR #1778/#1218 shape: one normal file + one counted file whose
+    patch the platform withheld (the adapter marks it)."""
+
+    def __init__(self, files, *, pull_files, **kwargs):
+        super().__init__(files, pull_files=pull_files, **kwargs)
+
+
+def test_worker_blocks_at_once_on_withheld_diff(tmp_path, monkeypatch):
+    """#1218: a patch_omitted row blocks deterministically, naming the
+    file — no review attempt, no retry burn on a permanent state."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    github = OmittedPatchGitHub(
+        files={},
+        pull_files=[
+            {"filename": "src/a.py", "patch": "@@ -1 +1 @@\n-old\n+new"},
+            {"filename": "package-lock.json", "patch": "", "patch_omitted": True},
+        ],
+    )
+    captured = {}
+    worker = _repo_rules_worker(store, github, monkeypatch, captured)
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "blocked"
+    assert result["reason"] == "diff too large to review: package-lock.json"
+    assert captured == {}
+
+
+def test_worker_reviews_when_withheld_diff_is_skip_path(tmp_path, monkeypatch):
+    """#1218/#186: skip_paths filtering runs first, so a withheld diff
+    on a skipped path never blocks the reviewable remainder."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    github = OmittedPatchGitHub(
+        files={".pascal/review.toml": 'skip_paths = ["package-lock.json"]\n'},
+        pull_files=[
+            {"filename": "src/a.py", "patch": "@@ -1 +1 @@\n-old\n+new"},
+            {"filename": "package-lock.json", "patch": "", "patch_omitted": True},
+        ],
+    )
+    captured = {}
+    worker = _repo_rules_worker(store, github, monkeypatch, captured)
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "dry_run"
+    assert [f["filename"] for f in captured["pr"]["files"]] == ["src/a.py"]
+
+
 def test_worker_skips_review_on_skip_label_unless_always_review(tmp_path, monkeypatch):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     _job(store)

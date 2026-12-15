@@ -517,9 +517,11 @@ def test_list_pull_files_projects_platform_contract(tmp_path, monkeypatch):
     ) == [{"filename": "a.py", "patch": record["patch"]}]
 
 
-def test_list_pull_files_rejects_omitted_patch_with_changes(tmp_path, monkeypatch):
-    """Regression #968: missing/None patch with additions+deletions>0
-    must fail closed, not pass through raw into a false-clean review;
+def test_list_pull_files_marks_omitted_patch_with_changes(tmp_path, monkeypatch):
+    """Regression #968/#1218: missing/None/empty patch with
+    additions+deletions>0 must not pass through raw into a false-clean
+    review — but raising burned every attempt as transient, so the
+    row is marked patch_omitted for the worker to block on at once;
     patchless zero-count entries (binary) normalize to ""."""
     path, _ = _key_file(tmp_path)
     app = GitHubApp(app_id="12345", private_key_path=path)
@@ -528,16 +530,24 @@ def test_list_pull_files_rejects_omitted_patch_with_changes(tmp_path, monkeypatc
         {"filename": "big.py", "status": "modified", "additions": 50, "deletions": 2, "changes": 52, "patch": None},
     ]
     monkeypatch.setattr(app, "_api_json", lambda *a, **k: list(payload))
-    with pytest.raises(ValueError, match="omitted patch"):
-        app.list_pull_files("owner/repo", 17, 3)
-    # Zero-count patchless entries pass with patch normalized to "".
-    monkeypatch.setattr(app, "_api_json", lambda *a, **k: [dict(payload[0])])
     out = app.list_pull_files("owner/repo", 17, 3)
-    assert out[0]["patch"] == ""
-    # String patches pass through untouched.
+    assert out[0] == {"filename": "img.png", "patch": ""}
+    assert out[1] == {"filename": "big.py", "patch": "", "patch_omitted": True}
+    # Empty/whitespace patch on a counted change is the same withheld
+    # diff (#1382), not a reviewable empty patch.
+    for empty in ("", "  \n"):
+        monkeypatch.setattr(app, "_api_json", lambda *a, _e=empty, **k: [
+            {"filename": "big.py", "additions": 3, "deletions": 0, "patch": _e},
+        ])
+        assert app.list_pull_files("owner/repo", 17, 3) == [
+            {"filename": "big.py", "patch": "", "patch_omitted": True},
+        ]
+    # String patches pass through untouched and unmarked.
     good = [{"filename": "a.py", "additions": 1, "deletions": 0, "patch": "@@ -1 +1 @@\n-a\n+b"}]
     monkeypatch.setattr(app, "_api_json", lambda *a, **k: [dict(good[0])])
-    assert app.list_pull_files("owner/repo", 17, 3)[0]["patch"] == good[0]["patch"]
+    assert app.list_pull_files("owner/repo", 17, 3) == [
+        {"filename": "a.py", "patch": good[0]["patch"]},
+    ]
 
 
 def test_list_pull_files_exempts_skipped_paths_from_patch_guard(tmp_path, monkeypatch):
@@ -557,9 +567,9 @@ def test_list_pull_files_exempts_skipped_paths_from_patch_guard(tmp_path, monkey
     ]
     monkeypatch.setattr(app, "_api_json", lambda *a, **k: list(payload))
 
-    # Without the globs the guard still fails closed (#968 intact).
-    with pytest.raises(ValueError, match="omitted patch"):
-        app.list_pull_files("owner/repo", 17, 3)
+    # Without the globs the row is marked for the worker (#968 intact).
+    without_globs = app.list_pull_files("owner/repo", 17, 3)
+    assert without_globs[0].get("patch_omitted") is True
 
     # With the file skipped the fetch succeeds; worker filters it later.
     out = app.list_pull_files(
@@ -569,15 +579,17 @@ def test_list_pull_files_exempts_skipped_paths_from_patch_guard(tmp_path, monkey
         "web/assets/vendor/chart.min.js",
         "web/routes/assets.py",
     ]
+    # The skipped file is NOT marked: it never reaches the worker check.
+    assert out[0] == {"filename": "web/assets/vendor/chart.min.js", "patch": ""}
 
     # The exemption is scoped to matching paths: a non-skipped patchless
-    # text change still refuses.
+    # text change still gets marked.
     monkeypatch.setattr(app, "_api_json", lambda *a, **k: [
         {"filename": "src/big.py", "additions": 50, "deletions": 2,
          "changes": 52, "patch": None},
     ])
-    with pytest.raises(ValueError, match="omitted patch"):
-        app.list_pull_files("owner/repo", 17, 3, skip_globs=("web/assets/vendor/**",))
+    still_marked = app.list_pull_files("owner/repo", 17, 3, skip_globs=("web/assets/vendor/**",))
+    assert still_marked == [{"filename": "src/big.py", "patch": "", "patch_omitted": True}]
 
 
 def test_get_file_contents_decodes_base64_at_pinned_ref(tmp_path, monkeypatch):
@@ -1137,7 +1149,8 @@ def test_compare_pull_files_refuses_patchless_counted_files(tmp_path, monkeypatc
 
     counted = {"filename": "a.py", "patch": None, "additions": 5, "deletions": 0}
     for bad in (counted, {k: v for k, v in counted.items() if k != "patch"},
-                {**counted, "additions": 0, "deletions": 3}):
+                {**counted, "additions": 0, "deletions": 3},
+                {**counted, "patch": ""}, {**counted, "patch": "  \n"}):
         monkeypatch.setattr(app, "_api_json", fake([bad]))
         with pytest.raises(ValueError, match="omitted patch"):
             app.compare_pull_files("owner/repo", 17, 3, "b" * 40, sha)

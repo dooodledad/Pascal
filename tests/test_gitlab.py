@@ -195,14 +195,16 @@ def test_list_pull_files_keeps_combined_diff_hunks():
     assert changed_right_lines(files[0]["patch"]) == {1}
 
 
-def test_list_pull_files_rejects_too_large_or_collapsed():
-    """Regression #967: withheld diffs must fail closed, not map to ""."""
+def test_list_pull_files_marks_too_large_or_collapsed():
+    """Regression #967/#1218: withheld diffs must fail closed, not map to "",
+    and are marked patch_omitted for a deterministic worker block ""."""
     for flags in ({"too_large": True}, {"collapsed": True}):
         client = _client([("/diffs", [
             {"new_path": "big.py", "old_path": "big.py", "diff": None, **flags},
         ])])
-        with pytest.raises(ValueError, match="diff incomplete"):
-            client.list_pull_files("g/p", 7, 1)
+        assert client.list_pull_files("g/p", 7, 1) == [
+            {"filename": "big.py", "patch": "", "patch_omitted": True},
+        ]
     # Non-strict-True oddities follow the normal mapping (cf. #804).
     client = _client([("/diffs", [
         {"new_path": "odd.py", "old_path": "odd.py", "diff": None, "too_large": 1},
@@ -214,7 +216,7 @@ def test_list_pull_files_rejects_too_large_or_collapsed():
 
 def test_skipped_paths_guard_is_gitlab_only_scope_check():
     """A skipped path's withheld diff passes the guard; a non-skipped one
-    still fails closed."""
+    is marked patch_omitted instead."""
     client = _client([("/diffs", [
         {"new_path": "vendor/big.js", "old_path": "vendor/big.js",
          "diff": None, "too_large": True},
@@ -222,9 +224,10 @@ def test_skipped_paths_guard_is_gitlab_only_scope_check():
     assert client.list_pull_files(
         "g/p", 7, 1, skip_globs=("vendor/**",)
     ) == [{"filename": "vendor/big.js", "patch": ""}]
-    # Same payload, different globs: still fails closed (#967 intact).
-    with pytest.raises(ValueError, match="diff incomplete"):
-        client.list_pull_files("g/p", 7, 1, skip_globs=("other/**",))
+    # Same payload, different globs: still marked (#967 intact).
+    assert client.list_pull_files(
+        "g/p", 7, 1, skip_globs=("other/**",)
+    ) == [{"filename": "vendor/big.js", "patch": "", "patch_omitted": True}]
 
 
 def test_get_file_contents_decodes_and_404_is_none():
@@ -678,6 +681,18 @@ def test_compare_pull_files_refuses_incomplete_timeout_result():
         assert files == [
             {"filename": "src/a.py", "patch": "@@ -1 +1 @@\n+x\n"}
         ], flag
+
+
+def test_compare_pull_files_refuses_too_large_diff():
+    """#967/#1218: compare keeps failing closed on a withheld diff —
+    the worker degrades to full-PR scope on the raise, while a
+    marked row would silently under-scope the follow-up summary."""
+    client = _client([("/repository/compare", {
+        "diffs": [{"new_path": "big.py", "old_path": "big.py",
+                   "diff": None, "too_large": True}],
+    })])
+    with pytest.raises(ValueError, match="diff incomplete"):
+        client.compare_pull_files("g/p", 7, 1, "b" * 40, "a" * 40)
 
 
 def test_list_reviews_normalizes_nonstring_bodies():

@@ -198,24 +198,28 @@ class GitLabClient:
         raise ValueError("GitLab response exceeds the supported page bound")
 
     @staticmethod
-    def _diffs_to_files(diffs: list[dict], skip_globs: tuple[str, ...] = ()) -> list[dict]:
+    def _diffs_to_files(
+        diffs: list[dict], skip_globs: tuple[str, ...] = (),
+        mark_omitted: bool = True,
+    ) -> list[dict]:
         files = []
         for diff in diffs:
-            # #967: too_large/collapsed mean GitLab withheld this
-            # file's diff content; mapping it to "" would review an
-            # oversized text change as clean. Fail closed (strict
-            # True only, mirroring compare_timeout #804); binary
-            # files (diff None, flags absent) still map to "".
+            # #967/#1218: too_large/collapsed mean GitLab withheld
+            # this file's diff content; mapping it to "" would review
+            # an oversized text change as clean. Fail closed (strict
+            # True only, mirroring compare_timeout #804); binary files
+            # (diff None, flags absent) still map to "". Listing marks
+            # the row patch_omitted so the worker blocks at once
+            # (raising burned every attempt as transient); compare
+            # passes mark_omitted=False and keeps raising, since the
+            # worker degrades to full-PR scope on a compare failure.
             # Skipped paths are never reviewed, so their withheld diff
-            # must not fail the fetch (#186, the GitHub twin).
-            if (diff.get("too_large") is True or diff.get("collapsed") is True) and not path_skipped(
+            # must not block the fetch (#186, the GitHub twin).
+            withheld = (
+                diff.get("too_large") is True or diff.get("collapsed") is True
+            ) and not path_skipped(
                 {"filename": diff.get("new_path"), "path": diff.get("old_path")}, skip_globs
-            ):
-                raise ValueError(
-                    "GitLab diff incomplete for "
-                    f"{diff.get('new_path') or diff.get('old_path')!r} "
-                    "(too_large/collapsed): refusing empty patch"
-                )
+            )
             # #1731 (#1685 _project_file twin): only a non-empty str
             # filename may pass; a truthy non-str would vanish (or,
             # for a list, crash unhashable consumers) downstream.
@@ -247,7 +251,16 @@ class GitLabClient:
                 patch = "".join(lines[first_hunk:]) if first_hunk is not None else ""
             else:
                 patch = ""
-            files.append({"filename": filename, "patch": patch})
+            record = {"filename": filename, "patch": patch}
+            if withheld:
+                if not mark_omitted:
+                    raise ValueError(
+                        "GitLab diff incomplete for "
+                        f"{diff.get('new_path') or diff.get('old_path')!r} "
+                        "(too_large/collapsed): refusing empty patch"
+                    )
+                record["patch_omitted"] = True
+            files.append(record)
         return files
 
     def list_pull_files(
@@ -290,7 +303,7 @@ class GitLabClient:
             raise ValueError("GitLab compare result incomplete (compare_timeout)")
         if any(not isinstance(d, dict) for d in result["diffs"]):
             raise ValueError("GitLab returned an invalid compare record")
-        return self._diffs_to_files(result["diffs"])
+        return self._diffs_to_files(result["diffs"], mark_omitted=False)
 
     def get_file_contents(
         self, repo: str, path: str, ref: str, installation_id: int

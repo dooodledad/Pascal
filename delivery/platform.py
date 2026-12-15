@@ -44,7 +44,10 @@ class DeliveryClient(Protocol):
         """Changed files as {"filename": ..., "patch": ...} dicts.
 
         `skip_globs` are the repo's excluded paths: a diff withheld for a
-        path matching one of them must not fail the fetch (#186).
+        path matching one of them must not fail the fetch (#186). A
+        counted change whose patch the platform withheld carries
+        "patch_omitted": True instead of raising (#1218) — the worker
+        blocks on it deterministically; compare_pull_files still raises.
         """
         ...
 

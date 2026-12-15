@@ -1400,6 +1400,24 @@ class DeliveryWorker:
             if not self._finish(claim, now=now, state="complete"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "skipped"}
+        # #1218: adapters mark (never raise on) a counted file whose
+        # patch the platform withheld. That state is permanent for
+        # this head — block at once naming the file instead of
+        # deferring/retrying it as transient, and never review a
+        # silently incomplete diff. skip_paths filtering above has
+        # already removed excluded files, marked or not (#186).
+        omitted = [
+            name
+            for f in files
+            if f.get("patch_omitted") is True
+            for name in [file_path_key(f)]
+            if name
+        ]
+        if omitted:
+            reason = f"diff too large to review: {omitted[0]}"
+            if not self._finish(claim, now=now, state="blocked"):
+                return {"job_id": claim.job_id, "status": "lease_lost"}
+            return {"job_id": claim.job_id, "status": "blocked", "reason": reason}
         if self.settings.repo_context:
             self._add_repo_context(claim, files)
         pr = {

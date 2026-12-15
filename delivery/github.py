@@ -302,15 +302,19 @@ class GitHubApp:
         """Project one raw GitHub file record to the platform contract.
 
         Both list_pull_files and compare_pull_files emit exactly
-        {"filename", "patch"} (#1685): a non-str/empty filename
-        becomes "" (downstream drops it as unusable via
-        file_path_key rather than mis-anchoring), a non-str patch
-        becomes "".
+        {"filename", "patch"} (#1685) — plus, from list_pull_files
+        only, "patch_omitted": True on a counted file whose patch
+        GitHub withheld (#1218; the worker blocks on it): a
+        non-str/empty filename becomes "" (downstream drops it as
+        unusable via file_path_key rather than mis-anchoring), a
+        non-str patch becomes "".
         """
         filename = f.get("filename")
         return {
             "filename": filename if isinstance(filename, str) and filename else "",
-            "patch": patch if isinstance(patch, str) else "",
+            # A whitespace-only patch carries no hunks (#1382):
+            # normalize like a missing one so "" always means unusable.
+            "patch": patch if isinstance(patch, str) and patch.strip() else "",
         }
 
     @staticmethod
@@ -400,31 +404,31 @@ class GitHubApp:
                 not isinstance(f, dict) for f in result
             ):
                 raise ValueError("GitHub returned invalid pull-request files")
-            # #968: GitHub omits patch (None/missing) not only for
-            # binary files but past its per-response diff-size limit,
-            # while leaving accurate additions/deletions. Passing it
-            # through raw makes the prompt silently skip the file and
-            # the review can false-clean APPROVE despite a real change.
-            # Fail closed when a counted change has no patch; legit
-            # patchless entries (binary/rename/mode-only) have zero
-            # counts and pass, with patch normalized to "".
-            # Files the repo's skip_globs exclude are never reviewed, so
-            # their withheld patch cannot make the diff incomplete (#186).
+            # #968: GitHub omits patch (None/missing/empty) not only
+            # for binary files but past its per-response diff-size
+            # limit, while leaving accurate additions/deletions.
+            # Passing it through raw makes the prompt silently skip
+            # the file and the review can false-clean APPROVE despite
+            # a real change. Mark a counted patchless change
+            # patch_omitted (#1218: raising here burned every attempt
+            # as transient on a permanent state; the worker blocks
+            # deterministically naming the file); legit patchless
+            # entries (binary/rename/mode-only) have zero counts and
+            # pass unmarked, patch normalized to "". Files the repo's
+            # skip_globs exclude are never reviewed, so their withheld
+            # patch cannot make the diff incomplete (#186).
             for f in result:
                 patch = f.get("patch")
-                if not isinstance(patch, str):
+                projected = self._project_file(f, patch)
+                if not isinstance(patch, str) or not patch.strip():
                     def _count(key, _f=f):
                         v = _f.get(key)
                         return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else 0
                     if _count("additions") + _count("deletions") > 0 and not path_skipped(
                         f, skip_globs
                     ):
-                        raise ValueError(
-                            "GitHub omitted patch for a changed text file "
-                            f"({f.get('filename')!r}): additions/deletions > 0 "
-                            "with no patch — refusing to review an incomplete diff"
-                        )
-                files.append(self._project_file(f, patch))
+                        projected["patch_omitted"] = True
+                files.append(projected)
             if len(result) < 100:
                 return files
         raise ValueError("pull request exceeds the supported 3000-file page bound")
@@ -456,9 +460,11 @@ class GitHubApp:
             if not isinstance(f, dict):
                 raise ValueError("GitHub returned an invalid compare record")
             patch = f.get("patch")
-            if not isinstance(patch, str):
+            if not isinstance(patch, str) or not patch.strip():
                 # #1331 (the #968 twin — list_pull_files failed closed,
-                # compare didn't): GitHub omits patch not only for
+                # compare didn't; #1382: an empty/whitespace patch on a
+                # counted change is the same withheld diff): GitHub
+                # omits patch not only for
                 # binary/rename entries but past its per-response
                 # diff-size limit on real text changes, and mapping
                 # those to "" makes the prompt skip the file (a
