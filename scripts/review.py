@@ -53,7 +53,14 @@ from engine.schema import SEVERITIES, Comment
 # Same order simple_review.py serializes Comment fields, minus reasoning
 # noise for the compact agent-loop output.
 _PROMPT_ONLY_FIELDS = (
-    "path", "line", "severity", "category", "title", "body", "confidence", "suggestion",
+    "path",
+    "line",
+    "severity",
+    "category",
+    "title",
+    "body",
+    "confidence",
+    "suggestion",
 )
 
 
@@ -87,7 +94,7 @@ def _unquote_git_path(raw: str) -> str:
                 j = i + 1
                 while j < len(body) and j < i + 4 and body[j] in "01234567":
                     j += 1
-                out.append(int(body[i + 1:j], 8))
+                out.append(int(body[i + 1 : j], 8))
                 i = j
             elif nxt in simple:
                 out.append(simple[nxt])
@@ -122,7 +129,7 @@ def _diff_target_path(line: str, fallback: str) -> str:
     raw = _unquote_git_path(raw)
     for prefix in ("a/", "b/"):
         if raw.startswith(prefix):
-            return raw[len(prefix):]
+            return raw[len(prefix) :]
     return raw
 
 
@@ -151,7 +158,9 @@ def parse_unified_diff(diff: str) -> list[dict]:
             # file's patch or dropped the file entirely.
             rest = line.split(" ", 2)[2] if line.count(" ") >= 2 else ""
             rest = rest.removesuffix("\r")  # CRLF line ending (#696)
-            fallback = _unquote_git_path(rest) if rest.startswith('"') else rest.strip('"')
+            fallback = (
+                _unquote_git_path(rest) if rest.startswith('"') else rest.strip('"')
+            )
             current = {"filename": fallback, "patch": ""}
             files.append(current)
             old_path = ""
@@ -159,7 +168,8 @@ def parse_unified_diff(diff: str) -> list[dict]:
         if line.startswith("diff --git "):
             # Fallback name for files without ---/+++ headers (binary,
             # mode-only): the b-side of `diff --git a/<path> b/<path>`.
-            rest = line[len("diff --git "):].removesuffix("\r")  # CRLF (#696)
+            rest = line[len("diff --git ") :].removesuffix("\r")  # CRLF (#696)
+
             # Git quotes each token independently (#697): a non-ASCII
             # side is C-quoted while the ASCII side stays bare, so
             # parse the two tokens one at a time rather than assuming
@@ -170,7 +180,7 @@ def parse_unified_diff(diff: str) -> list[dict]:
             def _quoted_token(s: str) -> tuple[str, str]:
                 m = re.match(r'"(?:\\.|[^"\\])*"', s)
                 if m:
-                    return _unquote_git_path(m.group(0)), s[m.end():].lstrip(" ")
+                    return _unquote_git_path(m.group(0)), s[m.end() :].lstrip(" ")
                 return "", s
 
             def _bare_name(s: str) -> str:
@@ -241,8 +251,14 @@ def _run_git_diff(args, *, cwd, runner) -> str:
     # credential/filter prompt from the inherited terminal.
     try:
         result = runner(
-            args, capture_output=True, text=True, errors="replace", cwd=cwd,
-            check=False, timeout=_FETCH_DIFF_TIMEOUT_S, stdin=subprocess.DEVNULL,
+            args,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            cwd=cwd,
+            check=False,
+            timeout=_FETCH_DIFF_TIMEOUT_S,
+            stdin=subprocess.DEVNULL,
         )
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(
@@ -267,8 +283,13 @@ def _head_resolves(runner, cwd) -> bool:
     try:
         probe = runner(
             ["git", "rev-parse", "--verify", "HEAD"],
-            capture_output=True, text=True, errors="replace", cwd=cwd,
-            check=False, timeout=_FETCH_DIFF_TIMEOUT_S, stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            cwd=cwd,
+            check=False,
+            timeout=_FETCH_DIFF_TIMEOUT_S,
+            stdin=subprocess.DEVNULL,
         )
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(
@@ -280,7 +301,10 @@ def _head_resolves(runner, cwd) -> bool:
 
 
 def fetch_diff(
-    *, staged: bool = False, base: str | None = None, cwd: str | None = None,
+    *,
+    staged: bool = False,
+    base: str | None = None,
+    cwd: str | None = None,
     runner=subprocess.run,
 ) -> str:
     """Run git diff for the requested surface; raise RuntimeError on failure."""
@@ -333,15 +357,16 @@ def format_findings(comments: list[Comment], *, prompt_only: bool) -> str:
         # loudly mirrors the store contract (_dumps_json).
         return json.dumps(
             [_finding_dict(c) for c in comments],
-            ensure_ascii=False, separators=(",", ":"), allow_nan=False,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            allow_nan=False,
         )
     if not comments:
         return "No findings."
     lines = []
     for c in comments:
         lines.append(
-            f"{c.path}:{_bounded_number(c.line)} "
-            f"[{c.severity}/{c.category}] {c.title}"
+            f"{c.path}:{_bounded_number(c.line)} [{c.severity}/{c.category}] {c.title}"
         )
         if c.body:
             lines.append(f"    {c.body}")
@@ -386,7 +411,8 @@ def apply_suggestions(
     root_path = Path(root).resolve()
     candidates = sorted(
         (
-            c for c in comments
+            c
+            for c in comments
             if (
                 c.suggestion
                 and "\n" not in c.suggestion
@@ -467,7 +493,9 @@ def apply_suggestions(
                     # excludes it. A 0-byte file splits to [""] and has
                     # NO real lines (#605).
                     real_line_count = (
-                        0 if text == "" else len(lines) - (1 if text.endswith("\n") else 0)
+                        0
+                        if text == ""
+                        else len(lines) - (1 if text.endswith("\n") else 0)
                     )
                     loaded = (target, lines, real_line_count, has_bom)
         file_cache[path] = loaded
@@ -773,33 +801,44 @@ def main(argv: list[str] | None = None) -> int:
         description="Review a git diff locally with Pascal before pushing.",
     )
     surface = parser.add_mutually_exclusive_group()
-    surface.add_argument("--staged", action="store_true", help="review staged changes only")
+    surface.add_argument(
+        "--staged", action="store_true", help="review staged changes only"
+    )
     surface.add_argument("--base", metavar="REF", help="review REF...HEAD")
     parser.add_argument(
-        "--fail-on", choices=SEVERITIES, default=None,
+        "--fail-on",
+        choices=SEVERITIES,
+        default=None,
         help="exit 1 if any finding is at or above this severity",
     )
     parser.add_argument(
-        "--prompt-only", action="store_true",
+        "--prompt-only",
+        action="store_true",
         help="emit compact single-line JSON findings (for agent fix loops)",
     )
     parser.add_argument("--title", default="", help="title handed to the model")
     parser.add_argument(
-        "--fix", action="store_true",
+        "--fix",
+        action="store_true",
         help="apply gated suggestions to the working tree and re-review (bounded loop)",
     )
     parser.add_argument(
-        "--max-fix-iterations", type=int, default=None,
+        "--max-fix-iterations",
+        type=int,
+        default=None,
         help="requires --fix: apply/re-review rounds, 1..5 (default 2)",
     )
     parser.add_argument(
-        "--check-command", default=None,
+        "--check-command",
+        default=None,
         help="requires --fix: command run after each apply round; failure output feeds the next review",
     )
     args = parser.parse_args(argv)
 
     if args.fix and (args.staged or args.base):
-        parser.error("--fix requires the default working-tree diff (cannot combine with --staged/--base)")
+        parser.error(
+            "--fix requires the default working-tree diff (cannot combine with --staged/--base)"
+        )
     # Check explicit options before filling defaults, including an explicit cap of 2.
     if not args.fix:
         if args.check_command is not None:
@@ -887,7 +926,8 @@ def _run_fix_loop(args) -> int:
         if iteration >= args.max_fix_iterations:
             break
         applied = apply_suggestions(
-            comments, Path.cwd(),
+            comments,
+            Path.cwd(),
             allowed_paths={f["filename"] for f in pr["files"] if f.get("patch")},
         )
         if not applied:
@@ -899,7 +939,8 @@ def _run_fix_loop(args) -> int:
             last_check_returncode = returncode
             last_check_output = output
             check_context = (
-                "" if returncode == 0
+                ""
+                if returncode == 0
                 else f"Previous fix attempt failed its check (exit {returncode}):\n{output}"
             )
     print(

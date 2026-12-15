@@ -80,6 +80,7 @@ the largest real prompts were measured at 576.7s (14.2K-token prompt,
 timeout calibrated from a toy probe sits below real completion time and
 converts every long request into timeout-retry churn.
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -157,9 +158,7 @@ def _resolve_target(
                 providers.estimate_prompt_tokens(messages),
                 route.allowed_providers,
             )
-        except (
-            Exception
-        ) as e:  # noqa: BLE001 — budget mode fails closed on price uncertainty
+        except Exception as e:  # noqa: BLE001 — budget mode fails closed on price uncertainty
             raise providers.UnpriceableRoute(
                 f"unable to select a priced provider: {e}"
             ) from e
@@ -170,25 +169,41 @@ def _resolve_target(
         return route.model, None, None
     try:
         picked = providers.select_target(
-            route.base_url, route.models, route.api_key or "",
-            providers.estimate_prompt_tokens(messages), route.allowed_providers)
+            route.base_url,
+            route.models,
+            route.api_key or "",
+            providers.estimate_prompt_tokens(messages),
+            route.allowed_providers,
+        )
     except Exception as e:  # noqa: BLE001 — selection failure degrades, never aborts
-        logger.warning("route group on %s failed to rank (%s) — running %s unpinned",
-                       route.base_url, e, route.model)
+        logger.warning(
+            "route group on %s failed to rank (%s) — running %s unpinned",
+            route.base_url,
+            e,
+            route.model,
+        )
         return route.model, None, None
     if picked is None:
         logger.warning(
             "route group on %s has no eligible endpoint — running %s unpinned",
-            route.base_url, route.model)
+            route.base_url,
+            route.model,
+        )
         return route.model, None, None
     model, slug, rate = picked
-    logger.info("route group on %s selected %s via %s ($%.2f/Mtok)",
-                route.base_url, model, slug, rate * 1e6)
+    logger.info(
+        "route group on %s selected %s via %s ($%.2f/Mtok)",
+        route.base_url,
+        model,
+        slug,
+        rate * 1e6,
+    )
     return model, slug, rate
 
 
-def _pin_slug(route, model: str, settings: Settings,
-              messages: list[dict], slug: str | None = None) -> str:
+def _pin_slug(
+    route, model: str, settings: Settings, messages: list[dict], slug: str | None = None
+) -> str:
     """Provider pin a legacy request to model would send (#981).
 
     Group winner: its priced slug. Single OpenRouter model: the
@@ -205,14 +220,19 @@ def _pin_slug(route, model: str, settings: Settings,
     if not providers.is_openrouter(route.base_url):
         return ""
     pin = providers.provider_pin(
-        route.base_url, model, route.api_key or "",
+        route.base_url,
+        model,
+        route.api_key or "",
         providers.estimate_prompt_tokens(messages),
         allowed_providers=route.allowed_providers,
-        max_rate=settings.max_blended_rate / 1_000_000)
+        max_rate=settings.max_blended_rate / 1_000_000,
+    )
     if not pin:
         return ""
     only = (pin.get("provider") or {}).get("only") or []
     return only[0] if only else ""
+
+
 def _route_cache_identity(route, model: str, reasoning: str | None) -> str:
     """Cache-key route component (#982).
 
@@ -270,10 +290,13 @@ def _call_route(
             only = [pin_slug] if pin_slug else None
         if only is None and pin_slug is None:
             pin = providers.provider_pin(
-                route.base_url, model, route.api_key or "",
+                route.base_url,
+                model,
+                route.api_key or "",
                 providers.estimate_prompt_tokens(messages),
                 allowed_providers=route.allowed_providers,
-                max_rate=settings.max_blended_rate / 1_000_000)
+                max_rate=settings.max_blended_rate / 1_000_000,
+            )
             if pin is not None:
                 only = pin["provider"]["only"]
         request_body: dict = {"messages": messages, "temperature": 0}
@@ -281,17 +304,27 @@ def _call_route(
             # OpenRouter unified reasoning param; unsupported models drop it.
             request_body["reasoning"] = {"effort": settings.reasoning}
         return batch.call(
-            base_url=route.base_url, api_key=route.api_key or "", model=model,
+            base_url=route.base_url,
+            api_key=route.api_key or "",
+            model=model,
             custom_id=cache.cache_key(
-                model, prompt_version, settings.reasoning, messages,
+                model,
+                prompt_version,
+                settings.reasoning,
+                messages,
                 route=_route_cache_identity(route, model, settings.reasoning),
-                pin=(pin_slug if pin_slug is not None else (slug or ""))),
-            request_body=request_body, provider_only=only,
-            wait_s=settings.batch_wait_s)
+                pin=(pin_slug if pin_slug is not None else (slug or "")),
+            ),
+            request_body=request_body,
+            provider_only=only,
+            wait_s=settings.batch_wait_s,
+        )
 
     if budget is not None:
         # Budgeted path: try each route in sequence, falling back on 404/429
-        or_route = next((r for r in routes if providers.is_openrouter(r.base_url)), None)
+        or_route = next(
+            (r for r in routes if providers.is_openrouter(r.base_url)), None
+        )
         if or_route is not None:
             try:
                 batch.reconcile(or_route.base_url, or_route.api_key)
@@ -310,22 +343,27 @@ def _call_route(
                 route_model, route_slug, route_rate = _resolve_target(
                     route, messages, budget
                 )
-                providers.check_rate(
-                    route_rate, settings.max_blended_rate / 1_000_000
-                )
+                providers.check_rate(route_rate, settings.max_blended_rate / 1_000_000)
             except providers.UnpriceableRoute:
                 if route_index < len(routes) - 1:
                     logger.warning(
                         "route %s@%s unpriceable — trying next route",
-                        route.model, route.provider,
+                        route.model,
+                        route.provider,
                     )
                     continue
                 raise
             for retry in range(MAX_ATTEMPTS):
                 try:
                     return _call_budgeted_route(
-                        route, messages, settings, route_model, route_slug,
-                        prompt_version, budget, route_index,
+                        route,
+                        messages,
+                        settings,
+                        route_model,
+                        route_slug,
+                        prompt_version,
+                        budget,
+                        route_index,
                     )
                 except SpendAttemptUnsettled as exc:
                     if (
@@ -335,33 +373,44 @@ def _call_route(
                     ):
                         # Non-recoverable error, or max retries reached for this route
                         # If this was a provably-not-sent status on the last retry, try next route
-                        if exc.recoverable and exc.status_code in _PROVABLY_NOT_SENT_STATUSES and route_index < len(routes) - 1:
+                        if (
+                            exc.recoverable
+                            and exc.status_code in _PROVABLY_NOT_SENT_STATUSES
+                            and route_index < len(routes) - 1
+                        ):
                             logger.warning(
                                 "route %s@%s provably-not-sent %s (%s) — trying next route",
-                                route.model, route.provider, exc.status_code, exc.not_sent_proof
+                                route.model,
+                                route.provider,
+                                exc.status_code,
+                                exc.not_sent_proof,
                             )
                             break  # break retry loop, continue to next route
                         raise
                     last_transient = exc
-                    time.sleep(min(2 ** retry, 30) + random.random())
+                    time.sleep(min(2**retry, 30) + random.random())
             else:
                 # All retries exhausted for this route, try next route
                 if route_index < len(routes) - 1:
                     logger.warning(
                         "route %s@%s exhausted retries — trying next route",
-                        route.model, route.provider
+                        route.model,
+                        route.provider,
                     )
                     continue
                 # Last route exhausted
-                raise last_transient if last_transient else RuntimeError("all routes exhausted retries")
+                raise (
+                    last_transient
+                    if last_transient
+                    else RuntimeError("all routes exhausted retries")
+                )
         raise last_transient if last_transient else RuntimeError("no routes configured")
 
     client = None
     try:
         client = OpenAI(base_url=route.base_url, api_key=route.api_key or "missing-key")
         is_direct_openai = (
-            route.provider == "openai"
-            and route.base_url == "https://api.openai.com/v1"
+            route.provider == "openai" and route.base_url == "https://api.openai.com/v1"
         )
         temperature = providers.chat_temperature_for_request(
             route.provider, route.base_url, model, settings.reasoning
@@ -378,8 +427,7 @@ def _call_route(
                 extra_body["reasoning"] = {"effort": settings.reasoning}
         if pin_slug is not None and not model.endswith(":free"):
             if pin_slug:
-                extra_body["provider"] = {"only": [pin_slug],
-                                          "allow_fallbacks": False}
+                extra_body["provider"] = {"only": [pin_slug], "allow_fallbacks": False}
         elif slug is not None and not model.endswith(":free"):
             # Group winner: pin the provider it was priced on. ``:free``
             # winners stay unpinned — already zero-rated, and a pin would
@@ -389,10 +437,13 @@ def _call_route(
             # Pin the cheapest provider from the live catalog; None = run
             # unpinned (see providers.provider_pin failure policy).
             pin = providers.provider_pin(
-                route.base_url, model, route.api_key or "",
+                route.base_url,
+                model,
+                route.api_key or "",
                 providers.estimate_prompt_tokens(messages),
                 allowed_providers=route.allowed_providers,
-                max_rate=settings.max_blended_rate / 1_000_000)
+                max_rate=settings.max_blended_rate / 1_000_000,
+            )
             if pin is not None:
                 extra_body.update(pin)
         if extra_body:
@@ -401,7 +452,9 @@ def _call_route(
         last_err: Exception | None = None
         for attempt in range(MAX_ATTEMPTS):
             try:
-                resp = client.chat.completions.create(**kwargs, timeout=settings.timeout_s)
+                resp = client.chat.completions.create(
+                    **kwargs, timeout=settings.timeout_s
+                )
                 content = resp.choices[0].message.content or ""
                 # Legacy path never read finish_reason (#995): a
                 # length-truncated partial must be retried/refused, never
@@ -410,14 +463,19 @@ def _call_route(
                 if finish == "length":
                     raise RuntimeError(
                         "completion truncated (finish_reason=length); "
-                        "refusing partial legacy response")
+                        "refusing partial legacy response"
+                    )
                 return content
             except Exception as e:  # noqa: BLE001 — transient provider errors, retried
                 last_err = e
                 if attempt == MAX_ATTEMPTS - 1:
                     raise
-                time.sleep(min(2 ** attempt, 30) + random.random())
-        raise last_err if last_err else RuntimeError("retry loop exited without a response")
+                time.sleep(min(2**attempt, 30) + random.random())
+        raise (
+            last_err
+            if last_err
+            else RuntimeError("retry loop exited without a response")
+        )
     finally:
         if client is not None:
             client.close()
@@ -716,14 +774,20 @@ def _safe_provider_error_context(error: Exception) -> str:
     """Expose bounded provider error identifiers without messages or payloads."""
     parts = [type(error).__name__]
     status = getattr(error, "status_code", None)
-    if isinstance(status, int) and not isinstance(status, bool) and 100 <= status <= 599:
+    if (
+        isinstance(status, int)
+        and not isinstance(status, bool)
+        and 100 <= status <= 599
+    ):
         parts.append(f"status={status}")
     for name in ("type", "code", "param"):
         value = getattr(error, name, None)
         if (
             isinstance(value, str)
             and 0 < len(value) <= 80
-            and all(char.isascii() and (char.isalnum() or char in "._-") for char in value)
+            and all(
+                char.isascii() and (char.isalnum() or char in "._-") for char in value
+            )
         ):
             parts.append(f"{name}={value}")
     return " ".join(parts)
@@ -751,14 +815,16 @@ def _budget_request_fingerprint(
         }
     except cache.UnkeyableMessages as exc:
         raise providers.UnpriceableRoute(
-            f"request is not fingerprintable: {exc}") from exc
+            f"request is not fingerprintable: {exc}"
+        ) from exc
     try:
         encoded = json.dumps(request, sort_keys=True, separators=(",", ":")).encode()
     except (TypeError, ValueError, RecursionError) as exc:
         # Fail closed (#1243): the fingerprint is the write-ahead
         # identity — never fabricate one for unserializable input.
         raise providers.UnpriceableRoute(
-            f"request is not fingerprintable: {exc}") from exc
+            f"request is not fingerprintable: {exc}"
+        ) from exc
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -778,7 +844,11 @@ def _call_budgeted_route(
         raise providers.UnpriceableRoute("budgeted model request must pin a provider")
     if is_openrouter:
         bounds = providers.provider_cost_bounds(
-            route.base_url, model, slug, route.api_key or "", route.allowed_providers,
+            route.base_url,
+            model,
+            slug,
+            route.api_key or "",
+            route.allowed_providers,
             messages=messages,
         )
     else:
@@ -1232,7 +1302,9 @@ def _recover_budgeted_response(
                         generation_id,
                         type(exc).__name__,
                     )
-                price_policy_id, quantization = providers.openrouter_attestation_identity()
+                price_policy_id, quantization = (
+                    providers.openrouter_attestation_identity()
+                )
                 # The accepted served-model names were journalled with the
                 # response, so recovery rebuilds the same attestation with no
                 # live catalog lookup. A journal written before that field
@@ -1306,10 +1378,14 @@ def _recover_budgeted_response(
                 if (
                     requested_model not in route.models
                     or identity.get("temperature") != temperature
-                    or (usage_basis and (prompt_tokens is None or completion_tokens is None))
+                    or (
+                        usage_basis
+                        and (prompt_tokens is None or completion_tokens is None)
+                    )
                     or identity.get("request_fingerprint") != expected_fingerprint
                     or identity.get("max_prompt_tokens") != bounds.max_prompt_tokens
-                    or identity.get("max_completion_tokens") != budget.max_completion_tokens
+                    or identity.get("max_completion_tokens")
+                    != budget.max_completion_tokens
                     or identity.get("completion_limit_parameter")
                     != bounds.completion_limit_parameter
                     or identity.get("price_policy_id") != bounds.price_policy_id
@@ -1322,14 +1398,21 @@ def _recover_budgeted_response(
                     }
                     or not isinstance(identity.get("attestation_valid"), bool)
                 ):
-                    raise ValueError("saved OpenAI response identity does not match the request")
+                    raise ValueError(
+                        "saved OpenAI response identity does not match the request"
+                    )
                 saved_cost = Decimal(str(identity.get("actual_cost_usd")))
                 if not saved_cost.is_finite():
                     raise ValueError("saved OpenAI usage cost is unavailable")
-                if identity.get("cost_basis") == "conservative_uncached_usage_upper_bound":
+                if (
+                    identity.get("cost_basis")
+                    == "conservative_uncached_usage_upper_bound"
+                ):
                     actual_cost = bounds.upper_charge(prompt_tokens, completion_tokens)
                     if saved_cost != actual_cost:
-                        raise ValueError("saved OpenAI usage cost does not match its price bound")
+                        raise ValueError(
+                            "saved OpenAI usage cost does not match its price bound"
+                        )
                 else:
                     # The usage was never verifiable, so the spend was
                     # settled at the reservation maximum, which bounds the
@@ -1483,8 +1566,12 @@ def chat(
     chain until its spend is reconciled.
     """
     routes = settings.routes or (
-        Route(provider="legacy", base_url=settings.base_url,
-              models=(settings.model,), api_key=settings.api_key),
+        Route(
+            provider="legacy",
+            base_url=settings.base_url,
+            models=(settings.model,),
+            api_key=settings.api_key,
+        ),
     )
     if budget is not None:
         cached = _recover_budgeted_response(
@@ -1492,8 +1579,7 @@ def chat(
         )
         if cached is not None:
             return cached
-    or_route = next((r for r in routes
-                     if providers.is_openrouter(r.base_url)), None)
+    or_route = next((r for r in routes if providers.is_openrouter(r.base_url)), None)
     if or_route is not None and budget is None:
         try:
             batch.reconcile(or_route.base_url, or_route.api_key)
@@ -1513,7 +1599,8 @@ def chat(
             probe_model, probe_slug = None, None
             try:
                 probe_model, probe_slug, _probe_rate = _resolve_target(
-                    route, messages, None)
+                    route, messages, None
+                )
             except Exception as e:  # noqa: BLE001 — degrade, send path decides
                 logger.debug("pre-sweep target resolution failed (%s)", e)
             # Sweep every member: the winner under its resolved pin,
@@ -1534,23 +1621,29 @@ def chat(
                     # then re-raise in the send path if uncached.
                     try:
                         member_pin = _pin_slug(
-                            route, member, settings, messages, probe_slug)
+                            route, member, settings, messages, probe_slug
+                        )
                     except Exception:  # noqa: BLE001 — defer to send gate
                         member_pin = ""
                     resolved_pin = member_pin
                 else:
                     try:
-                        member_pin = _pin_slug(
-                            route, member, settings, messages, None)
+                        member_pin = _pin_slug(route, member, settings, messages, None)
                     except Exception:  # noqa: BLE001 — catalog: unpinned
                         member_pin = ""
                 try:
-                    hit = cache.read(cache.cache_key(
-                        member, prompt_version, settings.reasoning,
-                        messages,
-                        route=_route_cache_identity(
-                            route, member, settings.reasoning),
-                        pin=member_pin))
+                    hit = cache.read(
+                        cache.cache_key(
+                            member,
+                            prompt_version,
+                            settings.reasoning,
+                            messages,
+                            route=_route_cache_identity(
+                                route, member, settings.reasoning
+                            ),
+                            pin=member_pin,
+                        )
+                    )
                 except cache.UnkeyableMessages:
                     # Hostile messages (#1243): unkeyable input is a
                     # cache miss, never a chat()-killing crash — the
@@ -1587,15 +1680,22 @@ def chat(
             if exc.recoverable and exc.status_code in _PROVABLY_NOT_SENT_STATUSES:
                 logger.warning(
                     "route %s@%s provably-not-sent %s (%s) — trying next route",
-                    route.model, route.provider, exc.status_code, exc.not_sent_proof
+                    route.model,
+                    route.provider,
+                    exc.status_code,
+                    exc.not_sent_proof,
                 )
                 last_err = exc
                 continue
             raise
         except Exception as e:  # noqa: BLE001 — try the next route in the chain
             last_err = e
-            logger.warning("route %s@%s failed (%s) — trying next route",
-                           route.model, route.provider, e)
+            logger.warning(
+                "route %s@%s failed (%s) — trying next route",
+                route.model,
+                route.provider,
+                e,
+            )
             continue
         if budget is None:
             # Only the legacy path writes the ordinary response cache
@@ -1608,14 +1708,19 @@ def chat(
             # is durable via the budget ledger's attested response
             # (_recover_budgeted_response), which never touches this
             # cache; unkeyable messages simply never cache (#1243).
-            write_pin = sweep_pin or _pin_slug(route, model, settings,
-                                               messages, slug)
+            write_pin = sweep_pin or _pin_slug(route, model, settings, messages, slug)
             try:
-                cache.write(cache.cache_key(model, prompt_version,
-                                            settings.reasoning, messages,
-                                            route=_route_cache_identity(
-                                                route, model, settings.reasoning),
-                                            pin=write_pin), content)
+                cache.write(
+                    cache.cache_key(
+                        model,
+                        prompt_version,
+                        settings.reasoning,
+                        messages,
+                        route=_route_cache_identity(route, model, settings.reasoning),
+                        pin=write_pin,
+                    ),
+                    content,
+                )
             except cache.UnkeyableMessages:
                 pass
         return content

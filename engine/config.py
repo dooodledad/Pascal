@@ -4,6 +4,7 @@ Loads a plain KEY=VALUE .env (no shell semantics) into os.environ without
 overwriting real environment variables, then resolves settings. The API key
 is never logged or printed.
 """
+
 from __future__ import annotations
 
 import json
@@ -19,7 +20,7 @@ from urllib.parse import urlsplit
 
 def _parse_category_thresholds() -> dict | None:
     """Parse REVIEW_CATEGORY_THRESHOLDS env var as JSON mapping category->threshold.
-    
+
     Example: '{"style": 0.3, "formatting": 0.3, "correctness": 0.5, "security": 0.5}'
     Returns None if not set or empty. Individual invalid entries are
     skipped with a warning (fail-closed per entry): one mistyped key
@@ -37,16 +38,23 @@ def _parse_category_thresholds() -> dict | None:
             # Skip (loudly) any entry that is not a real number in
             # [0, 1] — booleans (#370), strings, out-of-range numbers —
             # rather than discarding the whole mapping (#948).
-            if isinstance(v, bool) or not isinstance(v, (int, float)) or not (0 <= v <= 1):
+            if (
+                isinstance(v, bool)
+                or not isinstance(v, (int, float))
+                or not (0 <= v <= 1)
+            ):
                 logging.getLogger(__name__).warning(
                     "REVIEW_CATEGORY_THRESHOLDS: skipping invalid entry %r=%r "
-                    "(must be a number in [0, 1])", k, v,
+                    "(must be a number in [0, 1])",
+                    k,
+                    v,
                 )
                 continue
             thresholds[str(k)] = float(v)
         return thresholds or None
     except (json.JSONDecodeError, ValueError):
         return None
+
 
 _DEFAULT_EXPERT_CATEGORIES = ("correctness", "security", "performance")
 
@@ -216,8 +224,11 @@ def _validate_base_url(value: str, env_name: str) -> str:
     the SDK does not.
     """
     parts = urlsplit(value)
-    if (parts.scheme not in ("http", "https") or not parts.netloc
-            or any(c.isspace() for c in value)):
+    if (
+        parts.scheme not in ("http", "https")
+        or not parts.netloc
+        or any(c.isspace() for c in value)
+    ):
         raise ValueError(
             f"{env_name} must be an http(s) URL with a host, got {value!r}"
         )
@@ -237,8 +248,9 @@ def _models_of(spec: RouteSpec) -> tuple[str, ...]:
     """The spec's model ids, stripped and de-duplicated, order kept."""
     if isinstance(spec.model, str):
         return (spec.model,)
-    return tuple(dict.fromkeys(
-        str(m).strip() for m in spec.model if str(m or "").strip()))
+    return tuple(
+        dict.fromkeys(str(m).strip() for m in spec.model if str(m or "").strip())
+    )
 
 
 def _hatch_default_model(base_url: str) -> str:
@@ -254,8 +266,11 @@ def _hatch_default_model(base_url: str) -> str:
     instead of the missing pin.
     """
     spec = next((s for s in ROUTES if s.base_url == base_url), None)
-    models = _models_of(spec) if spec is not None else (
-        _models_of(ROUTES[0]) if ROUTES else ())
+    models = (
+        _models_of(spec)
+        if spec is not None
+        else (_models_of(ROUTES[0]) if ROUTES else ())
+    )
     if not models:
         raise ValueError(
             "REVIEW_BASE_URL hatch with no pin-able model: set REVIEW_MODEL "
@@ -339,19 +354,32 @@ def _keyed_routes() -> list[Route]:
         models = _models_of(spec)
         if not models:
             raise ValueError(
-                f"ROUTES entry {spec.provider}@{spec.base_url} lists no models")
+                f"ROUTES entry {spec.provider}@{spec.base_url} lists no models"
+            )
         api_key = os.environ.get(spec.key_env, "").strip() if spec.key_env else ""
         if spec.key_env and not api_key:
             continue
         if len(models) > 1 and providers.is_openrouter(spec.base_url):
-            keyed.append(Route(provider=spec.provider, base_url=spec.base_url,
-                               models=models, api_key=api_key,
-                               allowed_providers=spec.allowed_providers))
+            keyed.append(
+                Route(
+                    provider=spec.provider,
+                    base_url=spec.base_url,
+                    models=models,
+                    api_key=api_key,
+                    allowed_providers=spec.allowed_providers,
+                )
+            )
         else:
-            keyed.extend(Route(provider=spec.provider, base_url=spec.base_url,
-                               models=(m,), api_key=api_key,
-                               allowed_providers=spec.allowed_providers)
-                         for m in models)
+            keyed.extend(
+                Route(
+                    provider=spec.provider,
+                    base_url=spec.base_url,
+                    models=(m,),
+                    api_key=api_key,
+                    allowed_providers=spec.allowed_providers,
+                )
+                for m in models
+            )
     return keyed
 
 
@@ -387,8 +415,14 @@ def _resolve_routes(
         if not key:
             key = os.environ.get("OPENROUTER_API_KEY", "").strip()
         resolved_model = (model or "").strip() or _hatch_default_model(base_url)
-        return (Route(provider="explicit", base_url=base_url,
-                      models=(resolved_model,), api_key=key),)
+        return (
+            Route(
+                provider="explicit",
+                base_url=base_url,
+                models=(resolved_model,),
+                api_key=key,
+            ),
+        )
 
     if model:
         entry = next((s for s in ROUTES if model in _models_of(s)), None)
@@ -428,7 +462,9 @@ def _resolve_routes(
             return (local,)
         raise ValueError(
             "no route in the Hermes model set has a key — set one of "
-            + ", ".join(sorted({s.key_env for s in ROUTES if s.key_env} | {"LOCAL_API_KEY"}))
+            + ", ".join(
+                sorted({s.key_env for s in ROUTES if s.key_env} | {"LOCAL_API_KEY"})
+            )
             + " in the project .env"
         )
     # Local fallback (#local-fallback): with LOCAL_API_KEY configured, the
@@ -598,7 +634,9 @@ class Settings:
     pass_mode: str = "single"  # "single" | "per_file" | "checklist" | "experts"
     expert_categories: tuple[str, ...] = _DEFAULT_EXPERT_CATEGORIES
     category_thresholds: dict | None = None
-    max_comments: int | None = None  # per-repo cap from .pascal/review.toml; None = uncapped
+    max_comments: int | None = (
+        None  # per-repo cap from .pascal/review.toml; None = uncapped
+    )
 
     def __post_init__(self) -> None:
         for name in (
@@ -639,8 +677,10 @@ class Settings:
                 high is not None and value > high
             ):
                 msg = (
-                    f"{name} must be in ({low}, {high}]" if exclusive and high is not None
-                    else f"{name} must be in ({low}, +inf)" if exclusive
+                    f"{name} must be in ({low}, {high}]"
+                    if exclusive and high is not None
+                    else f"{name} must be in ({low}, +inf)"
+                    if exclusive
                     else f"{name} must be in [{low}, {high}]"
                     if high is not None
                     else f"{name} must be >= {low}"
@@ -661,10 +701,7 @@ class Settings:
                     )
                 except (TypeError, OverflowError):
                     finite = False
-                if (
-                    not finite
-                    or not 0.0 <= thresh <= 1.0
-                ):
+                if not finite or not 0.0 <= thresh <= 1.0:
                     raise ValueError(
                         f"category_thresholds[{cat!r}] must be a finite "
                         f"number in [0, 1], got {thresh!r}"
@@ -683,10 +720,17 @@ class Settings:
         # default trio (different prompts, up to 3x billed passes).
         from .prompt import EXPERT_SYSTEMS  # local: config stays importable without it
 
-        deduped = tuple(dict.fromkeys(
-            c.strip().lower() for c in self.expert_categories
-            if isinstance(c, str) and c.strip()
-        )) if isinstance(self.expert_categories, (tuple, list)) else ()
+        deduped = (
+            tuple(
+                dict.fromkeys(
+                    c.strip().lower()
+                    for c in self.expert_categories
+                    if isinstance(c, str) and c.strip()
+                )
+            )
+            if isinstance(self.expert_categories, (tuple, list))
+            else ()
+        )
         unknown = [c for c in deduped if c not in EXPERT_SYSTEMS]
         if unknown:
             raise ValueError(
@@ -719,7 +763,10 @@ class Settings:
             raise ValueError(
                 "verify_exec_cmd must be a non-empty string of at most 500 chars or None"
             )
-        if not isinstance(self.pass_mode, str) or self.pass_mode not in KNOWN_PASS_MODES:
+        if (
+            not isinstance(self.pass_mode, str)
+            or self.pass_mode not in KNOWN_PASS_MODES
+        ):
             raise ValueError(
                 f"unknown pass_mode {self.pass_mode!r}: expected one of "
                 f"{sorted(KNOWN_PASS_MODES)}"
@@ -787,9 +834,7 @@ class Settings:
             max_blended_rate=(
                 max_blended_rate
                 if max_blended_rate is not None
-                else _env_float(
-                    "REVIEW_MAX_BLENDED_RATE", DEFAULT_MAX_BLENDED_RATE
-                )
+                else _env_float("REVIEW_MAX_BLENDED_RATE", DEFAULT_MAX_BLENDED_RATE)
             ),
             batch_wait_s=(
                 batch_wait_s
@@ -802,7 +847,8 @@ class Settings:
             verify_exec_cmd=(
                 os.environ.get("REVIEW_VERIFY_EXEC_CMD", "").strip() or None
             ),
-            prompt_version=os.environ.get("REVIEW_PROMPT_VERSION") or default_prompt_version,
+            prompt_version=os.environ.get("REVIEW_PROMPT_VERSION")
+            or default_prompt_version,
             pass_mode=os.environ.get("REVIEW_PASS_MODE") or "single",
             expert_categories=_parse_expert_categories(),
             category_thresholds=_parse_category_thresholds(),

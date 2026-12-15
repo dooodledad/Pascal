@@ -252,7 +252,11 @@ def run_check(
             reader.join(timeout=2)
     if timed_out:
         return ExecutionResult(
-            tuple(argv), None, sink.get("out", ""), sink.get("err", ""), True,
+            tuple(argv),
+            None,
+            sink.get("out", ""),
+            sink.get("err", ""),
+            True,
             capture_incomplete=capture_incomplete,
         )
     return ExecutionResult(

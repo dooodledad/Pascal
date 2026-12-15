@@ -1,4 +1,5 @@
 """TDD for engine.client: caching, lazy SDK import, and route fallthrough."""
+
 import json
 import sys
 import types
@@ -15,11 +16,24 @@ from engine.config import Route, Settings
 
 def _settings(reasoning=None, routes=None, max_rate=0.3):
     if routes is None:
-        routes = (Route(provider="t", base_url="https://example.invalid/v1",
-                        api_key="k", models=("m",)),)
-    return Settings(base_url=routes[0].base_url, api_key=routes[0].api_key,
-                    model=routes[0].model, min_confidence=0.7, allow_nits=False,
-                    reasoning=reasoning, routes=routes, max_blended_rate=max_rate)
+        routes = (
+            Route(
+                provider="t",
+                base_url="https://example.invalid/v1",
+                api_key="k",
+                models=("m",),
+            ),
+        )
+    return Settings(
+        base_url=routes[0].base_url,
+        api_key=routes[0].api_key,
+        model=routes[0].model,
+        min_confidence=0.7,
+        allow_nits=False,
+        reasoning=reasoning,
+        routes=routes,
+        max_blended_rate=max_rate,
+    )
 
 
 class _FakeCompletions:
@@ -27,11 +41,11 @@ class _FakeCompletions:
         self.store = store
 
     def create(self, **kwargs):
-        self.store.update(kwargs)          # capture timeout etc. for assertions
+        self.store.update(kwargs)  # capture timeout etc. for assertions
         self.store["n"] = self.store.get("n", 0) + 1
         return types.SimpleNamespace(
-            choices=[types.SimpleNamespace(
-                message=types.SimpleNamespace(content="[]"))])
+            choices=[types.SimpleNamespace(message=types.SimpleNamespace(content="[]"))]
+        )
 
 
 def _install_fake_openai(monkeypatch, store):
@@ -39,8 +53,7 @@ def _install_fake_openai(monkeypatch, store):
 
     class _FakeClient:
         def __init__(self, **kwargs):
-            self.chat = types.SimpleNamespace(
-                completions=_FakeCompletions(store))
+            self.chat = types.SimpleNamespace(completions=_FakeCompletions(store))
 
         def close(self):
             store["closed"] = store.get("closed", 0) + 1
@@ -63,9 +76,7 @@ def test_legacy_client_closed_on_success_and_on_exhausted_retries(
     failing = {"n": 0}
     _install_failing_openai(monkeypatch, failing, fail_n=99)
     with pytest.raises(Exception):
-        client_mod.chat(
-            [{"role": "user", "content": "other"}], _settings(), "v1"
-        )
+        client_mod.chat([{"role": "user", "content": "other"}], _settings(), "v1")
     assert failing["closed"] == 1
 
 
@@ -78,7 +89,7 @@ def test_cache_hit_skips_api(tmp_path, monkeypatch):
     first = client_mod.chat(msgs, _settings(), "v1")
     second = client_mod.chat(msgs, _settings(), "v1")
     assert first == second == "[]"
-    assert calls["n"] == 1                      # second call served from cache
+    assert calls["n"] == 1  # second call served from cache
     assert (tmp_path / "data/cache").exists()
 
 
@@ -102,7 +113,7 @@ def test_reasoning_level_change_misses_cache(tmp_path, monkeypatch):
     msgs = [{"role": "user", "content": "hi"}]
     client_mod.chat(msgs, _settings(reasoning="low"), "v1")
     client_mod.chat(msgs, _settings(reasoning="medium"), "v1")
-    assert calls["n"] == 2                      # not served from the low cache
+    assert calls["n"] == 2  # not served from the low cache
 
 
 def test_request_timeout_is_passed(tmp_path, monkeypatch):
@@ -133,8 +144,14 @@ def test_timeout_env_override(tmp_path, monkeypatch):
     """Higher effort levels need longer timeouts; the run must be able to
     raise it without a code change."""
     monkeypatch.chdir(tmp_path)  # isolate from the project .env
-    for var in ("REVIEW_MODEL", "REVIEW_BASE_URL", "REVIEW_API_KEY",
-                "NOUS_API_KEY", "OPENROUTER_API_KEY", "CROWLLM_API_KEY"):
+    for var in (
+        "REVIEW_MODEL",
+        "REVIEW_BASE_URL",
+        "REVIEW_API_KEY",
+        "NOUS_API_KEY",
+        "OPENROUTER_API_KEY",
+        "CROWLLM_API_KEY",
+    ):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("CROWLLM_API_KEY", "crow")
     monkeypatch.setenv("REVIEW_TIMEOUT_S", "2400")
@@ -155,8 +172,8 @@ class _FailingCompletions:
         if self.store["n"] <= self.fail_n:
             raise RuntimeError(f"boom {self.store['n']}")
         return types.SimpleNamespace(
-            choices=[types.SimpleNamespace(
-                message=types.SimpleNamespace(content="[]"))])
+            choices=[types.SimpleNamespace(message=types.SimpleNamespace(content="[]"))]
+        )
 
 
 def _install_failing_openai(monkeypatch, store, fail_n):
@@ -165,7 +182,8 @@ def _install_failing_openai(monkeypatch, store, fail_n):
     class _FakeClient:
         def __init__(self, **kwargs):
             self.chat = types.SimpleNamespace(
-                completions=_FailingCompletions(store, fail_n))
+                completions=_FailingCompletions(store, fail_n)
+            )
 
         def close(self):
             store["closed"] = store.get("closed", 0) + 1
@@ -180,21 +198,33 @@ def test_route_failure_falls_through_to_next_route(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     calls = {"n": 0}
     routes = (
-        Route(provider="dead", base_url="https://dead.invalid/v1",
-              api_key="k1", models=("dead-model",)),
-        Route(provider="live", base_url="https://live.invalid/v1",
-              api_key="k2", models=("live-model",)),
+        Route(
+            provider="dead",
+            base_url="https://dead.invalid/v1",
+            api_key="k1",
+            models=("dead-model",),
+        ),
+        Route(
+            provider="live",
+            base_url="https://live.invalid/v1",
+            api_key="k2",
+            models=("live-model",),
+        ),
     )
     # fail_n=6 exhausts the dead route's MAX_ATTEMPTS; call 7 hits the live route
     _install_failing_openai(monkeypatch, calls, fail_n=6)
     msgs = [{"role": "user", "content": "hi"}]
     out = client_mod.chat(msgs, _settings(routes=routes), "v1")
     assert out == "[]"
-    assert calls["n"] == 7                       # 6 failures + 1 success
+    assert calls["n"] == 7  # 6 failures + 1 success
     # cached under the live model, not the dead one
     live_key = cache.cache_key(
-        "live-model", "v1", None, msgs,
-        route=client_mod._route_cache_identity(routes[1], "live-model", None))
+        "live-model",
+        "v1",
+        None,
+        msgs,
+        route=client_mod._route_cache_identity(routes[1], "live-model", None),
+    )
     assert (tmp_path / "data" / "cache" / f"{live_key}.json").exists()
 
 
@@ -202,16 +232,25 @@ def test_all_routes_failing_raises(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     calls = {"n": 0}
     routes = (
-        Route(provider="dead", base_url="https://dead.invalid/v1",
-              api_key="k1", models=("dead-model",)),
-        Route(provider="dead2", base_url="https://dead2.invalid/v1",
-              api_key="k2", models=("dead2-model",)),
+        Route(
+            provider="dead",
+            base_url="https://dead.invalid/v1",
+            api_key="k1",
+            models=("dead-model",),
+        ),
+        Route(
+            provider="dead2",
+            base_url="https://dead2.invalid/v1",
+            api_key="k2",
+            models=("dead2-model",),
+        ),
     )
     _install_failing_openai(monkeypatch, calls, fail_n=10**9)
     with pytest.raises(RuntimeError, match="boom"):
-        client_mod.chat([{"role": "user", "content": "hi"}],
-                        _settings(routes=routes), "v1")
-    assert calls["n"] == 12                      # both routes fully retried
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], _settings(routes=routes), "v1"
+        )
+    assert calls["n"] == 12  # both routes fully retried
 
 
 def test_cached_route_skips_api_without_falling_through(tmp_path, monkeypatch):
@@ -221,20 +260,31 @@ def test_cached_route_skips_api_without_falling_through(tmp_path, monkeypatch):
     _install_fake_openai(monkeypatch, calls)
     msgs = [{"role": "user", "content": "hi"}]
     routes = (
-        Route(provider="a", base_url="https://a.invalid/v1", api_key="k", models=("m",)),
-        Route(provider="b", base_url="https://b.invalid/v1", api_key="k", models=("m2",)),
+        Route(
+            provider="a", base_url="https://a.invalid/v1", api_key="k", models=("m",)
+        ),
+        Route(
+            provider="b", base_url="https://b.invalid/v1", api_key="k", models=("m2",)
+        ),
     )
     client_mod.chat(msgs, _settings(routes=routes), "v1")
     n_after_first = calls["n"]
     client_mod.chat(msgs, _settings(routes=routes), "v1")
-    assert calls["n"] == n_after_first            # second call served from cache
+    assert calls["n"] == n_after_first  # second call served from cache
 
 
 # ── cheapest-provider pin (engine/providers.py) ───────────────────────
 
+
 def _or_route():
-    return (Route(provider="openrouter", base_url="https://openrouter.ai/api/v1",
-                  api_key="k", models=("m",)),)
+    return (
+        Route(
+            provider="openrouter",
+            base_url="https://openrouter.ai/api/v1",
+            api_key="k",
+            models=("m",),
+        ),
+    )
 
 
 def test_pin_travels_in_extra_body_not_top_level(tmp_path, monkeypatch):
@@ -245,13 +295,20 @@ def test_pin_travels_in_extra_body_not_top_level(tmp_path, monkeypatch):
     seen = {}
     _install_fake_openai(monkeypatch, seen)
     monkeypatch.setattr(
-        client_mod.providers, "provider_pin",
-        lambda *a, **kw: {"provider": {"only": ["Cheap"], "allow_fallbacks": False}})
+        client_mod.providers,
+        "provider_pin",
+        lambda *a, **kw: {"provider": {"only": ["Cheap"], "allow_fallbacks": False}},
+    )
 
-    client_mod.chat([{"role": "user", "content": "hi"}], _settings(routes=_or_route()), "v1")
+    client_mod.chat(
+        [{"role": "user", "content": "hi"}], _settings(routes=_or_route()), "v1"
+    )
 
     assert "provider" not in seen, "provider leaked as a top-level kwarg"
-    assert seen["extra_body"]["provider"] == {"only": ["Cheap"], "allow_fallbacks": False}
+    assert seen["extra_body"]["provider"] == {
+        "only": ["Cheap"],
+        "allow_fallbacks": False,
+    }
 
 
 def test_pin_merges_with_reasoning(tmp_path, monkeypatch):
@@ -260,11 +317,16 @@ def test_pin_merges_with_reasoning(tmp_path, monkeypatch):
     seen = {}
     _install_fake_openai(monkeypatch, seen)
     monkeypatch.setattr(
-        client_mod.providers, "provider_pin",
-        lambda *a, **kw: {"provider": {"only": ["Cheap"], "allow_fallbacks": False}})
+        client_mod.providers,
+        "provider_pin",
+        lambda *a, **kw: {"provider": {"only": ["Cheap"], "allow_fallbacks": False}},
+    )
 
-    client_mod.chat([{"role": "user", "content": "hi"}],
-                    _settings(reasoning="medium", routes=_or_route()), "v1")
+    client_mod.chat(
+        [{"role": "user", "content": "hi"}],
+        _settings(reasoning="medium", routes=_or_route()),
+        "v1",
+    )
 
     assert seen["extra_body"] == {
         "reasoning": {"effort": "medium"},
@@ -279,7 +341,9 @@ def test_pin_absent_leaves_no_extra_body(tmp_path, monkeypatch):
     _install_fake_openai(monkeypatch, seen)
     monkeypatch.setattr(client_mod.providers, "provider_pin", lambda *a, **kw: None)
 
-    client_mod.chat([{"role": "user", "content": "hi"}], _settings(routes=_or_route()), "v1")
+    client_mod.chat(
+        [{"role": "user", "content": "hi"}], _settings(routes=_or_route()), "v1"
+    )
 
     assert "extra_body" not in seen
 
@@ -380,10 +444,17 @@ def test_non_openrouter_route_never_queries_catalog(tmp_path, monkeypatch):
 
     def fail(*a, **kw):
         raise AssertionError("catalog queried for a non-OpenRouter route")
+
     monkeypatch.setattr(client_mod.providers, "provider_pin", fail)
 
-    routes = (Route(provider="nvidia", base_url="https://integrate.api.nvidia.com/v1",
-                    api_key="k", models=("m",)),)
+    routes = (
+        Route(
+            provider="nvidia",
+            base_url="https://integrate.api.nvidia.com/v1",
+            api_key="k",
+            models=("m",),
+        ),
+    )
     client_mod.chat([{"role": "user", "content": "hi"}], _settings(routes=routes), "v1")
     assert calls["n"] == 1
 
@@ -414,36 +485,51 @@ def test_direct_openai_reasoning_omits_temperature_and_uses_native_effort(
 
 # ── route groups (lists of models/providers) ──────────────────────────
 
-def _group_route(models, provider="openrouter",
-                 base_url="https://openrouter.ai/api/v1"):
-    return Route(provider=provider, base_url=base_url, api_key="k",
-                 models=tuple(models))
+
+def _group_route(
+    models, provider="openrouter", base_url="https://openrouter.ai/api/v1"
+):
+    return Route(
+        provider=provider, base_url=base_url, api_key="k", models=tuple(models)
+    )
 
 
 def test_group_selects_cheapest_pins_provider_and_caches_under_it(
-        tmp_path, monkeypatch):
+    tmp_path, monkeypatch
+):
     """The group answer must be cached under the member that answered —
     never under the group's first entry."""
     monkeypatch.chdir(tmp_path)
     seen = {}
     _install_fake_openai(monkeypatch, seen)
-    monkeypatch.setattr(client_mod.providers, "select_target",
-                        lambda *a, **kw: ("pricey-model", "Cheap", 0.0000001))
+    monkeypatch.setattr(
+        client_mod.providers,
+        "select_target",
+        lambda *a, **kw: ("pricey-model", "Cheap", 0.0000001),
+    )
 
-    client_mod.chat([{"role": "user", "content": "hi"}],
-                    _settings(routes=(_group_route(["cheap-model", "pricey-model"]),)),
-                    "v1")
+    client_mod.chat(
+        [{"role": "user", "content": "hi"}],
+        _settings(routes=(_group_route(["cheap-model", "pricey-model"]),)),
+        "v1",
+    )
 
     assert seen["model"] == "pricey-model"
-    assert seen["extra_body"]["provider"] == {"only": ["Cheap"],
-                                              "allow_fallbacks": False}
+    assert seen["extra_body"]["provider"] == {
+        "only": ["Cheap"],
+        "allow_fallbacks": False,
+    }
     _route = _group_route(["cheap-model", "pricey-model"])
     # Union of #981 (pin="Cheap") and #982 (route identity): the sweep
     # reads and the send writes both components.
-    key = cache.cache_key("pricey-model", "v1", None,
-                          [{"role": "user", "content": "hi"}],
-                          route=client_mod._route_cache_identity(_route, "pricey-model", None),
-                          pin="Cheap")
+    key = cache.cache_key(
+        "pricey-model",
+        "v1",
+        None,
+        [{"role": "user", "content": "hi"}],
+        route=client_mod._route_cache_identity(_route, "pricey-model", None),
+        pin="Cheap",
+    )
     assert (tmp_path / "data" / "cache" / f"{key}.json").exists()
 
 
@@ -451,11 +537,17 @@ def test_group_free_winner_stays_unpinned(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     seen = {}
     _install_fake_openai(monkeypatch, seen)
-    monkeypatch.setattr(client_mod.providers, "select_target",
-                        lambda *a, **kw: ("free-model:free", "Whatever", 0.0))
+    monkeypatch.setattr(
+        client_mod.providers,
+        "select_target",
+        lambda *a, **kw: ("free-model:free", "Whatever", 0.0),
+    )
 
-    client_mod.chat([{"role": "user", "content": "hi"}],
-                    _settings(routes=(_group_route(["free-model:free"]),)), "v1")
+    client_mod.chat(
+        [{"role": "user", "content": "hi"}],
+        _settings(routes=(_group_route(["free-model:free"]),)),
+        "v1",
+    )
 
     assert seen["model"] == "free-model:free"
     assert "provider" not in seen.get("extra_body", {})
@@ -467,14 +559,25 @@ def test_group_over_budget_falls_through_to_next_route(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     seen = {}
     _install_fake_openai(monkeypatch, seen)
-    monkeypatch.setattr(client_mod.providers, "select_target",
-                        lambda *a, **kw: ("pricey-model", "P", 0.0000005))  # $0.50/M
-    routes = (_group_route(["cheap-model", "pricey-model"]),
-              _group_route(["fallback-model"], provider="nvidia",
-                           base_url="https://integrate.api.nvidia.com/v1"))
+    monkeypatch.setattr(
+        client_mod.providers,
+        "select_target",
+        lambda *a, **kw: ("pricey-model", "P", 0.0000005),
+    )  # $0.50/M
+    routes = (
+        _group_route(["cheap-model", "pricey-model"]),
+        _group_route(
+            ["fallback-model"],
+            provider="nvidia",
+            base_url="https://integrate.api.nvidia.com/v1",
+        ),
+    )
 
-    out = client_mod.chat([{"role": "user", "content": "hi"}],
-                          _settings(routes=routes, max_rate=0.3), "v1")
+    out = client_mod.chat(
+        [{"role": "user", "content": "hi"}],
+        _settings(routes=routes, max_rate=0.3),
+        "v1",
+    )
 
     assert out == "[]"
     assert seen["model"] == "fallback-model"
@@ -486,30 +589,42 @@ def test_group_all_over_budget_raises(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     calls = {"n": 0}
     _install_fake_openai(monkeypatch, calls)
-    monkeypatch.setattr(client_mod.providers, "select_target",
-                        lambda *a, **kw: ("pricey-model", "P", 0.0000005))
+    monkeypatch.setattr(
+        client_mod.providers,
+        "select_target",
+        lambda *a, **kw: ("pricey-model", "P", 0.0000005),
+    )
 
     with pytest.raises(providers.OverBudgetError):
-        client_mod.chat([{"role": "user", "content": "hi"}],
-                        _settings(routes=(_group_route(["m/a", "pricey-model"],),
-                                          ), max_rate=0.3), "v1")
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}],
+            _settings(
+                routes=(
+                    _group_route(
+                        ["m/a", "pricey-model"],
+                    ),
+                ),
+                max_rate=0.3,
+            ),
+            "v1",
+        )
     assert calls["n"] == 0  # refused before any RPC
 
 
-def test_group_without_eligible_endpoint_degrades_to_first_model(
-        tmp_path, monkeypatch):
+def test_group_without_eligible_endpoint_degrades_to_first_model(tmp_path, monkeypatch):
     """Selection needs a readable catalog; when nothing ranks, the group's
     first model runs unpinned — availability beats optimality, same as the
     single-model unpinned degradation."""
     monkeypatch.chdir(tmp_path)
     seen = {}
     _install_fake_openai(monkeypatch, seen)
-    monkeypatch.setattr(client_mod.providers, "select_target",
-                        lambda *a, **kw: None)
+    monkeypatch.setattr(client_mod.providers, "select_target", lambda *a, **kw: None)
 
-    client_mod.chat([{"role": "user", "content": "hi"}],
-                    _settings(routes=(_group_route(["first-model", "second-model"]),)),
-                    "v1")
+    client_mod.chat(
+        [{"role": "user", "content": "hi"}],
+        _settings(routes=(_group_route(["first-model", "second-model"]),)),
+        "v1",
+    )
 
     assert seen["model"] == "first-model"
     assert "provider" not in seen.get("extra_body", {})
@@ -524,10 +639,16 @@ def test_group_on_non_openrouter_never_ranks(tmp_path, monkeypatch):
 
     def fail(*a, **kw):
         raise AssertionError("catalog queried for a non-OpenRouter group")
+
     monkeypatch.setattr(client_mod.providers, "select_target", fail)
 
-    routes = (_group_route(["first-model", "second-model"], provider="nvidia",
-                           base_url="https://integrate.api.nvidia.com/v1"),)
+    routes = (
+        _group_route(
+            ["first-model", "second-model"],
+            provider="nvidia",
+            base_url="https://integrate.api.nvidia.com/v1",
+        ),
+    )
     client_mod.chat([{"role": "user", "content": "hi"}], _settings(routes=routes), "v1")
     assert seen["model"] == "first-model"
 
@@ -541,11 +662,15 @@ def test_single_model_openrouter_over_cap_raises(tmp_path, monkeypatch):
 
     def over(*a, **kw):
         raise providers.OverBudgetError("cheapest blended rate exceeds cap")
+
     monkeypatch.setattr(client_mod.providers, "provider_pin", over)
 
     with pytest.raises(providers.OverBudgetError):
-        client_mod.chat([{"role": "user", "content": "hi"}],
-                        _settings(routes=_or_route(), max_rate=0.3), "v1")
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}],
+            _settings(routes=_or_route(), max_rate=0.3),
+            "v1",
+        )
     assert calls["n"] == 0
 
 
@@ -556,9 +681,14 @@ def _seed_cache(tmp_path, model, prompt_version, reasoning, messages, content):
     # unpriceable in tests, so they resolve unpinned). See
     # client._pin_slug / client._route_cache_identity.
     route = _group_route([model])
-    key = cache.cache_key(model, prompt_version, reasoning, messages,
-                          route=client_mod._route_cache_identity(route, model, reasoning),
-                          pin="")
+    key = cache.cache_key(
+        model,
+        prompt_version,
+        reasoning,
+        messages,
+        route=client_mod._route_cache_identity(route, model, reasoning),
+        pin="",
+    )
     d = tmp_path / "data" / "cache"
     d.mkdir(parents=True, exist_ok=True)
     (d / f"{key}.json").write_text(json.dumps({"content": content}))
@@ -573,17 +703,25 @@ def test_pin_flip_misses_cached_entry(tmp_path, monkeypatch):
     route = _or_route()
     # provider_pin flips between calls via a mutable holder
     holder = {"slug": "ProviderA"}
+
     def pin_stub(*a, **kw):
         return {"provider": {"only": [holder["slug"]], "allow_fallbacks": False}}
+
     monkeypatch.setattr(client_mod.providers, "provider_pin", pin_stub)
     out1 = client_mod.chat(msgs, _settings(routes=route), "v1")
     assert out1 == "[]"
     assert seen["n"] == 1
-    assert seen["extra_body"]["provider"] == {"only": ["ProviderA"], "allow_fallbacks": False}
+    assert seen["extra_body"]["provider"] == {
+        "only": ["ProviderA"],
+        "allow_fallbacks": False,
+    }
     holder["slug"] = "ProviderB"
     client_mod.chat(msgs, _settings(routes=route), "v1")
     assert seen["n"] == 2  # missed A's entry, re-sent under B
-    assert seen["extra_body"]["provider"] == {"only": ["ProviderB"], "allow_fallbacks": False}
+    assert seen["extra_body"]["provider"] == {
+        "only": ["ProviderB"],
+        "allow_fallbacks": False,
+    }
     # Same pin again -> cached hit
     client_mod.chat(msgs, _settings(routes=route), "v1")
     assert seen["n"] == 2
@@ -596,16 +734,18 @@ def test_group_serves_any_members_cached_answer_on_price_flip(tmp_path, monkeypa
     monkeypatch.chdir(tmp_path)
     seen = {}
     _install_fake_openai(monkeypatch, seen)
-    monkeypatch.setattr(client_mod.providers, "select_target",
-                        lambda *a, **kw: ("m/b", "Beta", 0.00000005))  # today's winner
+    monkeypatch.setattr(
+        client_mod.providers,
+        "select_target",
+        lambda *a, **kw: ("m/b", "Beta", 0.00000005),
+    )  # today's winner
     msgs = [{"role": "user", "content": "hi"}]
     _seed_cache(tmp_path, "m/a", "v1", None, msgs, "cached-from-a")
 
-    out = client_mod.chat(msgs,
-                          _settings(routes=(_group_route(["m/a", "m/b"]),)), "v1")
+    out = client_mod.chat(msgs, _settings(routes=(_group_route(["m/a", "m/b"]),)), "v1")
 
-    assert out == "cached-from-a"           # the cached member, not a new RPC
-    assert seen.get("n", 0) == 0             # $0 reuse — no billed call
+    assert out == "cached-from-a"  # the cached member, not a new RPC
+    assert seen.get("n", 0) == 0  # $0 reuse — no billed call
 
 
 def test_group_cached_member_beats_over_cap_winner(tmp_path, monkeypatch):
@@ -615,14 +755,17 @@ def test_group_cached_member_beats_over_cap_winner(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     seen = {}
     _install_fake_openai(monkeypatch, seen)
-    monkeypatch.setattr(client_mod.providers, "select_target",
-                        lambda *a, **kw: ("pricey", "P", 0.0000005))  # $0.50/M > cap
+    monkeypatch.setattr(
+        client_mod.providers,
+        "select_target",
+        lambda *a, **kw: ("pricey", "P", 0.0000005),
+    )  # $0.50/M > cap
     msgs = [{"role": "user", "content": "hi"}]
     _seed_cache(tmp_path, "m/a", "v1", None, msgs, "cached-from-a")
 
     out = client_mod.chat(
-        msgs, _settings(routes=(_group_route(["m/a", "pricey"]),), max_rate=0.3),
-        "v1")
+        msgs, _settings(routes=(_group_route(["m/a", "pricey"]),), max_rate=0.3), "v1"
+    )
 
     assert out == "cached-from-a"
     assert seen.get("n", 0) == 0
@@ -650,15 +793,19 @@ def test_group_survives_raising_catalog_unpinned(tmp_path, monkeypatch):
         lambda *_: FakeOpener(),
     )
 
-    out = client_mod.chat([{"role": "user", "content": "hi"}],
-                          _settings(routes=(_group_route(["m/a", "m/b"]),)), "v1")
+    out = client_mod.chat(
+        [{"role": "user", "content": "hi"}],
+        _settings(routes=(_group_route(["m/a", "m/b"]),)),
+        "v1",
+    )
 
-    assert out == "[]"                       # answered
-    assert seen.get("n") == 1                 # one unpinned RPC on the first member
-    assert "provider" not in seen.get("extra_body", {})   # unpinned, no pin attempted
+    assert out == "[]"  # answered
+    assert seen.get("n") == 1  # one unpinned RPC on the first member
+    assert "provider" not in seen.get("extra_body", {})  # unpinned, no pin attempted
 
 
 # ── batch winners (engine/batch.py) ───────────────────────────────────
+
 
 def test_batch_winner_goes_through_the_batch_api(tmp_path, monkeypatch):
     """A :batch ref that wins the price ranking rides the Batch API, not
@@ -671,25 +818,34 @@ def test_batch_winner_goes_through_the_batch_api(tmp_path, monkeypatch):
     def fake_batch_call(**kw):
         calls.update(kw)
         return "batch-answer"
+
     monkeypatch.setattr(client_mod.batch, "call", fake_batch_call)
-    monkeypatch.setattr(client_mod.providers, "select_target",
-                        lambda *a, **kw: ("m/x:batch", "Anthropic", 0.00000015))
+    monkeypatch.setattr(
+        client_mod.providers,
+        "select_target",
+        lambda *a, **kw: ("m/x:batch", "Anthropic", 0.00000015),
+    )
 
     msgs = [{"role": "user", "content": "hi"}]
-    out = client_mod.chat(msgs,
-                          _settings(routes=(_group_route(["m/x", "m/x:batch"]),)),
-                          "v1")
+    out = client_mod.chat(
+        msgs, _settings(routes=(_group_route(["m/x", "m/x:batch"]),)), "v1"
+    )
 
     assert out == "batch-answer"
-    assert seen.get("n", 0) == 0                # zero sync RPCs
+    assert seen.get("n", 0) == 0  # zero sync RPCs
     assert calls["model"] == "m/x:batch"
-    assert calls["provider_only"] == ["Anthropic"]        # pin from ranking
-    assert calls["wait_s"] == 1800.0                      # default budget
+    assert calls["provider_only"] == ["Anthropic"]  # pin from ranking
+    assert calls["wait_s"] == 1800.0  # default budget
     assert calls["custom_id"] == cache.cache_key(
-        "m/x:batch", "v1", None, msgs,
+        "m/x:batch",
+        "v1",
+        None,
+        msgs,
         route=client_mod._route_cache_identity(
-            _group_route(["m/x", "m/x:batch"]), "m/x:batch", None),
-        pin="Anthropic")
+            _group_route(["m/x", "m/x:batch"]), "m/x:batch", None
+        ),
+        pin="Anthropic",
+    )
     assert cache.read(calls["custom_id"]) == "batch-answer"  # filed + cached
 
 
@@ -702,15 +858,25 @@ def test_batch_pending_falls_through_to_next_route(tmp_path, monkeypatch):
 
     def pending(**kw):
         raise batch.BatchPendingError("still open")
-    monkeypatch.setattr(client_mod.batch, "call", pending)
-    monkeypatch.setattr(client_mod.providers, "select_target",
-                        lambda *a, **kw: ("m/x:batch", "Anthropic", 0.00000015))
-    routes = (_group_route(["m/x:batch", "m/x"]),
-              _group_route(["fallback-model"], provider="nvidia",
-                           base_url="https://integrate.api.nvidia.com/v1"))
 
-    out = client_mod.chat([{"role": "user", "content": "hi"}],
-                          _settings(routes=routes), "v1")
+    monkeypatch.setattr(client_mod.batch, "call", pending)
+    monkeypatch.setattr(
+        client_mod.providers,
+        "select_target",
+        lambda *a, **kw: ("m/x:batch", "Anthropic", 0.00000015),
+    )
+    routes = (
+        _group_route(["m/x:batch", "m/x"]),
+        _group_route(
+            ["fallback-model"],
+            provider="nvidia",
+            base_url="https://integrate.api.nvidia.com/v1",
+        ),
+    )
+
+    out = client_mod.chat(
+        [{"role": "user", "content": "hi"}], _settings(routes=routes), "v1"
+    )
 
     assert out == "[]" and seen["model"] == "fallback-model"
 
@@ -722,15 +888,20 @@ def test_batch_winner_over_cap_never_submits(tmp_path, monkeypatch):
 
     def fail(**kw):
         raise AssertionError("over-cap batch must never be submitted")
+
     monkeypatch.setattr(client_mod.batch, "call", fail)
-    monkeypatch.setattr(client_mod.providers, "select_target",
-                        lambda *a, **kw: ("m/x:batch", "Anthropic", 0.0000005))
+    monkeypatch.setattr(
+        client_mod.providers,
+        "select_target",
+        lambda *a, **kw: ("m/x:batch", "Anthropic", 0.0000005),
+    )
 
     with pytest.raises(providers.OverBudgetError):
         client_mod.chat(
             [{"role": "user", "content": "hi"}],
-            _settings(routes=(_group_route(["m/x", "m/x:batch"]),),
-                      max_rate=0.3), "v1")
+            _settings(routes=(_group_route(["m/x", "m/x:batch"]),), max_rate=0.3),
+            "v1",
+        )
 
 
 def test_single_model_batch_route_uses_the_batch_api(tmp_path, monkeypatch):
@@ -745,18 +916,30 @@ def test_single_model_batch_route_uses_the_batch_api(tmp_path, monkeypatch):
     def fake_batch_call(**kw):
         calls.update(kw)
         return "batch-answer"
-    monkeypatch.setattr(client_mod.batch, "call", fake_batch_call)
-    monkeypatch.setattr(client_mod.providers, "provider_pin",
-                        lambda *a, **kw: {"provider": {"only": ["Anthropic"],
-                                                        "allow_fallbacks": False}})
 
-    routes = (Route(provider="openrouter", base_url="https://openrouter.ai/api/v1",
-                   api_key="k", models=("m/x:batch",)),)
-    out = client_mod.chat([{"role": "user", "content": "hi"}],
-                          _settings(routes=routes), "v1")
+    monkeypatch.setattr(client_mod.batch, "call", fake_batch_call)
+    monkeypatch.setattr(
+        client_mod.providers,
+        "provider_pin",
+        lambda *a, **kw: {
+            "provider": {"only": ["Anthropic"], "allow_fallbacks": False}
+        },
+    )
+
+    routes = (
+        Route(
+            provider="openrouter",
+            base_url="https://openrouter.ai/api/v1",
+            api_key="k",
+            models=("m/x:batch",),
+        ),
+    )
+    out = client_mod.chat(
+        [{"role": "user", "content": "hi"}], _settings(routes=routes), "v1"
+    )
 
     assert out == "batch-answer"
-    assert calls["provider_only"] == ["Anthropic"]    # pin re-resolved
+    assert calls["provider_only"] == ["Anthropic"]  # pin re-resolved
     assert seen.get("n", 0) == 0
 
 
@@ -772,22 +955,34 @@ def test_chat_reconciles_open_batches(tmp_path, monkeypatch):
         n["calls"] += 1
         assert base_url == "https://openrouter.ai/api/v1"
         return []
-    monkeypatch.setattr(client_mod.batch, "reconcile", fake_reconcile)
-    monkeypatch.setattr(client_mod.providers, "select_target",
-                        lambda *a, **kw: ("m/b", "B", 0.0000001))
 
-    client_mod.chat([{"role": "user", "content": "hi"}],
-                    _settings(routes=(_group_route(["m/a", "m/b"]),)), "v1")
+    monkeypatch.setattr(client_mod.batch, "reconcile", fake_reconcile)
+    monkeypatch.setattr(
+        client_mod.providers, "select_target", lambda *a, **kw: ("m/b", "B", 0.0000001)
+    )
+
+    client_mod.chat(
+        [{"role": "user", "content": "hi"}],
+        _settings(routes=(_group_route(["m/a", "m/b"]),)),
+        "v1",
+    )
     assert n["calls"] == 1
 
-    nv = (Route(provider="nvidia", base_url="https://integrate.api.nvidia.com/v1",
-                api_key="k", models=("m/nv",)),)
+    nv = (
+        Route(
+            provider="nvidia",
+            base_url="https://integrate.api.nvidia.com/v1",
+            api_key="k",
+            models=("m/nv",),
+        ),
+    )
     client_mod.chat([{"role": "user", "content": "hi"}], _settings(routes=nv), "v2")
-    assert n["calls"] == 1                    # unchanged — no OpenRouter route
+    assert n["calls"] == 1  # unchanged — no OpenRouter route
 
 
 def test_legacy_chat_refuses_length_truncated_and_never_caches_it(
-        tmp_path, monkeypatch):
+    tmp_path, monkeypatch
+):
     """Regression #995: legacy chat() must refuse finish_reason=length
     and never cache/return the partial."""
     monkeypatch.chdir(tmp_path)
@@ -797,13 +992,19 @@ def test_legacy_chat_refuses_length_truncated_and_never_caches_it(
     class _Completions:
         def create(self, **kw):
             calls["n"] += 1
-            return types.SimpleNamespace(choices=[types.SimpleNamespace(
-                finish_reason="length",
-                message=types.SimpleNamespace(content='{"cut'))])
+            return types.SimpleNamespace(
+                choices=[
+                    types.SimpleNamespace(
+                        finish_reason="length",
+                        message=types.SimpleNamespace(content='{"cut'),
+                    )
+                ]
+            )
 
     class _FakeClient:
         def __init__(self, **kw):
             self.chat = types.SimpleNamespace(completions=_Completions())
+
         def close(self):
             pass
 
@@ -897,24 +1098,39 @@ def test_inline_spend_details_refuses_garbage_costs():
     (Mutation-verified: restoring the raw cost re-fails this
     test.)"""
     common = dict(
-        generation_id="gen-860", content="[]", model="model-x",
-        slug="ProviderX", max_prompt_tokens=1000,
-        max_completion_tokens=100, served_model_names=("model-x-dated",),
-        quantization="not-reported", price_policy_id="p",
+        generation_id="gen-860",
+        content="[]",
+        model="model-x",
+        slug="ProviderX",
+        max_prompt_tokens=1000,
+        max_completion_tokens=100,
+        served_model_names=("model-x-dated",),
+        quantization="not-reported",
+        price_policy_id="p",
     )
     good = {
-        "total_cost": Decimal("0.0003"), "provider_name": "ProviderX",
+        "total_cost": Decimal("0.0003"),
+        "provider_name": "ProviderX",
         "served_models": ["model-x-dated"],
         "selected_model": "model-x-dated",
-        "inline_prompt_tokens": 10, "inline_completion_tokens": 20,
+        "inline_prompt_tokens": 10,
+        "inline_completion_tokens": 20,
     }
     cost, ok = client_mod._inline_spend_details(good, **common)
     assert ok["attestation_valid"] is True
     assert cost == Decimal("0.0003")
-    for bad in (Decimal("-1"), "garbage", float("nan"), float("inf"),
-                True, [1], {"a": 1}):
+    for bad in (
+        Decimal("-1"),
+        "garbage",
+        float("nan"),
+        float("inf"),
+        True,
+        [1],
+        {"a": 1},
+    ):
         c, details = client_mod._inline_spend_details(
-            dict(good, total_cost=bad), **common)
+            dict(good, total_cost=bad), **common
+        )
         assert details["attestation_valid"] is False, bad
         assert c is None, bad
 
@@ -928,10 +1144,15 @@ def test_inline_spend_details_tolerates_non_list_served_models():
     (Mutation-verified: dropping the isinstance guard re-raises
     KeyError/TypeError.)"""
     common = dict(
-        generation_id="gen-860b", content="[]", model="model-x",
-        slug="ProviderX", max_prompt_tokens=1000,
-        max_completion_tokens=100, served_model_names=("model-x-dated",),
-        quantization="not-reported", price_policy_id="p",
+        generation_id="gen-860b",
+        content="[]",
+        model="model-x",
+        slug="ProviderX",
+        max_prompt_tokens=1000,
+        max_completion_tokens=100,
+        served_model_names=("model-x-dated",),
+        quantization="not-reported",
+        price_policy_id="p",
     )
     # No selected_model: the builder falls back to
     # served_models[0] — exactly where a non-list served_models
@@ -940,17 +1161,21 @@ def test_inline_spend_details_tolerates_non_list_served_models():
     # (actual_model None -> invalid, fail-closed, no crash);
     # a real list still names the served model (control).
     base_facts = {
-        "total_cost": Decimal("0.0003"), "provider_name": "ProviderX",
+        "total_cost": Decimal("0.0003"),
+        "provider_name": "ProviderX",
         "selected_model": None,
-        "inline_prompt_tokens": 10, "inline_completion_tokens": 20,
+        "inline_prompt_tokens": 10,
+        "inline_completion_tokens": 20,
     }
     for bad in ({"a": 1}, 5, "model-x-dated", None):
         cost, details = client_mod._inline_spend_details(
-            dict(base_facts, served_models=bad), **common)
+            dict(base_facts, served_models=bad), **common
+        )
         assert details["attestation_valid"] is False, bad
         assert cost == Decimal("0.0003"), bad
     cost, details = client_mod._inline_spend_details(
-        dict(base_facts, served_models=["model-x-dated"]), **common)
+        dict(base_facts, served_models=["model-x-dated"]), **common
+    )
     assert details["attestation_valid"] is True
     assert cost == Decimal("0.0003")
 
@@ -973,4 +1198,5 @@ def test_budget_fingerprint_hostile_messages_refuse_not_crash():
     for msgs in ([{"content": deep}], [{"content": {1, 2}}]):
         with _pytest.raises(_providers.UnpriceableRoute):
             _budget_request_fingerprint(
-                "m", "v6", None, msgs, "prov", 100, "max_tokens", None)
+                "m", "v6", None, msgs, "prov", 100, "max_tokens", None
+            )

@@ -13,7 +13,12 @@ import openai
 
 from delivery.store import DeliveryStore, SpendSettlementConflict
 from engine import client as client_mod
-from engine.budget import ReviewBudget, RpcBudgetExceeded, SpendAttemptUnsettled, SpendBreachError
+from engine.budget import (
+    ReviewBudget,
+    RpcBudgetExceeded,
+    SpendAttemptUnsettled,
+    SpendBreachError,
+)
 from engine.config import Route, Settings
 from engine.providers import ProviderCostBounds, UnpriceableRoute
 
@@ -115,9 +120,7 @@ def _openrouter_harness(monkeypatch, tmp_path, *, generation_stats, response=Non
     monkeypatch.setattr(
         client_mod.providers, "provider_cost_bounds", lambda *a, **kw: quote
     )
-    monkeypatch.setattr(
-        client_mod.providers, "get_generation_stats", generation_stats
-    )
+    monkeypatch.setattr(client_mod.providers, "get_generation_stats", generation_stats)
     sent = {}
 
     class FakeCompletion:
@@ -148,7 +151,9 @@ def _openrouter_harness(monkeypatch, tmp_path, *, generation_stats, response=Non
 def test_for_batch_and_ensemble_reject_non_positive_divisors(bad):
     """Regression #61: clear ValueError naming the parameter, not DivisionByZero."""
     budget = ReviewBudget(
-        ledger=object(), job_id="job-1", max_completion_tokens=100,
+        ledger=object(),
+        job_id="job-1",
+        max_completion_tokens=100,
         max_rpc_cost_usd=Decimal("1.00"),
     )
     with pytest.raises(ValueError, match="num_batches must be a positive integer"):
@@ -159,7 +164,9 @@ def test_for_batch_and_ensemble_reject_non_positive_divisors(bad):
 
 def test_for_batch_and_ensemble_split_rpc_cap():
     budget = ReviewBudget(
-        ledger=object(), job_id="job-1", max_completion_tokens=100,
+        ledger=object(),
+        job_id="job-1",
+        max_completion_tokens=100,
         max_rpc_cost_usd=Decimal("1.00"),
     )
     assert budget.for_batch(4).max_rpc_cost_usd == Decimal("0.25")
@@ -260,9 +267,7 @@ def test_budgeted_chat_refuses_when_neither_source_reports_a_cost(
     attempt = store.spend_attempts(job.job_id)[-1]
     assert attempt["state"] == "settled"
     assert attempt["details"]["attestation_valid"] is False
-    assert (
-        attempt["details"]["cost_basis"] == client_mod.RESERVATION_MAXIMUM_COST_BASIS
-    )
+    assert attempt["details"]["cost_basis"] == client_mod.RESERVATION_MAXIMUM_COST_BASIS
     assert Decimal(attempt["actual_usd"]) > 0
     assert store.spend_state(job.job_id)["reserved_usd"] == "0"
 
@@ -505,9 +510,8 @@ def test_recovery_settles_from_the_journalled_inline_facts_without_the_record(
     assert attempt["details"]["cost_basis"] == "openrouter:response-usage-cost"
     assert attempt["details"]["attestation_valid"] is True
 
-def test_recovery_refuses_journal_belonging_to_another_route(
-    tmp_path, monkeypatch
-):
+
+def test_recovery_refuses_journal_belonging_to_another_route(tmp_path, monkeypatch):
     """#898: crash recovery settles a journalled response only through the
     route it was journalled on. A journal whose base_url no longer matches
     the current route refuses pre-fetch — no foreign generation record is
@@ -583,8 +587,7 @@ def test_recovery_refuses_journal_belonging_to_another_route(
         },
     )
 
-    with pytest.raises(
-            SpendAttemptUnsettled, match="route no longer matches"):
+    with pytest.raises(SpendAttemptUnsettled, match="route no longer matches"):
         client_mod._recover_budgeted_response(
             budget, (route,), messages, "v5", "medium"
         )
@@ -599,21 +602,13 @@ def test_generation_record_cost_is_the_response_cost_truncated():
     decimals — the billed amount truncated. The response reports the
     same amount at full precision. The cross-check must accept that
     relationship and refuse anything else."""
-    assert client_mod._costs_agree(
-        Decimal("0.00033176545"), Decimal("0.000331765")
-    )
-    assert client_mod._costs_agree(
-        Decimal("0.001050517"), Decimal("0.001050517")
-    )
+    assert client_mod._costs_agree(Decimal("0.00033176545"), Decimal("0.000331765"))
+    assert client_mod._costs_agree(Decimal("0.001050517"), Decimal("0.001050517"))
     assert client_mod._costs_agree(Decimal("0"), Decimal("0"))
     # A record that reports more than the response did is a disagreement.
-    assert not client_mod._costs_agree(
-        Decimal("0.00033176545"), Decimal("0.000331766")
-    )
+    assert not client_mod._costs_agree(Decimal("0.00033176545"), Decimal("0.000331766"))
     # A record that reports a different number is a disagreement.
-    assert not client_mod._costs_agree(
-        Decimal("0.00033176545"), Decimal("0.000400000")
-    )
+    assert not client_mod._costs_agree(Decimal("0.00033176545"), Decimal("0.000400000"))
     # A record at a different resolution is a disagreement, not a rounding.
     assert not client_mod._costs_agree(
         Decimal("0.00033176545"), Decimal("0.000331765450")
@@ -693,7 +688,9 @@ def test_a_negative_record_cost_is_ignored_not_a_disagreement():
     assert client_mod._record_cost({"total_cost": "NaN"}) is None
     # Controls: zero and positive record amounts are real costs.
     assert client_mod._record_cost({"total_cost": Decimal("0")}) == Decimal("0")
-    assert client_mod._record_cost({"total_cost": Decimal("0.0003")}) == Decimal("0.0003")
+    assert client_mod._record_cost({"total_cost": Decimal("0.0003")}) == Decimal(
+        "0.0003"
+    )
 
     inline_facts = {
         "total_cost": Decimal("0.0003"),
@@ -861,7 +858,9 @@ def test_budgeted_chat_accepts_a_record_that_agrees_at_nine_decimals(
         == "[]"
     )
     attempt = store.spend_attempts(job.job_id)[-1]
-    assert attempt["details"]["cost_basis"] == "openrouter:generation-record-actual-cost"
+    assert (
+        attempt["details"]["cost_basis"] == "openrouter:generation-record-actual-cost"
+    )
     assert attempt["details"]["actual_cost_usd"] == "0.000346978"
     assert attempt["details"]["attestation_valid"] is True
 
@@ -1487,7 +1486,9 @@ def test_restart_reconciliation_traceback_hides_provider_error_body(
 
     class FakeLedger:
         def spend_attempts(self, _job_id):
-            return [{"state": "reserved", "attempt_id": "attempt-1", "details": identity}]
+            return [
+                {"state": "reserved", "attempt_id": "attempt-1", "details": identity}
+            ]
 
     class FakeBudget:
         ledger = FakeLedger()
@@ -1505,7 +1506,10 @@ def test_restart_reconciliation_traceback_hides_provider_error_body(
     with pytest.raises(SpendAttemptUnsettled) as exc_info:
         client_mod._recover_budgeted_response(
             cast(Any, FakeBudget()),
-            (route,), [{"role": "user", "content": "hi"}], "v1", "medium"
+            (route,),
+            [{"role": "user", "content": "hi"}],
+            "v1",
+            "medium",
         )
 
     assert "synthetic recovery body" not in "".join(
@@ -1590,15 +1594,15 @@ def test_budgeted_sdk_transport_never_retries_or_follows_redirects(
         client_mod.providers, "provider_cost_bounds", lambda *a, **kw: quote
     )
 
-    with pytest.raises(
-        SpendAttemptUnsettled, match=rf"status={status}\b"
-    ) as exc_info:
+    with pytest.raises(SpendAttemptUnsettled, match=rf"status={status}\b") as exc_info:
         client_mod.chat(
             [{"role": "user", "content": "hi"}], settings, "v5", budget=budget
         )
     assert exc_info.value.status_code == status
     assert "synthetic failure" not in str(exc_info.value)
-    assert "synthetic failure" not in "".join(traceback.format_exception(exc_info.value))
+    assert "synthetic failure" not in "".join(
+        traceback.format_exception(exc_info.value)
+    )
 
     assert len(sends) == 1
     assert store.spend_state(job.job_id)["reserved_usd"] == "0.001200"
@@ -1666,9 +1670,7 @@ def test_budgeted_rate_limit_releases_the_reservation_402_retains_it(
         client_mod.providers, "provider_cost_bounds", lambda *a, **kw: quote
     )
 
-    with pytest.raises(
-        SpendAttemptUnsettled, match=r"status=429\b"
-    ) as exc_info:
+    with pytest.raises(SpendAttemptUnsettled, match=r"status=429\b") as exc_info:
         client_mod.chat(
             [{"role": "user", "content": "hi"}], settings, "v7", budget=budget
         )
@@ -1684,9 +1686,7 @@ def test_budgeted_rate_limit_releases_the_reservation_402_retains_it(
     assert attempts[-1]["state"] == "not_sent"
     assert attempts[-1]["actual_usd"] == "0"
     assert "not_sent_proof" in attempts[-1]["details"]
-    assert attempts[-1]["details"]["not_sent_proof"] == (
-        exc_info.value.not_sent_proof
-    )
+    assert attempts[-1]["details"]["not_sent_proof"] == (exc_info.value.not_sent_proof)
 
     # A second call under the same budget proceeds to a fresh reservation
     # (the released one no longer blocks the retry).
@@ -1744,9 +1744,12 @@ def test_budgeted_rate_limit_releases_the_reservation_402_retains_it(
         },
     )
 
-    assert client_mod.chat(
-        [{"role": "user", "content": "hi"}], settings, "v7", budget=budget
-    ) == "[]"
+    assert (
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], settings, "v7", budget=budget
+        )
+        == "[]"
+    )
     assert len(calls) == 1
     final = store.spend_attempts(job.job_id)
     assert final[-1]["state"] == "settled"
@@ -1779,9 +1782,7 @@ def test_budgeted_rate_limit_releases_the_reservation_402_retains_it(
         ),
     )
 
-    with pytest.raises(
-        SpendAttemptUnsettled, match=r"status=402\b"
-    ) as exc_402:
+    with pytest.raises(SpendAttemptUnsettled, match=r"status=402\b") as exc_402:
         client_mod.chat(
             [{"role": "user", "content": "hi"}], settings, "v7", budget=budget2
         )
@@ -1863,7 +1864,7 @@ def test_budgeted_length_truncation_settles_spend_and_refuses_the_review(
                 "choices": [
                     {
                         "index": 0,
-                        "message": {"role": "assistant", "content": "[{\"path\":"},
+                        "message": {"role": "assistant", "content": '[{"path":'},
                         "finish_reason": "length",
                     }
                 ],
@@ -1884,7 +1885,9 @@ def test_budgeted_length_truncation_settles_spend_and_refuses_the_review(
         ),
     )
 
-    with pytest.raises(SpendAttemptUnsettled, match="truncated at max_completion_tokens"):
+    with pytest.raises(
+        SpendAttemptUnsettled, match="truncated at max_completion_tokens"
+    ):
         client_mod.chat(
             [{"role": "user", "content": "hi"}], settings, "v7", budget=budget
         )
@@ -1909,42 +1912,97 @@ def test_budgeted_length_truncation_not_served_on_retry(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     store = DeliveryStore(tmp_path / "delivery-trunc2.sqlite3")
     job = store.enqueue_review(
-        delivery_id="delivery-trunc2", payload_sha256="e" * 64,
-        repo="owner/repo", number=4, head_sha="d" * 40,
-        installation_id=1, prompt_version="v7",
+        delivery_id="delivery-trunc2",
+        payload_sha256="e" * 64,
+        repo="owner/repo",
+        number=4,
+        head_sha="d" * 40,
+        installation_id=1,
+        prompt_version="v7",
     )
     store.set_review_budget(job.job_id, "0.01")
     budget = ReviewBudget(ledger=store, job_id=job.job_id, max_completion_tokens=100)
-    route = Route(provider="openrouter", base_url="https://openrouter.ai/api/v1",
-                  api_key="key", models=("model-x",))
-    settings = Settings(base_url=route.base_url, api_key=route.api_key,
-                        model=route.model, min_confidence=0.5, allow_nits=False,
-                        routes=(route,), max_blended_rate=10.0)
+    route = Route(
+        provider="openrouter",
+        base_url="https://openrouter.ai/api/v1",
+        api_key="key",
+        models=("model-x",),
+    )
+    settings = Settings(
+        base_url=route.base_url,
+        api_key=route.api_key,
+        model=route.model,
+        min_confidence=0.5,
+        allow_nits=False,
+        routes=(route,),
+        max_blended_rate=10.0,
+    )
     quote = _bound(completion_limit_parameter="max_completion_tokens")
-    monkeypatch.setattr(client_mod.providers, "select_target",
-                        lambda *a, **kw: ("model-x", "ProviderX", 0.0000015))
-    monkeypatch.setattr(client_mod.providers, "provider_cost_bounds", lambda *a, **kw: quote)
-    monkeypatch.setattr(client_mod.providers, "openrouter_inline_spend_facts", lambda *a, **kw: {})
-    monkeypatch.setattr(client_mod.providers, "get_generation_stats", lambda *a, **kw: {
-        "id": "gen-trunc", "model": "model-x", "provider_name": "ProviderX",
-        "total_cost": "0.0000005", "tokens_prompt": 10, "tokens_completion": 100,
-        "native_tokens_prompt": 10, "native_tokens_completion": 100})
+    monkeypatch.setattr(
+        client_mod.providers,
+        "select_target",
+        lambda *a, **kw: ("model-x", "ProviderX", 0.0000015),
+    )
+    monkeypatch.setattr(
+        client_mod.providers, "provider_cost_bounds", lambda *a, **kw: quote
+    )
+    monkeypatch.setattr(
+        client_mod.providers, "openrouter_inline_spend_facts", lambda *a, **kw: {}
+    )
+    monkeypatch.setattr(
+        client_mod.providers,
+        "get_generation_stats",
+        lambda *a, **kw: {
+            "id": "gen-trunc",
+            "model": "model-x",
+            "provider_name": "ProviderX",
+            "total_cost": "0.0000005",
+            "tokens_prompt": 10,
+            "tokens_completion": 100,
+            "native_tokens_prompt": 10,
+            "native_tokens_completion": 100,
+        },
+    )
 
     def respond(request):
-        return httpx2.Response(200, request=request, json={
-            "id": "gen-trunc", "model": "model-x",
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": '[{"path":'},
-                         "finish_reason": "length"}],
-            "usage": {"prompt_tokens": 10, "completion_tokens": 100, "total_tokens": 110}})
+        return httpx2.Response(
+            200,
+            request=request,
+            json={
+                "id": "gen-trunc",
+                "model": "model-x",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": '[{"path":'},
+                        "finish_reason": "length",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 100,
+                    "total_tokens": 110,
+                },
+            },
+        )
 
     default_client = openai.DefaultHttpxClient
-    monkeypatch.setattr(openai, "DefaultHttpxClient",
-                        lambda **kw: default_client(transport=cast(Any, httpx2.MockTransport(respond)), **kw))
+    monkeypatch.setattr(
+        openai,
+        "DefaultHttpxClient",
+        lambda **kw: default_client(
+            transport=cast(Any, httpx2.MockTransport(respond)), **kw
+        ),
+    )
     with pytest.raises(SpendAttemptUnsettled):
-        client_mod.chat([{"role": "user", "content": "hi"}], settings, "v7", budget=budget)
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], settings, "v7", budget=budget
+        )
     # Retry: must not return '[{"path":' from the settled ledger.
     with pytest.raises(SpendAttemptUnsettled):
-        client_mod.chat([{"role": "user", "content": "hi"}], settings, "v7", budget=budget)
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], settings, "v7", budget=budget
+        )
 
 
 def test_budgeted_nvidia_free_endpoint_uses_max_tokens_and_settles_zero(
@@ -1996,7 +2054,11 @@ def test_budgeted_nvidia_free_endpoint_uses_max_tokens_and_settles_zero(
                         "finish_reason": "stop",
                     }
                 ],
-                "usage": {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30},
+                "usage": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 20,
+                    "total_tokens": 30,
+                },
             },
         )
 
@@ -2009,9 +2071,12 @@ def test_budgeted_nvidia_free_endpoint_uses_max_tokens_and_settles_zero(
         ),
     )
 
-    assert client_mod.chat(
-        [{"role": "user", "content": "hi"}], settings, "v6", budget=budget
-    ) == "[]"
+    assert (
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], settings, "v6", budget=budget
+        )
+        == "[]"
+    )
     assert len(sent) == 1
     assert sent[0]["max_tokens"] == 100
     assert "max_completion_tokens" not in sent[0]
@@ -2071,7 +2136,9 @@ def test_client_blocks_rpc_whose_conservative_bound_exceeds_cap(tmp_path, monkey
         client_mod.providers,
         "direct_cost_bounds",
         lambda *args, **kwargs: _bound(
-            "0.001", "0", completion_limit_parameter="max_tokens",
+            "0.001",
+            "0",
+            completion_limit_parameter="max_tokens",
             price_policy_id="test-high-rate",
         ),
     )
@@ -2202,9 +2269,7 @@ def test_budget_fallback_skips_expensive_route_before_send(tmp_path, monkeypatch
     assert store.spend_state(job.job_id)["charged_usd"] == "0.0003"
 
 
-def test_budgeted_fallback_resolves_own_model_and_slug_per_route(
-    tmp_path, monkeypatch
-):
+def test_budgeted_fallback_resolves_own_model_and_slug_per_route(tmp_path, monkeypatch):
     """Regression #46: fallback routes get their OWN resolved target.
 
     Route 1 (OpenRouter) fails provably-not-sent 404; route 2 (direct)
@@ -2261,12 +2326,15 @@ def test_budgeted_fallback_resolves_own_model_and_slug_per_route(
     monkeypatch.setattr(client_mod, "MAX_ATTEMPTS", 1)
     calls = []
 
-    def fake_budgeted_route(route, messages, settings_, model, slug,
-                            prompt_version, budget_, route_index):
+    def fake_budgeted_route(
+        route, messages, settings_, model, slug, prompt_version, budget_, route_index
+    ):
         calls.append((route.provider, model, slug))
         if route.provider == "openrouter":
             raise SpendAttemptUnsettled(
-                "not sent", status_code=404, not_sent_proof="proof-404",
+                "not sent",
+                status_code=404,
+                not_sent_proof="proof-404",
             )
         return "[]"
 
@@ -2504,22 +2572,34 @@ def test_concurrent_same_request_reuses_one_settled_send(tmp_path, monkeypatch):
         # in upper_charge and strand the reservation forever, and a
         # float silently settles an unattested response.
         pytest.param(
-            types.SimpleNamespace(prompt_tokens=-1, completion_tokens=50), False, id="neg-prompt"
+            types.SimpleNamespace(prompt_tokens=-1, completion_tokens=50),
+            False,
+            id="neg-prompt",
         ),
         pytest.param(
-            types.SimpleNamespace(prompt_tokens=100, completion_tokens=-1), False, id="neg-completion"
+            types.SimpleNamespace(prompt_tokens=100, completion_tokens=-1),
+            False,
+            id="neg-completion",
         ),
         pytest.param(
-            types.SimpleNamespace(prompt_tokens=True, completion_tokens=50), False, id="bool-prompt"
+            types.SimpleNamespace(prompt_tokens=True, completion_tokens=50),
+            False,
+            id="bool-prompt",
         ),
         pytest.param(
-            types.SimpleNamespace(prompt_tokens=100, completion_tokens=False), False, id="bool-completion"
+            types.SimpleNamespace(prompt_tokens=100, completion_tokens=False),
+            False,
+            id="bool-completion",
         ),
         pytest.param(
-            types.SimpleNamespace(prompt_tokens=100.7, completion_tokens=50), False, id="float-prompt"
+            types.SimpleNamespace(prompt_tokens=100.7, completion_tokens=50),
+            False,
+            id="float-prompt",
         ),
         pytest.param(
-            types.SimpleNamespace(prompt_tokens=100, completion_tokens=50.5), False, id="float-completion"
+            types.SimpleNamespace(prompt_tokens=100, completion_tokens=50.5),
+            False,
+            id="float-completion",
         ),
     ],
 )
@@ -2568,9 +2648,7 @@ def test_budgeted_openai_route_reserves_and_settles_from_usage(
                 id="chatcmpl-openai-test",
                 model="gpt-6-luna",
                 choices=[
-                    types.SimpleNamespace(
-                        message=types.SimpleNamespace(content="[]")
-                    )
+                    types.SimpleNamespace(message=types.SimpleNamespace(content="[]"))
                 ],
                 usage=usage,
             )
@@ -2618,9 +2696,12 @@ def test_budgeted_openai_route_reserves_and_settles_from_usage(
         assert len(calls) == 1
         return
 
-    assert client_mod.chat(
-        [{"role": "user", "content": "hi"}], settings, "openai-v1", budget=budget
-    ) == "[]"
+    assert (
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], settings, "openai-v1", budget=budget
+        )
+        == "[]"
+    )
     assert len(calls) == 1
     assert calls[0]["max_completion_tokens"] == 1024
     assert "temperature" not in calls[0]
@@ -2647,6 +2728,7 @@ def test_safe_provider_error_context_filters_dirty_fields():
     assert _safe_provider_error_context(FakeErr("secret message")) == (
         "FakeErr status=429 param=ok-param"
     )
+
     class CleanErr(Exception):
         status_code = 402
         type = "invalid_request_error"
@@ -2657,7 +2739,18 @@ def test_safe_provider_error_context_filters_dirty_fields():
         "CleanErr status=402 type=invalid_request_error "
         "code=rate_limit_exceeded param=ok-param"
     )
-    for dirty in ("has space", "café", "", "x" * 81, "a/b", "a:b", "tab\tchar", 429, None):
+    for dirty in (
+        "has space",
+        "café",
+        "",
+        "x" * 81,
+        "a/b",
+        "a:b",
+        "tab\tchar",
+        429,
+        None,
+    ):
+
         class DirtyErr(Exception):
             status_code = 429
             type = dirty
@@ -2668,10 +2761,14 @@ def test_safe_provider_error_context_filters_dirty_fields():
         assert rendered == "DirtyErr status=429", (dirty, rendered)
         assert "\n" not in rendered
     for bad_status in (True, False, 99, 600, 999, "429", None, 429.0):
+
         class BadStatusErr(Exception):
             status_code = bad_status
 
-        assert _safe_provider_error_context(BadStatusErr("boom")) == "BadStatusErr", bad_status
+        assert _safe_provider_error_context(BadStatusErr("boom")) == "BadStatusErr", (
+            bad_status
+        )
+
     # Boundary values are kept: exactly 80 chars, dot/underscore/dash.
     class BoundaryErr(Exception):
         status_code = 100
@@ -2682,10 +2779,13 @@ def test_safe_provider_error_context_filters_dirty_fields():
     assert _safe_provider_error_context(BoundaryErr("boom")) == (
         "BoundaryErr status=100 type=" + "a" * 80 + " code=v1.2_err-x param=p"
     )
+
     class TopStatusErr(Exception):
         status_code = 599
 
-    assert _safe_provider_error_context(TopStatusErr("boom")) == "TopStatusErr status=599"
+    assert (
+        _safe_provider_error_context(TopStatusErr("boom")) == "TopStatusErr status=599"
+    )
 
 
 def test_usage_token_count_rejects_bool_negative_and_nonint():
@@ -2701,15 +2801,18 @@ def test_usage_token_count_rejects_bool_negative_and_nonint():
     assert _usage_token_count({"prompt_tokens": 0}, "prompt_tokens") == 0
     for bad in (-1, -5, True, False, 100.7, 0.0, "100", None):
         assert _usage_token_count({"prompt_tokens": bad}, "prompt_tokens") is None, bad
-        assert _usage_token_count({"completion_tokens": bad}, "completion_tokens") is None, bad
+        assert (
+            _usage_token_count({"completion_tokens": bad}, "completion_tokens") is None
+        ), bad
     assert _usage_token_count({}, "prompt_tokens") is None
     assert _usage_token_count(None, "prompt_tokens") is None
-    assert _usage_token_count(
-        types.SimpleNamespace(prompt_tokens=7), "prompt_tokens"
-    ) == 7
-    assert _usage_token_count(
-        types.SimpleNamespace(prompt_tokens=-7), "prompt_tokens"
-    ) is None
+    assert (
+        _usage_token_count(types.SimpleNamespace(prompt_tokens=7), "prompt_tokens") == 7
+    )
+    assert (
+        _usage_token_count(types.SimpleNamespace(prompt_tokens=-7), "prompt_tokens")
+        is None
+    )
 
 
 def test_budgeted_openai_http_payload_omits_temperature_for_reasoning(
@@ -2756,11 +2859,13 @@ def test_budgeted_openai_http_payload_omits_temperature_for_reasoning(
                 "object": "chat.completion",
                 "created": 1,
                 "model": "gpt-6-luna",
-                "choices": [{
-                    "index": 0,
-                    "message": {"role": "assistant", "content": "[]"},
-                    "finish_reason": "stop",
-                }],
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "[]"},
+                        "finish_reason": "stop",
+                    }
+                ],
                 "usage": {
                     "prompt_tokens": 100,
                     "completion_tokens": 50,
@@ -2777,9 +2882,12 @@ def test_budgeted_openai_http_payload_omits_temperature_for_reasoning(
         lambda **kwargs: default_client(transport=cast(Any, transport), **kwargs),
     )
 
-    assert client_mod.chat(
-        [{"role": "user", "content": "hi"}], settings, "openai-v1", budget=budget
-    ) == "[]"
+    assert (
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], settings, "openai-v1", budget=budget
+        )
+        == "[]"
+    )
     assert len(request_bodies) == 1
     assert "temperature" not in request_bodies[0]
     assert request_bodies[0]["reasoning_effort"] == "medium"
@@ -2829,7 +2937,9 @@ def test_budgeted_openai_recovers_journaled_usage_without_resending(
             return types.SimpleNamespace(
                 id="chatcmpl-openai-recovery",
                 model="gpt-6-luna",
-                choices=[types.SimpleNamespace(message=types.SimpleNamespace(content="[]"))],
+                choices=[
+                    types.SimpleNamespace(message=types.SimpleNamespace(content="[]"))
+                ],
                 usage=types.SimpleNamespace(prompt_tokens=100, completion_tokens=50),
             )
 
@@ -2855,9 +2965,12 @@ def test_budgeted_openai_recovers_journaled_usage_without_resending(
     assert store.spend_attempts(job.job_id)[0]["state"] == "reserved"
 
     monkeypatch.setattr(store, "settle_attempt", real_settle)
-    assert client_mod.chat(
-        [{"role": "user", "content": "hi"}], settings, "openai-v1", budget=budget
-    ) == "[]"
+    assert (
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], settings, "openai-v1", budget=budget
+        )
+        == "[]"
+    )
     assert len(sends) == 1
     assert store.spend_attempts(job.job_id)[0]["state"] == "settled"
     wrong_provider = replace(route, provider="other-direct-provider")
@@ -2919,9 +3032,7 @@ def test_budgeted_settle_breach_propagates_as_breach_not_retryable(
                 id="chatcmpl-breach",
                 model="gpt-6-luna",
                 choices=[
-                    types.SimpleNamespace(
-                        message=types.SimpleNamespace(content="[]")
-                    )
+                    types.SimpleNamespace(message=types.SimpleNamespace(content="[]"))
                 ],
                 usage=types.SimpleNamespace(
                     prompt_tokens=100,
@@ -3081,9 +3192,12 @@ def test_budgeted_definitive_4xx_releases_reservation_and_falls_through(
         },
     )
 
-    assert client_mod.chat(
-        [{"role": "user", "content": "hi"}], settings, "v7", budget=budget
-    ) == "[]"
+    assert (
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], settings, "v7", budget=budget
+        )
+        == "[]"
+    )
     assert len(calls) == 1
     assert store.spend_attempts(job.job_id)[-1]["state"] == "settled"
 
@@ -3194,9 +3308,12 @@ def test_budgeted_definitive_4xx_falls_through_to_next_route(tmp_path, monkeypat
         },
     )
 
-    assert client_mod.chat(
-        [{"role": "user", "content": "hi"}], settings, "v7", budget=budget
-    ) == "[]"
+    assert (
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], settings, "v7", budget=budget
+        )
+        == "[]"
+    )
     attempts = store.spend_attempts(job.job_id)
     # The bad route burns its retries (each released as not_sent),
     # then the good route settles — recovery is never wedged.
@@ -3224,7 +3341,9 @@ def test_legacy_journal_fallback_accepts_suffixed_and_unsuffixed_canonical(monke
     )
 
 
-def test_legacy_journal_fallback_no_duplicate_when_canonical_carries_suffix(monkeypatch):
+def test_legacy_journal_fallback_no_duplicate_when_canonical_carries_suffix(
+    monkeypatch,
+):
     monkeypatch.setattr(
         client_mod.providers,
         "canonical_model_slug",
@@ -3243,7 +3362,6 @@ def test_legacy_journal_fallback_no_duplicate_when_canonical_carries_suffix(monk
     assert client_mod._journalled_served_model_names(
         {}, "https://openrouter.ai/api/v1", "k", "m/x"
     ) == ("m/x-20260826",)
-
 
 
 @pytest.mark.parametrize(
@@ -3306,9 +3424,7 @@ def test_budgeted_openai_recovers_missing_usage_max_basis_journal(
                 id="chatcmpl-openai-maxbasis",
                 model="gpt-6-luna",
                 choices=[
-                    types.SimpleNamespace(
-                        message=types.SimpleNamespace(content="[]")
-                    )
+                    types.SimpleNamespace(message=types.SimpleNamespace(content="[]"))
                 ],
                 usage=usage,
             )
@@ -3357,6 +3473,8 @@ def test_budgeted_openai_recovers_missing_usage_max_basis_journal(
     assert Decimal(settled["actual_usd"]) == journalled_maximum
     assert settled["details"]["attestation_valid"] is False
     assert store.spend_state(job.job_id)["reserved_usd"] == "0"
+
+
 def test_budgeted_openai_recovers_truncated_journal_at_usage_charge_and_refuses(
     tmp_path, monkeypatch
 ):
@@ -3482,8 +3600,10 @@ def test_review_budget_rejects_empty_job_id():
         with pytest.raises(ValueError, match="job_id is required"):
             ReviewBudget(ledger=object(), job_id=bad, max_completion_tokens=100)
     # Control: a real job id constructs.
-    assert ReviewBudget(
-        ledger=object(), job_id="job-1", max_completion_tokens=100).job_id == "job-1"
+    assert (
+        ReviewBudget(ledger=object(), job_id="job-1", max_completion_tokens=100).job_id
+        == "job-1"
+    )
 
 
 def test_budgeted_openai_route_over_bound_prompt_usage_settles_at_reservation_maximum(
@@ -3535,13 +3655,9 @@ def test_budgeted_openai_route_over_bound_prompt_usage_settles_at_reservation_ma
                 id="chatcmpl-openai-over-bound",
                 model="gpt-6-luna",
                 choices=[
-                    types.SimpleNamespace(
-                        message=types.SimpleNamespace(content="[]")
-                    )
+                    types.SimpleNamespace(message=types.SimpleNamespace(content="[]"))
                 ],
-                usage=types.SimpleNamespace(
-                    prompt_tokens=999999, completion_tokens=50
-                ),
+                usage=types.SimpleNamespace(prompt_tokens=999999, completion_tokens=50),
             )
 
     class FakeOpenAI:
@@ -3568,10 +3684,7 @@ def test_budgeted_openai_route_over_bound_prompt_usage_settles_at_reservation_ma
     attempt = store.spend_attempts(job.job_id)[0]
     assert attempt["state"] == "settled"
     assert attempt["details"]["attestation_valid"] is False
-    assert (
-        attempt["details"]["cost_basis"]
-        == client_mod.RESERVATION_MAXIMUM_COST_BASIS
-    )
+    assert attempt["details"]["cost_basis"] == client_mod.RESERVATION_MAXIMUM_COST_BASIS
     assert Decimal(attempt["actual_usd"]) > 0
     assert store.spend_state(job.job_id)["reserved_usd"] == "0"
     # The settled-but-unattested response must never be resent.
@@ -3622,6 +3735,7 @@ def test_review_budget_reserve_refuses_non_finite_or_negative_maximum_charge():
     """#897: ReviewBudget.reserve refuses a negative or non-finite
     maximum_charge instead of sending it to the ledger as a
     reservation."""
+
     class _StubLedger:
         def __init__(self):
             self.calls: list[Decimal] = []
@@ -3632,7 +3746,12 @@ def test_review_budget_reserve_refuses_non_finite_or_negative_maximum_charge():
 
     ledger = _StubLedger()
     budget = ReviewBudget(ledger=ledger, job_id="job-1", max_completion_tokens=100)
-    for bad in (Decimal("-1"), Decimal("NaN"), Decimal("Infinity"), Decimal("-Infinity")):
+    for bad in (
+        Decimal("-1"),
+        Decimal("NaN"),
+        Decimal("Infinity"),
+        Decimal("-Infinity"),
+    ):
         with pytest.raises(
             ValueError, match="maximum_charge must be a finite non-negative amount"
         ):
@@ -3644,7 +3763,6 @@ def test_review_budget_reserve_refuses_non_finite_or_negative_maximum_charge():
     assert ledger.calls == [Decimal("0"), Decimal("1.5")]
 
 
-
 class _CorruptDetailsLedger:
     """Ledger double returning raw (unsanitized) persisted details.
 
@@ -3654,10 +3772,15 @@ class _CorruptDetailsLedger:
     protocol boundary #864 guards."""
 
     def __init__(self, state, details):
-        self._attempts = [{
-            "attempt_id": "a1", "reserved_usd": "0.001",
-            "actual_usd": None, "state": state, "details": details,
-        }]
+        self._attempts = [
+            {
+                "attempt_id": "a1",
+                "reserved_usd": "0.001",
+                "actual_usd": None,
+                "state": state,
+                "details": details,
+            }
+        ]
 
     def spend_attempts(self, job_id):
         return list(self._attempts)
@@ -3666,7 +3789,9 @@ class _CorruptDetailsLedger:
 def _budget_with_details(state, details):
     return ReviewBudget(
         ledger=_CorruptDetailsLedger(state, details),
-        job_id="job-1", max_completion_tokens=100)
+        job_id="job-1",
+        max_completion_tokens=100,
+    )
 
 
 def test_cached_response_fails_closed_on_non_dict_settled_details():
@@ -3677,8 +3802,8 @@ def test_cached_response_fails_closed_on_non_dict_settled_details():
     (Mutation-verified: dropping the shape check re-raises
     AttributeError.)"""
     ok = _budget_with_details(
-        "settled", {"attestation_valid": True,
-                    "response_content": "ok-answer"})
+        "settled", {"attestation_valid": True, "response_content": "ok-answer"}
+    )
     assert ok.cached_response() == "ok-answer"  # control
     for bad in (None, [1, 2], "poison", 42, True):
         with pytest.raises(SpendAttemptUnsettled):
@@ -3749,7 +3874,9 @@ def test_budgeted_openai_recovery_refuses_journal_with_foreign_model(
             return types.SimpleNamespace(
                 id="chatcmpl-openai-859",
                 model="gpt-6-luna",
-                choices=[types.SimpleNamespace(message=types.SimpleNamespace(content="[]"))],
+                choices=[
+                    types.SimpleNamespace(message=types.SimpleNamespace(content="[]"))
+                ],
                 usage=types.SimpleNamespace(prompt_tokens=100, completion_tokens=50),
             )
 
@@ -3805,13 +3932,15 @@ def test_journalled_inline_facts_strip_served_models_entries():
     making live/journalled/rebuilt facts byte-identical.
     (Mutation-verified: keeping raw entries re-fails this test.)
     """
-    identity = {"inline_spend_facts": {
-        "selected_model": "  m/x-dated  ",
-        "served_models": ["  m/x-dated  ", "other/m ", "  ", 42],
-        "provider_name": "ProviderX",
-        "inline_prompt_tokens": 10,
-        "inline_completion_tokens": 20,
-    }}
+    identity = {
+        "inline_spend_facts": {
+            "selected_model": "  m/x-dated  ",
+            "served_models": ["  m/x-dated  ", "other/m ", "  ", 42],
+            "provider_name": "ProviderX",
+            "inline_prompt_tokens": 10,
+            "inline_completion_tokens": 20,
+        }
+    }
     facts = client_mod._journalled_inline_spend_facts(identity)
     assert facts["selected_model"] == "m/x-dated"
     assert facts["served_models"] == ["m/x-dated", "other/m"]
@@ -3872,8 +4001,9 @@ def test_budgeted_fallback_does_not_poison_ordinary_cache(tmp_path, monkeypatch)
     monkeypatch.setattr(client_mod.batch, "reconcile", lambda *a, **k: None)
     monkeypatch.setattr(client_mod, "MAX_ATTEMPTS", 1)
 
-    def fake_budgeted_route(route, messages, settings_, model, slug,
-                            prompt_version, budget_, route_index):
+    def fake_budgeted_route(
+        route, messages, settings_, model, slug, prompt_version, budget_, route_index
+    ):
         if route.provider == "openrouter":
             raise SpendAttemptUnsettled(
                 "not sent", status_code=404, not_sent_proof="proof-404"
@@ -3886,9 +4016,13 @@ def test_budgeted_fallback_does_not_poison_ordinary_cache(tmp_path, monkeypatch)
     result = client_mod.chat(messages, settings, "v5", budget=budget)
     assert result == "B-content"
     key_a = cache_mod.cache_key(
-        "or-model", "v5", settings.reasoning, messages,
+        "or-model",
+        "v5",
+        settings.reasoning,
+        messages,
         route=client_mod._route_cache_identity(
-            routes[0], "or-model", settings.reasoning),
+            routes[0], "or-model", settings.reasoning
+        ),
         pin="",
     )
     assert cache_mod.read(key_a) is None  # pre-fix: "B-content" (poisoned)

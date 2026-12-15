@@ -27,7 +27,9 @@ COMMENT_EVENTS = {"issue_comment", "pull_request_review_comment"}
 # token as the argument ("@pascal explain\nsee above" -> arg "see").
 # The argument comes from the command's own line or not at all, so
 # "@pascal explain\n2" is deliberately a bare explain.
-_COMMAND_RE = re.compile(r"@pascal[ \t]+(review|explain)\b(?:[ \t]+(\S+))?", re.IGNORECASE)
+_COMMAND_RE = re.compile(
+    r"@pascal[ \t]+(review|explain)\b(?:[ \t]+(\S+))?", re.IGNORECASE
+)
 
 # Valid GitHub App slug shape (lowercase alnum + hyphens, <=64 chars).
 # The deployed bot login is ``<app_slug>[bot]``, so users naturally
@@ -168,7 +170,9 @@ def handle_webhook(
         return _response(401, "invalid_signature")
 
     if event != "pull_request" and event not in COMMENT_EVENTS:
-        logger.info("webhook %s event=%s ignored (unsupported event)", delivery_id, event)
+        logger.info(
+            "webhook %s event=%s ignored (unsupported event)", delivery_id, event
+        )
         return _response(202, "ignored")
     if not delivery_id or delivery_id == "unknown":
         logger.warning("webhook delivery=%s missing x-github-delivery", delivery_id)
@@ -180,7 +184,9 @@ def handle_webhook(
         logger.warning("webhook %s event=%s rejected: invalid_json", delivery_id, event)
         return _response(400, "invalid_json")
     if not isinstance(payload, dict):
-        logger.warning("webhook %s event=%s rejected: invalid_payload", delivery_id, event)
+        logger.warning(
+            "webhook %s event=%s rejected: invalid_payload", delivery_id, event
+        )
         return _response(400, "invalid_payload")
 
     # Installations this deployment may act for. Unset = every installation
@@ -214,11 +220,16 @@ def handle_webhook(
         logger.info("webhook %s action=%s ignored: draft", delivery_id, action)
         return _response(202, "ignored")
     if not isinstance(installation, dict) or not isinstance(repository, dict):
-        logger.warning("webhook %s rejected: invalid_payload (missing installation/repo)", delivery_id)
+        logger.warning(
+            "webhook %s rejected: invalid_payload (missing installation/repo)",
+            delivery_id,
+        )
         return _response(400, "invalid_payload")
     head = pr.get("head")
     if not isinstance(head, dict):
-        logger.warning("webhook %s rejected: invalid_payload (missing head)", delivery_id)
+        logger.warning(
+            "webhook %s rejected: invalid_payload (missing head)", delivery_id
+        )
         return _response(400, "invalid_payload")
     repo_name = repository.get("full_name")
     number = pr.get("number")
@@ -329,7 +340,9 @@ def _handle_comment_event(
 
     if event == "issue_comment":
         issue = payload.get("issue")
-        if not isinstance(issue, dict) or not isinstance(issue.get("pull_request"), dict):
+        if not isinstance(issue, dict) or not isinstance(
+            issue.get("pull_request"), dict
+        ):
             return _response(202, "ignored")
         number = issue.get("number")
     else:  # pull_request_review_comment
@@ -351,7 +364,9 @@ def _handle_comment_event(
         or not isinstance(installation_id, int)
         or installation_id <= 0
     ):
-        logger.warning("webhook %s rejected: invalid_payload (comment command)", delivery_id)
+        logger.warning(
+            "webhook %s rejected: invalid_payload (comment command)", delivery_id
+        )
         return _response(400, "invalid_payload")
 
     actor = user.get("login") if isinstance(user, dict) else None
@@ -383,6 +398,10 @@ def _handle_comment_event(
         return _response(503, "queue_unavailable")
     logger.info(
         "webhook %s command=%s %s#%s queued command=%s",
-        delivery_id, verb, repo_name, number, command_id,
+        delivery_id,
+        verb,
+        repo_name,
+        number,
+        command_id,
     )
     return _response(202, "command_queued")

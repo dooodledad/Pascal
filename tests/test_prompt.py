@@ -304,9 +304,7 @@ def test_rules_payload_caps_dict_paths_and_requires_a_list():
     nor a glob's length may inflate the payload."""
 
     def rules_payload(rules):
-        msgs = build_messages(
-            "t", "b", [{"path": "a.py", "patch": "+x"}], rules=rules
-        )
+        msgs = build_messages("t", "b", [{"path": "a.py", "patch": "+x"}], rules=rules)
         return _payload(msgs[1]["content"]).get("review_rules")
 
     # A bare string is not iterated per character; the entry keeps its text.
@@ -326,9 +324,9 @@ def test_rules_payload_caps_dict_paths_and_requires_a_list():
     assert entry["paths"] == ["q" * MAX_RULE_PATH_CHARS]
 
     # Empty-text rules are dropped before their paths are built.
-    assert rules_payload(
-        [{"source": "r.md", "text": "", "paths": "x" * 200_000}]
-    ) is None
+    assert (
+        rules_payload([{"source": "r.md", "text": "", "paths": "x" * 200_000}]) is None
+    )
 
 
 def test_linked_issues_are_injected_as_untrusted_payload_data():
@@ -461,7 +459,9 @@ def test_contract_context_reports_truncation_at_both_prompt_caps():
         {"source": "first.md", "text": "b" * (MAX_CONTRACT_ENTRY_CHARS + 7)},
         {"source": "next.md", "text": "c" * MAX_CONTRACT_ENTRY_CHARS},
     ]
-    payload = _payload(build_messages_v16("t", "", [], contracts=contracts)[1]["content"])
+    payload = _payload(
+        build_messages_v16("t", "", [], contracts=contracts)[1]["content"]
+    )
     first, entry_capped, total_capped = payload["contract_context"]
     assert first == {"source": "short.md", "text": "a"}
     assert entry_capped == {
@@ -921,6 +921,8 @@ def test_payload_pathless_patched_file_dropped():
     ]
     out = build_payload_files(files)
     assert [e["path"] for e in out] == ["ok.py"]
+
+
 def test_rules_payload_skips_malformed_non_dict_entries():
     """Regression #153 arm: entries that are neither dicts nor Rule
     objects (plain string/int/None, or an object whose as_payload
@@ -944,9 +946,9 @@ def test_rules_payload_skips_malformed_non_dict_entries():
 
 def test_rules_payload_caps_text_per_entry_and_total():
     """Regression #153 arm: rule text is unbounded at the prompt
-    boundary (the fetch-side 8k cap covers only fetched rules, not
-    pr["rules"] records). Texts are capped per-entry and in total,
-# mirroring _contracts_payload's sequential fill."""
+        boundary (the fetch-side 8k cap covers only fetched rules, not
+        pr["rules"] records). Texts are capped per-entry and in total,
+    # mirroring _contracts_payload's sequential fill."""
     from engine.prompt import MAX_RULES_TOTAL_CHARS, MAX_RULE_TEXT_CHARS, _rules_payload
 
     huge = {"source": "a.md", "text": "x" * 50_000}
@@ -970,8 +972,6 @@ def test_rules_payload_caps_rule_object_text():
     assert len(out[0]["text"]) == MAX_RULE_TEXT_CHARS
 
 
-
-
 def test_build_messages_equivalence_and_shared_assembly():
     """Regression #162: build_messages and _build_messages_with_system
     duplicated payload assembly (drift class #45/#64). build_messages
@@ -988,7 +988,9 @@ def test_build_messages_equivalence_and_shared_assembly():
     rules = [{"source": "r.md", "text": "be nice"}]
     kw = dict(rules=rules, update_diff=ud)
     a = build_messages("t", "b", files, **kw)
-    b = _build_messages_with_system(SYSTEM, "t", "b", files, rules=rules, update_diff=ud)
+    b = _build_messages_with_system(
+        SYSTEM, "t", "b", files, rules=rules, update_diff=ud
+    )
     # Same system, same user JSON payload (byte-identical).
     assert a[0] == b[0] == {"role": "system", "content": SYSTEM}
     assert a[1]["content"] == b[1]["content"]

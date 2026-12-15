@@ -56,7 +56,7 @@ def _boot_env(tmp_path):
             # worker vars (entrypoint's worker child reads these)
             "GITHUB_APP_ID": "1",
             "GITHUB_APP_PRIVATE_KEY_PATH": str(key_file),
-                                    "REVIEW_MAX_REVIEW_COST_USD": "1.0",
+            "REVIEW_MAX_REVIEW_COST_USD": "1.0",
             "REVIEW_MAX_COMPLETION_TOKENS": "1000",
             # The worker's ctor validates provider routes and refuses to
             # start keyless (engine.config.model_routes). CI has no real
@@ -152,7 +152,11 @@ def test_entrypoint_surfaces_crash_signal_not_graceful(tmp_path):
 
     proc = subprocess.run(
         ["sh", str(ENTRYPOINT)],
-        cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=20,
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
     )
     assert proc.returncode == 139
     assert "exit 139" in proc.stderr
@@ -171,7 +175,11 @@ def test_entrypoint_server_termed_before_health_is_failure(tmp_path):
 
     proc = subprocess.run(
         ["sh", str(ENTRYPOINT)],
-        cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=20,
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
     )
     assert proc.returncode == 143
     assert "exit 143" in proc.stderr
@@ -189,7 +197,11 @@ def test_entrypoint_clean_exit_before_health_is_failure(tmp_path):
     started = time.time()
     proc = subprocess.run(
         ["sh", str(ENTRYPOINT)],
-        cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=20,
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
     )
     assert proc.returncode == 1
     assert time.time() - started < 10
@@ -201,7 +213,8 @@ def _child_with(parent: int, needle: str) -> int | None:
     for pid in _child_pids(parent):
         out = subprocess.run(
             ["ps", "-o", "command=", "-p", str(pid)],
-            capture_output=True, text=True,
+            capture_output=True,
+            text=True,
         ).stdout
         if needle in out:
             return pid
@@ -228,7 +241,7 @@ def test_entrypoint_exits_when_server_dies_mid_run(_boot_env):
         assert _wait_until(lambda: len(_child_pids(proc.pid)) >= 2), (
             "entrypoint did not spawn both server and worker children"
         )
-                # Poll for BOTH children by cmdline instead of a fixed settle
+        # Poll for BOTH children by cmdline instead of a fixed settle
         # sleep: CI spawn timing varies, the worker spawns only after
         # the server is healthy, and the supervision loop's transient
         # `sleep` child makes count/exclusion-based discovery unsound
@@ -290,14 +303,15 @@ def test_entrypoint_boots_and_reaps_children(_boot_env):
 
         # none of the entrypoint's children survive as orphans
         time.sleep(1.0)
-        assert _wait_until(lambda: not any(
-            _pid_alive(p) for p in child_pids
-        )), "an entrypoint child survived SIGTERM"
+        assert _wait_until(lambda: not any(_pid_alive(p) for p in child_pids)), (
+            "an entrypoint child survived SIGTERM"
+        )
         assert not _wait_healthz(port, timeout_s=2.0), "healthz still answering"
     finally:
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5)
+
 
 def test_entrypoint_kills_term_ignoring_sibling(tmp_path):
     """Regression #588 review: sibling teardown sent SIGTERM then waited
@@ -334,8 +348,11 @@ def test_entrypoint_kills_term_ignoring_sibling(tmp_path):
 
     proc = subprocess.Popen(
         ["sh", str(ENTRYPOINT)],
-        cwd=REPO_ROOT, env=env,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        cwd=REPO_ROOT,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
         start_new_session=True,
     )
     try:
@@ -397,7 +414,7 @@ def test_entrypoint_health_wait_bypasses_proxy(tmp_path):
     fake_python.write_text(
         "#!/bin/sh\n"
         f": >> {log}\n"
-        f"if [ \"$1\" = \"-m\" ] && [ \"$2\" = \"delivery.server\" ]; then\n"
+        f'if [ "$1" = "-m" ] && [ "$2" = "delivery.server" ]; then\n'
         f"  printf 'server\\n' >> {log}\n"
         # Run the fake server SCRIPT directly: via -m, cwd (repo root)
         # shadows PYTHONPATH and the real delivery.server would run
@@ -490,8 +507,11 @@ def test_entrypoint_health_timeout_reaps_term_ignoring_server(tmp_path):
 
     proc = subprocess.Popen(
         ["sh", str(ENTRYPOINT)],
-        cwd=REPO_ROOT, env=env,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        cwd=REPO_ROOT,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
         start_new_session=True,
     )
     try:
@@ -551,8 +571,11 @@ def test_entrypoint_midrun_child_sigterm_is_failure_not_graceful(tmp_path):
 
     proc = subprocess.Popen(
         ["sh", str(ENTRYPOINT)],
-        cwd=REPO_ROOT, env=env,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        cwd=REPO_ROOT,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
         start_new_session=True,
     )
     try:
@@ -604,8 +627,11 @@ def test_entrypoint_huge_term_grace_falls_back_to_default(tmp_path, grace):
 
     proc = subprocess.Popen(
         ["sh", str(ENTRYPOINT)],
-        cwd=REPO_ROOT, env=env,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        cwd=REPO_ROOT,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
         start_new_session=True,
     )
     try:

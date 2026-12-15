@@ -1,4 +1,5 @@
 """TDD for delivery/gitlab.py + platform protocol (issue #23)."""
+
 import base64
 import json
 import sys
@@ -25,9 +26,9 @@ class _Response:
         # http.client.HTTPResponse.read(n) semantics (#144): up to n
         # bytes, short reads allowed; bounded reader chunks at 64KiB.
         if size is None or size < 0:
-            out, self.body = self.body[self._offset:], b""
+            out, self.body = self.body[self._offset :], b""
             return out
-        out = self.body[self._offset:self._offset + size]
+        out = self.body[self._offset : self._offset + size]
         self._offset += len(out)
         return out
 
@@ -90,16 +91,25 @@ def test_both_clients_satisfy_delivery_protocol(tmp_path):
 
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     key_path = tmp_path / "app.pem"
-    key_path.write_bytes(key.private_bytes(
-        serialization.Encoding.PEM,
-        serialization.PrivateFormat.PKCS8,
-        serialization.NoEncryption(),
-    ))
+    key_path.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
     for client in (GitHubApp(app_id="1", private_key_path=key_path), GitLabClient("t")):
         for method in (
-            "get_pull_request", "list_pull_files", "get_file_contents",
-            "list_directory", "get_issue", "list_reviews", "create_review",
-            "create_issue_comment", "list_review_comments", "create_status",
+            "get_pull_request",
+            "list_pull_files",
+            "get_file_contents",
+            "list_directory",
+            "get_issue",
+            "list_reviews",
+            "create_review",
+            "create_issue_comment",
+            "list_review_comments",
+            "create_status",
             "list_open_pull_requests",
         ):
             assert callable(getattr(client, method)), (type(client).__name__, method)
@@ -144,14 +154,22 @@ def test_get_pull_request_maps_merge_request():
 
 
 def test_list_pull_files_maps_diffs():
-    client = _client([("/diffs", [
-        {
-            "new_path": "src/a.py", "old_path": "src/a.py",
-            # Real GitLab shape: file headers precede the hunks.
-            "diff": "--- a/src/a.py\n+++ b/src/a.py\n@@ -1 +1 @@\n+x\n",
-        },
-        {"new_path": "bin.png", "old_path": "bin.png", "diff": None},
-    ])])
+    client = _client(
+        [
+            (
+                "/diffs",
+                [
+                    {
+                        "new_path": "src/a.py",
+                        "old_path": "src/a.py",
+                        # Real GitLab shape: file headers precede the hunks.
+                        "diff": "--- a/src/a.py\n+++ b/src/a.py\n@@ -1 +1 @@\n+x\n",
+                    },
+                    {"new_path": "bin.png", "old_path": "bin.png", "diff": None},
+                ],
+            )
+        ]
+    )
     files = client.list_pull_files("g/p", 7, 1)
     assert files == [
         {"filename": "src/a.py", "patch": "@@ -1 +1 @@\n+x\n"},
@@ -165,12 +183,14 @@ def test_diffs_to_files_normalizes_non_string_filename():
     verbatim (int/list filenames vanished or crashed downstream)."""
     from delivery.gitlab import GitLabClient
 
-    files = GitLabClient._diffs_to_files([
-        {"new_path": 123, "old_path": "old.py", "diff": "@@ -1 +1 @@\n+x"},
-        {"new_path": ["x"], "diff": "@@ -1 +1 @@\n+x"},
-        {"new_path": "", "old_path": "gone.py", "diff": "@@ -1 +1 @@\n+x"},
-        {"new_path": "new.py", "old_path": "old.py", "diff": "@@ -1 +1 @@\n+x"},
-    ])
+    files = GitLabClient._diffs_to_files(
+        [
+            {"new_path": 123, "old_path": "old.py", "diff": "@@ -1 +1 @@\n+x"},
+            {"new_path": ["x"], "diff": "@@ -1 +1 @@\n+x"},
+            {"new_path": "", "old_path": "gone.py", "diff": "@@ -1 +1 @@\n+x"},
+            {"new_path": "new.py", "old_path": "old.py", "diff": "@@ -1 +1 @@\n+x"},
+        ]
+    )
     assert [f["filename"] for f in files] == ["old.py", "", "gone.py", "new.py"]
     assert all(f["patch"] == "@@ -1 +1 @@\n+x" for f in files)
 
@@ -186,9 +206,16 @@ def test_list_pull_files_keeps_combined_diff_hunks():
         "diff --cc a.py\nindex 1,2..3\n--- a/a.py\n+++ b/a.py\n"
         "@@@ -1,1 -1,1 +1,1 @@@\n++x\n +y\n"
     )
-    client = _client([("/diffs", [
-        {"new_path": "a.py", "old_path": "a.py", "diff": combined},
-    ])])
+    client = _client(
+        [
+            (
+                "/diffs",
+                [
+                    {"new_path": "a.py", "old_path": "a.py", "diff": combined},
+                ],
+            )
+        ]
+    )
     files = client.list_pull_files("g/p", 7, 1)
     expected_patch = "@@@ -1,1 -1,1 +1,1 @@@\n++x\n +y\n"
     assert files == [{"filename": "a.py", "patch": expected_patch}]
@@ -198,30 +225,63 @@ def test_list_pull_files_keeps_combined_diff_hunks():
 def test_list_pull_files_rejects_too_large_or_collapsed():
     """Regression #967: withheld diffs must fail closed, not map to ""."""
     for flags in ({"too_large": True}, {"collapsed": True}):
-        client = _client([("/diffs", [
-            {"new_path": "big.py", "old_path": "big.py", "diff": None, **flags},
-        ])])
+        client = _client(
+            [
+                (
+                    "/diffs",
+                    [
+                        {
+                            "new_path": "big.py",
+                            "old_path": "big.py",
+                            "diff": None,
+                            **flags,
+                        },
+                    ],
+                )
+            ]
+        )
         with pytest.raises(ValueError, match="diff incomplete"):
             client.list_pull_files("g/p", 7, 1)
     # Non-strict-True oddities follow the normal mapping (cf. #804).
-    client = _client([("/diffs", [
-        {"new_path": "odd.py", "old_path": "odd.py", "diff": None, "too_large": 1},
-    ])])
-    assert client.list_pull_files("g/p", 7, 1) == [
-        {"filename": "odd.py", "patch": ""}
-    ]
+    client = _client(
+        [
+            (
+                "/diffs",
+                [
+                    {
+                        "new_path": "odd.py",
+                        "old_path": "odd.py",
+                        "diff": None,
+                        "too_large": 1,
+                    },
+                ],
+            )
+        ]
+    )
+    assert client.list_pull_files("g/p", 7, 1) == [{"filename": "odd.py", "patch": ""}]
 
 
 def test_skipped_paths_guard_is_gitlab_only_scope_check():
     """A skipped path's withheld diff passes the guard; a non-skipped one
     still fails closed."""
-    client = _client([("/diffs", [
-        {"new_path": "vendor/big.js", "old_path": "vendor/big.js",
-         "diff": None, "too_large": True},
-    ])])
-    assert client.list_pull_files(
-        "g/p", 7, 1, skip_globs=("vendor/**",)
-    ) == [{"filename": "vendor/big.js", "patch": ""}]
+    client = _client(
+        [
+            (
+                "/diffs",
+                [
+                    {
+                        "new_path": "vendor/big.js",
+                        "old_path": "vendor/big.js",
+                        "diff": None,
+                        "too_large": True,
+                    },
+                ],
+            )
+        ]
+    )
+    assert client.list_pull_files("g/p", 7, 1, skip_globs=("vendor/**",)) == [
+        {"filename": "vendor/big.js", "patch": ""}
+    ]
     # Same payload, different globs: still fails closed (#967 intact).
     with pytest.raises(ValueError, match="diff incomplete"):
         client.list_pull_files("g/p", 7, 1, skip_globs=("other/**",))
@@ -251,14 +311,20 @@ def test_create_review_posts_discussions_then_note():
         seen.append(("note", json.loads(request.data)))
         return {"id": 77}
 
-    client = _client([
-        ("merge_requests/7/discussions", discussion),
-        ("merge_requests/7/notes", note),
-        ("merge_requests/7", MR),
-    ])
+    client = _client(
+        [
+            ("merge_requests/7/discussions", discussion),
+            ("merge_requests/7/notes", note),
+            ("merge_requests/7", MR),
+        ]
+    )
     comments = [{"path": "src/a.py", "line": 3, "body": "look here", "side": "RIGHT"}]
     review_id = client.create_review(
-        "g/p", 7, 1, commit_id="a" * 40, body="summary <!-- marker -->",
+        "g/p",
+        7,
+        1,
+        commit_id="a" * 40,
+        body="summary <!-- marker -->",
         comments=comments,
     )
     assert review_id == 77
@@ -272,11 +338,18 @@ def test_create_review_posts_discussions_then_note():
 
 
 def test_search_code_maps_blob_hits():
-    client = _client([("/search", [
-        {"path": "src/caller.py", "data": "helper() called"},
-        {"path": "src/nope.py"},
-        "not-a-dict",
-    ])])
+    client = _client(
+        [
+            (
+                "/search",
+                [
+                    {"path": "src/caller.py", "data": "helper() called"},
+                    {"path": "src/nope.py"},
+                    "not-a-dict",
+                ],
+            )
+        ]
+    )
     assert client.search_code("g/p", "helper", 1) == [
         {"path": "src/caller.py", "snippet": "helper() called"},
         {"path": "src/nope.py", "snippet": ""},
@@ -288,12 +361,19 @@ def test_search_code_maps_blob_hits():
 def test_search_code_skips_hits_without_usable_path():
     """Regression #1732 (#1684 GitLab twin): path-less hits are
     skipped instead of emitted as {"path": ""}."""
-    client = _client([("/search", [
-        {"path": 123, "data": "hit"},
-        {"path": "", "data": "hit2"},
-        {"data": "no-path"},
-        {"path": "ok.py", "data": "hit3"},
-    ])])
+    client = _client(
+        [
+            (
+                "/search",
+                [
+                    {"path": 123, "data": "hit"},
+                    {"path": "", "data": "hit2"},
+                    {"data": "no-path"},
+                    {"path": "ok.py", "data": "hit3"},
+                ],
+            )
+        ]
+    )
     assert client.search_code("g/p", "sym", 1) == [
         {"path": "ok.py", "snippet": "hit3"},
     ]
@@ -302,9 +382,9 @@ def test_search_code_skips_hits_without_usable_path():
 def test_search_code_caps_hits_to_requested_page():
     """Regression #1676 (GitLab twin): per_page=10 enforced on the
     way in; overlong path capped like the snippet."""
-    client = _client([("/search", [
-        {"path": f"src/{i}.py", "data": "x"} for i in range(25)
-    ])])
+    client = _client(
+        [("/search", [{"path": f"src/{i}.py", "data": "x"} for i in range(25)])]
+    )
     hits = client.search_code("g/p", "helper", 1)
     assert len(hits) == 10
     assert hits[0]["path"] == "src/0.py" and hits[-1]["path"] == "src/9.py"
@@ -314,11 +394,24 @@ def test_search_code_caps_hits_to_requested_page():
 
 
 def test_get_issue_maps_opened_state():
-    client = _client([("/issues/3", {
-        "iid": 3, "title": "Bug", "description": "details", "state": "opened",
-    })])
+    client = _client(
+        [
+            (
+                "/issues/3",
+                {
+                    "iid": 3,
+                    "title": "Bug",
+                    "description": "details",
+                    "state": "opened",
+                },
+            )
+        ]
+    )
     assert client.get_issue("g/p", 3, 1) == {
-        "number": 3, "title": "Bug", "body": "details", "state": "open",
+        "number": 3,
+        "title": "Bug",
+        "body": "details",
+        "state": "open",
     }
 
 
@@ -330,12 +423,20 @@ def test_create_review_approve_uses_post():
         seen.append((request.get_method(), request.full_url))
         return {"id": 9}
 
-    client = _client([
-        ("merge_requests/7/approve", note),
-        ("merge_requests/7/notes", note),
-    ])
+    client = _client(
+        [
+            ("merge_requests/7/approve", note),
+            ("merge_requests/7/notes", note),
+        ]
+    )
     review_id = client.create_review(
-        "g/p", 7, 1, commit_id="a" * 40, body="lgtm", comments=[], event="APPROVE",
+        "g/p",
+        7,
+        1,
+        commit_id="a" * 40,
+        body="lgtm",
+        comments=[],
+        event="APPROVE",
     )
     assert review_id == 9
     assert ("POST", seen[-1][1]) in seen
@@ -352,13 +453,19 @@ def test_create_review_left_side_uses_old_line():
     def note(request):
         return {"id": 5}
 
-    client = _client([
-        ("merge_requests/7/discussions", discussion),
-        ("merge_requests/7/notes", note),
-        ("merge_requests/7", MR),
-    ])
+    client = _client(
+        [
+            ("merge_requests/7/discussions", discussion),
+            ("merge_requests/7/notes", note),
+            ("merge_requests/7", MR),
+        ]
+    )
     client.create_review(
-        "g/p", 7, 1, commit_id="a" * 40, body="summary",
+        "g/p",
+        7,
+        1,
+        commit_id="a" * 40,
+        body="summary",
         comments=[{"path": "src/a.py", "line": 9, "body": "gone", "side": "LEFT"}],
     )
     position = seen[0]["position"]
@@ -385,17 +492,29 @@ def test_create_review_refuses_when_diff_refs_head_moved():
 
     moved = {
         **MR,
-        "diff_refs": {"base_sha": "b" * 40, "head_sha": "9" * 40, "start_sha": "c" * 40},
+        "diff_refs": {
+            "base_sha": "b" * 40,
+            "head_sha": "9" * 40,
+            "start_sha": "c" * 40,
+        },
     }
-    client = _client([
-        ("merge_requests/7/discussions", discussion),
-        ("merge_requests/7/notes", note),
-        ("merge_requests/7", moved),
-    ])
+    client = _client(
+        [
+            ("merge_requests/7/discussions", discussion),
+            ("merge_requests/7/notes", note),
+            ("merge_requests/7", moved),
+        ]
+    )
     with pytest.raises(ValueError, match="no diff refs"):
         client.create_review(
-            "g/p", 7, 1, commit_id="a" * 40, body="summary <!-- marker -->",
-            comments=[{"path": "src/a.py", "line": 3, "body": "look here", "side": "RIGHT"}],
+            "g/p",
+            7,
+            1,
+            commit_id="a" * 40,
+            body="summary <!-- marker -->",
+            comments=[
+                {"path": "src/a.py", "line": 3, "body": "look here", "side": "RIGHT"}
+            ],
         )
     assert seen == []  # nothing posted: no marker note, no discussions
 
@@ -408,14 +527,30 @@ def test_create_review_summary_only_and_request_changes_post_note():
         return {"id": 11}
 
     client = _client([("merge_requests/7/notes", note)])
-    assert client.create_review(
-        "g/p", 7, 1, commit_id="a" * 40, body="summary only",
-        comments=[], event="COMMENT",
-    ) == 11
-    assert client.create_review(
-        "g/p", 7, 1, commit_id="a" * 40, body="please fix",
-        comments=[], event="REQUEST_CHANGES",
-    ) == 11
+    assert (
+        client.create_review(
+            "g/p",
+            7,
+            1,
+            commit_id="a" * 40,
+            body="summary only",
+            comments=[],
+            event="COMMENT",
+        )
+        == 11
+    )
+    assert (
+        client.create_review(
+            "g/p",
+            7,
+            1,
+            commit_id="a" * 40,
+            body="please fix",
+            comments=[],
+            event="REQUEST_CHANGES",
+        )
+        == 11
+    )
     assert seen == [{"body": "summary only"}, {"body": "please fix"}]
 
 
@@ -434,13 +569,19 @@ def test_create_review_discussion_failure_still_lands_marker_note():
         seen.append("note")
         return {"id": 55}
 
-    client = _client([
-        ("merge_requests/7/discussions", failing_discussion),
-        ("merge_requests/7/notes", note),
-        ("merge_requests/7", MR),
-    ])
+    client = _client(
+        [
+            ("merge_requests/7/discussions", failing_discussion),
+            ("merge_requests/7/notes", note),
+            ("merge_requests/7", MR),
+        ]
+    )
     review_id = client.create_review(
-        "g/p", 7, 1, commit_id="a" * 40, body="summary",
+        "g/p",
+        7,
+        1,
+        commit_id="a" * 40,
+        body="summary",
         comments=[{"path": "src/a.py", "line": 3, "body": "x", "side": "RIGHT"}],
     )
     assert review_id == 55
@@ -456,10 +597,14 @@ def test_create_status_maps_failure_and_truncates():
 
     client = _client([("/statuses/", record)])
     client.create_status("g/p", "a" * 40, 1, "failure", "x" * 200)
-    assert seen == [{
-        "state": "failed", "name": "pascal/review",
-        "context": "pascal/review", "description": "x" * 140,
-    }]
+    assert seen == [
+        {
+            "state": "failed",
+            "name": "pascal/review",
+            "context": "pascal/review",
+            "description": "x" * 140,
+        }
+    ]
 
 
 def _mr_payload(action="open", draft=False):
@@ -488,14 +633,17 @@ def test_gitlab_webhook_token_auth_and_enqueue(tmp_path):
     store = DeliveryStore(tmp_path / "s.sqlite3")
     headers, body = _gitlab_request(_mr_payload(), token="wrong")
     assert handle_gitlab_webhook(headers, body, "secret", store) == (
-        401, {"status": "invalid_token"},
+        401,
+        {"status": "invalid_token"},
     )
     headers, body = _gitlab_request(_mr_payload())
     assert handle_gitlab_webhook(headers, body, "secret", store) == (
-        202, {"status": "queued"},
+        202,
+        {"status": "queued"},
     )
     assert handle_gitlab_webhook(headers, body, "secret", store) == (
-        202, {"status": "duplicate"},
+        202,
+        {"status": "duplicate"},
     )
     claim = store.claim_next(worker_id="w")
     assert claim is not None and claim.repo == "group/proj"
@@ -530,11 +678,13 @@ def test_gitlab_webhook_ignores_draft_and_non_mr(tmp_path):
     store = DeliveryStore(tmp_path / "s.sqlite3")
     headers, body = _gitlab_request(_mr_payload(draft=True))
     assert handle_gitlab_webhook(headers, body, "secret", store) == (
-        202, {"status": "ignored"},
+        202,
+        {"status": "ignored"},
     )
     headers, body = _gitlab_request({"object_kind": "push"})
     assert handle_gitlab_webhook(headers, body, "secret", store) == (
-        202, {"status": "ignored"},
+        202,
+        {"status": "ignored"},
     )
     assert store.claim_next(worker_id="w") is None
 
@@ -603,29 +753,39 @@ def test_create_status_rejects_non_string_description_and_target_url():
             client.create_status("g/p", "a" * 40, 1, "success", bad_description)
     for bad_url in (123, ["x"]):
         with pytest.raises(ValueError, match="target_url"):
-            client.create_status(
-                "g/p", "a" * 40, 1, "success", "d", target_url=bad_url)
+            client.create_status("g/p", "a" * 40, 1, "success", "d", target_url=bad_url)
     assert seen == []  # nothing was posted
     client.create_status("g/p", "a" * 40, 1, "success", "d")
     client.create_status("g/p", "a" * 40, 1, "success", "d", target_url="https://x/y")
     assert seen[0] == {
-        "state": "success", "name": "pascal/review",
-        "context": "pascal/review", "description": "d"}
+        "state": "success",
+        "name": "pascal/review",
+        "context": "pascal/review",
+        "description": "d",
+    }
     assert seen[1]["target_url"] == "https://x/y"
 
 
 def test_compare_pull_files_maps_diffs_between_refs():
     """Regression #634: GitLab compare is diffs between the two
     pinned refs; header lines are stripped like list_pull_files."""
-    client = _client([("/repository/compare", {
-        "diffs": [
-            {
-                "new_path": "src/a.py", "old_path": "src/a.py",
-                "diff": "--- a/src/a.py\n+++ b/src/a.py\n@@ -1 +1 @@\n+x\n",
-            },
-            {"new_path": "big.py", "old_path": "big.py", "diff": None},
-        ],
-    })])
+    client = _client(
+        [
+            (
+                "/repository/compare",
+                {
+                    "diffs": [
+                        {
+                            "new_path": "src/a.py",
+                            "old_path": "src/a.py",
+                            "diff": "--- a/src/a.py\n+++ b/src/a.py\n@@ -1 +1 @@\n+x\n",
+                        },
+                        {"new_path": "big.py", "old_path": "big.py", "diff": None},
+                    ],
+                },
+            )
+        ]
+    )
     files = client.compare_pull_files("g/p", 7, 1, "b" * 40, "a" * 40)
     assert files == [
         {"filename": "src/a.py", "patch": "@@ -1 +1 @@\n+x\n"},
@@ -653,31 +813,51 @@ def test_compare_pull_files_refuses_incomplete_timeout_result():
     import pytest
 
     diff = {
-        "new_path": "src/a.py", "old_path": "src/a.py",
+        "new_path": "src/a.py",
+        "old_path": "src/a.py",
         "diff": "--- a/src/a.py\n+++ b/src/a.py\n@@ -1 +1 @@\n+x\n",
     }
-    timed_out = _client([("/repository/compare", {
-        "compare_timeout": True,
-        "diffs": [diff],
-    })])
+    timed_out = _client(
+        [
+            (
+                "/repository/compare",
+                {
+                    "compare_timeout": True,
+                    "diffs": [diff],
+                },
+            )
+        ]
+    )
     with pytest.raises(ValueError, match="incomplete"):
         timed_out.compare_pull_files("g/p", 7, 1, "b" * 40, "a" * 40)
     # Even an empty diffs list is not authoritative when timed out.
-    timed_out_empty = _client([("/repository/compare", {
-        "compare_timeout": True,
-        "diffs": [],
-    })])
+    timed_out_empty = _client(
+        [
+            (
+                "/repository/compare",
+                {
+                    "compare_timeout": True,
+                    "diffs": [],
+                },
+            )
+        ]
+    )
     with pytest.raises(ValueError, match="incomplete"):
         timed_out_empty.compare_pull_files("g/p", 7, 1, "b" * 40, "a" * 40)
     for flag in (False, None, 1, "yes"):
-        client = _client([("/repository/compare", {
-            "compare_timeout": flag,
-            "diffs": [diff],
-        })])
+        client = _client(
+            [
+                (
+                    "/repository/compare",
+                    {
+                        "compare_timeout": flag,
+                        "diffs": [diff],
+                    },
+                )
+            ]
+        )
         files = client.compare_pull_files("g/p", 7, 1, "b" * 40, "a" * 40)
-        assert files == [
-            {"filename": "src/a.py", "patch": "@@ -1 +1 @@\n+x\n"}
-        ], flag
+        assert files == [{"filename": "src/a.py", "patch": "@@ -1 +1 @@\n+x\n"}], flag
 
 
 def test_list_reviews_normalizes_nonstring_bodies():
@@ -749,16 +929,18 @@ def test_list_review_comments_normalizes_nonstring_bodies():
     #700 normalization in list_reviews."""
     pos = {"new_path": "a.py", "new_line": 3}
     discussions = [
-        {"notes": [
-            {"id": 5, "body": ["x"], "position": pos},
-            {"id": 6, "body": 12345, "position": pos},
-            {"id": 7, "position": pos},
-            {"id": 8, "body": "real finding", "position": pos},
-            {"id": 9, "body": None, "position": pos},
-            {"id": 10, "body": "sys", "system": True, "position": pos},
-            {"id": 11, "body": "no position"},
-            "not-a-dict",
-        ]},
+        {
+            "notes": [
+                {"id": 5, "body": ["x"], "position": pos},
+                {"id": 6, "body": 12345, "position": pos},
+                {"id": 7, "position": pos},
+                {"id": 8, "body": "real finding", "position": pos},
+                {"id": 9, "body": None, "position": pos},
+                {"id": 10, "body": "sys", "system": True, "position": pos},
+                {"id": 11, "body": "no position"},
+                "not-a-dict",
+            ]
+        },
     ]
     client = _client([("merge_requests/7/discussions", discussions)])
     out = client.list_review_comments("o/r", 7, 1)
@@ -784,7 +966,8 @@ def test_gitlab_webhook_oversized_body_rejected_before_token_and_parse(tmp_path)
     headers = {"X-Gitlab-Token": "secret", "X-Gitlab-Event-UUID": "evt-big"}
     oversized = b"x" * (MAX_BODY_BYTES + 1)
     assert handle_gitlab_webhook(headers, oversized, "secret", store) == (
-        413, {"status": "body_too_large"},
+        413,
+        {"status": "body_too_large"},
     )
 
 
@@ -797,7 +980,8 @@ def test_gitlab_webhook_non_latin1_token_rejected_401_not_crash(tmp_path):
     headers = {"X-Gitlab-Token": "secret€", "X-Gitlab-Event-UUID": "evt-uni"}
     body = json.dumps(_mr_payload()).encode()
     assert handle_gitlab_webhook(headers, body, "secret", store) == (
-        401, {"status": "invalid_token"},
+        401,
+        {"status": "invalid_token"},
     )
     assert store.claim_next(worker_id="w") is None
 
@@ -835,13 +1019,15 @@ def test_gitlab_webhook_non_dict_body_is_invalid_payload_not_ignored(tmp_path):
     for body in (b"[1, 2]", b'"hello"', b"42", b"null", b"true"):
         headers = {"X-Gitlab-Token": "secret", "X-Gitlab-Event-UUID": "evt-x"}
         assert handle_gitlab_webhook(headers, body, "secret", store) == (
-            400, {"status": "invalid_payload"},
+            400,
+            {"status": "invalid_payload"},
         ), body
         assert store.claim_next(worker_id="w") is None
     # Control: a dict with a non-merge_request kind still ignores.
     headers, body = _gitlab_request({"object_kind": "push"})
     assert handle_gitlab_webhook(headers, body, "secret", store) == (
-        202, {"status": "ignored"},
+        202,
+        {"status": "ignored"},
     )
 
 
@@ -864,7 +1050,14 @@ def test_create_status_rejects_unhashable_state_with_value_error():
 
     client = _client([("/statuses/", record)])
     bad_states = (
-        ["success"], {"s": 1}, 123, None, True, "SUCCESS", b"success", "",
+        ["success"],
+        {"s": 1},
+        123,
+        None,
+        True,
+        "SUCCESS",
+        b"success",
+        "",
         1.5,
     )
     for bad in bad_states:
@@ -875,8 +1068,10 @@ def test_create_status_rejects_unhashable_state_with_value_error():
     assert seen == []  # nothing was posted
     # Controls: every valid state still posts with the mapped value.
     for state, mapped in (
-        ("pending", "pending"), ("success", "success"),
-        ("failure", "failed"), ("error", "failed"),
+        ("pending", "pending"),
+        ("success", "success"),
+        ("failure", "failed"),
+        ("error", "failed"),
     ):
         client.create_status("g/p", "a" * 40, 1, state, "d")
         assert seen[-1]["state"] == mapped
@@ -898,18 +1093,24 @@ def test_create_review_rejects_non_dict_inline_comments():
         seen.append("discussion")
         return {"id": "disc-1"}
 
-    client = _client([
-        ("merge_requests/7/discussions", discussion),
-        ("merge_requests/7/notes", note),
-        ("merge_requests/7", MR),
-    ])
+    client = _client(
+        [
+            ("merge_requests/7/discussions", discussion),
+            ("merge_requests/7/notes", note),
+            ("merge_requests/7", MR),
+        ]
+    )
     valid = {"path": "src/a.py", "line": 3, "body": "look here", "side": "RIGHT"}
     for bad_comments in ([123], [None], ["x"], [[1]], [valid, 123], [valid, None]):
         with pytest.raises(
             ValueError, match="inline comment is invalid for GitLab discussion"
         ):
             client.create_review(
-                "g/p", 7, 1, commit_id="a" * 40, body="summary <!-- marker -->",
+                "g/p",
+                7,
+                1,
+                commit_id="a" * 40,
+                body="summary <!-- marker -->",
                 comments=bad_comments,
             )
     assert seen == []  # nothing posted: no marker note, no discussions
@@ -954,17 +1155,23 @@ def test_create_review_rejects_blank_inline_comment_bodies(blank_body):
         seen.append("discussion")
         return {"id": "disc-1"}
 
-    client = _client([
-        ("merge_requests/7/discussions", discussion),
-        ("merge_requests/7/notes", note),
-        ("merge_requests/7", MR),
-    ])
+    client = _client(
+        [
+            ("merge_requests/7/discussions", discussion),
+            ("merge_requests/7/notes", note),
+            ("merge_requests/7", MR),
+        ]
+    )
     comments = [{"path": "src/a.py", "line": 3, "body": blank_body, "side": "RIGHT"}]
     with pytest.raises(
         ValueError, match="inline comment is invalid for GitLab discussion"
     ):
         client.create_review(
-            "g/p", 7, 1, commit_id="a" * 40, body="summary <!-- marker -->",
+            "g/p",
+            7,
+            1,
+            commit_id="a" * 40,
+            body="summary <!-- marker -->",
             comments=comments,
         )
     assert seen == []  # nothing posted: no marker note, no discussions
@@ -974,13 +1181,32 @@ def test_list_open_pull_requests_maps_opened_mrs():
     """Regression #1772: GitLab adapter lists opened MRs in the
     protocol shape (state=open, draft bool, head sha) for the
     missed-webhook reconciliation sweep."""
-    client = _client([("/merge_requests", [
-        {"iid": 7, "title": "t", "state": "opened", "draft": False,
-         "diff_refs": {"head_sha": "a" * 40, "base_sha": "b" * 40},
-         "target_branch": "main", "labels": []},
-        {"iid": 8, "title": "d", "state": "opened", "work_in_progress": True,
-         "diff_refs": {"head_sha": "c" * 40}, "target_branch": "main"},
-    ])])
+    client = _client(
+        [
+            (
+                "/merge_requests",
+                [
+                    {
+                        "iid": 7,
+                        "title": "t",
+                        "state": "opened",
+                        "draft": False,
+                        "diff_refs": {"head_sha": "a" * 40, "base_sha": "b" * 40},
+                        "target_branch": "main",
+                        "labels": [],
+                    },
+                    {
+                        "iid": 8,
+                        "title": "d",
+                        "state": "opened",
+                        "work_in_progress": True,
+                        "diff_refs": {"head_sha": "c" * 40},
+                        "target_branch": "main",
+                    },
+                ],
+            )
+        ]
+    )
     pulls = client.list_open_pull_requests("group/sub/proj", 99)
     assert pulls[0]["number"] == 7 and pulls[0]["state"] == "open"
     assert pulls[0]["draft"] is False and pulls[0]["head"]["sha"] == "a" * 40

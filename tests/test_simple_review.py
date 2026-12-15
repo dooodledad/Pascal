@@ -1,4 +1,5 @@
 """TDD for scripts/simple_review argv handling (issue #62)."""
+
 import json
 import subprocess
 import sys
@@ -16,7 +17,9 @@ def test_main_empty_list_is_usage_error_regardless_of_sys_argv(monkeypatch, caps
     assert "Usage:" in capsys.readouterr().err
 
 
-def test_main_extra_args_are_usage_error_and_never_review(tmp_path, monkeypatch, capsys):
+def test_main_extra_args_are_usage_error_and_never_review(
+    tmp_path, monkeypatch, capsys
+):
     """#1723: arguments after the PR path were silently ignored and
     the billed review ran anyway. Any extra arg is the same usage
     error (exit 2) as empty argv, and review_pr is never called."""
@@ -24,7 +27,9 @@ def test_main_extra_args_are_usage_error_and_never_review(tmp_path, monkeypatch,
     pr_file.write_text('{"title": "t", "files": []}\n')
 
     calls = []
-    monkeypatch.setattr(simple_review, "review_pr", lambda *a, **k: calls.append(1) or [])
+    monkeypatch.setattr(
+        simple_review, "review_pr", lambda *a, **k: calls.append(1) or []
+    )
 
     for extra in (["--bogus"], ["--help"], ["extra"], ["--bogus", "more"]):
         assert simple_review.main([str(pr_file), *extra]) == 2
@@ -39,9 +44,15 @@ def test_serialize_comments_rejects_non_finite_confidence():
     from engine.schema import Comment
 
     def comment(confidence):
-        return Comment(path="a.py", line=1, severity="major",
-                       category="correctness", title="t", body="b",
-                       confidence=confidence)
+        return Comment(
+            path="a.py",
+            line=1,
+            severity="major",
+            category="correctness",
+            title="t",
+            body="b",
+            confidence=confidence,
+        )
 
     for bad in (float("inf"), float("-inf"), float("nan")):
         with pytest.raises(ValueError):
@@ -58,8 +69,15 @@ def test_main_non_finite_confidence_is_clean_error(tmp_path, monkeypatch, capsys
 
     pr_file = tmp_path / "pr.jsonl"
     pr_file.write_text('{"title": "t", "files": []}\n')
-    bad = Comment(path="a.py", line=1, severity="major", category="correctness",
-                  title="t", body="b", confidence=float("inf"))
+    bad = Comment(
+        path="a.py",
+        line=1,
+        severity="major",
+        category="correctness",
+        title="t",
+        body="b",
+        confidence=float("inf"),
+    )
     monkeypatch.setattr(simple_review, "review_pr", lambda pr, settings: [bad])
     monkeypatch.setattr(
         simple_review.Settings, "from_env", staticmethod(lambda **kw: object())
@@ -122,14 +140,23 @@ def test_main_none_falls_back_to_sys_argv(monkeypatch, capsys):
 @pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
 def test_load_pr_preserves_unicode_separators_in_jsonl(tmp_path, separator, newline):
     pr_file = tmp_path / "pr.jsonl"
-    record = {"title": f"Fix{separator}thing", "body": f"First{separator}second", "files": []}
-    contents = newline.join(["", "  ", json.dumps(record, ensure_ascii=False), '{"title": "later"}', ""])
+    record = {
+        "title": f"Fix{separator}thing",
+        "body": f"First{separator}second",
+        "files": [],
+    }
+    contents = newline.join(
+        ["", "  ", json.dumps(record, ensure_ascii=False), '{"title": "later"}', ""]
+    )
     pr_file.write_bytes(contents.encode("utf-8"))
 
     # Isolate the line-boundary regression from the system encoding issue (#317).
     result = subprocess.run(
         [
-            sys.executable, "-X", "utf8", "-c",
+            sys.executable,
+            "-X",
+            "utf8",
+            "-c",
             "import json, sys; from pathlib import Path; from scripts.simple_review import _load_pr; "
             "print(json.dumps(_load_pr(Path(sys.argv[1]))))",
             str(pr_file),
@@ -144,7 +171,9 @@ def test_load_pr_preserves_unicode_separators_in_jsonl(tmp_path, separator, newl
     assert json.loads(result.stdout) == record
 
 
-@pytest.mark.parametrize("payload", ["[1, 2]", "42", '"a string"'], ids=["list", "number", "string"])
+@pytest.mark.parametrize(
+    "payload", ["[1, 2]", "42", '"a string"'], ids=["list", "number", "string"]
+)
 def test_main_non_dict_toplevel_is_clean_error(tmp_path, capsys, payload):
     """Regression #730: valid JSON that is not an object must not traceback."""
     pr_file = tmp_path / "pr.jsonl"
@@ -195,13 +224,17 @@ def test_main_all_whitespace_pr_file_is_clean_error(tmp_path, capsys):
 def test_load_pr_still_accepts_object_after_blank_lines(tmp_path):
     """#929: blank leading lines before a real record still load."""
     pr_file = tmp_path / "pr.jsonl"
-    pr_file.write_text("\n\n{\"title\": \"t\", \"files\": []}\n")
+    pr_file.write_text('\n\n{"title": "t", "files": []}\n')
 
     assert simple_review._load_pr(pr_file) == {"title": "t", "files": []}
 
 
-@pytest.mark.parametrize("override,expected", [(None, PROMPT_VERSION), ("", PROMPT_VERSION), ("v6", "v6")])
-def test_simple_review_uses_the_worker_prompt_unless_overridden(monkeypatch, override, expected):
+@pytest.mark.parametrize(
+    "override,expected", [(None, PROMPT_VERSION), ("", PROMPT_VERSION), ("v6", "v6")]
+)
+def test_simple_review_uses_the_worker_prompt_unless_overridden(
+    monkeypatch, override, expected
+):
     """Sibling of #1234's CLI test: simple_review must not silently run v6."""
     monkeypatch.setattr("engine.config.load_dotenv", lambda *a, **k: None)
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
@@ -221,15 +254,24 @@ def test_serialize_comments_degrades_huge_int_line_and_confidence():
     from engine.schema import Comment
 
     def comment(**kw):
-        base = dict(path="a.py", line=1, severity="major",
-                    category="correctness", title="t", body="b",
-                    confidence=0.9)
+        base = dict(
+            path="a.py",
+            line=1,
+            severity="major",
+            category="correctness",
+            title="t",
+            body="b",
+            confidence=0.9,
+        )
         base.update(kw)
         return Comment(**base)
 
     huge = 10**5000
-    out = json.loads(simple_review._serialize_comments(
-        [comment(line=huge), comment(confidence=huge)]))
+    out = json.loads(
+        simple_review._serialize_comments(
+            [comment(line=huge), comment(confidence=huge)]
+        )
+    )
     assert out[0]["line"] is None and out[0]["confidence"] == 0.9
     assert out[1]["line"] == 1 and out[1]["confidence"] is None
     finite = json.loads(simple_review._serialize_comments([comment()]))
@@ -243,9 +285,15 @@ def test_main_huge_int_line_is_clean_not_traceback(tmp_path, monkeypatch, capsys
 
     pr_file = tmp_path / "pr.jsonl"
     pr_file.write_text('{"title": "t", "files": []}\n')
-    bad = Comment(path="a.py", line=10**5000, severity="major",
-                  category="correctness", title="t", body="b",
-                  confidence=0.9)
+    bad = Comment(
+        path="a.py",
+        line=10**5000,
+        severity="major",
+        category="correctness",
+        title="t",
+        body="b",
+        confidence=0.9,
+    )
     monkeypatch.setattr(simple_review, "review_pr", lambda pr, settings: [bad])
     monkeypatch.setattr(
         simple_review.Settings, "from_env", staticmethod(lambda **kw: object())

@@ -40,13 +40,22 @@ def _payload(action="opened"):
     }
 
 
-def _comment_payload(body="@pascal review", *, number=17, user_type="User", action="created"):
+def _comment_payload(
+    body="@pascal review", *, number=17, user_type="User", action="created"
+):
     return {
         "action": action,
         "installation": {"id": 3},
         "repository": {"full_name": "owner/repo"},
-        "issue": {"number": number, "pull_request": {"url": "https://api.github.com/x/pulls/17"}},
-        "comment": {"id": 555, "body": body, "user": {"login": "alice", "type": user_type}},
+        "issue": {
+            "number": number,
+            "pull_request": {"url": "https://api.github.com/x/pulls/17"},
+        },
+        "comment": {
+            "id": 555,
+            "body": body,
+            "user": {"login": "alice", "type": user_type},
+        },
     }
 
 
@@ -77,12 +86,20 @@ def test_disallowed_installation_is_rejected_before_queueing(tmp_path, monkeypat
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     monkeypatch.setenv(ALLOWED_INSTALLATIONS_ENV, "192542383")
     headers, raw = _request(_payload())  # payload installs as id 3
-    assert handle_webhook(headers, raw, SECRET, store) == (403, {"status": "installation_not_allowed"})
+    assert handle_webhook(headers, raw, SECRET, store) == (
+        403,
+        {"status": "installation_not_allowed"},
+    )
     assert store.claim_next(worker_id="test") is None
 
     # Comment commands are gated at the same boundary, not just PR events.
-    headers, raw = _request(_comment_payload(), event="issue_comment", delivery="delivery-cmd")
-    assert handle_webhook(headers, raw, SECRET, store) == (403, {"status": "installation_not_allowed"})
+    headers, raw = _request(
+        _comment_payload(), event="issue_comment", delivery="delivery-cmd"
+    )
+    assert handle_webhook(headers, raw, SECRET, store) == (
+        403,
+        {"status": "installation_not_allowed"},
+    )
     assert store.pending_commands() == []
 
 
@@ -92,10 +109,16 @@ def test_unparsable_allowlist_denies_every_delivery(tmp_path, monkeypatch):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     monkeypatch.setenv(ALLOWED_INSTALLATIONS_ENV, "not-an-id")
     headers, raw = _request(_payload())
-    assert handle_webhook(headers, raw, SECRET, store) == (403, {"status": "installation_not_allowed"})
+    assert handle_webhook(headers, raw, SECRET, store) == (
+        403,
+        {"status": "installation_not_allowed"},
+    )
     assert store.claim_next(worker_id="test") is None
     headers, raw = _request(_comment_payload(), event="issue_comment", delivery="d-fc")
-    assert handle_webhook(headers, raw, SECRET, store) == (403, {"status": "installation_not_allowed"})
+    assert handle_webhook(headers, raw, SECRET, store) == (
+        403,
+        {"status": "installation_not_allowed"},
+    )
     assert store.pending_commands() == []
 
 
@@ -110,7 +133,10 @@ def test_allowed_installation_still_queues(tmp_path, monkeypatch):
 def test_issue_comment_review_command_is_queued_for_worker(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     headers, raw = _request(_comment_payload(), event="issue_comment")
-    assert handle_webhook(headers, raw, SECRET, store) == (202, {"status": "command_queued"})
+    assert handle_webhook(headers, raw, SECRET, store) == (
+        202,
+        {"status": "command_queued"},
+    )
     pending = store.pending_commands()
     assert len(pending) == 1
     assert pending[0]["command"] == "review"
@@ -181,12 +207,26 @@ def test_parse_pascal_command_rejects_malformed_app_slug():
     hostile or malformed slug widens nothing, and the plain mention
     keeps working."""
     for slug in [
-        "pascal-review|pascal", "pascal.*", "pascal-review[bot]", "a b",
-        "-pascal-review", "pascal_review", "p" * 100, "", "\u00e9",
-        123, None, ["pascal-review"],
+        "pascal-review|pascal",
+        "pascal.*",
+        "pascal-review[bot]",
+        "a b",
+        "-pascal-review",
+        "pascal_review",
+        "p" * 100,
+        "",
+        "\u00e9",
+        123,
+        None,
+        ["pascal-review"],
     ]:
-        assert parse_pascal_command("@pascal-review review", app_slug=slug) is None, slug
-        assert parse_pascal_command("@pascal review", app_slug=slug) == ("review", None), slug
+        assert parse_pascal_command("@pascal-review review", app_slug=slug) is None, (
+            slug
+        )
+        assert parse_pascal_command("@pascal review", app_slug=slug) == (
+            "review",
+            None,
+        ), slug
     # Case/padding normalize into the same valid slug.
     assert parse_pascal_command(
         "@pascal-review review", app_slug=" PASCAL-REVIEW "
@@ -204,7 +244,10 @@ def test_bot_login_mention_queues_command_through_webhook(tmp_path):
     payload = _comment_payload(body="@Pascal-Review review this PR")
     payload["installation"]["app_slug"] = "pascal-review"
     headers, raw = _request(payload, event="issue_comment")
-    assert handle_webhook(headers, raw, SECRET, store) == (202, {"status": "command_queued"})
+    assert handle_webhook(headers, raw, SECRET, store) == (
+        202,
+        {"status": "command_queued"},
+    )
     pending = store.pending_commands()
     assert len(pending) == 1
     assert pending[0]["command"] == "review"
@@ -220,7 +263,10 @@ def test_review_comment_explain_command_carries_argument(tmp_path):
     payload = _comment_payload(body="@pascal explain 2")
     payload["pull_request"] = {"number": 17, "head": {"sha": "a" * 40}}
     headers, raw = _request(payload, event="pull_request_review_comment")
-    assert handle_webhook(headers, raw, SECRET, store) == (202, {"status": "command_queued"})
+    assert handle_webhook(headers, raw, SECRET, store) == (
+        202,
+        {"status": "command_queued"},
+    )
     pending = store.pending_commands()
     assert pending[0]["command"] == "explain"
     assert pending[0]["argument"] == "2"
@@ -235,7 +281,10 @@ def test_comment_commands_ignore_bots_non_prs_and_non_create_actions(tmp_path):
     ]
     for i, payload in enumerate(cases):
         headers, raw = _request(payload, delivery=f"d-{i}", event="issue_comment")
-        assert handle_webhook(headers, raw, SECRET, store) == (202, {"status": "ignored"})
+        assert handle_webhook(headers, raw, SECRET, store) == (
+            202,
+            {"status": "ignored"},
+        )
     non_pr = _comment_payload()
     del non_pr["issue"]["pull_request"]
     headers, raw = _request(non_pr, delivery="d-nonpr", event="issue_comment")
@@ -246,7 +295,10 @@ def test_comment_commands_ignore_bots_non_prs_and_non_create_actions(tmp_path):
 def test_comment_command_requires_valid_signature(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     headers, raw = _request(_comment_payload(), event="issue_comment", secret="wrong")
-    assert handle_webhook(headers, raw, SECRET, store) == (401, {"status": "invalid_signature"})
+    assert handle_webhook(headers, raw, SECRET, store) == (
+        401,
+        {"status": "invalid_signature"},
+    )
     assert store.pending_commands() == []
 
 
@@ -400,7 +452,10 @@ def test_comment_event_ignores_missing_or_nondict_comment(tmp_path):
         variants.append(v)
     for payload in variants:
         headers, raw = _request(payload, event="issue_comment")
-        assert handle_webhook(headers, raw, SECRET, store) == (202, {"status": "ignored"})
+        assert handle_webhook(headers, raw, SECRET, store) == (
+            202,
+            {"status": "ignored"},
+        )
 
 
 def test_pull_request_store_error_returns_503_queue_unavailable(tmp_path, monkeypatch):
@@ -418,7 +473,9 @@ def test_pull_request_store_error_returns_503_queue_unavailable(tmp_path, monkey
     monkeypatch.setattr(store, "enqueue_review", boom)
     headers, raw = _request(_payload())
     assert handle_webhook(headers, raw, SECRET, store) == (
-        503, {"status": "queue_unavailable"})
+        503,
+        {"status": "queue_unavailable"},
+    )
 
 
 def test_non_bytes_body_is_invalid_body_400(tmp_path):
@@ -434,4 +491,6 @@ def test_non_bytes_body_is_invalid_body_400(tmp_path):
     }
     for bad_body in ("not bytes", None, 123, {"a": 1}):
         assert handle_webhook(headers, bad_body, SECRET, store) == (
-            400, {"status": "invalid_body"})
+            400,
+            {"status": "invalid_body"},
+        )

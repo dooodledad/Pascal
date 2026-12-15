@@ -59,19 +59,25 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--repo", default=None, help="only this repo (owner/name)")
     parser.add_argument(
-        "--min-occurrences", type=int, default=3,
+        "--min-occurrences",
+        type=int,
+        default=3,
         help="minimum findings for a cluster to qualify (default 3)",
     )
     parser.add_argument(
-        "--out-dir", default="draft-rules",
+        "--out-dir",
+        default="draft-rules",
         help="directory to write draft rule files into (default: draft-rules)",
     )
     parser.add_argument(
-        "--limit", type=int, default=20,
+        "--limit",
+        type=int,
+        default=20,
         help="max draft rules to write, strongest clusters first (default 20)",
     )
     parser.add_argument(
-        "--db", default=None,
+        "--db",
+        default=None,
         help="ledger path (default: $REVIEW_DELIVERY_DB or data/delivery.sqlite3)",
     )
     args = parser.parse_args(argv)
@@ -95,13 +101,14 @@ def main(argv: list[str] | None = None) -> int:
     try:
         # Fetch one past the limit so truncation is reported, not silent.
         fetched = store.finding_clusters(
-            repo=args.repo, min_occurrences=args.min_occurrences,
+            repo=args.repo,
+            min_occurrences=args.min_occurrences,
             limit=args.limit + 1,
         )
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
-    clusters = fetched[:args.limit]
+    clusters = fetched[: args.limit]
     truncated = len(fetched) > args.limit
 
     out_dir = Path(args.out_dir)

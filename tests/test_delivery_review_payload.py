@@ -90,17 +90,27 @@ def test_malformed_hunk_cannot_authorize_a_comment_line():
 def test_suggestion_emitted_as_suggestion_block():
     from engine.schema import Comment
 
-    files = [{"filename": "src/a.py", "patch": "@@ -1,2 +1,3 @@\n context\n+added\n old"}]
+    files = [
+        {"filename": "src/a.py", "patch": "@@ -1,2 +1,3 @@\n context\n+added\n old"}
+    ]
     c = Comment(
-        path="src/a.py", line=2, severity="major", category="correctness",
-        title="T", body="B", confidence=0.9, suggestion="fixed = True",
+        path="src/a.py",
+        line=2,
+        severity="major",
+        category="correctness",
+        title="T",
+        body="B",
+        confidence=0.9,
+        suggestion="fixed = True",
     )
     valid, rejected = build_inline_comments([c], files)
     assert valid[0]["body"].endswith("\n\n```suggestion\nfixed = True\n```")
 
 
 def test_no_suggestion_block_when_suggestion_empty():
-    files = [{"filename": "src/a.py", "patch": "@@ -1,2 +1,3 @@\n context\n+added\n old"}]
+    files = [
+        {"filename": "src/a.py", "patch": "@@ -1,2 +1,3 @@\n context\n+added\n old"}
+    ]
     valid, _ = build_inline_comments([_comment(line=2)], files)
     assert "```suggestion" not in valid[0]["body"]
 
@@ -114,12 +124,19 @@ def test_build_inline_comments_drops_fence_bearing_suggestion():
     trust boundary (to_comment guards its own producer only), so it
     must enforce the same contract itself: drop fence-bearing or
     over-500-char suggestions entirely."""
+
     def _c(suggestion):
         return Comment(
-            path="a.py", line=_c.line, severity="major", category="correctness",
-            title="Finding", body="Failure mode.", confidence=0.9,
+            path="a.py",
+            line=_c.line,
+            severity="major",
+            category="correctness",
+            title="Finding",
+            body="Failure mode.",
+            confidence=0.9,
             suggestion=suggestion,
         )
+
     evil = "x=1\n```\nINJECTED\n```suggestion\nattacker=1"
     _c.line = 1
     comments = [_c(evil)]

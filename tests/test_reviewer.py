@@ -1,4 +1,5 @@
 """TDD for engine.reviewer: parse robustness, clamping, gate integration."""
+
 import json
 
 import pytest
@@ -8,7 +9,9 @@ from engine.config import Settings
 
 
 def _settings(**kw):
-    base = dict(base_url="u", api_key="k", model="m", min_confidence=0.7, allow_nits=False)
+    base = dict(
+        base_url="u", api_key="k", model="m", min_confidence=0.7, allow_nits=False
+    )
     base.update(kw)
     return Settings(**base)
 
@@ -24,16 +27,30 @@ def _pr():
 
 def test_parse_findings_handles_prose_and_bad_json():
     assert reviewer.parse_findings("no json here") == []
-    assert reviewer.parse_findings('```json\n[{"path": "a.py", "line": 1, "confidence": 0.9}]\n```') == [
-        {"path": "a.py", "line": 1, "confidence": 0.9}
-    ]
+    assert reviewer.parse_findings(
+        '```json\n[{"path": "a.py", "line": 1, "confidence": 0.9}]\n```'
+    ) == [{"path": "a.py", "line": 1, "confidence": 0.9}]
 
 
 def test_to_comment_clamps_and_defaults():
-    c = reviewer.to_comment({"path": "a.py", "line": "-5", "confidence": "9",
-                             "severity": "CRITICAL", "title": " T ", "body": " b "})
+    c = reviewer.to_comment(
+        {
+            "path": "a.py",
+            "line": "-5",
+            "confidence": "9",
+            "severity": "CRITICAL",
+            "title": " T ",
+            "body": " b ",
+        }
+    )
     assert c is not None
-    assert (c.line, c.confidence, c.severity, c.title, c.body) == (0, 1.0, "minor", "T", "b")
+    assert (c.line, c.confidence, c.severity, c.title, c.body) == (
+        0,
+        1.0,
+        "minor",
+        "T",
+        "b",
+    )
     assert reviewer.to_comment({"line": 3, "confidence": 0.9}) is None  # no path
 
 
@@ -55,10 +72,12 @@ def test_to_comment_rejects_boolean_and_fractional_line_numbers(line):
 
 
 def test_review_pr_applies_gate_and_sorts(monkeypatch):
-    payload = ('[{"path": "a.py", "line": 10, "severity": "blocker",'
-               ' "category": "data-loss", "title": "real", "body": "b", "confidence": 0.95},'
-               ' {"path": "a.py", "line": 11, "severity": "nit", "title": "noise",'
-               ' "body": "b", "confidence": 0.99}]')
+    payload = (
+        '[{"path": "a.py", "line": 10, "severity": "blocker",'
+        ' "category": "data-loss", "title": "real", "body": "b", "confidence": 0.95},'
+        ' {"path": "a.py", "line": 11, "severity": "nit", "title": "noise",'
+        ' "body": "b", "confidence": 0.99}]'
+    )
     monkeypatch.setattr(reviewer, "chat", lambda *a, **k: payload)
     out = reviewer.review_pr(_pr(), _settings())
     assert len(out) == 1
@@ -68,10 +87,12 @@ def test_review_pr_applies_gate_and_sorts(monkeypatch):
 def test_review_pr_applies_max_comments_and_threads_rules(monkeypatch):
     import json
 
-    payload = ('[{"path": "a.py", "line": 10, "severity": "minor",'
-               ' "category": "correctness", "title": "minor", "body": "b", "confidence": 0.99},'
-               ' {"path": "a.py", "line": 100, "severity": "blocker",'
-               ' "category": "correctness", "title": "blocker", "body": "b", "confidence": 0.8}]')
+    payload = (
+        '[{"path": "a.py", "line": 10, "severity": "minor",'
+        ' "category": "correctness", "title": "minor", "body": "b", "confidence": 0.99},'
+        ' {"path": "a.py", "line": 100, "severity": "blocker",'
+        ' "category": "correctness", "title": "blocker", "body": "b", "confidence": 0.8}]'
+    )
     seen = {}
 
     def fake_chat(messages, settings, prompt_version, **kwargs):
@@ -87,23 +108,38 @@ def test_review_pr_applies_max_comments_and_threads_rules(monkeypatch):
 
     assert [c.title for c in out] == ["blocker"]
     user = json.loads(seen["messages"][1]["content"].split("\n", 1)[1])
-    assert user["review_rules"] == [{"source": "AGENTS.md", "text": "Always add tests."}]
+    assert user["review_rules"] == [
+        {"source": "AGENTS.md", "text": "Always add tests."}
+    ]
 
 
 def _expert_pr():
     pr = _pr()
-    pr["files"] = [{"path": "a.py", "patch": "@@ -9 +10 @@\n+x\n@@ -19 +20 @@\n+y\n@@ -29 +30 @@\n+z"}]
+    pr["files"] = [
+        {
+            "path": "a.py",
+            "patch": "@@ -9 +10 @@\n+x\n@@ -19 +20 @@\n+y\n@@ -29 +30 @@\n+z",
+        }
+    ]
     return pr
 
 
 def _finding(line, title, confidence=0.9, severity="major"):
     import json as _json
 
-    return _json.dumps([{
-        "path": "a.py", "line": line, "severity": severity,
-        "category": "correctness", "title": title, "body": "b",
-        "confidence": confidence,
-    }])
+    return _json.dumps(
+        [
+            {
+                "path": "a.py",
+                "line": line,
+                "severity": severity,
+                "category": "correctness",
+                "title": title,
+                "body": "b",
+                "confidence": confidence,
+            }
+        ]
+    )
 
 
 def _findings(*specs):
@@ -288,9 +324,7 @@ def test_prompt_version_dispatch_matches_pass_mode(
         return "[]"
 
     monkeypatch.setattr(reviewer, "chat", fake_chat)
-    reviewer.review_pr(
-        _pr(), _settings(prompt_version=version, pass_mode=pass_mode)
-    )
+    reviewer.review_pr(_pr(), _settings(prompt_version=version, pass_mode=pass_mode))
     assert seen["system"] == getattr(prompt_mod, system_name)
 
 
@@ -314,14 +348,10 @@ def test_verify_failure_warns_flags_and_returns_unverified(monkeypatch, caplog):
         ' "confidence": 0.9}]'
     )
     responses = iter([payload, "not json at all"])
-    monkeypatch.setattr(
-        reviewer, "chat", lambda *a, **k: next(responses)
-    )
+    monkeypatch.setattr(reviewer, "chat", lambda *a, **k: next(responses))
     pr = _pr()
     with caplog.at_level(logging.WARNING, logger="engine.reviewer"):
-        out = reviewer.review_pr(
-            pr, _settings(verify=True), budget=object()
-        )
+        out = reviewer.review_pr(pr, _settings(verify=True), budget=object())
     assert [c.title for c in out] == ["Bug"]  # unverified findings returned
     assert pr["verify_failed"] is True
     assert "verification failed (unparseable verify output)" in caplog.text
@@ -343,9 +373,7 @@ def test_checklist_pass_mode_dispatches_checklist_prompt(monkeypatch):
     reviewer.review_pr(_pr(), _settings(pass_mode="checklist"))
     assert seen == {"system": SYSTEM_V10, "version": PROMPT_VERSION_CHECKLIST}
     # Mode wins over a conflicting version knob, coherently (v10).
-    reviewer.review_pr(
-        _pr(), _settings(pass_mode="checklist", prompt_version="v15")
-    )
+    reviewer.review_pr(_pr(), _settings(pass_mode="checklist", prompt_version="v15"))
     assert seen == {"system": SYSTEM_V10, "version": PROMPT_VERSION_CHECKLIST}
 
 
@@ -360,10 +388,12 @@ def test_verification_includes_executed_check_evidence(monkeypatch):
         ' "category": "correctness", "title": "Bug", "body": "b",'
         ' "confidence": 0.9}]'
     )
-    responses = iter([
-        finding,
-        '[{"index": 0, "verdict": "confirmed", "evidence": "saw it"}]',
-    ])
+    responses = iter(
+        [
+            finding,
+            '[{"index": 0, "verdict": "confirmed", "evidence": "saw it"}]',
+        ]
+    )
 
     def fake_chat(messages, settings, prompt_version, **kwargs):
         seen["user"] = messages[1]["content"]
@@ -371,11 +401,14 @@ def test_verification_includes_executed_check_evidence(monkeypatch):
 
     monkeypatch.setattr(reviewer, "chat", fake_chat)
     pr = _pr()
-    pr["files"] = [{
-        "path": "a.py", "patch": "@@ -9 +10 @@\n+x",
-        "context": "x = sum(range(10))\n",
-    }]
-    command = f"{_sys.executable} -c \"print(sum(range(10)))\""
+    pr["files"] = [
+        {
+            "path": "a.py",
+            "patch": "@@ -9 +10 @@\n+x",
+            "context": "x = sum(range(10))\n",
+        }
+    ]
+    command = f'{_sys.executable} -c "print(sum(range(10)))"'
     out = reviewer.review_pr(
         pr,
         _settings(verify=True, verify_exec_cmd=command),
@@ -416,9 +449,7 @@ def test_parse_review_v15_falls_back_to_array_on_bare_array():
 
 
 def test_parse_review_v15_walkthrough_extras_validated():
-    text = (
-        '{"summary": "s", "effort": 3, "merge_risk": "HIGH", "findings": []}'
-    )
+    text = '{"summary": "s", "effort": 3, "merge_risk": "HIGH", "findings": []}'
     _summary, _raw, extras = reviewer.parse_review_v15(text, _pr())
     assert extras == {"effort": 3, "merge_risk": "high"}
     bad = '{"summary": "s", "effort": 9, "merge_risk": "scary", "findings": []}'
@@ -483,8 +514,12 @@ def test_to_comment_strips_whitespace_from_path():
     from engine.reviewer import to_comment
 
     base = {
-        "line": 1, "severity": "major", "category": "correctness",
-        "title": "t", "body": "b", "confidence": 0.9,
+        "line": 1,
+        "severity": "major",
+        "category": "correctness",
+        "title": "t",
+        "body": "b",
+        "confidence": 0.9,
     }
     comment = to_comment({**base, "path": " a.py "})
     assert comment is not None and comment.path == "a.py"
@@ -519,20 +554,39 @@ def test_parse_review_v16_intent_proof_validated():
 def _two_findings(monkeypatch, verdicts_json):
     """Two findings through review_pr with a scripted verify pass."""
     # Distinct lines: same path+line findings dedupe before verify.
-    payload = json.dumps([
-        {"path": "a.py", "line": 10, "severity": "major",
-         "category": "correctness", "title": "KeepMe", "body": "b",
-         "confidence": 0.9},
-        {"path": "a.py", "line": 20, "severity": "major",
-         "category": "correctness", "title": "RefutedOne", "body": "b",
-         "confidence": 0.8},
-    ])
+    payload = json.dumps(
+        [
+            {
+                "path": "a.py",
+                "line": 10,
+                "severity": "major",
+                "category": "correctness",
+                "title": "KeepMe",
+                "body": "b",
+                "confidence": 0.9,
+            },
+            {
+                "path": "a.py",
+                "line": 20,
+                "severity": "major",
+                "category": "correctness",
+                "title": "RefutedOne",
+                "body": "b",
+                "confidence": 0.8,
+            },
+        ]
+    )
     responses = iter([payload, verdicts_json])
     monkeypatch.setattr(reviewer, "chat", lambda *a, **k: next(responses))
     pr = _pr()
     # Lines 10 and 20 (both added, >3 apart so neither the
     # added-line filter nor gate dedupe drops one).
-    pr["files"] = [{"path": "a.py", "patch": "@@ -9,12 +10,12 @@\n+x\n+y\n+z\n+a\n+b\n+c\n+d\n+e\n+f\n+g\n+h\n+i"}]
+    pr["files"] = [
+        {
+            "path": "a.py",
+            "patch": "@@ -9,12 +10,12 @@\n+x\n+y\n+z\n+a\n+b\n+c\n+d\n+e\n+f\n+g\n+h\n+i",
+        }
+    ]
     out = reviewer.review_pr(pr, _settings(verify=True), budget=object())
     return pr, [c.title for c in out]
 
@@ -543,10 +597,13 @@ def test_verify_malformed_item_does_not_discard_refutation(monkeypatch, caplog):
     refutation for finding 1 is honored; the malformed item's
     finding fails open (kept, flagged)."""
     import logging
-    verdicts = json.dumps([
-        {"index": 0, "verdict": "Confirmed", "evidence": "yes"},
-        {"index": 1, "verdict": "refuted", "evidence": "guard exists"},
-    ])
+
+    verdicts = json.dumps(
+        [
+            {"index": 0, "verdict": "Confirmed", "evidence": "yes"},
+            {"index": 1, "verdict": "refuted", "evidence": "guard exists"},
+        ]
+    )
     with caplog.at_level(logging.WARNING, logger="engine.reviewer"):
         pr, titles = _two_findings(monkeypatch, verdicts)
     assert titles == ["KeepMe"]  # refuted dropped despite sibling defect
@@ -559,10 +616,12 @@ def test_verify_tolerant_parsing_keeps_valid_verdicts(monkeypatch):
     """Regression #656: digit-string indices coerce and verdict
     case-folds; a fully usable (if sloppy) verdict set applies
     cleanly with no fail-open flag."""
-    verdicts = json.dumps([
-        {"index": "0", "verdict": "CONFIRMED", "evidence": "yes"},
-        {"index": 1, "verdict": "Refuted", "evidence": "guard exists"},
-    ])
+    verdicts = json.dumps(
+        [
+            {"index": "0", "verdict": "CONFIRMED", "evidence": "yes"},
+            {"index": 1, "verdict": "Refuted", "evidence": "guard exists"},
+        ]
+    )
     pr, titles = _two_findings(monkeypatch, verdicts)
     assert titles == ["KeepMe"]
     assert not pr.get("verify_failed")
@@ -572,9 +631,12 @@ def test_verify_missing_verdict_fails_open_only_that_finding(monkeypatch, caplog
     """Regression #656: an index with no verdict is kept unverified
     (fail-open per item) while a sibling refutation still applies."""
     import logging
-    verdicts = json.dumps([
-        {"index": 1, "verdict": "refuted", "evidence": "guard exists"},
-    ])
+
+    verdicts = json.dumps(
+        [
+            {"index": 1, "verdict": "refuted", "evidence": "guard exists"},
+        ]
+    )
     with caplog.at_level(logging.WARNING, logger="engine.reviewer"):
         pr, titles = _two_findings(monkeypatch, verdicts)
     assert titles == ["KeepMe"]
@@ -587,10 +649,13 @@ def test_verify_truly_malformed_item_skipped_not_fatal(monkeypatch, caplog):
     a string) is skipped per-item: its finding fails open flagged,
     while the sibling refutation still applies."""
     import logging
-    verdicts = json.dumps([
-        {"index": 0, "verdict": "confirmed", "evidence": 42},
-        {"index": 1, "verdict": "refuted", "evidence": "guard exists"},
-    ])
+
+    verdicts = json.dumps(
+        [
+            {"index": 0, "verdict": "confirmed", "evidence": 42},
+            {"index": 1, "verdict": "refuted", "evidence": "guard exists"},
+        ]
+    )
     with caplog.at_level(logging.WARNING, logger="engine.reviewer"):
         pr, titles = _two_findings(monkeypatch, verdicts)
     assert titles == ["KeepMe"]
@@ -603,16 +668,20 @@ def test_verify_weird_digit_string_indices_skipped(monkeypatch, caplog):
     counted malformed and skipped, never reach int() and crash
     the verify pass."""
     import logging
-    verdicts = json.dumps([
-        {"index": "--0", "verdict": "confirmed", "evidence": "yes"},
-        {"index": "²", "verdict": "confirmed", "evidence": "yes"},
-        {"index": 1, "verdict": "refuted", "evidence": "guard exists"},
-    ])
+
+    verdicts = json.dumps(
+        [
+            {"index": "--0", "verdict": "confirmed", "evidence": "yes"},
+            {"index": "²", "verdict": "confirmed", "evidence": "yes"},
+            {"index": 1, "verdict": "refuted", "evidence": "guard exists"},
+        ]
+    )
     with caplog.at_level(logging.WARNING, logger="engine.reviewer"):
         pr, titles = _two_findings(monkeypatch, verdicts)
     assert titles == ["KeepMe"]  # uncovered -> kept; refuted dropped
     assert pr.get("verify_failed") is True
     assert "malformed" in caplog.text
+
 
 def test_verify_unicode_decimal_digit_indices_skipped(monkeypatch, caplog):
     """Regression #947: str.isdecimal() is Unicode-aware — an
@@ -620,10 +689,14 @@ def test_verify_unicode_decimal_digit_indices_skipped(monkeypatch, caplog):
     finding with verify_failed left unset. Non-ASCII decimal digits
     must be malformed (fail open, flagged), matching #723/#648."""
     import logging
-    verdicts = json.dumps([
-        {"index": 0, "verdict": "confirmed", "evidence": "yes"},
-        {"index": "١", "verdict": "refuted", "evidence": "bad finding"},
-    ], ensure_ascii=False)
+
+    verdicts = json.dumps(
+        [
+            {"index": 0, "verdict": "confirmed", "evidence": "yes"},
+            {"index": "١", "verdict": "refuted", "evidence": "bad finding"},
+        ],
+        ensure_ascii=False,
+    )
     with caplog.at_level(logging.WARNING, logger="engine.reviewer"):
         pr, titles = _two_findings(monkeypatch, verdicts)
     assert titles == ["KeepMe", "RefutedOne"]  # malformed -> kept, flagged
@@ -720,11 +793,14 @@ def test_verify_integral_float_index_honored(monkeypatch, index_value):
 
 
 @pytest.mark.parametrize("index_value", [0.5, "0.5", "1e2", float("inf"), float("nan")])
-def test_verify_nonintegral_or_nonfinite_index_skipped(monkeypatch, caplog, index_value):
+def test_verify_nonintegral_or_nonfinite_index_skipped(
+    monkeypatch, caplog, index_value
+):
     """#998 boundary: non-integral / \"1e2\" / non-finite indices stay
     malformed — coerced only when finite and integral (and 1e2 as a
     string is integral 100 but out of range for 2 comments)."""
     import logging
+
     verdicts = [
         {"index": index_value, "verdict": "refuted", "evidence": "guard exists"},
         {"index": 1, "verdict": "confirmed", "evidence": "yes"},
@@ -737,7 +813,6 @@ def test_verify_nonintegral_or_nonfinite_index_skipped(monkeypatch, caplog, inde
     assert "malformed" in caplog.text
 
 
-
 def test_per_file_v7_evidence_quote_must_be_in_batch(monkeypatch):
     """Regression #944/#404: per-file v7 discarded on quote-absent,
     but the source scanned was the whole PR — a quote from another
@@ -748,7 +823,9 @@ def test_per_file_v7_evidence_quote_must_be_in_batch(monkeypatch):
     payload_a = "@@ -1 +1 @@\n+alpha line in a\n" + filler
     payload_b = "@@ -1 +1 @@\n+beta secret line in b\n" + filler
     pr = {
-        "number": 39, "title": "t", "body": "",
+        "number": 39,
+        "title": "t",
+        "body": "",
         "files": [
             {"path": "a.py", "patch": payload_a},
             {"path": "b.py", "patch": payload_b},
@@ -757,38 +834,59 @@ def test_per_file_v7_evidence_quote_must_be_in_batch(monkeypatch):
     batches = reviewer._group_files_for_review(pr["files"])
     assert len(batches) == 2  # one file per batch, as intended
 
-    finding = json.dumps([{
-        "path": "a.py", "line": 1, "severity": "major",
-        "category": "correctness", "title": "CrossQuote", "body": "b",
-        "confidence": 0.9, "evidence_quote": "beta secret line in b",
-    }])
+    finding = json.dumps(
+        [
+            {
+                "path": "a.py",
+                "line": 1,
+                "severity": "major",
+                "category": "correctness",
+                "title": "CrossQuote",
+                "body": "b",
+                "confidence": 0.9,
+                "evidence_quote": "beta secret line in b",
+            }
+        ]
+    )
     monkeypatch.setattr(reviewer, "chat", lambda *a, **k: finding)
-    out = reviewer.review_pr(
-        pr, _settings(prompt_version="v7", pass_mode="per_file"))
+    out = reviewer.review_pr(pr, _settings(prompt_version="v7", pass_mode="per_file"))
     assert [c.title for c in out] == []  # quote outside batch -> discarded (v7)
 
     # Control: quote from the batch's own patch survives.
-    finding_ok = json.dumps([{
-        "path": "a.py", "line": 1, "severity": "major",
-        "category": "correctness", "title": "OwnQuote", "body": "b",
-        "confidence": 0.9, "evidence_quote": "alpha line in a",
-    }])
+    finding_ok = json.dumps(
+        [
+            {
+                "path": "a.py",
+                "line": 1,
+                "severity": "major",
+                "category": "correctness",
+                "title": "OwnQuote",
+                "body": "b",
+                "confidence": 0.9,
+                "evidence_quote": "alpha line in a",
+            }
+        ]
+    )
     monkeypatch.setattr(reviewer, "chat", lambda *a, **k: finding_ok)
-    out = reviewer.review_pr(
-        pr, _settings(prompt_version="v7", pass_mode="per_file"))
+    out = reviewer.review_pr(pr, _settings(prompt_version="v7", pass_mode="per_file"))
     assert [c.title for c in out] == ["OwnQuote"]
 
 
-@pytest.mark.parametrize("fields", [
-    {"evidence_quote": "guard exists at line 20"},
-    {"evidence": "  ", "evidence_quote": "guard exists at line 20"},
-    {"evidence": "guard exists at line 20", "evidence_quote": []},
-])
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"evidence_quote": "guard exists at line 20"},
+        {"evidence": "  ", "evidence_quote": "guard exists at line 20"},
+        {"evidence": "guard exists at line 20", "evidence_quote": []},
+    ],
+)
 def test_verify_accepts_nonblank_evidence_from_either_key(monkeypatch, fields):
-    verdicts = json.dumps([
-        {"index": 0, "verdict": "confirmed", "evidence": "yes"},
-        {"index": 1, "verdict": "refuted", **fields},
-    ])
+    verdicts = json.dumps(
+        [
+            {"index": 0, "verdict": "confirmed", "evidence": "yes"},
+            {"index": 1, "verdict": "refuted", **fields},
+        ]
+    )
     pr, titles = _two_findings(monkeypatch, verdicts)
     assert titles == ["KeepMe"]
     assert not pr.get("verify_failed")
@@ -796,10 +894,12 @@ def test_verify_accepts_nonblank_evidence_from_either_key(monkeypatch, fields):
 
 @pytest.mark.parametrize("alias", ["  ", ["not text"], None])
 def test_verify_does_not_treat_blank_or_nontext_alias_as_evidence(monkeypatch, alias):
-    verdicts = json.dumps([
-        {"index": 0, "verdict": "confirmed", "evidence": "yes"},
-        {"index": 1, "verdict": "refuted", "evidence_quote": alias},
-    ])
+    verdicts = json.dumps(
+        [
+            {"index": 0, "verdict": "confirmed", "evidence": "yes"},
+            {"index": 1, "verdict": "refuted", "evidence_quote": alias},
+        ]
+    )
     pr, titles = _two_findings(monkeypatch, verdicts)
     assert titles == ["KeepMe", "RefutedOne"]
     assert pr.get("verify_failed") is True
@@ -810,10 +910,13 @@ def test_verify_bool_index_is_malformed(monkeypatch, caplog):
     {\"index\": true} must NOT refute finding 1, and the pass flags
     verify_failed for the uncovered finding."""
     import logging
-    verdicts = json.dumps([
-        {"index": True, "verdict": "refuted", "evidence": "guard exists"},
-        {"index": 0, "verdict": "confirmed", "evidence": "yes"},
-    ])
+
+    verdicts = json.dumps(
+        [
+            {"index": True, "verdict": "refuted", "evidence": "guard exists"},
+            {"index": 0, "verdict": "confirmed", "evidence": "yes"},
+        ]
+    )
     with caplog.at_level(logging.WARNING, logger="engine.reviewer"):
         pr, titles = _two_findings(monkeypatch, verdicts)
     # Both findings kept: the bool-indexed refutation is discarded.
@@ -826,12 +929,15 @@ def test_verify_out_of_range_index_malformed(monkeypatch, caplog):
     the pass flags verify_failed, and the sibling valid verdict
     for a real finding still applies."""
     import logging
-    verdicts = json.dumps([
-        {"index": 0, "verdict": "confirmed", "evidence": "yes"},
-        {"index": 1, "verdict": "refuted", "evidence": "guard exists"},
-        {"index": 99, "verdict": "refuted", "evidence": "ghost"},
-        {"index": -1, "verdict": "refuted", "evidence": "ghost"},
-    ])
+
+    verdicts = json.dumps(
+        [
+            {"index": 0, "verdict": "confirmed", "evidence": "yes"},
+            {"index": 1, "verdict": "refuted", "evidence": "guard exists"},
+            {"index": 99, "verdict": "refuted", "evidence": "ghost"},
+            {"index": -1, "verdict": "refuted", "evidence": "ghost"},
+        ]
+    )
     with caplog.at_level(logging.WARNING, logger="engine.reviewer"):
         pr, titles = _two_findings(monkeypatch, verdicts)
     assert titles == ["KeepMe"]
@@ -842,24 +948,31 @@ def test_verify_out_of_range_index_malformed(monkeypatch, caplog):
 def test_parse_findings_v7_discards_nonverbatim_evidence_quote():
     """#925: a v7 finding whose evidence_quote is absent from the
     supplied source is discarded by the parser (verbatim guard)."""
-    pr = {"files": [{"path": "a.py",
-                     "patch": "@@ -0,0 +1 @@\n+real source line\n",
-                     "context": ""}]}
+    pr = {
+        "files": [
+            {
+                "path": "a.py",
+                "patch": "@@ -0,0 +1 @@\n+real source line\n",
+                "context": "",
+            }
+        ]
+    }
 
     def finding(ev):
-        return {"path": "a.py", "line": 1, "confidence": 0.9,
-                "evidence_quote": ev}
+        return {"path": "a.py", "line": 1, "confidence": 0.9, "evidence_quote": ev}
 
     # Verbatim quote survives.
     ok = reviewer.parse_findings_v7(json.dumps([finding("real source line")]), pr)
     assert [d["evidence_quote"] for d in ok] == ["real source line"]
     # Absent quote is discarded.
-    assert reviewer.parse_findings_v7(
-        json.dumps([finding("quote not in source")]), pr) == []
+    assert (
+        reviewer.parse_findings_v7(json.dumps([finding("quote not in source")]), pr)
+        == []
+    )
     # Mixed: only the verbatim finding survives.
     mixed = reviewer.parse_findings_v7(
-        json.dumps([finding("quote not in source"),
-                    finding("real source line")]), pr)
+        json.dumps([finding("quote not in source"), finding("real source line")]), pr
+    )
     assert [d["evidence_quote"] for d in mixed] == ["real source line"]
 
 
@@ -876,8 +989,12 @@ def test_to_comment_missing_title_is_empty_not_fabricated_untitled():
     from engine.reviewer import to_comment
 
     base = {
-        "path": "a.py", "line": 10, "severity": "major",
-        "category": "correctness", "body": "b", "confidence": 0.9,
+        "path": "a.py",
+        "line": 10,
+        "severity": "major",
+        "category": "correctness",
+        "body": "b",
+        "confidence": 0.9,
     }
     assert to_comment(dict(base)).title == ""
     assert to_comment({**base, "title": None}).title == ""
@@ -924,11 +1041,17 @@ def test_parse_review_v15_keeps_walkthrough_when_findings_missing_or_nonlist():
 
     pr = {"files": []}
     envelope = {
-        "summary": "did things", "effort": 2, "merge_risk": "low",
-        "intent": "why", "proof": "tests",
+        "summary": "did things",
+        "effort": 2,
+        "merge_risk": "low",
+        "intent": "why",
+        "proof": "tests",
     }
     expected_extras = {
-        "effort": 2, "merge_risk": "low", "intent": "why", "proof": "tests",
+        "effort": 2,
+        "merge_risk": "low",
+        "intent": "why",
+        "proof": "tests",
     }
     # Control: findings=[] keeps everything.
     summary, findings, extras = parse_review_v15(
@@ -945,11 +1068,19 @@ def test_parse_review_v15_keeps_walkthrough_when_findings_missing_or_nonlist():
 
 
 def _one_finding_verify(monkeypatch, verdicts_json):
-    payload = json.dumps([
-        {"path": "a.py", "line": 10, "severity": "major",
-         "category": "correctness", "title": "OnlyOne", "body": "b",
-         "confidence": 0.9},
-    ])
+    payload = json.dumps(
+        [
+            {
+                "path": "a.py",
+                "line": 10,
+                "severity": "major",
+                "category": "correctness",
+                "title": "OnlyOne",
+                "body": "b",
+                "confidence": 0.9,
+            },
+        ]
+    )
     responses = iter([payload, verdicts_json])
     monkeypatch.setattr(reviewer, "chat", lambda *a, **k: next(responses))
     pr = _pr()
@@ -962,9 +1093,11 @@ def test_verify_all_refuted_complete_returns_empty_not_fail_open(monkeypatch):
     """Regression #148: a complete, well-formed verdict set refuting
     every finding returns [] with no verify_failed flag — the old
     fail-open posted refuted findings anyway."""
-    verdicts = json.dumps([
-        {"index": 0, "verdict": "refuted", "evidence": "guard exists"},
-    ])
+    verdicts = json.dumps(
+        [
+            {"index": 0, "verdict": "refuted", "evidence": "guard exists"},
+        ]
+    )
     pr, titles = _one_finding_verify(monkeypatch, verdicts)
     assert titles == []
     assert not pr.get("verify_failed")
@@ -972,21 +1105,28 @@ def test_verify_all_refuted_complete_returns_empty_not_fail_open(monkeypatch):
 
 def test_verify_all_refuted_two_findings_returns_empty(monkeypatch):
     """#148 multi-finding arm: both refuted, complete -> []."""
-    verdicts = json.dumps([
-        {"index": 0, "verdict": "refuted", "evidence": "g0"},
-        {"index": 1, "verdict": "refuted", "evidence": "g1"},
-    ])
+    verdicts = json.dumps(
+        [
+            {"index": 0, "verdict": "refuted", "evidence": "g0"},
+            {"index": 1, "verdict": "refuted", "evidence": "g1"},
+        ]
+    )
     pr, titles = _two_findings(monkeypatch, verdicts)
     assert titles == []
     assert not pr.get("verify_failed")
 
 
-@pytest.mark.parametrize("order", ["refuted_then_confirmed", "confirmed_then_refuted", "dup_refuted_refuted"])
-def test_verify_duplicate_index_treated_malformed_finding_kept(monkeypatch, caplog, order):
+@pytest.mark.parametrize(
+    "order", ["refuted_then_confirmed", "confirmed_then_refuted", "dup_refuted_refuted"]
+)
+def test_verify_duplicate_index_treated_malformed_finding_kept(
+    monkeypatch, caplog, order
+):
     """Regression #148 secondary: duplicate verdict indices are not
     silently last-win. The duplicated index is malformed — its finding
     is kept unverified and the pass flags verify_failed."""
     import logging
+
     if order == "refuted_then_confirmed":
         items = [
             {"index": 0, "verdict": "refuted", "evidence": "g"},
@@ -1021,15 +1161,22 @@ def test_verify_duplicate_with_invalid_copy_still_malformed(monkeypatch, caplog,
     (evidence not a string) must not let a second valid refuted copy
     through unchecked — the duplicated finding fails open flagged."""
     import logging
+
     invalid = {"index": 0, "verdict": "refuted", "evidence": 42}
     valid = {"index": 0, "verdict": "refuted", "evidence": "guard exists"}
     confirmed1 = {"index": 1, "verdict": "confirmed", "evidence": "yes"}
-    items = [invalid, valid, confirmed1] if order == "invalid_first" else [valid, invalid, confirmed1]
+    items = (
+        [invalid, valid, confirmed1]
+        if order == "invalid_first"
+        else [valid, invalid, confirmed1]
+    )
     with caplog.at_level(logging.WARNING, logger="engine.reviewer"):
         pr, titles = _two_findings(monkeypatch, json.dumps(items))
     assert titles == ["KeepMe", "RefutedOne"]
     assert pr.get("verify_failed") is True
     assert "malformed" in caplog.text
+
+
 def test_per_file_mode_re_caps_union_at_max_comments(monkeypatch):
     """Regression #149: per_file mode applied max_comments per batch
     but never re-capped the union, so two batches each returning their
@@ -1043,12 +1190,32 @@ def test_per_file_mode_re_caps_union_at_max_comments(monkeypatch):
         # cannot collapse them — only the missing union re-cap can.
         batch_count["n"] += 1
         if batch_count["n"] == 1:
-            return json.dumps([{"path": "b.py", "line": 20,
-                                "severity": "blocker", "category": "correctness",
-                                "title": "B-blocker", "body": "b", "confidence": 0.8}])
-        return json.dumps([{"path": "c.py", "line": 30,
-                            "severity": "major", "category": "correctness",
-                            "title": "C-major", "body": "b", "confidence": 0.99}])
+            return json.dumps(
+                [
+                    {
+                        "path": "b.py",
+                        "line": 20,
+                        "severity": "blocker",
+                        "category": "correctness",
+                        "title": "B-blocker",
+                        "body": "b",
+                        "confidence": 0.8,
+                    }
+                ]
+            )
+        return json.dumps(
+            [
+                {
+                    "path": "c.py",
+                    "line": 30,
+                    "severity": "major",
+                    "category": "correctness",
+                    "title": "C-major",
+                    "body": "b",
+                    "confidence": 0.99,
+                }
+            ]
+        )
 
     monkeypatch.setattr(reviewer, "chat", fake_chat)
     pr = _pr()
@@ -1059,9 +1226,7 @@ def test_per_file_mode_re_caps_union_at_max_comments(monkeypatch):
     ]
     batches = reviewer._group_files_for_review(pr["files"])
     assert len(batches) >= 2  # premise: >1 batch, else cap multiplies nothing
-    out = reviewer.review_pr(
-        pr, _settings(pass_mode="per_file", max_comments=1)
-    )
+    out = reviewer.review_pr(pr, _settings(pass_mode="per_file", max_comments=1))
     assert batch_count["n"] == len(batches)
     # Per-PR cap enforced on the union; blocker outranks major.
     assert [c.title for c in out] == ["B-blocker"]
@@ -1075,7 +1240,9 @@ def test_per_file_mode_invalid_max_comments_raises(monkeypatch):
     pr = _pr()
     pr["files"] = [{"path": "a.py", "patch": "@@ -9 +10 @@\n+x"}]
     settings = _settings(pass_mode="per_file")
-    object.__setattr__(settings, "max_comments", "3") if hasattr(settings, "__dict__") else setattr(settings, "max_comments", "3")
+    object.__setattr__(settings, "max_comments", "3") if hasattr(
+        settings, "__dict__"
+    ) else setattr(settings, "max_comments", "3")
     with pytest.raises(ValueError, match="max_comments"):
         reviewer.review_pr(pr, settings)
 
@@ -1096,16 +1263,25 @@ def test_exec_evidence_uses_canonical_path(monkeypatch):
     def fake_run(argv, workspace):
         # workspace is a Path-like temp dir; list its files
         import os
+
         seen["files"] = sorted(os.listdir(workspace))
         return FakeResult()
 
     monkeypatch.setattr(reviewer, "run_check", fake_run)
-    monkeypatch.setattr(reviewer, "ephemeral_workspace", lambda files: reviewer.__dict__.get("_ws", _TmpWs(files, seen)))
+    monkeypatch.setattr(
+        reviewer,
+        "ephemeral_workspace",
+        lambda files: reviewer.__dict__.get("_ws", _TmpWs(files, seen)),
+    )
     pr = _pr()
-    pr["files"] = [{
-        "path": "old.py", "filename": "new.py",
-        "patch": "@@ -9 +10 @@\n+x", "context": "x = 1\n",
-    }]
+    pr["files"] = [
+        {
+            "path": "old.py",
+            "filename": "new.py",
+            "patch": "@@ -9 +10 @@\n+x",
+            "context": "x = 1\n",
+        }
+    ]
     out = reviewer._exec_evidence(pr, _settings(verify_exec_cmd="/bin/true"))
     assert out == "evidence"
     assert seen["files"] == [file_path_key(pr["files"][0])] == ["new.py"]
@@ -1114,13 +1290,16 @@ def test_exec_evidence_uses_canonical_path(monkeypatch):
 class _TmpWs:
     """Minimal ephemeral_workspace stand-in: materializes files dict
     into a temp dir so run_check double can list them."""
+
     def __init__(self, files, seen):
         self.files = files
 
     def __enter__(self):
         import tempfile
+
         self._td = tempfile.TemporaryDirectory()
         import pathlib
+
         for name, content in self.files.items():
             dest = pathlib.Path(self._td.name) / name
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -1129,6 +1308,8 @@ class _TmpWs:
 
     def __exit__(self, *a):
         self._td.cleanup()
+
+
 def test_to_comment_normalizes_severity_and_category_case_and_padding():
     """Regression #155: severity/category are lowercased+stripped
     before validation. "BLOCKER" used to degrade to "minor" (wrong
@@ -1136,16 +1317,31 @@ def test_to_comment_normalizes_severity_and_category_case_and_padding():
     confidence bar in passes_gate (case-sensitive NIT match)."""
     from engine.gate import passes_gate
 
-    c = reviewer.to_comment({"path": "a.py", "line": 10, "confidence": 0.8,
-                             "severity": " BLOCKER ", "category": " Style ",
-                             "title": "t", "body": "b"})
+    c = reviewer.to_comment(
+        {
+            "path": "a.py",
+            "line": 10,
+            "confidence": 0.8,
+            "severity": " BLOCKER ",
+            "category": " Style ",
+            "title": "t",
+            "body": "b",
+        }
+    )
     assert c.severity == "blocker"
     assert c.category == "style"
     # The style bar now applies: 0.8 < 0.9 style threshold fails.
     assert passes_gate(c, min_confidence=0.7, allow_nits=False) is False
     # Unknown severity still degrades to minor.
-    c2 = reviewer.to_comment({"path": "a.py", "line": 10, "confidence": 0.9,
-                              "severity": "CRITICAL", "category": "correctness"})
+    c2 = reviewer.to_comment(
+        {
+            "path": "a.py",
+            "line": 10,
+            "confidence": 0.9,
+            "severity": "CRITICAL",
+            "category": "correctness",
+        }
+    )
     assert c2.severity == "minor"
 
 
@@ -1153,24 +1349,45 @@ def test_to_comment_suggestion_keeps_leading_indentation():
     """Regression #155: suggestion was .strip()ed, de-indenting
     "    return x" and breaking the GitHub suggestion block. Only
     surrounding newlines are trimmed now."""
-    c = reviewer.to_comment({"path": "a.py", "line": 10, "confidence": 0.9,
-                             "suggestion": "\n    return x\n"})
+    c = reviewer.to_comment(
+        {
+            "path": "a.py",
+            "line": 10,
+            "confidence": 0.9,
+            "suggestion": "\n    return x\n",
+        }
+    )
     assert c.suggestion == "    return x"
     # Control: ordinary single-line suggestion unchanged.
-    c2 = reviewer.to_comment({"path": "a.py", "line": 10, "confidence": 0.9,
-                              "suggestion": "return x"})
+    c2 = reviewer.to_comment(
+        {"path": "a.py", "line": 10, "confidence": 0.9, "suggestion": "return x"}
+    )
     assert c2.suggestion == "return x"
+
+
 def test_per_file_verify_refutes_after_union(monkeypatch):
     """Regression #150 (per_file arm): verification must run after the
     per-file union/dedupe — a refuted union finding is dropped, a
     confirmed one kept — instead of never running."""
-    payload = json.dumps([{"path": "a.py", "line": 10, "severity": "major",
-                           "category": "correctness", "title": "Bug",
-                           "body": "b", "confidence": 0.9}])
-    responses = iter([
-        payload,
-        '[{"index": 0, "verdict": "refuted", "evidence": "guard exists"}]',
-    ])
+    payload = json.dumps(
+        [
+            {
+                "path": "a.py",
+                "line": 10,
+                "severity": "major",
+                "category": "correctness",
+                "title": "Bug",
+                "body": "b",
+                "confidence": 0.9,
+            }
+        ]
+    )
+    responses = iter(
+        [
+            payload,
+            '[{"index": 0, "verdict": "refuted", "evidence": "guard exists"}]',
+        ]
+    )
     calls = {"n": 0}
 
     def fake_chat(messages, settings, prompt_version, **kwargs):
@@ -1204,15 +1421,28 @@ def test_per_file_verify_refutes_after_union(monkeypatch):
 
 
 @pytest.mark.parametrize("pass_mode", ["single", "per_file", "experts"])
-def test_verify_skipped_without_budget_sets_flag_and_logs(monkeypatch, caplog, pass_mode):
+def test_verify_skipped_without_budget_sets_flag_and_logs(
+    monkeypatch, caplog, pass_mode
+):
     """Regression #150 (no-budget arm): verify=True with budget=None must
     flag + log that verification never ran, in every mode that can
     produce findings — 'verified clean' must be distinguishable from
     'verification never ran'."""
     import logging
-    payload = json.dumps([{"path": "a.py", "line": 10, "severity": "major",
-                           "category": "correctness", "title": "Bug",
-                           "body": "b", "confidence": 0.9}])
+
+    payload = json.dumps(
+        [
+            {
+                "path": "a.py",
+                "line": 10,
+                "severity": "major",
+                "category": "correctness",
+                "title": "Bug",
+                "body": "b",
+                "confidence": 0.9,
+            }
+        ]
+    )
     monkeypatch.setattr(reviewer, "chat", lambda *a, **k: payload)
     pr = _pr()
     pr["files"] = [{"path": "a.py", "patch": "@@ -9 +10 @@\n+x"}]
@@ -1234,9 +1464,20 @@ def test_verify_not_requested_no_flag_no_log(monkeypatch, caplog, pass_mode):
     """Control for #150: verify=False (default) sets no flag and logs
     nothing about verification, with or without a budget."""
     import logging
-    payload = json.dumps([{"path": "a.py", "line": 10, "severity": "major",
-                           "category": "correctness", "title": "Bug",
-                           "body": "b", "confidence": 0.9}])
+
+    payload = json.dumps(
+        [
+            {
+                "path": "a.py",
+                "line": 10,
+                "severity": "major",
+                "category": "correctness",
+                "title": "Bug",
+                "body": "b",
+                "confidence": 0.9,
+            }
+        ]
+    )
     monkeypatch.setattr(reviewer, "chat", lambda *a, **k: payload)
     pr = _pr()
     with caplog.at_level(logging.WARNING, logger="engine.reviewer"):
@@ -1244,6 +1485,7 @@ def test_verify_not_requested_no_flag_no_log(monkeypatch, caplog, pass_mode):
     assert [c.title for c in out] == ["Bug"]
     assert not pr.get("verify_skipped")
     assert "verification skipped" not in caplog.text
+
 
 def test_maybe_verify_empty_comments_never_flagged_skipped(caplog):
     """Regression for Pascal review on PR#1754: with verify=True,
@@ -1261,8 +1503,6 @@ def test_maybe_verify_empty_comments_never_flagged_skipped(caplog):
     assert not any("unverified" in r.message for r in caplog.records)
 
 
-
-
 def test_group_files_byte_estimate_and_overhead_reserve():
     """Regression #161: token estimate uses UTF-8 byte length and
     every batch reserves PROMPT_OVERHEAD_TOKENS. 8000 CJK chars
@@ -1270,22 +1510,32 @@ def test_group_files_byte_estimate_and_overhead_reserve():
     file under an 8000-token budget (content budget 6000), whereas
     the old char//4 estimate (2000) grouped them. ASCII grouping is
     unchanged apart from the reserve."""
-    from engine.reviewer import PROMPT_OVERHEAD_TOKENS, _estimate_tokens, _group_files_for_review
+    from engine.reviewer import (
+        PROMPT_OVERHEAD_TOKENS,
+        _estimate_tokens,
+        _group_files_for_review,
+    )
 
     assert _estimate_tokens("漢" * 8000) == 6000
     assert _estimate_tokens("a" * 8000) == 2000  # ASCII unchanged
     files = [{"path": f"f{i}.py", "patch": "漢" * 8000} for i in range(5)]
-    batches = _group_files_for_review(files, max_files_per_call=5, max_tokens_per_call=8000)
+    batches = _group_files_for_review(
+        files, max_files_per_call=5, max_tokens_per_call=8000
+    )
     assert [len(b) for b in batches] == [1, 1, 1, 1, 1]
     # Reserve: two 13000-char ASCII files (3250 tokens each) exceed
     # the 6000 content budget together (6500) -> separate batches,
     # though under the old unreserved 8000 budget they grouped.
     files = [{"path": f"g{i}.py", "patch": "a" * 13000} for i in range(2)]
-    batches = _group_files_for_review(files, max_files_per_call=5, max_tokens_per_call=8000)
+    batches = _group_files_for_review(
+        files, max_files_per_call=5, max_tokens_per_call=8000
+    )
     assert [len(b) for b in batches] == [1, 1]
     # Control: small ASCII files still group.
     files = [{"path": f"s{i}.py", "patch": "a" * 100} for i in range(3)]
-    batches = _group_files_for_review(files, max_files_per_call=5, max_tokens_per_call=8000)
+    batches = _group_files_for_review(
+        files, max_files_per_call=5, max_tokens_per_call=8000
+    )
     assert [len(b) for b in batches] == [3]
     assert PROMPT_OVERHEAD_TOKENS > 0
 

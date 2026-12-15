@@ -1,4 +1,5 @@
 """TDD for finding clusters + draft rule generation (issue #26)."""
+
 import time
 
 import pytest
@@ -11,8 +12,13 @@ from scripts.draft_rules import draft_rule_text
 
 def _posted_result(store, *, delivery, head, comments, posted=True):
     job = store.enqueue_review(
-        delivery_id=delivery, payload_sha256="a" * 64, repo="owner/repo",
-        number=17, head_sha=head, installation_id=3, prompt_version="v15",
+        delivery_id=delivery,
+        payload_sha256="a" * 64,
+        repo="owner/repo",
+        number=17,
+        head_sha=head,
+        installation_id=3,
+        prompt_version="v15",
         received_at=time.time(),
     )
     state = "ready" if posted else "dry_run"
@@ -26,27 +32,44 @@ def _posted_result(store, *, delivery, head, comments, posted=True):
 
 def _comment(line, severity, title):
     return {
-        "path": "src/a.py", "line": line,
+        "path": "src/a.py",
+        "line": line,
         "body": f"**[{severity}/correctness] {title}**\n\nbody",
     }
 
 
 def _seed(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
-    _posted_result(store, delivery="d1", head="a" * 40, comments=[
-        _comment(10, "major", "Missing null check"),
-        _comment(20, "major", "Missing null check"),
-        _comment(30, "minor", "One off"),
-    ])
-    _posted_result(store, delivery="d2", head="b" * 40, comments=[
-        _comment(44, "blocker", "Missing null check"),
-    ])
+    _posted_result(
+        store,
+        delivery="d1",
+        head="a" * 40,
+        comments=[
+            _comment(10, "major", "Missing null check"),
+            _comment(20, "major", "Missing null check"),
+            _comment(30, "minor", "One off"),
+        ],
+    )
+    _posted_result(
+        store,
+        delivery="d2",
+        head="b" * 40,
+        comments=[
+            _comment(44, "blocker", "Missing null check"),
+        ],
+    )
     # Never-posted findings must not form clusters (#26 posted-only).
-    _posted_result(store, delivery="d3", head="c" * 40, posted=False, comments=[
-        _comment(1, "major", "Missing null check"),
-        _comment(2, "major", "Missing null check"),
-        _comment(3, "major", "Missing null check"),
-    ])
+    _posted_result(
+        store,
+        delivery="d3",
+        head="c" * 40,
+        posted=False,
+        comments=[
+            _comment(1, "major", "Missing null check"),
+            _comment(2, "major", "Missing null check"),
+            _comment(3, "major", "Missing null check"),
+        ],
+    )
     return tmp_path / "delivery.sqlite3"
 
 
@@ -99,7 +122,8 @@ def test_finding_clusters_parse_multiline_titles(tmp_path):
     _posted_result(store, delivery="m1", head="d" * 40, comments=comments)
     db_path = tmp_path / "delivery.sqlite3"
     clusters = DeliveryStore(db_path, read_only=True).finding_clusters(
-        repo="owner/repo", min_occurrences=2)
+        repo="owner/repo", min_occurrences=2
+    )
     by_title = {c["title"]: c for c in clusters}
     assert set(by_title) == {
         "Title\nspanning lines",
@@ -113,16 +137,32 @@ def test_finding_clusters_parse_multiline_titles(tmp_path):
 def test_finding_clusters_rejects_bool_and_negative_lines(tmp_path):
     """Regression #993: bool/negative lines must not reach draft text."""
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
-    for i, (delivery, line) in enumerate([
-        ("b1", 44), ("b2", True), ("n1", -5), ("n2", 7),
-    ]):
+    for i, (delivery, line) in enumerate(
+        [
+            ("b1", 44),
+            ("b2", True),
+            ("n1", -5),
+            ("n2", 7),
+        ]
+    ):
         path = "src/bool.py" if delivery.startswith("b") else "src/neg.py"
-        _posted_result(store, delivery=delivery, head=chr(97 + i) * 40, comments=[{
-            "path": path, "line": line,
-            "body": "**[major/correctness] Missing null check**\n\nbody",
-        }])
+        _posted_result(
+            store,
+            delivery=delivery,
+            head=chr(97 + i) * 40,
+            comments=[
+                {
+                    "path": path,
+                    "line": line,
+                    "body": "**[major/correctness] Missing null check**\n\nbody",
+                }
+            ],
+        )
     store2 = DeliveryStore(tmp_path / "delivery.sqlite3", read_only=True)
-    clusters = {c["path"]: c for c in store2.finding_clusters(repo="owner/repo", min_occurrences=1)}
+    clusters = {
+        c["path"]: c
+        for c in store2.finding_clusters(repo="owner/repo", min_occurrences=1)
+    }
     # bool.py cluster: initial True must not seed last_line=True; the later
     # valid-update path also rejects it, but first-seen 44 (b1) is older...
     assert clusters["src/bool.py"]["last_line"] in (0, 44)
@@ -133,9 +173,16 @@ def test_finding_clusters_rejects_bool_and_negative_lines(tmp_path):
 def test_draft_rules_cli_writes_draft_files(tmp_path, capsys):
     db_path = _seed(tmp_path)
     out_dir = tmp_path / "drafts"
-    rc = draft_rules.main([
-        "--db", str(db_path), "--repo", "owner/repo", "--out-dir", str(out_dir),
-    ])
+    rc = draft_rules.main(
+        [
+            "--db",
+            str(db_path),
+            "--repo",
+            "owner/repo",
+            "--out-dir",
+            str(out_dir),
+        ]
+    )
     assert rc == 0
     files = sorted(out_dir.glob("*.md"))
     assert len(files) == 1
@@ -151,10 +198,20 @@ def test_draft_rules_cli_limit_truncation_is_reported(tmp_path, capsys):
     out_dir = tmp_path / "drafts"
     # --limit 0 is invalid; --limit 1 with 1 qualifying cluster is exact,
     # so use min-occurrences 1 (3 clusters qualify) truncated to 1.
-    rc = draft_rules.main([
-        "--db", str(db_path), "--repo", "owner/repo",
-        "--min-occurrences", "1", "--limit", "1", "--out-dir", str(out_dir),
-    ])
+    rc = draft_rules.main(
+        [
+            "--db",
+            str(db_path),
+            "--repo",
+            "owner/repo",
+            "--min-occurrences",
+            "1",
+            "--limit",
+            "1",
+            "--out-dir",
+            str(out_dir),
+        ]
+    )
     assert rc == 0
     assert len(list(out_dir.glob("*.md"))) == 1
     assert "more qualifying clusters omitted" in capsys.readouterr().err
@@ -167,10 +224,17 @@ def test_draft_rules_cli_missing_db_is_clean_error(tmp_path, capsys):
 
 @pytest.mark.parametrize("path", ["app/users/[id]/page.tsx", "src/café.py", "a*b?.py"])
 def test_drafted_rule_applies_to_the_file_it_was_drafted_from(path):
-    text = draft_rule_text({
-        "repo": "owner/repo", "path": path, "title": "t", "severity": "major",
-        "occurrences": 3, "reviews": 3, "last_line": 1,
-    })
+    text = draft_rule_text(
+        {
+            "repo": "owner/repo",
+            "path": path,
+            "title": "t",
+            "severity": "major",
+            "occurrences": 3,
+            "reviews": 3,
+            "last_line": 1,
+        }
+    )
 
     assert parse_rule_file("draft.md", text).applies_to(path)
 
@@ -181,7 +245,9 @@ def test_reads_the_ledger_named_in_dotenv(tmp_path, monkeypatch, capsys):
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("REVIEW_DELIVERY_DB", raising=False)
-    (tmp_path / ".env").write_text("REVIEW_DELIVERY_DB=dotenv-ledger.sqlite3\n", encoding="utf-8")
+    (tmp_path / ".env").write_text(
+        "REVIEW_DELIVERY_DB=dotenv-ledger.sqlite3\n", encoding="utf-8"
+    )
 
     assert draft_mod.main([]) == 1
     assert "dotenv-ledger.sqlite3" in capsys.readouterr().err

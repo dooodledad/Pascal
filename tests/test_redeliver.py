@@ -22,13 +22,15 @@ class FakeApp:
 
 
 def test_resends_each_failed_guid_once_and_skips_recovered_ones():
-    app = FakeApp([  # newest first, as GitHub lists them
-        {"id": 5, "guid": "recovered", "status": "OK"},
-        {"id": 4, "guid": "down", "status": "Invalid HTTP Response: 503"},
-        {"id": 3, "guid": "recovered", "status": "failed to connect to host"},
-        {"id": 2, "guid": "down", "status": "failed to connect to host"},
-        {"id": 1, "guid": "fine", "status": "OK"},
-    ])
+    app = FakeApp(
+        [  # newest first, as GitHub lists them
+            {"id": 5, "guid": "recovered", "status": "OK"},
+            {"id": 4, "guid": "down", "status": "Invalid HTTP Response: 503"},
+            {"id": 3, "guid": "recovered", "status": "failed to connect to host"},
+            {"id": 2, "guid": "down", "status": "failed to connect to host"},
+            {"id": 1, "guid": "fine", "status": "OK"},
+        ]
+    )
 
     assert redeliver_failed(app) == 1
     assert app.posted == ["4"]
@@ -80,8 +82,6 @@ def test_main_success_path_still_resends(monkeypatch, capsys, tmp_path):
     monkeypatch.setenv("GITHUB_APP_ID", "12345")
     monkeypatch.setenv("GITHUB_APP_PRIVATE_KEY_PATH", str(key))
     monkeypatch.setattr(redeliver_module, "load_dotenv", lambda: None)
-    monkeypatch.setattr(
-        redeliver_module, "redeliver_failed", lambda app: 3
-    )
+    monkeypatch.setattr(redeliver_module, "redeliver_failed", lambda app: 3)
     assert main() == 0
     assert "resend 3" in capsys.readouterr().out

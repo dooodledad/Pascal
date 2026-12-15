@@ -38,8 +38,9 @@ MAX_CONTENT_BYTES = 65536
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 
 
-def _read_bounded(response, *, cap: int = MAX_RESPONSE_BYTES,
-                  timeout_s: float | None = None) -> bytes:
+def _read_bounded(
+    response, *, cap: int = MAX_RESPONSE_BYTES, timeout_s: float | None = None
+) -> bytes:
     """Read at most `cap`+1 bytes; raise ValueError on overflow (#144).
 
     `response.read(n)` on a real HTTPResponse returns up to n bytes
@@ -226,7 +227,8 @@ class GitHubApp:
                     # and overwrite its failure record (PR #1711 review).
                     current = self._token_generations.get(installation_id, 0)
                     self._token_failures[installation_id] = (
-                        current, _stripped_copy(exc),
+                        current,
+                        _stripped_copy(exc),
                     )
                     self._token_generations[installation_id] = current + 1
                 raise
@@ -355,9 +357,7 @@ class GitHubApp:
             raise ValueError("GitHub returned an invalid pull-request record")
         return result
 
-    def list_open_pull_requests(
-        self, repo: str, installation_id: int
-    ) -> list[dict]:
+    def list_open_pull_requests(self, repo: str, installation_id: int) -> list[dict]:
         """Fetch every open PR (#1772 reconciliation).
 
         Paginates like list_pull_files (100/page, 30-page bound) and
@@ -383,10 +383,15 @@ class GitHubApp:
             pulls.extend(result)
             if len(result) < 100:
                 return pulls
-        raise ValueError("open pull requests exceed the supported 3000-record page bound")
+        raise ValueError(
+            "open pull requests exceed the supported 3000-record page bound"
+        )
 
     def list_pull_files(
-        self, repo: str, number: int, installation_id: int,
+        self,
+        repo: str,
+        number: int,
+        installation_id: int,
         skip_globs: tuple[str, ...] = (),
     ) -> list[dict]:
         """Fetch every changed file, failing rather than silently truncating."""
@@ -413,12 +418,18 @@ class GitHubApp:
             for f in result:
                 patch = f.get("patch")
                 if not isinstance(patch, str):
+
                     def _count(key, _f=f):
                         v = _f.get(key)
-                        return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else 0
-                    if _count("additions") + _count("deletions") > 0 and not path_skipped(
-                        f, skip_globs
-                    ):
+                        return (
+                            v
+                            if isinstance(v, int) and not isinstance(v, bool) and v > 0
+                            else 0
+                        )
+
+                    if _count("additions") + _count(
+                        "deletions"
+                    ) > 0 and not path_skipped(f, skip_globs):
                         raise ValueError(
                             "GitHub omitted patch for a changed text file "
                             f"({f.get('filename')!r}): additions/deletions > 0 "
@@ -430,8 +441,12 @@ class GitHubApp:
         raise ValueError("pull request exceeds the supported 3000-file page bound")
 
     def compare_pull_files(
-        self, repo: str, number: int, installation_id: int,
-        prev_head_sha: str, head_sha: str,
+        self,
+        repo: str,
+        number: int,
+        installation_id: int,
+        prev_head_sha: str,
+        head_sha: str,
     ) -> list[dict]:
         """Changed files between two pinned heads (incremental diff, #634).
 
@@ -468,7 +483,12 @@ class GitHubApp:
                 # legitimately patchless zero-count entries map to "".
                 def _count(key, _f=f):
                     v = _f.get(key)
-                    return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else 0
+                    return (
+                        v
+                        if isinstance(v, int) and not isinstance(v, bool) and v > 0
+                        else 0
+                    )
+
                 if _count("additions") + _count("deletions") > 0:
                     raise ValueError(
                         "GitHub omitted patch for a changed text file "
@@ -501,13 +521,18 @@ class GitHubApp:
         result = self._api_json(
             "GET",
             f"{self._repo_path(repo)}/contents/{quote(path, safe='')}"
-            + "?" + urlencode({"ref": ref}),
+            + "?"
+            + urlencode({"ref": ref}),
             installation_id,
         )
         if not isinstance(result, dict) or result.get("type") != "file":
             return None
         size = result.get("size")
-        if isinstance(size, int) and not isinstance(size, bool) and size > MAX_CONTENT_BYTES:
+        if (
+            isinstance(size, int)
+            and not isinstance(size, bool)
+            and size > MAX_CONTENT_BYTES
+        ):
             return None
         if result.get("encoding") != "base64":
             return None
@@ -553,7 +578,8 @@ class GitHubApp:
         result = self._api_json(
             "GET",
             f"{self._repo_path(repo)}/contents/{quote(path, safe='')}"
-            + "?" + urlencode({"ref": ref}),
+            + "?"
+            + urlencode({"ref": ref}),
             installation_id,
         )
         if not isinstance(result, list):
@@ -568,6 +594,7 @@ class GitHubApp:
             and "/" not in entry["name"]
             and entry["name"] not in (".", "..")
         ]
+
     def get_issue(self, repo: str, number: int, installation_id: int) -> dict:
         """Fetch one issue (for linked-issue context, issue #19).
 
@@ -582,9 +609,7 @@ class GitHubApp:
             raise ValueError("GitHub returned an invalid issue record")
         return result
 
-    def search_code(
-        self, repo: str, query: str, installation_id: int
-    ) -> list[dict]:
+    def search_code(self, repo: str, query: str, installation_id: int) -> list[dict]:
         """Search code in a repo (GitHub code search API) for #30 context.
 
         Returns [{path, snippet}] from text_matches fragments, capped
@@ -629,10 +654,12 @@ class GitHubApp:
             if isinstance(matches, list) and matches and isinstance(matches[0], dict):
                 fragment = matches[0].get("fragment")
                 snippet = fragment if isinstance(fragment, str) else ""
-            hits.append({
-                "path": path[:500],
-                "snippet": snippet[:500],
-            })
+            hits.append(
+                {
+                    "path": path[:500],
+                    "snippet": snippet[:500],
+                }
+            )
         return hits
 
     def list_reviews(self, repo: str, number: int, installation_id: int) -> list[dict]:
@@ -776,6 +803,7 @@ class GitHubApp:
             installation_id,
             payload,
         )
+
     def create_issue_comment(
         self, repo: str, number: int, installation_id: int, body: str
     ) -> int:
@@ -825,9 +853,7 @@ class GitHubApp:
             comments.extend(
                 {
                     **c,
-                    "body": c.get("body")
-                    if isinstance(c.get("body"), str)
-                    else "",
+                    "body": c.get("body") if isinstance(c.get("body"), str) else "",
                 }
                 for c in result
             )

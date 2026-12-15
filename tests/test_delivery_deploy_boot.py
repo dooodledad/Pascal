@@ -34,6 +34,7 @@ def test_create_server_rejects_whitespace_only_secret(tmp_path):
     """Regression #985: whitespace-only secret is a guessable HMAC key."""
     import pytest
     from delivery.server import create_server as _cs
+
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     with pytest.raises(ValueError):
         _cs(store=store, secret="   ", port=0)
@@ -45,23 +46,36 @@ def test_create_server_padded_secret_matches_stripped_hmac(tmp_path):
     import hmac as _hmac
     import http.client as _hc
     import json as _json
+
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     server = create_server(store=store, secret="  webhook-secret-for-tests  ", port=0)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        body = _json.dumps({
-            "action": "opened",
-            "installation": {"id": 3},
-            "repository": {"full_name": "owner/repo"},
-            "pull_request": {"number": 17, "draft": False,
-                             "head": {"sha": "a" * 40}},
-        }).encode()
+        body = _json.dumps(
+            {
+                "action": "opened",
+                "installation": {"id": 3},
+                "repository": {"full_name": "owner/repo"},
+                "pull_request": {
+                    "number": 17,
+                    "draft": False,
+                    "head": {"sha": "a" * 40},
+                },
+            }
+        ).encode()
         sig = "sha256=" + _hmac.new(SECRET.encode(), body, hashlib.sha256).hexdigest()
         conn = _hc.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
-        conn.request("POST", "/github/webhook", body=body, headers={
-            "X-GitHub-Event": "pull_request", "X-GitHub-Delivery": "d976",
-            "X-Hub-Signature-256": sig})
+        conn.request(
+            "POST",
+            "/github/webhook",
+            body=body,
+            headers={
+                "X-GitHub-Event": "pull_request",
+                "X-GitHub-Delivery": "d976",
+                "X-Hub-Signature-256": sig,
+            },
+        )
         resp = conn.getresponse()
         assert resp.status in (200, 202)
         conn.close()
@@ -74,16 +88,22 @@ def test_dockerfile_runs_nonroot_with_deps_split():
     """Regression #58: selective COPY, non-root USER, no pytest in image."""
     dockerfile = (REPO_ROOT / "Dockerfile").read_text()
     assert not any(
-        line.strip().startswith("COPY . .")
-        for line in dockerfile.splitlines()
+        line.strip().startswith("COPY . .") for line in dockerfile.splitlines()
     )
     # #988: code tree must be root-owned (no --chown to pascal) so the
     # runtime UID cannot overwrite entrypoint/engine; data/ stays owned.
-    for needed in ("COPY engine/ engine/",
-                   "COPY delivery/ delivery/",
-                   "COPY scripts/ scripts/"):
+    for needed in (
+        "COPY engine/ engine/",
+        "COPY delivery/ delivery/",
+        "COPY scripts/ scripts/",
+    ):
         assert needed in dockerfile
-    assert "--chown=pascal" not in dockerfile.split("RUN mkdir -p data")[0].split("# Copy only")[1] if "# Copy only" in dockerfile else True
+    assert (
+        "--chown=pascal"
+        not in dockerfile.split("RUN mkdir -p data")[0].split("# Copy only")[1]
+        if "# Copy only" in dockerfile
+        else True
+    )
     assert "chown pascal:pascal data" in dockerfile
     lines = [line.strip() for line in dockerfile.splitlines()]
     assert "USER pascal" in lines
@@ -108,9 +128,7 @@ def _dockerignore_ignored(path: str, patterns: list[str]) -> bool:
         if pat.endswith("/"):
             pat = pat[:-1]
             if "**" in pat:
-                return any(
-                    fnmatch.fnmatch(seg, pat[3:]) for seg in target.split("/")
-                )
+                return any(fnmatch.fnmatch(seg, pat[3:]) for seg in target.split("/"))
             return fnmatch.fnmatch(target.split("/")[0], pat)
         if "**" in pat:
             head, _, tail = pat.partition("**/")
@@ -118,11 +136,17 @@ def _dockerignore_ignored(path: str, patterns: list[str]) -> bool:
             if head:
                 if not target.startswith(head):
                     return False
-                segments = target[len(head):].split("/")
+                segments = target[len(head) :].split("/")
             return any(fnmatch.fnmatch(seg, tail) for seg in segments)
-        return len(target.split("/")) == len(pat.split("/")) and all(fnmatch.fnmatch(t, p) for t, p in zip(target.split("/"), pat.split("/")))
+        return len(target.split("/")) == len(pat.split("/")) and all(
+            fnmatch.fnmatch(t, p) for t, p in zip(target.split("/"), pat.split("/"))
+        )
 
-    return any(matches(p.strip(), path) for p in patterns if p.strip() and not p.strip().startswith("#"))
+    return any(
+        matches(p.strip(), path)
+        for p in patterns
+        if p.strip() and not p.strip().startswith("#")
+    )
 
 
 def test_dockerignore_excludes_nested_secrets_and_sqlite_sidecars():
@@ -134,16 +158,29 @@ def test_dockerignore_excludes_nested_secrets_and_sqlite_sidecars():
     sqlite -wal/-shm sidecars."""
     patterns = (REPO_ROOT / ".dockerignore").read_text().splitlines()
     ignored = [
-        ".env", "engine/.env", "delivery/.env", "scripts/.env",
-        "engine/private.pem", "delivery/app.key", "scripts/id_rsa",
-        "engine/credentials.json", "delivery/delivery.sqlite3",
-        "engine/app.sqlite3-wal", "engine/app.sqlite3-shm",
-        "data/x.sqlite3", "engine/nested/deep/.env",
+        ".env",
+        "engine/.env",
+        "delivery/.env",
+        "scripts/.env",
+        "engine/private.pem",
+        "delivery/app.key",
+        "scripts/id_rsa",
+        "engine/credentials.json",
+        "delivery/delivery.sqlite3",
+        "engine/app.sqlite3-wal",
+        "engine/app.sqlite3-shm",
+        "data/x.sqlite3",
+        "engine/nested/deep/.env",
     ]
     for path in ignored:
         assert _dockerignore_ignored(path, patterns), path
     # Source files that ship must stay in-context.
-    for path in ("engine/config.py", "delivery/server.py", "scripts/review.py", "index.html"):
+    for path in (
+        "engine/config.py",
+        "delivery/server.py",
+        "scripts/review.py",
+        "index.html",
+    ):
         assert not _dockerignore_ignored(path, patterns), path
 
 

@@ -1,4 +1,5 @@
 """review_pr: prompt -> model -> tolerant parse -> gate -> sorted comments."""
+
 from __future__ import annotations
 
 import json
@@ -9,8 +10,27 @@ from dataclasses import replace
 from .budget import SpendAttemptUnsettled
 from .client import chat
 from .config import Settings
-from .gate import apply_gate, file_path_key, filter_added_line_comments, filter_expert_agreement
-from .prompt import EXPERT_SYSTEMS, PROMPT_VERSION_CHECKLIST, build_messages, build_messages_expert, build_messages_v7, build_messages_v8, build_messages_v9, build_messages_v11, build_messages_v12, build_messages_v14, build_messages_v15, build_messages_v16, build_messages_checklist
+from .gate import (
+    apply_gate,
+    file_path_key,
+    filter_added_line_comments,
+    filter_expert_agreement,
+)
+from .prompt import (
+    EXPERT_SYSTEMS,
+    PROMPT_VERSION_CHECKLIST,
+    build_messages,
+    build_messages_expert,
+    build_messages_v7,
+    build_messages_v8,
+    build_messages_v9,
+    build_messages_v11,
+    build_messages_v12,
+    build_messages_v14,
+    build_messages_v15,
+    build_messages_v16,
+    build_messages_checklist,
+)
 from .schema import Comment
 from .executor import ephemeral_workspace, parse_check_command, run_check
 from .verify import VERIFY_PROMPT_VERSION, build_verify_messages
@@ -18,8 +38,6 @@ from .verify import VERIFY_PROMPT_VERSION, build_verify_messages
 logger = logging.getLogger(__name__)
 
 VALID_SEVERITIES = ("blocker", "major", "minor", "nit")
-
-
 
 
 def _estimate_tokens(text: str) -> int:
@@ -40,9 +58,11 @@ def _estimate_tokens(text: str) -> int:
 PROMPT_OVERHEAD_TOKENS = 2000
 
 
-def _group_files_for_review(files: list[dict], max_files_per_call: int = 2, max_tokens_per_call: int = 8000) -> list[list[dict]]:
+def _group_files_for_review(
+    files: list[dict], max_files_per_call: int = 2, max_tokens_per_call: int = 8000
+) -> list[list[dict]]:
     """Group files into batches for per-file review.
-    
+
     Strategy:
     - Large files (patch > max_tokens_per_call): one per batch
     - Small files: group up to max_files_per_call per batch
@@ -55,19 +75,19 @@ def _group_files_for_review(files: list[dict], max_files_per_call: int = 2, max_
     files_with_patch = [f for f in files if f.get("patch")]
     if not files_with_patch:
         return []
-    
+
     content_budget = max(max_tokens_per_call - PROMPT_OVERHEAD_TOKENS, 0)
-    
+
     def estimate_tokens(f):
         return _estimate_tokens(f.get("patch", "") + f.get("context", ""))
-    
+
     batches = []
     current_batch = []
     current_tokens = 0
-    
+
     for f in files_with_patch:
         tokens = estimate_tokens(f)
-        
+
         # If single file exceeds limit, put it in its own batch
         if tokens > content_budget:
             if current_batch:
@@ -76,9 +96,12 @@ def _group_files_for_review(files: list[dict], max_files_per_call: int = 2, max_
                 current_tokens = 0
             batches.append([f])
             continue
-        
+
         # Check if adding this file would exceed limits
-        if len(current_batch) >= max_files_per_call or current_tokens + tokens > content_budget:
+        if (
+            len(current_batch) >= max_files_per_call
+            or current_tokens + tokens > content_budget
+        ):
             if current_batch:
                 batches.append(current_batch)
             current_batch = [f]
@@ -86,10 +109,10 @@ def _group_files_for_review(files: list[dict], max_files_per_call: int = 2, max_
         else:
             current_batch.append(f)
             current_tokens += tokens
-    
+
     if current_batch:
         batches.append(current_batch)
-    
+
     return batches
 
 
@@ -139,20 +162,45 @@ def _parse_versioned(kind: str, text: str, pr: dict, files_override=None) -> lis
     return parse_findings_v8(text, parse_pr)
 
 
-def _review_files_batch(pr: dict, files: list[dict], settings: Settings, *, budget=None) -> list[Comment]:
+def _review_files_batch(
+    pr: dict, files: list[dict], settings: Settings, *, budget=None
+) -> list[Comment]:
     """Review a batch of files in a single call."""
     prompt_version = settings.prompt_version
     build, kind = _builder_parser(prompt_version)
-    messages = build(pr.get("title", ""), pr.get("body") or "", files, rules=pr.get("rules"), linked_issues=pr.get("linked_issues"), memory=pr.get("feedback_memory"), contracts=pr.get("contracts"))
+    messages = build(
+        pr.get("title", ""),
+        pr.get("body") or "",
+        files,
+        rules=pr.get("rules"),
+        linked_issues=pr.get("linked_issues"),
+        memory=pr.get("feedback_memory"),
+        contracts=pr.get("contracts"),
+    )
     kwargs = {"budget": budget} if budget is not None else {}
     text = chat(messages, settings, prompt_version, **kwargs)
     # Parse against the batch's own files (#944): the gate below already
     # scopes to the batch, but the parse used the full pr — re-joining
     # and scanning the entire PR source for every batch (quadratic),
     # and on v7 accepting evidence quotes from outside the batch (#404).
-    comments = [c for c in (to_comment(d) for d in _parse_versioned(kind, text, pr, files_override=files)) if c is not None]
-    comments, _ = filter_added_line_comments(comments, [f for f in files if f.get("patch")])
-    comments = apply_gate(comments, settings.min_confidence, settings.allow_nits, settings.category_thresholds, max_comments=getattr(settings, "max_comments", None))
+    comments = [
+        c
+        for c in (
+            to_comment(d)
+            for d in _parse_versioned(kind, text, pr, files_override=files)
+        )
+        if c is not None
+    ]
+    comments, _ = filter_added_line_comments(
+        comments, [f for f in files if f.get("patch")]
+    )
+    comments = apply_gate(
+        comments,
+        settings.min_confidence,
+        settings.allow_nits,
+        settings.category_thresholds,
+        max_comments=getattr(settings, "max_comments", None),
+    )
     return sorted(comments, key=lambda c: c.sort_key())
 
 
@@ -167,8 +215,6 @@ def _dedupe_comments(comments: list[Comment]) -> list[Comment]:
     return sorted(seen.values(), key=lambda c: c.sort_key())
 
 
-
-
 def parse_findings(text: str) -> list[dict]:
     """Tolerantly extract the JSON array from model output."""
     start, end = text.find("["), text.rfind("]")
@@ -176,14 +222,18 @@ def parse_findings(text: str) -> list[dict]:
         return []
     try:
         data = json.loads(text[start : end + 1])
-    except (json.JSONDecodeError, ValueError, RecursionError):  # #1240 deep/huge-int model output degrades to no-findings
+    except (
+        json.JSONDecodeError,
+        ValueError,
+        RecursionError,
+    ):  # #1240 deep/huge-int model output degrades to no-findings
         return []
     return [d for d in data if isinstance(d, dict)]
 
 
 def parse_findings_v7(text: str, pr: dict) -> list[dict]:
     """Parse v7 findings with mandatory evidence_quote validation.
-    
+
     v7 requires every finding to quote the exact source line(s) from supplied diff/context.
     Findings without quote in supplied source are discarded by the parser.
     """
@@ -192,7 +242,11 @@ def parse_findings_v7(text: str, pr: dict) -> list[dict]:
         return []
     try:
         data = json.loads(text[start : end + 1])
-    except (json.JSONDecodeError, ValueError, RecursionError):  # #1240 deep/huge-int model output degrades to no-findings
+    except (
+        json.JSONDecodeError,
+        ValueError,
+        RecursionError,
+    ):  # #1240 deep/huge-int model output degrades to no-findings
         return []
     if not isinstance(data, list):
         return []
@@ -238,7 +292,11 @@ def parse_findings_v8(text: str, pr: dict) -> list[dict]:
         return []
     try:
         data = json.loads(text[start : end + 1])
-    except (json.JSONDecodeError, ValueError, RecursionError):  # #1240 deep/huge-int model output degrades to no-findings
+    except (
+        json.JSONDecodeError,
+        ValueError,
+        RecursionError,
+    ):  # #1240 deep/huge-int model output degrades to no-findings
         return []
     if not isinstance(data, list):
         return []
@@ -265,6 +323,7 @@ def parse_findings_v8(text: str, pr: dict) -> list[dict]:
         valid.append(d)
     return valid
 
+
 def parse_review_v15(text: str, pr: dict) -> tuple[str, list[dict], dict]:
     """v15: object envelope {"summary", "effort"?, "merge_risk"?, "findings"}.
 
@@ -279,7 +338,11 @@ def parse_review_v15(text: str, pr: dict) -> tuple[str, list[dict], dict]:
     if start != -1 and end > start:
         try:
             data = json.loads(text[start : end + 1])
-        except (json.JSONDecodeError, ValueError, RecursionError):  # #1240 deep/huge-int model output degrades to no-findings
+        except (
+            json.JSONDecodeError,
+            ValueError,
+            RecursionError,
+        ):  # #1240 deep/huge-int model output degrades to no-findings
             data = None
         if isinstance(data, dict):
             # Walkthrough fields are computed from the parsed dict
@@ -289,12 +352,17 @@ def parse_review_v15(text: str, pr: dict) -> tuple[str, list[dict], dict]:
             summary = data.get("summary")
             extras: dict = {}
             effort = data.get("effort")
-            if isinstance(effort, int) and not isinstance(effort, bool) \
-                    and 1 <= effort <= 5:
+            if (
+                isinstance(effort, int)
+                and not isinstance(effort, bool)
+                and 1 <= effort <= 5
+            ):
                 extras["effort"] = effort
             risk = data.get("merge_risk")
             if isinstance(risk, str) and risk.strip().lower() in (
-                "low", "medium", "high",
+                "low",
+                "medium",
+                "high",
             ):
                 extras["merge_risk"] = risk.strip().lower()
             # Structured intent/proof (#659): same validation
@@ -364,6 +432,7 @@ def to_comment(d: dict) -> Comment | None:
         # boundary; the payload builder emits them verbatim into the PR body.
         if len(suggestion) > 500 or "```" in suggestion:
             suggestion = ""
+
     # Present-but-non-str text fields degrade like ``suggestion``
     # above instead of str()-coercing unvalidated values (#1694):
     # str() on a huge int from model JSON raises the CPython
@@ -436,7 +505,9 @@ def _exec_evidence(pr: dict, settings: Settings) -> str:
         with ephemeral_workspace(files) as workspace:
             result = run_check(argv, workspace=workspace)
     except (OSError, ValueError) as exc:
-        logger.warning("verify exec workspace failed (%s); skipping", type(exc).__name__)
+        logger.warning(
+            "verify exec workspace failed (%s); skipping", type(exc).__name__
+        )
         return ""
     return result.evidence_text()
 
@@ -478,7 +549,11 @@ def _apply_verification(
         return fail("unparseable verify output")
     try:
         data = json.loads(text[start : end + 1])
-    except (json.JSONDecodeError, ValueError, RecursionError):  # #1240 deep/huge-int model output degrades to no-findings
+    except (
+        json.JSONDecodeError,
+        ValueError,
+        RecursionError,
+    ):  # #1240 deep/huge-int model output degrades to no-findings
         return fail("invalid JSON in verify output")
     if not isinstance(data, list):
         return fail("verify verdicts not a list")
@@ -516,7 +591,11 @@ def _apply_verification(
                     as_float = float(stripped)
                 except ValueError:
                     as_float = None
-                if as_float is not None and math.isfinite(as_float) and as_float.is_integer():
+                if (
+                    as_float is not None
+                    and math.isfinite(as_float)
+                    and as_float.is_integer()
+                ):
                     idx = int(as_float)
         if isinstance(idx, bool) or not isinstance(idx, int):
             malformed += 1
@@ -543,7 +622,11 @@ def _apply_verification(
         if not isinstance(ev, str) or not ev.strip():
             ev = item.get("evidence_quote")
         v = v.strip().lower() if isinstance(v, str) else v
-        if v not in ("confirmed", "refuted") or not isinstance(ev, str) or not ev.strip():
+        if (
+            v not in ("confirmed", "refuted")
+            or not isinstance(ev, str)
+            or not ev.strip()
+        ):
             malformed += 1
             continue
         verdicts[idx] = (v, ev)
@@ -554,7 +637,8 @@ def _apply_verification(
             "verification partial (%d malformed verdict(s), %d "
             "finding(s) with no usable verdict); refutations honored, "
             "uncovered findings kept unverified",
-            malformed, len(uncovered),
+            malformed,
+            len(uncovered),
         )
     kept = []
     for i, c in enumerate(comments):
@@ -602,13 +686,13 @@ def _maybe_verify(comments, pr, settings, budget):
 def review_pr(pr: dict, settings: Settings, *, budget=None) -> list[Comment]:
     """pr: one record from data/prs.jsonl (title, body, files)."""
     pass_mode = getattr(settings, "pass_mode", "single")
-    
+
     if pass_mode == "per_file":
         return review_pr_per_file(pr, settings, budget=budget)
 
     if pass_mode == "experts":
         return review_pr_experts(pr, settings, budget=budget)
-    
+
     prompt_version = settings.prompt_version
     build, kind = _builder_parser(prompt_version)
     chat_version = prompt_version
@@ -624,14 +708,29 @@ def review_pr(pr: dict, settings: Settings, *, budget=None) -> list[Comment]:
     extra = {}
     if chat_version in ("v15", "v16") and pr.get("update_diff"):
         extra["update_diff"] = pr["update_diff"]
-    messages = build(pr.get("title", ""), pr.get("body") or "", pr.get("files", []), rules=pr.get("rules"), linked_issues=pr.get("linked_issues"), memory=pr.get("feedback_memory"), contracts=pr.get("contracts"), **extra)
+    messages = build(
+        pr.get("title", ""),
+        pr.get("body") or "",
+        pr.get("files", []),
+        rules=pr.get("rules"),
+        linked_issues=pr.get("linked_issues"),
+        memory=pr.get("feedback_memory"),
+        contracts=pr.get("contracts"),
+        **extra,
+    )
     kwargs = {"budget": budget} if budget is not None else {}
     text = chat(messages, settings, chat_version, **kwargs)
     raw_findings = _parse_versioned(kind, text, pr)
     comments = [c for c in (to_comment(d) for d in raw_findings) if c is not None]
     comments, _ = filter_added_line_comments(comments, pr.get("files") or [])
     comments = sorted(
-        apply_gate(comments, settings.min_confidence, settings.allow_nits, settings.category_thresholds, max_comments=getattr(settings, "max_comments", None)),
+        apply_gate(
+            comments,
+            settings.min_confidence,
+            settings.allow_nits,
+            settings.category_thresholds,
+            max_comments=getattr(settings, "max_comments", None),
+        ),
         key=lambda c: c.sort_key(),
     )
     return _maybe_verify(comments, pr, settings, budget)
@@ -640,7 +739,8 @@ def review_pr(pr: dict, settings: Settings, *, budget=None) -> list[Comment]:
 def _expert_categories(settings: Settings) -> list[str]:
     """Configured specialists ∩ known systems, core trio as fallback."""
     known = [
-        c for c in getattr(settings, "expert_categories", ())
+        c
+        for c in getattr(settings, "expert_categories", ())
         if isinstance(c, str) and c in EXPERT_SYSTEMS
     ]
     return known if len(known) >= 2 else ["correctness", "security", "performance"]
@@ -678,9 +778,14 @@ def review_pr_experts(pr: dict, settings: Settings, *, budget=None) -> list[Comm
     failures: list[Exception] = []
     for category in categories:
         messages = build_messages_expert(
-            pr.get("title", ""), pr.get("body") or "", files, category,
-            rules=pr.get("rules"), linked_issues=pr.get("linked_issues"),
-            memory=pr.get("feedback_memory"), contracts=pr.get("contracts"),
+            pr.get("title", ""),
+            pr.get("body") or "",
+            files,
+            category,
+            rules=pr.get("rules"),
+            linked_issues=pr.get("linked_issues"),
+            memory=pr.get("feedback_memory"),
+            contracts=pr.get("contracts"),
         )
         kwargs = {"budget": batch_budget} if budget is not None else {}
         # Parse inside the same try as the transport call (#654): a
@@ -715,7 +820,9 @@ def review_pr_experts(pr: dict, settings: Settings, *, budget=None) -> list[Comm
     comments = filter_expert_agreement(comments, min_experts=2)
     comments = sorted(
         apply_gate(
-            comments, settings.min_confidence, settings.allow_nits,
+            comments,
+            settings.min_confidence,
+            settings.allow_nits,
             settings.category_thresholds,
             max_comments=getattr(settings, "max_comments", None),
         ),
@@ -729,22 +836,22 @@ def review_pr_per_file(pr: dict, settings: Settings, *, budget=None) -> list[Com
     all_files = [f for f in pr.get("files", []) if f.get("patch")]
     if not all_files:
         return []
-    
+
     # Group files into batches
     batches = _group_files_for_review(all_files)
     if not batches:
         return []
-    
+
     # Determine budget per batch
     batch_budget = None
     if budget is not None:
         batch_budget = budget.for_batch(len(batches))
-    
+
     all_comments = []
     for batch in batches:
         batch_comments = _review_files_batch(pr, batch, settings, budget=batch_budget)
         all_comments.extend(batch_comments)
-    
+
     # Union + dedupe by (path, line), keeping highest confidence,
     # then re-apply the per-PR cap (#149), then verify the capped
     # union (#150): the cap ran per batch in _review_files_batch, so

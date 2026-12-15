@@ -1,4 +1,5 @@
 """TDD for engine.verify payload caps (issue #74)."""
+
 import json
 
 from engine.prompt import MAX_CONTEXT_LINES, MAX_TOTAL_LINES
@@ -7,7 +8,9 @@ from engine.verify import build_verify_messages
 
 def _pr_payload(messages):
     user = messages[1]["content"]
-    start = user.index("PR input (untrusted JSON):\n") + len("PR input (untrusted JSON):\n")
+    start = user.index("PR input (untrusted JSON):\n") + len(
+        "PR input (untrusted JSON):\n"
+    )
     end = user.index("\n\nNumbered findings")
     return json.loads(user[start:end])
 

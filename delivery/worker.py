@@ -21,7 +21,13 @@ from email.utils import parsedate_to_datetime
 from urllib.error import HTTPError
 
 from engine.gate import file_path_key, path_skipped
-from engine.config import KNOWN_PASS_MODES, Settings, configure_logging, load_dotenv, log_file
+from engine.config import (
+    KNOWN_PASS_MODES,
+    Settings,
+    configure_logging,
+    load_dotenv,
+    log_file,
+)
 from engine.prompt import PROMPT_VERSION
 from engine.reviewer import review_pr
 from engine.linked_issues import fetch_linked_issues, parse_linked_issue_numbers
@@ -32,13 +38,25 @@ from engine.rules import (
     rules_for_files,
 )
 
-from engine.budget import ReviewBudget, RpcBudgetExceeded, SpendAttemptUnsettled, SpendBreachError
+from engine.budget import (
+    ReviewBudget,
+    RpcBudgetExceeded,
+    SpendAttemptUnsettled,
+    SpendBreachError,
+)
 from .github import GitHubApp
 from .gitlab import GitLabClient
 from .platform import DeliveryClient
 from engine.providers import OverBudgetError, UnpriceableRoute
 from .review_payload import build_inline_comments
-from .store import _SHA_RE, BudgetExceeded, DeadLetter, DeliveryStore, JobClaim, SpendError
+from .store import (
+    _SHA_RE,
+    BudgetExceeded,
+    DeadLetter,
+    DeliveryStore,
+    JobClaim,
+    SpendError,
+)
 
 logger = logging.getLogger(__name__)
 # Floor for the total lease-age cap in _renew_lease_loop: renewal never
@@ -65,6 +83,7 @@ class _StalePullRequest(ValueError):
     catch the guard's old type working.
     """
 
+
 def _validate_stored_limit(stored_limit) -> Decimal:
     """Parse a persisted budget limit for reclaim (#1727).
 
@@ -82,6 +101,8 @@ def _validate_stored_limit(stored_limit) -> Decimal:
     if not amount.is_finite() or amount < 0:
         raise ValueError("stored budget limit is not a finite amount")
     return amount
+
+
 # Repo-context fetch caps (best-effort; the prompt truncates context lines
 # anyway, these bound the GitHub API work and prompt payload size).
 _CONTEXT_MAX_FILES = 20
@@ -128,10 +149,7 @@ def _poll_seconds_plausible(poll_seconds: int | float) -> bool:
     numeric first so a huge int also maps to False rather than
     OverflowError (#477 pattern)."""
     try:
-        return (
-            math.isfinite(poll_seconds)
-            and 0 < poll_seconds <= _MAX_POLL_SECONDS
-        )
+        return math.isfinite(poll_seconds) and 0 < poll_seconds <= _MAX_POLL_SECONDS
     except OverflowError:
         return False
 
@@ -147,6 +165,8 @@ def _retention_days_seconds_finite(retention_days: int | float) -> bool:
         return math.isfinite(retention_days * 86400.0)
     except OverflowError:
         return False
+
+
 _SUMMARY_MAX_CHARS = 1500
 # Per-field caps for the structured walkthrough fields (#659): intent
 # stays a short plain-language problem statement; proof may carry
@@ -312,7 +332,11 @@ def _feedback_comment_key(comment: dict) -> tuple[str, int, str | None] | None:
 
 
 def find_addressed(
-    prior_comments: list[dict], new_comments: list[dict], head_sha: str, *, limit: int = 20
+    prior_comments: list[dict],
+    new_comments: list[dict],
+    head_sha: str,
+    *,
+    limit: int = 20,
 ) -> list[dict]:
     """Prior findings with no match in the new review are addressed (#21).
 
@@ -335,7 +359,8 @@ def find_addressed(
     # long titles and split case/whitespace retitles.
     new_titles = [
         (c.get("path"), c.get("line"), _normalized_title(c))
-        for c in new_comments if isinstance(c, dict)
+        for c in new_comments
+        if isinstance(c, dict)
     ]
 
     def matches(prior: dict, prior_title: str, new: tuple) -> bool:
@@ -344,8 +369,10 @@ def find_addressed(
             return False
         pl, nl = prior.get("line"), new_line
         if (
-            isinstance(pl, int) and not isinstance(pl, bool)
-            and isinstance(nl, int) and not isinstance(nl, bool)
+            isinstance(pl, int)
+            and not isinstance(pl, bool)
+            and isinstance(nl, int)
+            and not isinstance(nl, bool)
             and abs(pl - nl) <= 3
         ):
             return True
@@ -357,12 +384,16 @@ def find_addressed(
         if any(matches(prior, prior_norm, new) for new in new_titles):
             continue
         line = prior.get("line")
-        addressed.append({
-            "path": path,
-            "line": line if isinstance(line, int) and not isinstance(line, bool) else 0,
-            "title": title,
-            "head_sha": head_sha,
-        })
+        addressed.append(
+            {
+                "path": path,
+                "line": line
+                if isinstance(line, int) and not isinstance(line, bool)
+                else 0,
+                "title": title,
+                "head_sha": head_sha,
+            }
+        )
     addressed.sort(key=lambda e: (e["path"], e["line"], e["title"]))
     return addressed[:limit]
 
@@ -404,6 +435,7 @@ def compose_explain_reply(finding: dict, index: int, total: int) -> str:
     path = finding.get("path") if isinstance(finding.get("path"), str) else "?"
     line = finding.get("line")
     body = finding.get("body") if isinstance(finding.get("body"), str) else ""
+
     # #1700: a stored finding can carry a huge-int line (legacy/imported
     # result_json row) whose str() raises ValueError past the int digit
     # limit — degrade to the bare path so the reply still posts and the
@@ -537,7 +569,9 @@ class DeliveryWorker:
         # could leave the claim born expired and immediately reclaimable.
         claim_now = time.time() if now is None else current
         claim = self.store.claim_next(
-            worker_id=worker_id, now=claim_now, lease_seconds=self.lease_seconds,
+            worker_id=worker_id,
+            now=claim_now,
+            lease_seconds=self.lease_seconds,
             dead_lettered=dead_lettered,
         )
         # Jobs this scan dead-lettered exhausted their attempts without
@@ -550,7 +584,8 @@ class DeliveryWorker:
         stop_renewal = threading.Event()
         renewal = threading.Thread(
             target=self._renew_lease_loop,
-            args=(claim, stop_renewal, worker_id), daemon=True,
+            args=(claim, stop_renewal, worker_id),
+            daemon=True,
         )
         renewal.start()
         try:
@@ -657,12 +692,15 @@ class DeliveryWorker:
                 failed = True
                 logger.warning(
                     "reconciliation list failed for %s (%s); skipping repo",
-                    repo, exc,
+                    repo,
+                    exc,
                 )
                 continue
             if not isinstance(pulls, list):
                 failed = True  # malformed response = failed pass (Pascal, PR #1774)
-                logger.warning("reconciliation list for %s was not a list; skipping", repo)
+                logger.warning(
+                    "reconciliation list for %s was not a list; skipping", repo
+                )
                 continue
             for pull in pulls:
                 if enqueued >= _RECONCILE_MAX_ENQUEUES:
@@ -726,13 +764,17 @@ class DeliveryWorker:
         except Exception as exc:  # noqa: BLE001 — one bad head must not wedge the sweep
             logger.warning(
                 "reconciliation enqueue failed for %s#%s (%s); skipping",
-                repo, number, exc,
+                repo,
+                number,
+                exc,
             )
             return False
         return bool(result.created)
 
     def _renew_lease_loop(
-        self, claim: JobClaim, stop: threading.Event,
+        self,
+        claim: JobClaim,
+        stop: threading.Event,
         worker_id: str = "review-worker",
     ) -> None:
         """Extend the claim lease periodically while a review runs (#67).
@@ -775,7 +817,8 @@ class DeliveryWorker:
                 return
             try:
                 renewed = self.store.renew_lease(
-                    claim.job_id, claim.lease_token,
+                    claim.job_id,
+                    claim.lease_token,
                     lease_seconds=self.lease_seconds,
                 )
             except Exception as exc:  # noqa: BLE001 — retry next tick
@@ -790,12 +833,14 @@ class DeliveryWorker:
                     logger.warning(
                         "lease renewal for job %s failing repeatedly (%s); "
                         "lease may expire and be reclaimed",
-                        claim.job_id, type(exc).__name__,
+                        claim.job_id,
+                        type(exc).__name__,
                     )
                 else:
                     logger.debug(
                         "lease renewal for %s failed (%s)",
-                        claim.job_id, type(exc).__name__,
+                        claim.job_id,
+                        type(exc).__name__,
                     )
                 continue
             consecutive_failures = 0
@@ -828,12 +873,14 @@ class DeliveryWorker:
                     logger.warning(
                         "command claim renewal for %s failing repeatedly (%s); "
                         "claim may expire and be reclaimed",
-                        command_id, type(exc).__name__,
+                        command_id,
+                        type(exc).__name__,
                     )
                 else:
                     logger.debug(
                         "command claim renewal for %s failed (%s)",
-                        command_id, type(exc).__name__,
+                        command_id,
+                        type(exc).__name__,
                     )
                 continue
             consecutive_failures = 0
@@ -871,9 +918,7 @@ class DeliveryWorker:
                 # ValueError below is the missing-row signal -- keep
                 # them apart): fail closed deterministically instead
                 # of re-asserting against the corrupt row forever.
-                raise BudgetExceeded(
-                    "stored budget limit is corrupt"
-                ) from exc
+                raise BudgetExceeded("stored budget limit is corrupt") from exc
             except ValueError:
                 stored_limit = None
             if stored_limit is None:
@@ -883,9 +928,7 @@ class DeliveryWorker:
                 try:
                     stored_budget = _validate_stored_limit(stored_limit)
                 except ValueError as exc:
-                    raise BudgetExceeded(
-                        "stored budget limit is corrupt"
-                    ) from exc
+                    raise BudgetExceeded("stored budget limit is corrupt") from exc
                 claim = replace(claim, budget_limit=stored_budget)
             try:
                 prior = self.store.get_review_result(claim.job_id)
@@ -896,9 +939,7 @@ class DeliveryWorker:
             else:
                 # Fresh job: make the queued/running state visible on the
                 # PR immediately, before the (slow) model work starts.
-                self._post_review_status(
-                    claim, "pending", "Pascal review in progress"
-                )
+                self._post_review_status(claim, "pending", "Pascal review in progress")
                 result = self._review(claim, current)
             self._post_result_status(claim, result)
             return result
@@ -961,14 +1002,11 @@ class DeliveryWorker:
             if not self._finish(claim, now=current, state="blocked"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "blocked"}
-        except (
-            Exception
-        ) as exc:  # noqa: BLE001 — leave lease to expire for safe recovery
+        except Exception as exc:  # noqa: BLE001 — leave lease to expire for safe recovery
             logger.warning(
                 "review job %s deferred (%s)", claim.job_id, type(exc).__name__
             )
             return {"job_id": claim.job_id, "status": "retry_later"}
-
 
     def _drain_commands(self, *, limit: int = 5) -> None:
         """Execute queued @pascal commands (issue #17), oldest first.
@@ -1002,7 +1040,8 @@ class DeliveryWorker:
             except Exception as exc:  # noqa: BLE001 — retry on the next drain, don't drop
                 logger.warning(
                     "pascal command %s failed (%s); will retry",
-                    command["command_id"], type(exc).__name__,
+                    command["command_id"],
+                    type(exc).__name__,
                 )
                 self.store.release_command(command["command_id"], claim_token)
                 continue
@@ -1049,7 +1088,10 @@ class DeliveryWorker:
             and _SHA_RE.fullmatch(head["sha"])
         )
         if not reviewable:
-            logger.info("review command %s: PR no longer open at a reviewable head", command["command_id"])
+            logger.info(
+                "review command %s: PR no longer open at a reviewable head",
+                command["command_id"],
+            )
             return
         # #1747: an explicit @pascal review on a draft PR is a billed
         # opt-in — enqueue tagged allow_draft so _current_pr admits
@@ -1074,9 +1116,7 @@ class DeliveryWorker:
         )
 
     def _handle_explain(self, command: dict) -> None:
-        comments = self.store.latest_review_comments(
-            command["repo"], command["number"]
-        )
+        comments = self.store.latest_review_comments(command["repo"], command["number"])
         actor = command.get("actor") if isinstance(command.get("actor"), str) else ""
         prefix = f"@{actor} " if actor else ""
         argument = command.get("argument")
@@ -1092,7 +1132,9 @@ class DeliveryWorker:
                 f"(findings are numbered 1..{len(comments)} on the latest review)."
             )
         elif 1 <= index <= len(comments):
-            reply = prefix + compose_explain_reply(comments[index - 1], index, len(comments))
+            reply = prefix + compose_explain_reply(
+                comments[index - 1], index, len(comments)
+            )
         else:
             reply = (
                 f"{prefix}I couldn't find finding #{index} — the latest review "
@@ -1131,9 +1173,7 @@ class DeliveryWorker:
             stored = self.store.latest_review_comments(claim.repo, number)
             if not stored:
                 return
-            remote = list_comments(
-                claim.repo, number, claim.installation_id
-            )
+            remote = list_comments(claim.repo, number, claim.installation_id)
         except Exception:  # noqa: BLE001 — feedback polling is best-effort
             logger.debug("reaction feedback poll skipped for %s#%s", claim.repo, number)
             return
@@ -1167,7 +1207,11 @@ class DeliveryWorker:
             finding_key, finding_path, finding_title = _finding_identity(stored_comment)
             for sentiment, reaction in (("positive", "+1"), ("negative", "-1")):
                 count = reactions.get(reaction)
-                if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+                if (
+                    isinstance(count, int)
+                    and not isinstance(count, bool)
+                    and count >= 0
+                ):
                     try:
                         self.store.record_feedback(
                             repo=claim.repo,
@@ -1180,7 +1224,9 @@ class DeliveryWorker:
                             finding_title=finding_title,
                         )
                     except Exception:  # noqa: BLE001 — keep polling other comments
-                        logger.debug("feedback record skipped for comment %s", comment_id)
+                        logger.debug(
+                            "feedback record skipped for comment %s", comment_id
+                        )
 
     def _feedback_memory(self, claim: JobClaim) -> list[dict]:
         """High-signal per-finding feedback for this repo (#18).
@@ -1200,8 +1246,10 @@ class DeliveryWorker:
         for row in rows:
             positive, negative = row.get("positive"), row.get("negative")
             if (
-                isinstance(positive, bool) or not isinstance(positive, int)
-                or isinstance(negative, bool) or not isinstance(negative, int)
+                isinstance(positive, bool)
+                or not isinstance(positive, int)
+                or isinstance(negative, bool)
+                or not isinstance(negative, int)
             ):
                 continue
             if positive > negative:
@@ -1214,7 +1262,8 @@ class DeliveryWorker:
                 "path": row.get("path") if isinstance(row.get("path"), str) else "",
                 "finding_title": (
                     row.get("finding_title")
-                    if isinstance(row.get("finding_title"), str) else ""
+                    if isinstance(row.get("finding_title"), str)
+                    else ""
                 ),
                 "signal": signal,
                 "positive": positive,
@@ -1240,9 +1289,7 @@ class DeliveryWorker:
             claim.job_id, claim.lease_token, now=now, state=state
         )
         if not finished:
-            logger.warning(
-                "lost lease finishing job %s state=%s", claim.job_id, state
-            )
+            logger.warning("lost lease finishing job %s state=%s", claim.job_id, state)
         return finished
 
     def _current_pr(self, claim: JobClaim) -> dict:
@@ -1250,9 +1297,12 @@ class DeliveryWorker:
             claim.repo, claim.number, claim.installation_id
         )
         head = pull.get("head") if isinstance(pull, dict) else None
-        draft_ok = pull.get("draft") is False or (
-            getattr(claim, "allow_draft", False) and pull.get("draft") is True
-        ) if isinstance(pull, dict) else False
+        draft_ok = (
+            pull.get("draft") is False
+            or (getattr(claim, "allow_draft", False) and pull.get("draft") is True)
+            if isinstance(pull, dict)
+            else False
+        )
         if (
             not isinstance(pull, dict)
             or isinstance(pull.get("number"), bool)
@@ -1266,7 +1316,9 @@ class DeliveryWorker:
             raise _StalePullRequest("pull request is no longer the queued open head")
         return pull
 
-    def _post_review_status(self, claim: JobClaim, state: str, description: str) -> None:
+    def _post_review_status(
+        self, claim: JobClaim, state: str, description: str
+    ) -> None:
         """Best-effort commit status (issue #15): a status failure (missing
         permission, API error, a client without create_status) must never
         block or alter the review result itself."""
@@ -1292,9 +1344,7 @@ class DeliveryWorker:
         if status == "blocked":
             reason = result.get("reason")
             detail = f": {reason}" if isinstance(reason, str) and reason else ""
-            self._post_review_status(
-                claim, "failure", f"Pascal review blocked{detail}"
-            )
+            self._post_review_status(claim, "failure", f"Pascal review blocked{detail}")
         elif status == "skipped":
             self._post_review_status(
                 claim, "success", "Pascal review skipped by repo config"
@@ -1319,7 +1369,10 @@ class DeliveryWorker:
             return
         try:
             create_status(
-                dead.repo, dead.head_sha, dead.installation_id, "failure",
+                dead.repo,
+                dead.head_sha,
+                dead.installation_id,
+                "failure",
                 "Pascal review failed: attempts exhausted",
             )
         except Exception:  # noqa: BLE001 — status feedback is best-effort
@@ -1385,17 +1438,15 @@ class DeliveryWorker:
         )
         self._poll_reaction_feedback(claim)
         files = self.github.list_pull_files(
-            claim.repo, claim.number, claim.installation_id,
+            claim.repo,
+            claim.number,
+            claim.installation_id,
             skip_globs=repo_config.skip_paths,
         )
         if not isinstance(files, list):
             raise ValueError("invalid pull request file response")
         if repo_config.skip_paths:
-            files = [
-                f
-                for f in files
-                if not _path_skipped(f, repo_config.skip_paths)
-            ]
+            files = [f for f in files if not _path_skipped(f, repo_config.skip_paths)]
         if not files:
             if not self._finish(claim, now=now, state="complete"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
@@ -1406,9 +1457,7 @@ class DeliveryWorker:
             "title": pull.get("title") if isinstance(pull.get("title"), str) else "",
             "body": pull.get("body") if isinstance(pull.get("body"), str) else "",
             "files": files,
-            "rules": [
-                rule.as_payload() for rule in rules_for_files(repo_rules, files)
-            ],
+            "rules": [rule.as_payload() for rule in rules_for_files(repo_rules, files)],
             "linked_issues": self._linked_issues(claim, pull),
             "feedback_memory": self._feedback_memory(claim),
             "contracts": [
@@ -1425,9 +1474,7 @@ class DeliveryWorker:
             job_id=claim.job_id,
             max_completion_tokens=self.max_completion_tokens,
             max_rpc_cost_usd=(
-                claim.budget_limit
-                if resolved_mode in ("per_file", "experts")
-                else None
+                claim.budget_limit if resolved_mode in ("per_file", "experts") else None
             ),
         )
         # The durably queued prompt version governs the review: settings.prompt_version
@@ -1448,7 +1495,9 @@ class DeliveryWorker:
             pr["previous_head_sha"] = previous_head_sha
         findings = review_pr(pr, run_settings, budget=budget)
         summary = pr.get("summary")
-        summary = summary.strip()[:_SUMMARY_MAX_CHARS] if isinstance(summary, str) else ""
+        summary = (
+            summary.strip()[:_SUMMARY_MAX_CHARS] if isinstance(summary, str) else ""
+        )
         # Structured intent/proof (#659), capped per field at storage;
         # re-validated again at render time in _review_body.
         _intent = pr.get("intent")
@@ -1492,9 +1541,7 @@ class DeliveryWorker:
         }
         if update_files:
             result["previous_head_sha"] = previous_head_sha
-            result["update_files"] = [
-                f["filename"] for f in update_files[:50]
-            ]
+            result["update_files"] = [f["filename"] for f in update_files[:50]]
         self.store.save_review_result(claim.job_id, marker, result, state=state)
         if state == "blocked":
             if not self._finish(claim, now=now, state="blocked"):
@@ -1547,7 +1594,9 @@ class DeliveryWorker:
         )
         return rules, contracts
 
-    def _cross_repo_context(self, claim: JobClaim, files: list[dict], config) -> list[dict]:
+    def _cross_repo_context(
+        self, claim: JobClaim, files: list[dict], config
+    ) -> list[dict]:
         """Call-site context from config-linked sibling repos (#30 v1).
 
         Symbols defined by the diff are searched in each linked repo;
@@ -1571,7 +1620,9 @@ class DeliveryWorker:
                 try:
                     hits = search_code(linked_repo, symbol, claim.installation_id)
                 except Exception:  # noqa: BLE001 — cross-repo context is best-effort
-                    logger.debug("cross-repo search skipped for %s %s", linked_repo, symbol)
+                    logger.debug(
+                        "cross-repo search skipped for %s %s", linked_repo, symbol
+                    )
                     continue
                 if not isinstance(hits, list):
                     continue
@@ -1582,7 +1633,11 @@ class DeliveryWorker:
                     if not isinstance(hit, dict):
                         continue
                     path = hit.get("path") if isinstance(hit.get("path"), str) else ""
-                    snippet = hit.get("snippet") if isinstance(hit.get("snippet"), str) else ""
+                    snippet = (
+                        hit.get("snippet")
+                        if isinstance(hit.get("snippet"), str)
+                        else ""
+                    )
                     # Content-free hits (both adapters manufacture them when
                     # fields are missing/non-str) carry nothing and must not
                     # spend the per-search cap (#1673).
@@ -1616,7 +1671,9 @@ class DeliveryWorker:
                 self.github, claim.repo, numbers, claim.installation_id
             )
         except Exception:  # noqa: BLE001 — linked context is best-effort
-            logger.debug("linked issue fetch skipped for %s#%s", claim.repo, claim.number)
+            logger.debug(
+                "linked issue fetch skipped for %s#%s", claim.repo, claim.number
+            )
             return []
 
     @staticmethod
@@ -1647,6 +1704,7 @@ class DeliveryWorker:
         is still applied in largest-patch order afterwards, so results
         are identical to the old serial loop on the fast path.
         """
+
         # Filter BEFORE the cap slice (#1078): the [:_CONTEXT_MAX_FILES]
         # slice used to run on the sorted iterable while the filename
         # check was the comprehension's own `if`, so unusable rows
@@ -1676,7 +1734,9 @@ class DeliveryWorker:
             name = self._usable_file_path(f)
             try:
                 text = self.github.get_file_contents(
-                    claim.repo, name, claim.head_sha,
+                    claim.repo,
+                    name,
+                    claim.head_sha,
                     claim.installation_id,
                 )
             except Exception:  # noqa: BLE001 — context is best-effort
@@ -1696,9 +1756,7 @@ class DeliveryWorker:
                 # as_completed raises TimeoutError when the deadline
                 # passes with futures outstanding; that is the normal
                 # slow-endpoint exit, not an error (#384 review).
-                for fut in as_completed(
-                    futures, timeout=_CONTEXT_FETCH_DEADLINE_S
-                ):
+                for fut in as_completed(futures, timeout=_CONTEXT_FETCH_DEADLINE_S):
                     if time.monotonic() > deadline:
                         break
                     f = futures[fut]
@@ -1747,7 +1805,9 @@ class DeliveryWorker:
                 claim.repo, claim.number, exclude_head_sha=claim.head_sha
             )
         except Exception:  # noqa: BLE001 — follow-up scope is best-effort
-            logger.debug("follow-up scope lookup skipped for %s#%s", claim.repo, claim.number)
+            logger.debug(
+                "follow-up scope lookup skipped for %s#%s", claim.repo, claim.number
+            )
             return "", []
         if not prior:
             return "", []
@@ -1757,11 +1817,16 @@ class DeliveryWorker:
             return "", []
         try:
             files = compare(
-                claim.repo, claim.number, claim.installation_id,
-                prev_sha, claim.head_sha,
+                claim.repo,
+                claim.number,
+                claim.installation_id,
+                prev_sha,
+                claim.head_sha,
             )
         except Exception:  # noqa: BLE001 — compare failure must not sink the review
-            logger.debug("update diff compare skipped for %s#%s", claim.repo, claim.number)
+            logger.debug(
+                "update diff compare skipped for %s#%s", claim.repo, claim.number
+            )
             return "", []
         if not isinstance(files, list):
             return "", []
@@ -1773,10 +1838,12 @@ class DeliveryWorker:
             if not name:
                 continue
             patch_text = f.get("patch")
-            clean.append({
-                "filename": name,
-                "patch": patch_text if isinstance(patch_text, str) else "",
-            })
+            clean.append(
+                {
+                    "filename": name,
+                    "patch": patch_text if isinstance(patch_text, str) else "",
+                }
+            )
         if not clean:
             return "", []
         return prev_sha, clean
@@ -1842,8 +1909,7 @@ class DeliveryWorker:
         update_files = result.get("update_files")
         if isinstance(update_files, list) and update_files:
             names = [
-                name for name in update_files[:50]
-                if isinstance(name, str) and name
+                name for name in update_files[:50] if isinstance(name, str) and name
             ]
             if names:
                 segments.append(
@@ -1854,7 +1920,11 @@ class DeliveryWorker:
         # legacy/hand-edited stored results cannot inject free text.
         walk_parts = []
         effort = result.get("effort")
-        if isinstance(effort, int) and not isinstance(effort, bool) and 1 <= effort <= 5:
+        if (
+            isinstance(effort, int)
+            and not isinstance(effort, bool)
+            and 1 <= effort <= 5
+        ):
             walk_parts.append(f"- **Review effort:** {effort}/5")
         risk = result.get("merge_risk")
         if isinstance(risk, str) and risk.strip().lower() in ("low", "medium", "high"):
@@ -1880,16 +1950,15 @@ class DeliveryWorker:
                 # section) inside the Addressed list. _marker_safe
                 # breaks the marker token; the collapsed newline keeps
                 # the entry on its one line.
-                safe_path = _marker_safe(
-                    " ".join(path.splitlines()).replace("`", "'")
-                )
+                safe_path = _marker_safe(" ".join(path.splitlines()).replace("`", "'"))
                 safe_title = _marker_safe(" ".join(title.splitlines()))
                 lines.append(f"- `{safe_path}:{line}` {safe_title}")
                 if isinstance(entry.get("head_sha"), str) and entry["head_sha"]:
                     head_sha = entry["head_sha"]
             if lines:
                 heading = (
-                    f"### Addressed in {head_sha[:7]}:" if head_sha
+                    f"### Addressed in {head_sha[:7]}:"
+                    if head_sha
                     else "### Addressed in this update:"
                 )
                 segments.append(heading + "\n\n" + "\n".join(lines))
@@ -1952,9 +2021,7 @@ class DeliveryWorker:
                 # Non-dict persisted details read as empty (#699),
                 # matching the validator's guard above.
                 for d in (
-                    [item["details"]]
-                    if isinstance(item.get("details"), dict)
-                    else [{}]
+                    [item["details"]] if isinstance(item.get("details"), dict) else [{}]
                 )
             ],
             "repo": claim.repo,
@@ -2193,9 +2260,7 @@ class DeliveryWorker:
                     return {"job_id": claim.job_id, "status": "retry_later"}
             logger.warning("GitHub review POST outcome uncertain (HTTP %s)", exc.code)
             return {"job_id": claim.job_id, "status": "post_uncertain"}
-        except (
-            Exception
-        ) as exc:  # noqa: BLE001 — marker lookup is the only safe recovery
+        except Exception as exc:  # noqa: BLE001 — marker lookup is the only safe recovery
             logger.warning(
                 "GitHub review POST outcome uncertain (%s)", type(exc).__name__
             )
@@ -2240,9 +2305,7 @@ def _parse_dry_run_env() -> bool:
         return True
     if value in ("false", "0", "no", ""):
         return False
-    raise SystemExit(
-        f"REVIEW_DRY_RUN must be true/false, got {raw!r}"
-    )
+    raise SystemExit(f"REVIEW_DRY_RUN must be true/false, got {raw!r}")
 
 
 def _sleep_poll_slice(worker, poll_seconds: float) -> None:
@@ -2311,7 +2374,9 @@ def main() -> int:
     if not _poll_seconds_plausible(args.poll_seconds):
         parser.error("--poll-seconds must be finite, positive, and <= 3600")
     load_dotenv()
-    configure_logging(log_to=log_file("worker"))  # without this every worker INFO log is dropped (#386); after dotenv so REVIEW_DELIVERY_DB from .env anchors the log dir
+    configure_logging(
+        log_to=log_file("worker")
+    )  # without this every worker INFO log is dropped (#386); after dotenv so REVIEW_DELIVERY_DB from .env anchors the log dir
     platform = os.environ.get("PASCAL_PLATFORM", "github").lower()
     if platform not in ("github", "gitlab"):
         raise SystemExit("PASCAL_PLATFORM must be 'github' or 'gitlab'")
@@ -2356,8 +2421,12 @@ def main() -> int:
     # Parsed fail-closed (#350): unrecognised values abort startup.
     dry_run = _parse_dry_run_env()
     retention_days = _parse_retention_days_env()
-    review_body = os.environ.get("REVIEW_REVIEW_BODY", "Pascal approves this change 🐶\n\n")
-    comment_body = os.environ.get("REVIEW_COMMENT_BODY", "Pascal at your service 🐶\n\n")
+    review_body = os.environ.get(
+        "REVIEW_REVIEW_BODY", "Pascal approves this change 🐶\n\n"
+    )
+    comment_body = os.environ.get(
+        "REVIEW_COMMENT_BODY", "Pascal at your service 🐶\n\n"
+    )
     worker = DeliveryWorker(
         store,
         app,

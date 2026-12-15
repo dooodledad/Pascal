@@ -12,6 +12,7 @@ identity (``custom_id``), so a retrieved batch answer files under exactly
 the key chat() would have used — the member sweep in client.chat then
 serves it at $0, and no separate key space can drift.
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -39,7 +40,9 @@ def _env_positive_int(name: str, default: int) -> int:
 def cache_dir() -> Path:
     # expanduser (#583): REVIEW_CACHE_DIR=~/... must not create a
     # literal ./~/ cache in the cwd.
-    return Path((os.environ.get("REVIEW_CACHE_DIR") or "").strip() or "data/cache").expanduser()
+    return Path(
+        (os.environ.get("REVIEW_CACHE_DIR") or "").strip() or "data/cache"
+    ).expanduser()
 
 
 def max_cache_files() -> int:
@@ -66,9 +69,13 @@ def _is_cache_owned(path: Path) -> bool:
     )
 
 
-def _prune_cache_dir(directory: Path, max_files: int, max_age_s: float,
-                     now: float | None = None,
-                     keep: Path | None = None) -> None:
+def _prune_cache_dir(
+    directory: Path,
+    max_files: int,
+    max_age_s: float,
+    now: float | None = None,
+    keep: Path | None = None,
+) -> None:
     """Delete aged/overflow cache files, oldest first. Best-effort.
 
     `keep` (the just-written entry, #611) is exempt from EXCESS
@@ -81,8 +88,7 @@ def _prune_cache_dir(directory: Path, max_files: int, max_age_s: float,
     survivors is removed, so the directory still ends at max_files."""
     try:
         entries = [
-            p for p in directory.glob("*.json")
-            if p.is_file() and _is_cache_owned(p)
+            p for p in directory.glob("*.json") if p.is_file() and _is_cache_owned(p)
         ]
     except OSError:
         return
@@ -131,8 +137,14 @@ class UnkeyableMessages(ValueError):
     no key is ever fabricated for unkeyable input."""
 
 
-def cache_key(model: str, prompt_version: str, reasoning: str | None,
-              messages: list[dict], route: str = "", pin: str = "") -> str:
+def cache_key(
+    model: str,
+    prompt_version: str,
+    reasoning: str | None,
+    messages: list[dict],
+    route: str = "",
+    pin: str = "",
+) -> str:
     # ``route`` (#982) distinguishes routes that would send different
     # request kwargs; ``pin`` (#981) is the resolved provider slug.
     # Both empty hashes exactly as legacy callers did, preserving
@@ -146,8 +158,7 @@ def cache_key(model: str, prompt_version: str, reasoning: str | None,
     while stack:
         value, depth, seen = stack.pop()
         if depth > 100:
-            raise UnkeyableMessages(
-                "messages are not JSON-keyable: too deeply nested")
+            raise UnkeyableMessages("messages are not JSON-keyable: too deeply nested")
         if isinstance(value, dict):
             if id(value) in seen:
                 continue
@@ -180,8 +191,7 @@ def cache_key(model: str, prompt_version: str, reasoning: str | None,
         # the existing clause converts it to UnkeyableMessages.
         return hashlib.sha1(seed.encode("utf-8")).hexdigest()
     except (TypeError, ValueError, RecursionError) as exc:
-        raise UnkeyableMessages(
-            f"messages are not JSON-keyable: {exc}") from exc
+        raise UnkeyableMessages(f"messages are not JSON-keyable: {exc}") from exc
 
 
 def read(key: str) -> str | None:
@@ -223,7 +233,9 @@ def write(key: str, content: str) -> None:
             finally:
                 os.close(dir_fd)
         try:
-            _prune_cache_dir(directory, max_cache_files(), max_cache_age_s(), keep=cache_file)
+            _prune_cache_dir(
+                directory, max_cache_files(), max_cache_age_s(), keep=cache_file
+            )
         except Exception:  # noqa: BLE001 — pruning must never break a write
             pass
     finally:

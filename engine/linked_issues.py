@@ -100,14 +100,13 @@ def _blank_unterminated_fences(text: str) -> str:
             break
         run = m.group(0)
         line_start = text.rfind("\n", 0, m.start()) + 1
-        prefix = text[line_start:m.start()]
+        prefix = text[line_start : m.start()]
         line_end = text.find("\n", m.end())
         if line_end == -1:
             line_end = len(text)
-        info = text[m.end():line_end]
-        valid_opener = (
-            re.fullmatch(r" {0,3}", prefix) is not None
-            and not (run[0] == "`" and "`" in info)
+        info = text[m.end() : line_end]
+        valid_opener = re.fullmatch(r" {0,3}", prefix) is not None and not (
+            run[0] == "`" and "`" in info
         )
         # For a valid opener only a line-anchored closing fence counts
         # (same run, <=3 spaces, nothing else but spaces/CR on the
@@ -126,7 +125,7 @@ def _blank_unterminated_fences(text: str) -> str:
             deletions.append((m.start(), len(text)))
             break
         limit = blank.start() if blank else len(text)
-        closing = re.search(re.escape(run), text[m.end():limit])
+        closing = re.search(re.escape(run), text[m.end() : limit])
         if closing is not None:
             pos = m.end() + closing.end()
             continue

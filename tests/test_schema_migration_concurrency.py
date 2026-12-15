@@ -59,13 +59,13 @@ def test_delivery_store_serializes_legacy_status_migration(tmp_path, monkeypatch
             "    limit_usd   TEXT NOT NULL\n",
         )
         conn.executescript(legacy_schema)
-        conn.execute("INSERT INTO spend_caps (cap_id, limit_usd) VALUES ('existing', '1.00')")
+        conn.execute(
+            "INSERT INTO spend_caps (cap_id, limit_usd) VALUES ('existing', '1.00')"
+        )
         columns = {row[1] for row in conn.execute("PRAGMA table_info(spend_caps)")}
         assert "status" not in columns
 
-    _race_initializers(
-        monkeypatch, db, "spend_caps", lambda: DeliveryStore(db)
-    )
+    _race_initializers(monkeypatch, db, "spend_caps", lambda: DeliveryStore(db))
 
     with sqlite3.connect(db) as conn:
         columns = {row[1] for row in conn.execute("PRAGMA table_info(spend_caps)")}
@@ -74,6 +74,3 @@ def test_delivery_store_serializes_legacy_status_migration(tmp_path, monkeypatch
         ).fetchone()
     assert "status" in columns
     assert row == ("existing", "1.00", "open")
-
-
-

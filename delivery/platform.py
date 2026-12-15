@@ -38,7 +38,10 @@ class DeliveryClient(Protocol):
         ...
 
     def list_pull_files(
-        self, repo: str, number: int, installation_id: int,
+        self,
+        repo: str,
+        number: int,
+        installation_id: int,
         skip_globs: tuple[str, ...] = (),
     ) -> list[dict]:
         """Changed files as {"filename": ..., "patch": ...} dicts.
@@ -49,8 +52,12 @@ class DeliveryClient(Protocol):
         ...
 
     def compare_pull_files(
-        self, repo: str, number: int, installation_id: int,
-        prev_head_sha: str, head_sha: str,
+        self,
+        repo: str,
+        number: int,
+        installation_id: int,
+        prev_head_sha: str,
+        head_sha: str,
     ) -> list[dict]:
         """Incremental changed files between two pinned heads (#634).
 
@@ -83,15 +90,20 @@ class DeliveryClient(Protocol):
         """
         ...
 
-    def list_reviews(
-        self, repo: str, number: int, installation_id: int
-    ) -> list[dict]:
+    def list_reviews(self, repo: str, number: int, installation_id: int) -> list[dict]:
         """Posted review/summary records ({id, body}) for idempotency checks."""
         ...
 
     def create_review(
-        self, repo: str, number: int, installation_id: int, *,
-        commit_id: str, body: str, comments: list[dict], event: str = "COMMENT",
+        self,
+        repo: str,
+        number: int,
+        installation_id: int,
+        *,
+        commit_id: str,
+        body: str,
+        comments: list[dict],
+        event: str = "COMMENT",
     ) -> int:
         """Post inline comments + summary body; return the review/note id."""
         ...
@@ -102,9 +114,7 @@ class DeliveryClient(Protocol):
         """Post a conversation comment on the PR/MR; return its id."""
         ...
 
-    def search_code(
-        self, repo: str, query: str, installation_id: int
-    ) -> list[dict]:
+    def search_code(self, repo: str, query: str, installation_id: int) -> list[dict]:
         """Code-search hits for `query` in `repo`: [{path, snippet}] (#30)."""
         ...
 
@@ -115,8 +125,14 @@ class DeliveryClient(Protocol):
         ...
 
     def create_status(
-        self, repo: str, sha: str, installation_id: int, state: str,
-        description: str, *, context: str = "pascal/review",
+        self,
+        repo: str,
+        sha: str,
+        installation_id: int,
+        state: str,
+        description: str,
+        *,
+        context: str = "pascal/review",
         target_url: str | None = None,
     ) -> None:
         """Post a commit status for the head SHA."""

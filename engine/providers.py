@@ -74,6 +74,7 @@ prompt-size change re-selects without a re-fetch. A group's per-model
 fetches run in a bounded parallel burst, so a cold cache against a dead
 API costs one timeout window, not one per candidate.
 """
+
 from __future__ import annotations
 
 import json
@@ -165,7 +166,10 @@ def _fetch_endpoints_cached(base_url: str, model: str, api_key: str) -> list[dic
                 # directly: _bounded_cache_get acquires this same
                 # non-reentrant lock.
                 current = _catalog_cache.get(key)
-                if current is not None and time.monotonic() - current[0] < CATALOG_TTL_S:
+                if (
+                    current is not None
+                    and time.monotonic() - current[0] < CATALOG_TTL_S
+                ):
                     return current[1]
                 flight = _ENDPOINT_FLIGHTS.setdefault(key, my_flight)
             if flight is not my_flight:
@@ -173,7 +177,9 @@ def _fetch_endpoints_cached(base_url: str, model: str, api_key: str) -> list[dic
                 continue
             endpoints = fetch_endpoints(base_url, model, api_key)
             _bounded_cache_put(
-                _catalog_cache, key, (time.monotonic(), endpoints),
+                _catalog_cache,
+                key,
+                (time.monotonic(), endpoints),
                 _MAX_CATALOG_CACHE_ENTRIES,
             )
             return endpoints
@@ -227,7 +233,10 @@ def canonical_model_slug(base_url: str, model: str, api_key: str) -> str | None:
     try:
         request = urllib.request.Request(
             f"{base_url.rstrip('/')}/model/{model}",
-            headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Accept": "application/json",
+            },
         )
         with open_no_redirect(request, timeout=_FETCH_TIMEOUT_S) as response:
             payload = json.loads(read_bounded(response, timeout_s=_FETCH_TIMEOUT_S))
@@ -244,10 +253,13 @@ def canonical_model_slug(base_url: str, model: str, api_key: str) -> str | None:
         # failure must not pin None for the whole TTL window, or
         # every attestation in that window would fail closed.
         _bounded_cache_put(
-            _canonical_slug_cache, key,
-            (time.monotonic(), slug), _MAX_SLUG_CACHE_ENTRIES,
+            _canonical_slug_cache,
+            key,
+            (time.monotonic(), slug),
+            _MAX_SLUG_CACHE_ENTRIES,
         )
     return slug
+
 
 _FETCH_TIMEOUT_S = 30.0
 
@@ -282,8 +294,9 @@ def _validate_deadline(value, name: str) -> float:
     return result
 
 
-def read_bounded(response, *, cap: int = MAX_FETCH_BYTES,
-                 timeout_s: float | None = None) -> bytes:
+def read_bounded(
+    response, *, cap: int = MAX_FETCH_BYTES, timeout_s: float | None = None
+) -> bytes:
     """Read at most `cap`+1 bytes; raise ValueError on overflow (#146).
 
     Same contract as delivery.github._read_bounded, kept local:
@@ -317,6 +330,7 @@ def read_bounded(response, *, cap: int = MAX_FETCH_BYTES,
                 f"provider response exceeded {timeout_s}s total read deadline"
             )
     return b"".join(chunks)
+
 
 # Upper bound on the parallel endpoints burst for a route group's cold
 # cache — one dead API costs one timeout window, not one per candidate.
@@ -393,17 +407,13 @@ class ProviderCostBounds:
         quantum = Decimal("0.000001")
         prompt_rate, completion_rate = self.rates_for_prompt_tokens(prompt_tokens)
         prompt = (prompt_rate * scale).quantize(quantum, rounding=ROUND_CEILING)
-        completion = (completion_rate * scale).quantize(
-            quantum, rounding=ROUND_CEILING
-        )
+        completion = (completion_rate * scale).quantize(quantum, rounding=ROUND_CEILING)
         return prompt / scale, completion / scale
 
     @property
     def max_price_per_mtok(self) -> dict[str, float]:
         scale = Decimal("1000000")
-        prompt_rate, completion_rate = self._conservative_rates(
-            self.max_prompt_tokens
-        )
+        prompt_rate, completion_rate = self._conservative_rates(self.max_prompt_tokens)
         return {
             "prompt": float(prompt_rate * scale),
             "completion": float(completion_rate * scale),
@@ -422,10 +432,7 @@ class ProviderCostBounds:
             else self.reserve_prompt_tokens
         )
         prompt_rate, completion_rate = self._conservative_rates(reserve_tokens)
-        return (
-            prompt_rate * reserve_tokens
-            + completion_rate * max_completion_tokens
-        )
+        return prompt_rate * reserve_tokens + completion_rate * max_completion_tokens
 
     def upper_charge(self, prompt_tokens: int, completion_tokens: int) -> Decimal:
         if (
@@ -503,7 +510,8 @@ def fetch_endpoints(base_url: str, model: str, api_key: str) -> list[dict]:
         return endpoints if isinstance(endpoints, list) else []
     except Exception as e:  # noqa: BLE001 — any fetch failure degrades to unpinned
         logger.warning(
-            "provider catalog fetch failed for %s (%s) — routing unpinned", url, e)
+            "provider catalog fetch failed for %s (%s) — routing unpinned", url, e
+        )
         return []
 
 
@@ -606,14 +614,17 @@ def check_rate(rate: float | None, max_rate: float | None) -> None:
         return
     if not math.isfinite(rate):
         raise OverBudgetError(
-            f"cheapest blended rate {rate!r} is not finite — refusing")
+            f"cheapest blended rate {rate!r} is not finite — refusing"
+        )
     if not math.isfinite(max_rate):
         raise OverBudgetError(
-            f"MAX_BLENDED_RATE cap {max_rate!r} is not finite — refusing")
+            f"MAX_BLENDED_RATE cap {max_rate!r} is not finite — refusing"
+        )
     if rate > max_rate:
         raise OverBudgetError(
             f"cheapest blended rate ${rate * 1e6:.2f}/Mtok exceeds "
-            f"MAX_BLENDED_RATE ${max_rate * 1e6:.2f}/Mtok")
+            f"MAX_BLENDED_RATE ${max_rate * 1e6:.2f}/Mtok"
+        )
 
 
 def _endpoint_status_healthy(endpoint: dict) -> bool:
@@ -711,7 +722,9 @@ def estimate_prompt_tokens(messages: list[dict]) -> int:
             # #1286: a set or bytes is not JSON, and deeply nested content
             # hits the recursion limit. Refuse with the type the callers
             # already handle (#1044, #1243) instead of a raw TypeError.
-            raise UnpriceableRoute("message content is not safely serializable") from exc
+            raise UnpriceableRoute(
+                "message content is not safely serializable"
+            ) from exc
     return chars // _CHARS_PER_TOKEN
 
 
@@ -722,14 +735,12 @@ def _check_provider_sequence(value, name: str) -> None:
     pin) or a batch pin into single letters. Real sequences
     (list/tuple/set) and None pass through untouched."""
     if isinstance(value, (str, bytes)):
-        raise TypeError(
-            f"{name} must be a sequence of provider slugs, not a string"
-        )
+        raise TypeError(f"{name} must be a sequence of provider slugs, not a string")
 
 
-def _endpoint_candidates(endpoints, est_prompt_tokens: int | None = None,
-                         allowed_providers=()
-                         ) -> list[tuple[float, float | None, float | None, str]]:
+def _endpoint_candidates(
+    endpoints, est_prompt_tokens: int | None = None, allowed_providers=()
+) -> list[tuple[float, float | None, float | None, str]]:
     """Eligible endpoints as ``(rate, latency, throughput, slug)`` tuples,
     in catalog order.
 
@@ -768,8 +779,7 @@ def _endpoint_candidates(endpoints, est_prompt_tokens: int | None = None,
             continue
         if est_prompt_tokens is not None and not _capacity_fits(e, est_prompt_tokens):
             continue
-        candidates.append((rate, _endpoint_latency(e),
-                           _endpoint_throughput(e), slug))
+        candidates.append((rate, _endpoint_latency(e), _endpoint_throughput(e), slug))
     return _worst_rate_per_slug(candidates)
 
 
@@ -797,21 +807,27 @@ def _worst_rate_per_slug(candidates):
     return list(by_slug.values())
 
 
-def _speed_key(rate: float, latency: float | None, throughput: float | None
-               ) -> tuple[float, float, float]:
+def _speed_key(
+    rate: float, latency: float | None, throughput: float | None
+) -> tuple[float, float, float]:
     """Cheapest first; equal prices break on the faster endpoint.
 
     Lower latency wins, then higher throughput; unreported metadata
     ranks last (evidence beats the unknown).
     """
-    return (rate,
-            latency if latency is not None else math.inf,
-            -throughput if throughput is not None else math.inf)
+    return (
+        rate,
+        latency if latency is not None else math.inf,
+        -throughput if throughput is not None else math.inf,
+    )
 
 
-def cheapest_provider_slug(endpoints, est_prompt_tokens: int | None = None,
-                           allowed_providers=(),
-                           max_rate: float | None = None) -> str | None:
+def cheapest_provider_slug(
+    endpoints,
+    est_prompt_tokens: int | None = None,
+    allowed_providers=(),
+    max_rate: float | None = None,
+) -> str | None:
     """The cheapest eligible provider slug, or None if none is eligible.
 
     Eligible = has a slug and an explicit integer ``status`` 0 (a disrupted
@@ -828,7 +844,8 @@ def cheapest_provider_slug(endpoints, est_prompt_tokens: int | None = None,
     if not candidates:
         return None
     best_rate, latency, throughput, slug = min(
-        candidates, key=lambda c: _speed_key(*c[:3]))
+        candidates, key=lambda c: _speed_key(*c[:3])
+    )
     check_rate(best_rate, max_rate)
     return slug
 
@@ -850,17 +867,25 @@ def _catalogs(base_url: str, models: list[str], api_key: str) -> dict[str, list[
             cold.append(m)
     if cold:
         with ThreadPoolExecutor(
-                max_workers=min(_MAX_PARALLEL_FETCHES, len(cold))) as ex:
-            fetched = list(ex.map(
-                lambda m: (m, _fetch_endpoints_cached(base_url, m, api_key)), cold))
+            max_workers=min(_MAX_PARALLEL_FETCHES, len(cold))
+        ) as ex:
+            fetched = list(
+                ex.map(
+                    lambda m: (m, _fetch_endpoints_cached(base_url, m, api_key)), cold
+                )
+            )
         for m, endpoints in fetched:
             catalogs[m] = endpoints
     return catalogs
 
 
-def select_target(base_url: str, models, api_key: str,
-                  est_prompt_tokens: int | None = None,
-                  allowed_providers=()) -> tuple[str, str, float] | None:
+def select_target(
+    base_url: str,
+    models,
+    api_key: str,
+    est_prompt_tokens: int | None = None,
+    allowed_providers=(),
+) -> tuple[str, str, float] | None:
     """The cheapest ``(model, provider_slug, rate)`` across a route group.
 
     Each candidate model's endpoints are fetched (TTL-cached, bounded
@@ -874,30 +899,37 @@ def select_target(base_url: str, models, api_key: str,
     cached answer must never be discarded because today's price is high
     — the cap gates the actual RPC (``check_rate``) in client._call_route.
     """
-    refs = list(dict.fromkeys(
-        str(m).strip() for m in models if str(m or "").strip()))
+    refs = list(dict.fromkeys(str(m).strip() for m in models if str(m or "").strip()))
     if not refs:
         return None
     catalogs = _catalogs(base_url, refs, api_key)
     offers = []
     for order, model in enumerate(refs):
         candidates = _endpoint_candidates(
-            catalogs.get(model), est_prompt_tokens, allowed_providers)
+            catalogs.get(model), est_prompt_tokens, allowed_providers
+        )
         if not candidates:
             continue
         rate, latency, throughput, slug = min(
-            candidates, key=lambda c: _speed_key(*c[:3]))
+            candidates, key=lambda c: _speed_key(*c[:3])
+        )
         offers.append(ModelOffer(model, slug, rate, throughput, latency, order))
     if not offers:
         return None
-    best = min(offers, key=lambda o: (*_speed_key(o.rate, o.latency, o.throughput),
-                                      o.order))
+    best = min(
+        offers, key=lambda o: (*_speed_key(o.rate, o.latency, o.throughput), o.order)
+    )
     return best.model, best.provider, best.rate
 
 
-def provider_pin(base_url: str, model: str, api_key: str,
-                 est_prompt_tokens: int | None = None,
-                 allowed_providers=(), max_rate: float | None = None) -> dict | None:
+def provider_pin(
+    base_url: str,
+    model: str,
+    api_key: str,
+    est_prompt_tokens: int | None = None,
+    allowed_providers=(),
+    max_rate: float | None = None,
+) -> dict | None:
     """The ``provider`` body fragment pinning the cheapest provider, or None.
 
     Cached per (base_url, model) for CATALOG_TTL_S; eligibility is
@@ -912,8 +944,9 @@ def provider_pin(base_url: str, model: str, api_key: str,
     if model.endswith(":free"):
         return None
     endpoints = _fetch_endpoints_cached(base_url, model, api_key)
-    slug = cheapest_provider_slug(endpoints, est_prompt_tokens,
-                                  allowed_providers, max_rate)
+    slug = cheapest_provider_slug(
+        endpoints, est_prompt_tokens, allowed_providers, max_rate
+    )
     if not slug:
         return None
     return {"provider": {"only": [slug], "allow_fallbacks": False}}
@@ -1007,7 +1040,8 @@ def provider_cost_bounds(
                 _dv = Decimal(str(_disc))
             except (InvalidOperation, ValueError, TypeError) as exc:
                 raise UnpriceableRoute(
-                    "eligible provider endpoint has invalid pricing") from exc
+                    "eligible provider endpoint has invalid pricing"
+                ) from exc
             if not _dv.is_finite() or _dv < 0 or _dv >= 1:
                 raise UnpriceableRoute("eligible provider endpoint has invalid pricing")
             prompt = prompt * (Decimal(1) - _dv)
@@ -1077,7 +1111,9 @@ def provider_cost_bounds(
 
 def _serialized_prompt_bound(messages: list[dict], route_label: str) -> int:
     if not isinstance(messages, list) or not messages:
-        raise UnpriceableRoute(f"{route_label} pricing requires non-empty chat messages")
+        raise UnpriceableRoute(
+            f"{route_label} pricing requires non-empty chat messages"
+        )
     try:
         encoded = json.dumps(
             messages,
@@ -1091,7 +1127,9 @@ def _serialized_prompt_bound(messages: list[dict], route_label: str) -> int:
         # recurse past the limit; that is a RuntimeError, not caught by
         # (TypeError, ValueError), and escaped as a raw crash from every
         # pricing caller instead of the UnpriceableRoute refusal.
-        raise UnpriceableRoute(f"{route_label} messages are not safely serializable") from exc
+        raise UnpriceableRoute(
+            f"{route_label} messages are not safely serializable"
+        ) from exc
     return len(encoded) + 128 * len(messages) + 4096
 
 
@@ -1184,7 +1222,9 @@ def direct_cost_bounds(
         raise UnpriceableRoute(
             "NVIDIA Kimi K3 free endpoint is deprecated; no partner-route price bound is configured"
         )
-    raise UnpriceableRoute("no verified price bound for this direct provider/model route")
+    raise UnpriceableRoute(
+        "no verified price bound for this direct provider/model route"
+    )
 
 
 def chat_temperature_for_request(
@@ -1320,18 +1360,26 @@ def get_generation_stats(
     for delay in (0.0, 2.0, 4.0, 8.0, 16.0, 32.0):
         if delay:
             if waited + delay > wait_s:
-                raise last_404 if last_404 is not None else ValueError(
-                    "OpenRouter generation record is unavailable"
+                raise (
+                    last_404
+                    if last_404 is not None
+                    else ValueError("OpenRouter generation record is unavailable")
                 )
             time.sleep(delay)
             waited += delay
         try:
             request = urllib.request.Request(
                 f"{base_url.rstrip('/')}/generation?{query}",
-                headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Accept": "application/json",
+                },
             )
             with open_no_redirect(request, timeout=_FETCH_TIMEOUT_S) as response:
-                payload = json.loads(read_bounded(response, timeout_s=_FETCH_TIMEOUT_S), parse_float=Decimal)
+                payload = json.loads(
+                    read_bounded(response, timeout_s=_FETCH_TIMEOUT_S),
+                    parse_float=Decimal,
+                )
         except urllib.error.HTTPError as exc:
             if exc.code != 404:
                 raise

@@ -22,9 +22,13 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -r requirements-dev.txt
-      - name: Run ruff
+      - name: Run ruff lint
         # Rule set lives in ruff.toml (repo root).
         run: ruff check .
+      - name: Check formatting
+        # The formatter is enforced too (#1691 was 56/68 files off);
+        # run `ruff format .` locally to fix.
+        run: ruff format --check .
 
   docker:
     runs-on: ubuntu-latest

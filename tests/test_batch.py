@@ -921,10 +921,13 @@ def test_reconcile_continues_past_malformed_results(tmp_path, monkeypatch):
     bad_key, good_key = "a" * 40, "b" * 40
     bad_claim = _claim_file(tmp_path, bad_key, "bad")
     good_claim = _claim_file(tmp_path, good_key, "good")
-    _install(monkeypatch, [
-        (200, {"data": {"status": "completed", "results": 123}}),
-        _completed(good_key, "good answer"),
-    ])
+    _install(
+        monkeypatch,
+        [
+            (200, {"data": {"status": "completed", "results": 123}}),
+            _completed(good_key, "good answer"),
+        ],
+    )
     assert batch.reconcile(OR, "k") == [good_key]
     assert bad_claim.exists()
     assert not good_claim.exists()

@@ -1,4 +1,5 @@
 """TDD for delivery metrics + scripts/report.py (issue #24)."""
+
 import json
 import time
 
@@ -11,17 +12,25 @@ DAY = 86400
 def _settle(store, job_id, attempt_id, actual):
     store.reserve_attempt(job_id, attempt_id, "0.01")
     store.record_attempt_response(
-        job_id, attempt_id,
+        job_id,
+        attempt_id,
         {"generation_id": f"gen-{attempt_id}", "response_content": "[]"},
     )
     store.settle_attempt(
-        job_id, attempt_id, actual,
+        job_id,
+        attempt_id,
+        actual,
         details={
-            "model": "m", "provider": "p", "quantization": "none",
-            "prompt_tokens": 10, "completion_tokens": 5,
-            "max_prompt_tokens": 1000, "max_completion_tokens": 100,
+            "model": "m",
+            "provider": "p",
+            "quantization": "none",
+            "prompt_tokens": 10,
+            "completion_tokens": 5,
+            "max_prompt_tokens": 1000,
+            "max_completion_tokens": 100,
             "completion_limit_parameter": "max_completion_tokens",
-            "actual_cost_usd": actual, "attestation_valid": True,
+            "actual_cost_usd": actual,
+            "attestation_valid": True,
         },
     )
 
@@ -31,23 +40,49 @@ def _seed(tmp_path):
     now = time.time()
     specs = [
         # (repo, age_days, posted, comments, cost)
-        ("owner/repo", 2, True, [
-            {"path": "a.py", "line": 1, "body": "**[blocker/correctness] Boom**\n\nx"},
-            {"path": "a.py", "line": 2, "body": "**[minor/style] Meh**\n\nx"},
-            {"path": "a.py", "line": 3, "body": "unformatted body"},
-        ], "0.0010"),
-        ("owner/repo", 40, True, [
-            {"path": "b.py", "line": 1, "body": "**[major/security] Hole**\n\nx"},
-        ], "0.0020"),
-        ("other/repo", 2, False, [
-            {"path": "c.py", "line": 1, "body": "**[nit/style] Tiny**\n\nx"},
-        ], None),
+        (
+            "owner/repo",
+            2,
+            True,
+            [
+                {
+                    "path": "a.py",
+                    "line": 1,
+                    "body": "**[blocker/correctness] Boom**\n\nx",
+                },
+                {"path": "a.py", "line": 2, "body": "**[minor/style] Meh**\n\nx"},
+                {"path": "a.py", "line": 3, "body": "unformatted body"},
+            ],
+            "0.0010",
+        ),
+        (
+            "owner/repo",
+            40,
+            True,
+            [
+                {"path": "b.py", "line": 1, "body": "**[major/security] Hole**\n\nx"},
+            ],
+            "0.0020",
+        ),
+        (
+            "other/repo",
+            2,
+            False,
+            [
+                {"path": "c.py", "line": 1, "body": "**[nit/style] Tiny**\n\nx"},
+            ],
+            None,
+        ),
     ]
     for index, (repo, age_days, posted, comments, cost) in enumerate(specs):
         job = store.enqueue_review(
-            delivery_id=f"d{index}", payload_sha256=chr(97 + index) * 64,
-            repo=repo, number=index + 1, head_sha=chr(97 + index) * 40,
-            installation_id=3, prompt_version="v15",
+            delivery_id=f"d{index}",
+            payload_sha256=chr(97 + index) * 64,
+            repo=repo,
+            number=index + 1,
+            head_sha=chr(97 + index) * 40,
+            installation_id=3,
+            prompt_version="v15",
             received_at=now - age_days * DAY,
         )
         store.set_review_budget(job.job_id, "0.50")
@@ -77,7 +112,11 @@ def test_review_metrics_aggregates(tmp_path):
     # unknown) + 1 posted (major) = 4.
     assert metrics["findings_total"] == 4
     assert metrics["findings_by_severity"] == {
-        "blocker": 1, "major": 1, "minor": 1, "nit": 0, "unknown": 1,
+        "blocker": 1,
+        "major": 1,
+        "minor": 1,
+        "nit": 0,
+        "unknown": 1,
     }
     assert metrics["cost_usd_total"] == "0.0030"
     by_repo = {r["repo"]: r for r in metrics["repos"]}
@@ -93,6 +132,7 @@ def test_metrics_skip_anomalous_costs_and_keep_cents(tmp_path):
     db_path = _seed(tmp_path)
     # Seed one real job_id to attach anomalous settled rows to.
     import sqlite3 as _sq
+
     conn = _sq.connect(db_path)
     job_id = conn.execute("SELECT job_id FROM review_jobs LIMIT 1").fetchone()[0]
     amounts = ["-1.50", "abc", "NaN", "1_000.00", " 2.50 ", "Infinity"]
@@ -122,33 +162,68 @@ def test_review_metrics_since_excludes_future_jobs(tmp_path):
     db_path = _seed(tmp_path)
     w = DeliveryStore(db_path)
     job = w.enqueue_review(
-        delivery_id="future-1", payload_sha256="f" * 64, repo="owner/repo",
-        number=99, head_sha="f" * 40, installation_id=3, prompt_version="v15",
+        delivery_id="future-1",
+        payload_sha256="f" * 64,
+        repo="owner/repo",
+        number=99,
+        head_sha="f" * 40,
+        installation_id=3,
+        prompt_version="v15",
         received_at=time.time() + 365 * DAY,
     )
-    w.save_review_result(job.job_id, "mf", {"comments": [
-        {"path": "a.py", "line": 1, "body": "**[minor/style] Future**"}]}, state="ready")
+    w.save_review_result(
+        job.job_id,
+        "mf",
+        {"comments": [{"path": "a.py", "line": 1, "body": "**[minor/style] Future**"}]},
+        state="ready",
+    )
     w.mark_review_posted(job.job_id, "mf", 42)
-    metrics = DeliveryStore(db_path, read_only=True).review_metrics(since=time.time() - 10 * DAY)
+    metrics = DeliveryStore(db_path, read_only=True).review_metrics(
+        since=time.time() - 10 * DAY
+    )
     # 2 seeded recent jobs only; future job excluded.
     assert metrics["total_jobs"] == 2
 
 
-
 def test_csv_rows_neutralize_formula_injection():
     """Regression #989: leading =,+,-,@ must be prefixed with '."""
-    metrics = {"repos": [{"repo": "=2+2", "jobs": 1, "completed": 0,
-                          "posted_reviews": 0, "findings_total": 0,
-                          "findings_by_severity": {"blocker": 0, "major": 0, "minor": 0, "nit": 0, "unknown": 0},
-                          "cost_usd": "0"},
-                         {"repo": " =evil", "jobs": 1, "completed": 0,
-                          "posted_reviews": 0, "findings_total": 0,
-                          "findings_by_severity": {"blocker": 0, "major": 0, "minor": 0, "nit": 0, "unknown": 0},
-                          "cost_usd": "0"}]}
+    metrics = {
+        "repos": [
+            {
+                "repo": "=2+2",
+                "jobs": 1,
+                "completed": 0,
+                "posted_reviews": 0,
+                "findings_total": 0,
+                "findings_by_severity": {
+                    "blocker": 0,
+                    "major": 0,
+                    "minor": 0,
+                    "nit": 0,
+                    "unknown": 0,
+                },
+                "cost_usd": "0",
+            },
+            {
+                "repo": " =evil",
+                "jobs": 1,
+                "completed": 0,
+                "posted_reviews": 0,
+                "findings_total": 0,
+                "findings_by_severity": {
+                    "blocker": 0,
+                    "major": 0,
+                    "minor": 0,
+                    "nit": 0,
+                    "unknown": 0,
+                },
+                "cost_usd": "0",
+            },
+        ]
+    }
     rows = report_mod._csv_rows(metrics)
     assert rows[0]["repo"].startswith("'")
     assert rows[1]["repo"].startswith("'")
-
 
 
 def test_review_metrics_since_filter(tmp_path):
@@ -166,14 +241,16 @@ def test_review_metrics_excludes_unposted_states(tmp_path):
 
     def _job(index, state, n_comments, posted=False):
         job = store.enqueue_review(
-            delivery_id=f"mixed-{index}", payload_sha256=str(index) * 64,
-            repo="owner/repo", number=index + 1,
-            head_sha=str(index) * 40, installation_id=3,
+            delivery_id=f"mixed-{index}",
+            payload_sha256=str(index) * 64,
+            repo="owner/repo",
+            number=index + 1,
+            head_sha=str(index) * 40,
+            installation_id=3,
             prompt_version="v15",
         )
         comments = [
-            {"path": "a.py", "line": i,
-             "body": f"**[major/correctness] F{i}**"}
+            {"path": "a.py", "line": i, "body": f"**[major/correctness] F{i}**"}
             for i in range(n_comments)
         ]
         if posted:
@@ -187,12 +264,14 @@ def test_review_metrics_excludes_unposted_states(tmp_path):
             )
         return job
 
-    _job(2, "posted", 2, posted=True)   # 2 posted findings count
-    _job(3, "dry_run", 3)               # excluded
-    _job(4, "ready", 4)                 # excluded: not yet delivered
-    _job(5, "blocked", 5)               # excluded
+    _job(2, "posted", 2, posted=True)  # 2 posted findings count
+    _job(3, "dry_run", 3)  # excluded
+    _job(4, "ready", 4)  # excluded: not yet delivered
+    _job(5, "blocked", 5)  # excluded
 
-    metrics = DeliveryStore(tmp_path / "delivery.sqlite3", read_only=True).review_metrics()
+    metrics = DeliveryStore(
+        tmp_path / "delivery.sqlite3", read_only=True
+    ).review_metrics()
     assert metrics["posted_reviews"] == 1
     assert metrics["findings_total"] == 2
     assert metrics["findings_by_severity"]["major"] == 2
@@ -230,7 +309,9 @@ def test_reads_the_ledger_named_in_dotenv(tmp_path, monkeypatch, capsys):
     """The worker reads .env, so a ledger named there must be the one reported on."""
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("REVIEW_DELIVERY_DB", raising=False)
-    (tmp_path / ".env").write_text("REVIEW_DELIVERY_DB=dotenv-ledger.sqlite3\n", encoding="utf-8")
+    (tmp_path / ".env").write_text(
+        "REVIEW_DELIVERY_DB=dotenv-ledger.sqlite3\n", encoding="utf-8"
+    )
 
     assert report_mod.main([]) == 1
     assert "dotenv-ledger.sqlite3" in capsys.readouterr().err

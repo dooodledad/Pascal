@@ -20,9 +20,9 @@ webhook server + worker.
 
 - Python 3.12+
 - Type hints on all public functions (checked by tests)
-- Ruff (`ruff check .`, config in `ruff.toml`)
-  runs in CI — keep it clean; there is no auto-formatter in CI, so format
-  added regions yourself (ruff/black locally)
+- Ruff (`ruff check .` and `ruff format --check .`, config in
+  `ruff.toml`) runs in CI — keep both clean; run
+  `ruff check --fix .` / `ruff format .` locally to fix findings
 - Prefer consolidation over duplication; reuse existing abstractions
 - Match the existing style of the file you're editing
 

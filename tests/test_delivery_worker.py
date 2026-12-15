@@ -350,7 +350,15 @@ def test_definite_429_rejection_rearms_post_after_retry_after(tmp_path, monkeypa
 
     class RateLimitedGitHub(FakeGitHub):
         def create_review(
-            self, repo, number, installation_id, *, commit_id, body, comments, event="COMMENT"
+            self,
+            repo,
+            number,
+            installation_id,
+            *,
+            commit_id,
+            body,
+            comments,
+            event="COMMENT",
         ) -> int:
             self.create_count += 1
             if self.create_count == 1:
@@ -492,9 +500,7 @@ def test_merged_pr_after_the_review_blocks_instead_of_retrying_forever(
         "reason": "PR head changed or no longer open",
     }
     assert store.get_review_result(job.job_id)["state"] == "blocked"
-    assert sorted(store.get_review_result(job.job_id).keys() & {"reason"}) == [
-        "reason"
-    ]
+    assert sorted(store.get_review_result(job.job_id).keys() & {"reason"}) == ["reason"]
     # Terminal: the queue scanner never claims it again, and no work is
     # repeated — the settled model call stays spent.
     assert store.claim_next(worker_id="third", now=now + 22) is None
@@ -552,7 +558,15 @@ def test_successful_live_post_records_remote_review_id(tmp_path, monkeypatch):
 
     class SuccessfulGitHub(FakeGitHub):
         def create_review(
-            self, repo, number, installation_id, *, commit_id, body, comments, event="COMMENT"
+            self,
+            repo,
+            number,
+            installation_id,
+            *,
+            commit_id,
+            body,
+            comments,
+            event="COMMENT",
         ) -> int:
             self.create_count += 1
             self.reviews.append({"id": 43, "body": body, "commit_id": commit_id})
@@ -615,7 +629,15 @@ def test_clean_pr_posts_approve_lgtm_without_comments(tmp_path, monkeypatch):
 
     class ApprovingGitHub(FakeGitHub):
         def create_review(
-            self, repo, number, installation_id, *, commit_id, body, comments, event="COMMENT"
+            self,
+            repo,
+            number,
+            installation_id,
+            *,
+            commit_id,
+            body,
+            comments,
+            event="COMMENT",
         ) -> int:
             self.create_count += 1
             self.events.append(event)
@@ -646,13 +668,23 @@ def test_clean_pr_posts_approve_lgtm_without_comments(tmp_path, monkeypatch):
     assert store.get_review_result(job.job_id)["state"] == "posted"
 
 
-def test_clean_pr_approve_is_deduped_when_lgtm_tag_already_posted(tmp_path, monkeypatch):
+def test_clean_pr_approve_is_deduped_when_lgtm_tag_already_posted(
+    tmp_path, monkeypatch
+):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     job = _job(store)
 
     class ApprovingGitHub(FakeGitHub):
         def create_review(
-            self, repo, number, installation_id, *, commit_id, body, comments, event="COMMENT"
+            self,
+            repo,
+            number,
+            installation_id,
+            *,
+            commit_id,
+            body,
+            comments,
+            event="COMMENT",
         ) -> int:
             self.create_count += 1
             self.reviews.append({"id": 44, "body": body, "commit_id": commit_id})
@@ -662,7 +694,11 @@ def test_clean_pr_approve_is_deduped_when_lgtm_tag_already_posted(tmp_path, monk
     # A prior APPROVE review already carries the head-stable LGTM tag.
     tag = "<!-- pascal:lgtm:owner/repo#17:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -->"
     github.reviews.append(
-        {"id": 99, "body": f"Pascal approves this change 🐶\n\n{tag}", "state": "APPROVED"}
+        {
+            "id": 99,
+            "body": f"Pascal approves this change 🐶\n\n{tag}",
+            "state": "APPROVED",
+        }
     )
     monkeypatch.setattr("delivery.worker.review_pr", _no_findings_review(store))
     worker = DeliveryWorker(
@@ -698,7 +734,15 @@ def test_clean_pr_approve_not_deduped_by_mid_body_forged_marker(tmp_path, monkey
 
     class ApprovingGitHub(FakeGitHub):
         def create_review(
-            self, repo, number, installation_id, *, commit_id, body, comments, event="COMMENT"
+            self,
+            repo,
+            number,
+            installation_id,
+            *,
+            commit_id,
+            body,
+            comments,
+            event="COMMENT",
         ) -> int:
             self.create_count += 1
             self.reviews.append({"id": 44, "body": body, "commit_id": commit_id})
@@ -762,6 +806,7 @@ def test_worker_loop_rejects_implausible_poll_seconds(bad_poll):
     """#514: 1e20 is finite+positive but time.sleep(1e20) raises
     OverflowError after the first poll; huge values must fail at
     startup (ValueError), not crash-loop the container."""
+
     class FakeWorker:
         def run_once(self):
             raise AssertionError("must not poll with a bad interval")
@@ -837,9 +882,7 @@ def test_repo_context_fetch_is_parallel_and_deadline_bounded(tmp_path, monkeypat
         def get_file_contents(self, repo, path, ref, installation_id):
             with self._lock:
                 self._in_flight += 1
-                self.peak_concurrency = max(
-                    self.peak_concurrency, self._in_flight
-                )
+                self.peak_concurrency = max(self.peak_concurrency, self._in_flight)
             try:
                 time.sleep(0.05)
                 return f"// {path}"
@@ -856,12 +899,14 @@ def test_repo_context_fetch_is_parallel_and_deadline_bounded(tmp_path, monkeypat
 
     monkeypatch.setattr("delivery.worker.review_pr", context_review)
     worker = DeliveryWorker(
-        store, cast(GitHubApp, github), _settings(repo_context=True),
-        budget_usd="0.01", max_completion_tokens=100,
+        store,
+        cast(GitHubApp, github),
+        _settings(repo_context=True),
+        budget_usd="0.01",
+        max_completion_tokens=100,
     )
     files = [
-        {"filename": f"src/f{i}.py", "patch": "p" * (i + 1) * 10}
-        for i in range(25)
+        {"filename": f"src/f{i}.py", "patch": "p" * (i + 1) * 10} for i in range(25)
     ]
     claim = store.claim_next(worker_id="w")
     assert claim is not None
@@ -874,7 +919,9 @@ def test_repo_context_fetch_is_parallel_and_deadline_bounded(tmp_path, monkeypat
     assert files[24]["context"] == "// src/f24.py"  # largest patch kept
 
 
-def test_repo_context_slow_endpoint_hits_deadline_without_blocking(tmp_path, monkeypatch):
+def test_repo_context_slow_endpoint_hits_deadline_without_blocking(
+    tmp_path, monkeypatch
+):
     """A slower-than-deadline contents endpoint must not block, raise,
     or drain the queue at shutdown (#384 review).
 
@@ -892,13 +939,14 @@ def test_repo_context_slow_endpoint_hits_deadline_without_blocking(tmp_path, mon
 
     monkeypatch.setattr(worker_module, "_CONTEXT_FETCH_DEADLINE_S", 0.3)
     worker = DeliveryWorker(
-        store, cast(GitHubApp, HungContextGitHub()),
+        store,
+        cast(GitHubApp, HungContextGitHub()),
         _settings(repo_context=True),
-        budget_usd="0.01", max_completion_tokens=100,
+        budget_usd="0.01",
+        max_completion_tokens=100,
     )
     files = [
-        {"filename": f"src/f{i}.py", "patch": "p" * (i + 1) * 10}
-        for i in range(20)
+        {"filename": f"src/f{i}.py", "patch": "p" * (i + 1) * 10} for i in range(20)
     ]
     claim = store.claim_next(worker_id="w")
     assert claim is not None
@@ -922,7 +970,12 @@ def test_worker_skips_repo_context_when_flag_disabled(tmp_path, monkeypatch):
             # always-on best-effort path; only repo *context* is gated
             # by the setting this test pins.
             path = a[1] if len(a) > 1 else ""
-            if path in (".pascal/review.toml", "AGENTS.md", "CLAUDE.md", ".cursorrules") or str(path).startswith(".pascal/rules/"):
+            if path in (
+                ".pascal/review.toml",
+                "AGENTS.md",
+                "CLAUDE.md",
+                ".cursorrules",
+            ) or str(path).startswith(".pascal/rules/"):
                 return None
             raise AssertionError("context fetch must not run when disabled")
 
@@ -946,11 +999,14 @@ def _counting_store(store, calls):
         def __getattr__(self, name):
             attr = getattr(store, name)
             if name == "prune_retention":
+
                 def _prune(*args, **kwargs):
                     calls.append((args, kwargs))
                     return attr(*args, **kwargs)
+
                 return _prune
             return attr
+
     return CountingStore()
 
 
@@ -968,8 +1024,12 @@ def test_retention_sweep_runs_hourly_when_configured(tmp_path):
     calls = []
     counting = _counting_store(store, calls)
     worker = DeliveryWorker(
-        counting, cast(GitHubApp, FakeGitHub()), _settings(),
-        budget_usd="0.01", max_completion_tokens=100, retention_days=30,
+        counting,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        retention_days=30,
     )
     t0 = time.time()
     assert worker.run_once(worker_id="test", now=t0) is None
@@ -977,7 +1037,9 @@ def test_retention_sweep_runs_hourly_when_configured(tmp_path):
     assert calls[0][1]["max_age_seconds"] == 30 * 86400.0
     conn = sqlite3.connect(store.path)
     try:
-        remaining = conn.execute("SELECT COUNT(*) FROM webhook_deliveries").fetchone()[0]
+        remaining = conn.execute("SELECT COUNT(*) FROM webhook_deliveries").fetchone()[
+            0
+        ]
     finally:
         conn.close()
     assert remaining == 0
@@ -994,8 +1056,11 @@ def test_retention_sweep_disabled_by_default(tmp_path):
     _job(store)
     calls = []
     worker = DeliveryWorker(
-        _counting_store(store, calls), cast(GitHubApp, FakeGitHub()), _settings(),
-        budget_usd="0.01", max_completion_tokens=100,
+        _counting_store(store, calls),
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
     )
     worker.run_once(worker_id="test", now=time.time())
     assert calls == []
@@ -1026,8 +1091,11 @@ def test_retention_ctor_rejects_huge_int_not_overflow(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     with pytest.raises(ValueError):
         DeliveryWorker(
-            store, cast(GitHubApp, FakeGitHub()), _settings(),
-            budget_usd="0.01", max_completion_tokens=100,
+            store,
+            cast(GitHubApp, FakeGitHub()),
+            _settings(),
+            budget_usd="0.01",
+            max_completion_tokens=100,
             retention_days=10**400,
         )
 
@@ -1038,8 +1106,11 @@ def test_retention_ctor_rejects_days_whose_seconds_overflow(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     with pytest.raises(ValueError):
         DeliveryWorker(
-            store, cast(GitHubApp, FakeGitHub()), _settings(),
-            budget_usd="0.01", max_completion_tokens=100,
+            store,
+            cast(GitHubApp, FakeGitHub()),
+            _settings(),
+            budget_usd="0.01",
+            max_completion_tokens=100,
             retention_days=1e308,
         )
 
@@ -1087,8 +1158,11 @@ def _repo_rules_worker(store, github, monkeypatch, captured):
 
     monkeypatch.setattr("delivery.worker.review_pr", capture_review)
     return DeliveryWorker(
-        store, cast(GitHubApp, github), _settings(),
-        budget_usd="0.01", max_completion_tokens=100,
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
     )
 
 
@@ -1098,8 +1172,7 @@ def test_worker_applies_repo_config_and_rules_from_base_sha(tmp_path, monkeypatc
     github = RepoRulesGitHub(
         files={
             ".pascal/review.toml": (
-                "min_confidence = 0.9\nmax_comments = 2\n"
-                'skip_paths = ["src/skip.py"]\n'
+                'min_confidence = 0.9\nmax_comments = 2\nskip_paths = ["src/skip.py"]\n'
             ),
             ".pascal/rules/db.md": "---\npaths: [src/db/**]\n---\nNever raw SQL.\n",
             "AGENTS.md": "Always add tests.\n",
@@ -1119,9 +1192,16 @@ def test_worker_applies_repo_config_and_rules_from_base_sha(tmp_path, monkeypatc
     # Config + rules fetched at the base SHA, never the PR head ("a"*40).
     assert github.refs and all(ref == RepoRulesGitHub.BASE_SHA for ref in github.refs)
     # skip_paths filtered before review; rules filtered to applicable ones.
-    assert [f["filename"] for f in captured["pr"]["files"]] == ["src/a.py", "src/db/q.py"]
+    assert [f["filename"] for f in captured["pr"]["files"]] == [
+        "src/a.py",
+        "src/db/q.py",
+    ]
     assert captured["pr"]["rules"] == [
-        {"source": ".pascal/rules/db.md", "text": "Never raw SQL.", "paths": ["src/db/**"]},
+        {
+            "source": ".pascal/rules/db.md",
+            "text": "Never raw SQL.",
+            "paths": ["src/db/**"],
+        },
         {"source": "AGENTS.md", "text": "Always add tests."},
     ]
     # Repo config overrides the corresponding env settings.
@@ -1139,14 +1219,19 @@ def test_worker_skips_review_on_skip_label_unless_always_review(tmp_path, monkey
         called["yes"] = True
         raise AssertionError("label-skipped PR must not be reviewed")
 
-    config_toml = 'skip_labels = ["skip-review"]\nalways_review_labels = ["must-review"]\n'
+    config_toml = (
+        'skip_labels = ["skip-review"]\nalways_review_labels = ["must-review"]\n'
+    )
     monkeypatch.setattr("delivery.worker.review_pr", fail_review)
     github = RepoRulesGitHub(
         files={".pascal/review.toml": config_toml}, labels=["skip-review"]
     )
     worker = DeliveryWorker(
-        store, cast(GitHubApp, github), _settings(),
-        budget_usd="0.01", max_completion_tokens=100,
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
     )
     result = worker.run_once(worker_id="test", now=time.time())
     assert result is not None and result["status"] == "skipped"
@@ -1161,8 +1246,11 @@ def test_worker_skips_review_on_skip_label_unless_always_review(tmp_path, monkey
         labels=["skip-review", "must-review"],
     )
     worker2 = DeliveryWorker(
-        store2, cast(GitHubApp, github2), _settings(),
-        budget_usd="0.01", max_completion_tokens=100,
+        store2,
+        cast(GitHubApp, github2),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
     )
     result2 = worker2.run_once(worker_id="test", now=time.time())
     assert result2 is not None and result2["status"] == "dry_run"
@@ -1176,12 +1264,13 @@ def test_worker_skips_review_when_every_path_is_skipped(tmp_path, monkeypatch):
         raise AssertionError("fully-skipped PR must not be reviewed")
 
     monkeypatch.setattr("delivery.worker.review_pr", fail_review)
-    github = RepoRulesGitHub(
-        files={".pascal/review.toml": 'skip_paths = ["src/**"]\n'}
-    )
+    github = RepoRulesGitHub(files={".pascal/review.toml": 'skip_paths = ["src/**"]\n'})
     worker = DeliveryWorker(
-        store, cast(GitHubApp, github), _settings(),
-        budget_usd="0.01", max_completion_tokens=100,
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
     )
     result = worker.run_once(worker_id="test", now=time.time())
     assert result is not None and result["status"] == "skipped"
@@ -1205,8 +1294,11 @@ def test_worker_posts_pending_then_success_status(tmp_path, monkeypatch):
     github = StatusGitHub()
     monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
     worker = DeliveryWorker(
-        store, cast(GitHubApp, github), _settings(),
-        budget_usd="0.01", max_completion_tokens=100,
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
     )
     result = worker.run_once(worker_id="test", now=time.time())
     assert result is not None and result["status"] == "dry_run"
@@ -1222,16 +1314,24 @@ def test_worker_posts_failure_status_with_reason_when_blocked(tmp_path, monkeypa
     github = StatusGitHub()
     monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
     worker = DeliveryWorker(
-        store, cast(GitHubApp, github), _settings(),
-        budget_usd="0.01", max_completion_tokens=100,
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
     )
     result = worker.run_once(worker_id="test", now=time.time())
     assert result is not None and result["status"] == "blocked"
     assert result["reason"] == "unsupported prompt version"
     assert github.statuses == [
         ("owner/repo", "a" * 40, 3, "pending", "Pascal review in progress"),
-        ("owner/repo", "a" * 40, 3, "failure",
-         "Pascal review blocked: unsupported prompt version"),
+        (
+            "owner/repo",
+            "a" * 40,
+            3,
+            "failure",
+            "Pascal review blocked: unsupported prompt version",
+        ),
     ]
 
 
@@ -1257,15 +1357,23 @@ def test_worker_blocks_deterministic_budget_refusals_before_send(
 
     monkeypatch.setattr("delivery.worker.review_pr", refused)
     worker = DeliveryWorker(
-        store, cast(GitHubApp, github), _settings(),
-        budget_usd="0.01", max_completion_tokens=100,
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
     )
     result = worker.run_once(worker_id="test", now=time.time())
     assert result is not None and result["status"] == "blocked"
     assert github.statuses == [
         ("owner/repo", "a" * 40, 3, "pending", "Pascal review in progress"),
-        ("owner/repo", "a" * 40, 3, "failure",
-         "Pascal review blocked: budget exceeded"),
+        (
+            "owner/repo",
+            "a" * 40,
+            3,
+            "failure",
+            "Pascal review blocked: budget exceeded",
+        ),
     ]
     assert store.spend_state(job.job_id)["charged_usd"] == "0"
     assert store.claim_next(worker_id="next") is None
@@ -1285,8 +1393,12 @@ def test_worker_posts_failure_status_for_dead_lettered_poison_job(
 
     monkeypatch.setattr("delivery.worker.review_pr", always_raise)
     worker = DeliveryWorker(
-        store, cast(GitHubApp, github), _settings(),
-        budget_usd="0.01", max_completion_tokens=100, lease_seconds=1.0,
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        lease_seconds=1.0,
     )
     # 5 claims (DEFAULT_MAX_ATTEMPTS) at retry_later, lease-expired between.
     for i in range(5):
@@ -1296,7 +1408,10 @@ def test_worker_posts_failure_status_for_dead_lettered_poison_job(
     # but exactly one terminal failure status is posted.
     assert worker.run_once(worker_id="test", now=1100.0) is None
     assert github.statuses[-1] == (
-        "owner/repo", "a" * 40, 3, "failure",
+        "owner/repo",
+        "a" * 40,
+        3,
+        "failure",
         "Pascal review failed: attempts exhausted",
     )
     assert github.statuses.count(github.statuses[-1]) == 1
@@ -1319,8 +1434,12 @@ def test_worker_resumes_under_changed_env_budget_without_conflict(
     github = StatusGitHub()
     monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
     worker_a = DeliveryWorker(
-        store, cast(GitHubApp, github), _settings(),
-        budget_usd="0.50", max_completion_tokens=100, lease_seconds=1.0,
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.50",
+        max_completion_tokens=100,
+        lease_seconds=1.0,
     )
     first = worker_a.run_once(worker_id="test", now=1000.0)
     assert first is not None and first["status"] == "dry_run"
@@ -1336,8 +1455,11 @@ def test_worker_resumes_under_changed_env_budget_without_conflict(
         )
         conn.commit()
     worker_b = DeliveryWorker(
-        store, cast(GitHubApp, github), _settings(),
-        budget_usd="0.75", max_completion_tokens=100,
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.75",
+        max_completion_tokens=100,
     )
     result = worker_b.run_once(worker_id="test", now=2000.0)
     assert result is not None and result["status"] == "dry_run"
@@ -1376,8 +1498,11 @@ def test_corrupt_stored_limit_fails_closed_not_raw_or_infinite(tmp_path, corrupt
     worker_mod.review_pr = fake_review
     try:
         worker = DeliveryWorker(
-            store, cast(GitHubApp, FakeGitHub()), _settings(),
-            budget_usd="0.50", max_completion_tokens=100,
+            store,
+            cast(GitHubApp, FakeGitHub()),
+            _settings(),
+            budget_usd="0.50",
+            max_completion_tokens=100,
         )
         result = worker.run_once(worker_id="test", now=1000.0)
     finally:
@@ -1390,19 +1515,30 @@ def test_corrupt_stored_limit_fails_closed_not_raw_or_infinite(tmp_path, corrupt
     assert reviews == []
 
 
-@pytest.mark.parametrize("raw,expected", [
-    ("true", True), (" TRUE ", True), ("1", True), ("yes", True),
-    ("false", False), ("0", False), ("no", False), ("", False),
-])
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("true", True),
+        (" TRUE ", True),
+        ("1", True),
+        ("yes", True),
+        ("false", False),
+        ("0", False),
+        ("no", False),
+        ("", False),
+    ],
+)
 def test_review_dry_run_env_recognised_spellings(monkeypatch, raw, expected):
     """#350: surrounding whitespace and 1/0/yes/no must be recognised."""
     from delivery.worker import _parse_dry_run_env
+
     monkeypatch.setenv("REVIEW_DRY_RUN", raw)
     assert _parse_dry_run_env() is expected
 
 
 def test_review_dry_run_env_unset_defaults_live(monkeypatch):
     from delivery.worker import _parse_dry_run_env
+
     monkeypatch.delenv("REVIEW_DRY_RUN", raising=False)
     assert _parse_dry_run_env() is False
 
@@ -1411,6 +1547,7 @@ def test_review_dry_run_env_unset_defaults_live(monkeypatch):
 def test_review_dry_run_env_unrecognised_fails_loudly(monkeypatch, raw):
     """#350: a malformed safety switch must abort, never mean live."""
     from delivery.worker import _parse_dry_run_env
+
     monkeypatch.setenv("REVIEW_DRY_RUN", raw)
     with pytest.raises(SystemExit, match="REVIEW_DRY_RUN"):
         _parse_dry_run_env()
@@ -1422,8 +1559,11 @@ def test_worker_status_failure_never_blocks_the_review(tmp_path, monkeypatch):
     github = StatusGitHub(fail_status=True)
     monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
     worker = DeliveryWorker(
-        store, cast(GitHubApp, github), _settings(),
-        budget_usd="0.01", max_completion_tokens=100,
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
     )
     result = worker.run_once(worker_id="test", now=time.time())
     assert result is not None and result["status"] == "dry_run"
@@ -1440,7 +1580,17 @@ class ConversationalGitHub(FakeGitHub):
         self.issue_comments.append((repo, number, body))
         return 777
 
-    def create_review(self, repo, number, installation_id, *, commit_id, body, comments, event="COMMENT"):
+    def create_review(
+        self,
+        repo,
+        number,
+        installation_id,
+        *,
+        commit_id,
+        body,
+        comments,
+        event="COMMENT",
+    ):
         self.create_count += 1
         self.reviews.append({"id": 44, "body": body, "commit_id": commit_id})
         return 44
@@ -1450,7 +1600,9 @@ class ConversationalGitHub(FakeGitHub):
 
 
 _STORED_FINDING = {
-    "path": "src/a.py", "line": 1, "side": "RIGHT",
+    "path": "src/a.py",
+    "line": 1,
+    "side": "RIGHT",
     "body": "**[major/correctness] Bug**\n\nIt breaks.",
 }
 
@@ -1462,8 +1614,11 @@ def _seed_stored_review(store, comments):
     seed = store.enqueue_review(
         delivery_id="seed-delivery",
         payload_sha256=_hashlib.sha256(b"seed").hexdigest(),
-        repo="owner/repo", number=17, head_sha="c" * 40,
-        installation_id=3, prompt_version=PROMPT_VERSION,
+        repo="owner/repo",
+        number=17,
+        head_sha="c" * 40,
+        installation_id=3,
+        prompt_version=PROMPT_VERSION,
     )
     claim = store.claim_next(worker_id="seed")
     assert claim is not None and claim.job_id == seed.job_id
@@ -1511,7 +1666,8 @@ def test_worker_explain_with_huge_int_line_posts_degraded_reply(tmp_path, monkey
     try:
         _payload = json.dumps(
             {"comments": [{**_STORED_FINDING, "line": 10**5000}]},
-            sort_keys=True, separators=(",", ":"),
+            sort_keys=True,
+            separators=(",", ":"),
         )
     finally:
         sys.set_int_max_str_digits(_old_limit)
@@ -1519,12 +1675,22 @@ def test_worker_explain_with_huge_int_line_posts_degraded_reply(tmp_path, monkey
     conn.execute("UPDATE review_results SET result_json = ?", (_payload,))
     conn.commit()
     conn.close()
-    store.record_command(repo="owner/repo", number=17, installation_id=3,
-                         command="explain", argument="1", actor="alice")
+    store.record_command(
+        repo="owner/repo",
+        number=17,
+        installation_id=3,
+        command="explain",
+        argument="1",
+        actor="alice",
+    )
     github = ConversationalGitHub()
     worker = DeliveryWorker(
-        store, cast(GitHubApp, github), _settings(),
-        budget_usd="0.01", max_completion_tokens=100, dry_run=False,
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
     )
     assert worker.run_once(worker_id="test", now=time.time()) is None
     assert len(github.issue_comments) == 1
@@ -1537,15 +1703,23 @@ def test_worker_drains_explain_command_with_stored_finding_reply(tmp_path, monke
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     _seed_stored_review(store, [_STORED_FINDING])
     store.record_command(
-        repo="owner/repo", number=17, installation_id=3,
-        command="explain", argument="1", actor="alice",
+        repo="owner/repo",
+        number=17,
+        installation_id=3,
+        command="explain",
+        argument="1",
+        actor="alice",
     )
     _job(store)
     github = ConversationalGitHub()
     monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
     worker = DeliveryWorker(
-        store, cast(GitHubApp, github), _settings(),
-        budget_usd="0.01", max_completion_tokens=100, dry_run=False,
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
     )
     result = worker.run_once(worker_id="test", now=time.time())
     assert result is not None and result["status"] == "posted"
@@ -1561,13 +1735,20 @@ def test_worker_drains_explain_command_with_stored_finding_reply(tmp_path, monke
 def test_worker_drains_review_command_and_enqueues_current_head(tmp_path, monkeypatch):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     store.record_command(
-        repo="owner/repo", number=17, installation_id=3, command="review", actor="alice",
+        repo="owner/repo",
+        number=17,
+        installation_id=3,
+        command="review",
+        actor="alice",
     )
     github = ConversationalGitHub()
     monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
     worker = DeliveryWorker(
-        store, cast(GitHubApp, github), _settings(),
-        budget_usd="0.01", max_completion_tokens=100,
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
     )
     # No job was queued by the webhook: the drain enqueues at the current
     # head (FakeGitHub reports "a"*40) and this same run_once claims it.
@@ -1579,14 +1760,25 @@ def test_worker_drains_review_command_and_enqueues_current_head(tmp_path, monkey
 def test_worker_explain_replies_for_usage_and_out_of_range(tmp_path, monkeypatch):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     _seed_stored_review(store, [_STORED_FINDING])
-    store.record_command(repo="owner/repo", number=17, installation_id=3,
-                         command="explain", argument="5", actor="bob")
-    store.record_command(repo="owner/repo", number=17, installation_id=3,
-                         command="explain", actor="bob")
+    store.record_command(
+        repo="owner/repo",
+        number=17,
+        installation_id=3,
+        command="explain",
+        argument="5",
+        actor="bob",
+    )
+    store.record_command(
+        repo="owner/repo", number=17, installation_id=3, command="explain", actor="bob"
+    )
     github = ConversationalGitHub()
     worker = DeliveryWorker(
-        store, cast(GitHubApp, github), _settings(),
-        budget_usd="0.01", max_completion_tokens=100, dry_run=False,
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
     )
     assert worker.run_once(worker_id="test", now=time.time()) is None
     bodies = [body for _, _, body in github.issue_comments]
@@ -1596,15 +1788,27 @@ def test_worker_explain_replies_for_usage_and_out_of_range(tmp_path, monkeypatch
     assert store.pending_commands() == []
 
 
-def test_worker_explain_with_unicode_digit_argument_gets_usage_reply(tmp_path, monkeypatch):
+def test_worker_explain_with_unicode_digit_argument_gets_usage_reply(
+    tmp_path, monkeypatch
+):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     _seed_stored_review(store, [_STORED_FINDING])
-    store.record_command(repo="owner/repo", number=17, installation_id=3,
-                         command="explain", argument="²", actor="bob")
+    store.record_command(
+        repo="owner/repo",
+        number=17,
+        installation_id=3,
+        command="explain",
+        argument="²",
+        actor="bob",
+    )
     github = ConversationalGitHub()
     worker = DeliveryWorker(
-        store, cast(GitHubApp, github), _settings(),
-        budget_usd="0.01", max_completion_tokens=100, dry_run=False,
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
     )
     assert worker.run_once(worker_id="test", now=time.time()) is None
     assert len(github.issue_comments) == 1
@@ -1612,15 +1816,26 @@ def test_worker_explain_with_unicode_digit_argument_gets_usage_reply(tmp_path, m
     assert store.pending_commands() == []
 
 
-def test_worker_explain_dry_run_posts_nothing_but_consumes_command(tmp_path, monkeypatch):
+def test_worker_explain_dry_run_posts_nothing_but_consumes_command(
+    tmp_path, monkeypatch
+):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     _seed_stored_review(store, [_STORED_FINDING])
-    store.record_command(repo="owner/repo", number=17, installation_id=3,
-                         command="explain", argument="1", actor="alice")
+    store.record_command(
+        repo="owner/repo",
+        number=17,
+        installation_id=3,
+        command="explain",
+        argument="1",
+        actor="alice",
+    )
     github = ConversationalGitHub()
     worker = DeliveryWorker(  # dry_run defaults to True: no GitHub POSTs
-        store, cast(GitHubApp, github), _settings(),
-        budget_usd="0.01", max_completion_tokens=100,
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
     )
     assert worker.run_once(worker_id="test", now=time.time()) is None
     assert github.issue_comments == []
@@ -1630,8 +1845,14 @@ def test_worker_explain_dry_run_posts_nothing_but_consumes_command(tmp_path, mon
 def test_worker_retries_command_after_transient_failure(tmp_path, monkeypatch):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     _seed_stored_review(store, [_STORED_FINDING])
-    store.record_command(repo="owner/repo", number=17, installation_id=3,
-                         command="explain", argument="1", actor="alice")
+    store.record_command(
+        repo="owner/repo",
+        number=17,
+        installation_id=3,
+        command="explain",
+        argument="1",
+        actor="alice",
+    )
 
     class FlakyGitHub(ConversationalGitHub):
         def __init__(self):
@@ -1646,8 +1867,12 @@ def test_worker_retries_command_after_transient_failure(tmp_path, monkeypatch):
 
     github = FlakyGitHub()
     worker = DeliveryWorker(
-        store, cast(GitHubApp, github), _settings(),
-        budget_usd="0.01", max_completion_tokens=100, dry_run=False,
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
     )
     assert worker.run_once(worker_id="test", now=time.time()) is None
     assert len(store.pending_commands()) == 1  # failure left it pending
@@ -1660,16 +1885,31 @@ def test_worker_polls_reaction_feedback_for_stored_findings(tmp_path, monkeypatc
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     _seed_stored_review(store, [_STORED_FINDING])
     _job(store)
-    github = ConversationalGitHub(review_comments=[
-        {"id": 99, "path": "src/a.py", "line": 1, "body": _STORED_FINDING["body"],
-         "reactions": {"+1": 2, "-1": 1, "total_count": 3}},
-        {"id": 100, "path": "src/other.py", "line": 1, "body": "not pascal's",
-         "reactions": {"+1": 5}},
-    ])
+    github = ConversationalGitHub(
+        review_comments=[
+            {
+                "id": 99,
+                "path": "src/a.py",
+                "line": 1,
+                "body": _STORED_FINDING["body"],
+                "reactions": {"+1": 2, "-1": 1, "total_count": 3},
+            },
+            {
+                "id": 100,
+                "path": "src/other.py",
+                "line": 1,
+                "body": "not pascal's",
+                "reactions": {"+1": 5},
+            },
+        ]
+    )
     monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
     worker = DeliveryWorker(
-        store, cast(GitHubApp, github), _settings(),
-        budget_usd="0.01", max_completion_tokens=100,
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
     )
     result = worker.run_once(worker_id="test", now=time.time())
     assert result is not None and result["status"] == "dry_run"
@@ -1687,22 +1927,47 @@ def test_worker_reaction_poll_skips_non_scalar_comment_fields(tmp_path, monkeypa
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     _seed_stored_review(store, [_STORED_FINDING])
     _job(store)
-    github = ConversationalGitHub(review_comments=[
-        # A record whose path/line/body is not the scalar shape Pascal posts
-        # cannot match a stored finding; it must be skipped, not raise.
-        {"id": 97, "path": ["src/a.py"], "line": 1, "body": _STORED_FINDING["body"],
-         "reactions": {"+1": 5}},
-        {"id": 98, "path": "src/a.py", "line": True, "body": _STORED_FINDING["body"],
-         "reactions": {"+1": 5}},
-        {"id": 99, "path": "src/a.py", "line": 1, "body": {"text": "x"},
-         "reactions": {"+1": 5}},
-        {"id": 100, "path": "src/a.py", "line": 1, "body": _STORED_FINDING["body"],
-         "reactions": {"+1": 2, "-1": 1}},
-    ])
+    github = ConversationalGitHub(
+        review_comments=[
+            # A record whose path/line/body is not the scalar shape Pascal posts
+            # cannot match a stored finding; it must be skipped, not raise.
+            {
+                "id": 97,
+                "path": ["src/a.py"],
+                "line": 1,
+                "body": _STORED_FINDING["body"],
+                "reactions": {"+1": 5},
+            },
+            {
+                "id": 98,
+                "path": "src/a.py",
+                "line": True,
+                "body": _STORED_FINDING["body"],
+                "reactions": {"+1": 5},
+            },
+            {
+                "id": 99,
+                "path": "src/a.py",
+                "line": 1,
+                "body": {"text": "x"},
+                "reactions": {"+1": 5},
+            },
+            {
+                "id": 100,
+                "path": "src/a.py",
+                "line": 1,
+                "body": _STORED_FINDING["body"],
+                "reactions": {"+1": 2, "-1": 1},
+            },
+        ]
+    )
     monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
     worker = DeliveryWorker(
-        store, cast(GitHubApp, github), _settings(),
-        budget_usd="0.01", max_completion_tokens=100,
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
     )
     result = worker.run_once(worker_id="test", now=time.time())
     assert result is not None and result["status"] == "dry_run"
@@ -1718,13 +1983,19 @@ def test_worker_reaction_poll_skips_non_scalar_comment_fields(tmp_path, monkeypa
 def test_reactions_on_another_recent_pr_are_recorded(tmp_path, monkeypatch):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     other = store.enqueue_review(
-        delivery_id="other-delivery", payload_sha256="d" * 64,
-        repo="owner/repo", number=16, head_sha="d" * 40,
-        installation_id=3, prompt_version=PROMPT_VERSION,
+        delivery_id="other-delivery",
+        payload_sha256="d" * 64,
+        repo="owner/repo",
+        number=16,
+        head_sha="d" * 40,
+        installation_id=3,
+        prompt_version=PROMPT_VERSION,
     )
     claim = store.claim_next(worker_id="seed")
     assert claim is not None and claim.job_id == other.job_id
-    store.save_review_result(claim.job_id, "other-marker", {"comments": [_STORED_FINDING]}, state="ready")
+    store.save_review_result(
+        claim.job_id, "other-marker", {"comments": [_STORED_FINDING]}, state="ready"
+    )
     store.mark_review_posted(claim.job_id, "other-marker", 41)
     store.finish(claim.job_id, claim.lease_token, now=time.time(), state="complete")
 
@@ -1732,20 +2003,32 @@ def test_reactions_on_another_recent_pr_are_recorded(tmp_path, monkeypatch):
         def list_review_comments(self, repo, number, installation_id):
             if number != 16:  # PR 16 was merged: it gets no later job
                 return []
-            return [{"id": 99, "path": "src/a.py", "line": 1,
-                     "body": _STORED_FINDING["body"], "reactions": {"-1": 3}}]
+            return [
+                {
+                    "id": 99,
+                    "path": "src/a.py",
+                    "line": 1,
+                    "body": _STORED_FINDING["body"],
+                    "reactions": {"-1": 3},
+                }
+            ]
 
     _job(store)  # PR 17
     monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
     worker = DeliveryWorker(
-        store, cast(GitHubApp, OtherPrGitHub()), _settings(),
-        budget_usd="0.01", max_completion_tokens=100,
+        store,
+        cast(GitHubApp, OtherPrGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
     )
     worker.run_once(worker_id="test", now=time.time())
 
     with sqlite3.connect(tmp_path / "delivery.sqlite3") as conn:
-        rows = conn.execute("SELECT number, reaction_count FROM comment_feedback "
-                            "WHERE sentiment = 'negative'").fetchall()
+        rows = conn.execute(
+            "SELECT number, reaction_count FROM comment_feedback "
+            "WHERE sentiment = 'negative'"
+        ).fetchall()
     assert rows == [(16, 3)]
 
 
@@ -1772,9 +2055,14 @@ class LinkedIssueGitHub(FakeGitHub):
 def test_worker_fetches_linked_issue_context_from_pr_body(tmp_path, monkeypatch):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     _job(store)
-    github = LinkedIssueGitHub(issue={
-        "number": 42, "title": "Crash on save", "body": "It crashes.", "state": "open",
-    })
+    github = LinkedIssueGitHub(
+        issue={
+            "number": 42,
+            "title": "Crash on save",
+            "body": "It crashes.",
+            "state": "open",
+        }
+    )
     captured = {}
 
     def capture_review(pr, settings, *, budget):
@@ -1783,14 +2071,22 @@ def test_worker_fetches_linked_issue_context_from_pr_body(tmp_path, monkeypatch)
 
     monkeypatch.setattr("delivery.worker.review_pr", capture_review)
     worker = DeliveryWorker(
-        store, cast(GitHubApp, github), _settings(),
-        budget_usd="0.01", max_completion_tokens=100,
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
     )
     result = worker.run_once(worker_id="test", now=time.time())
     assert result is not None and result["status"] == "dry_run"
     assert github.issue_calls == [("owner/repo", 42, 3)]
     assert captured["pr"]["linked_issues"] == [
-        {"number": 42, "title": "Crash on save", "body": "It crashes.", "state": "open"},
+        {
+            "number": 42,
+            "title": "Crash on save",
+            "body": "It crashes.",
+            "state": "open",
+        },
     ]
 
 
@@ -1806,8 +2102,11 @@ def test_worker_linked_issue_failure_degrades_to_no_context(tmp_path, monkeypatc
 
     monkeypatch.setattr("delivery.worker.review_pr", capture_review)
     worker = DeliveryWorker(
-        store, cast(GitHubApp, github), _settings(),
-        budget_usd="0.01", max_completion_tokens=100,
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
     )
     result = worker.run_once(worker_id="test", now=time.time())
     assert result is not None and result["status"] == "dry_run"
@@ -1822,7 +2121,10 @@ def test_worker_poll_records_finding_identity(tmp_path, monkeypatch):
     assert len(key) == 16
     # Stable across comments of the same finding kind, distinct otherwise.
     assert _finding_identity({**_STORED_FINDING, "line": 99})[0] == key
-    assert _finding_identity({**_STORED_FINDING, "body": "**[minor] Other**\n\nx"})[0] != key
+    assert (
+        _finding_identity({**_STORED_FINDING, "body": "**[minor] Other**\n\nx"})[0]
+        != key
+    )
 
 
 def test_worker_feeds_feedback_memory_into_review(tmp_path, monkeypatch):
@@ -1831,9 +2133,14 @@ def test_worker_feeds_feedback_memory_into_review(tmp_path, monkeypatch):
 
     def record(comment_id, sentiment, count, key, title):
         store.record_feedback(
-            repo="owner/repo", number=17, comment_id=comment_id,
-            sentiment=sentiment, reaction_count=count,
-            finding_key=key, path="src/a.py", finding_title=title,
+            repo="owner/repo",
+            number=17,
+            comment_id=comment_id,
+            sentiment=sentiment,
+            reaction_count=count,
+            finding_key=key,
+            path="src/a.py",
+            finding_title=title,
         )
 
     record(301, "positive", 3, "key-win", "Useful check")
@@ -1850,22 +2157,38 @@ def test_worker_feeds_feedback_memory_into_review(tmp_path, monkeypatch):
 
     monkeypatch.setattr("delivery.worker.review_pr", capture_review)
     worker = DeliveryWorker(
-        store, cast(GitHubApp, FakeGitHub()), _settings(),
-        budget_usd="0.01", max_completion_tokens=100,
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
     )
     result = worker.run_once(worker_id="test", now=time.time())
     assert result is not None and result["status"] == "dry_run"
     assert captured["pr"]["feedback_memory"] == [
-        {"path": "src/a.py", "finding_title": "Noisy check", "signal": "often-refuted",
-         "positive": 0, "negative": 4},
-        {"path": "src/a.py", "finding_title": "Useful check", "signal": "confirmed-useful",
-         "positive": 3, "negative": 1},
+        {
+            "path": "src/a.py",
+            "finding_title": "Noisy check",
+            "signal": "often-refuted",
+            "positive": 0,
+            "negative": 4,
+        },
+        {
+            "path": "src/a.py",
+            "finding_title": "Useful check",
+            "signal": "confirmed-useful",
+            "positive": 3,
+            "negative": 1,
+        },
     ]
 
 
 def _stored(path, line, title):
-    return {"path": path, "line": line,
-            "body": f"**[major/correctness] {title}**\n\nbody text"}
+    return {
+        "path": path,
+        "line": line,
+        "body": f"**[major/correctness] {title}**\n\nbody text",
+    }
 
 
 def test_find_addressed_matches_by_location_or_title():
@@ -1877,8 +2200,8 @@ def test_find_addressed_matches_by_location_or_title():
         _stored("src/a.py", 100, "Moved"),
     ]
     new = [
-        _stored("src/a.py", 12, "Retitled bug"),   # location match (±3)
-        _stored("src/a.py", 80, "Moved"),          # title match, moved line
+        _stored("src/a.py", 12, "Retitled bug"),  # location match (±3)
+        _stored("src/a.py", 80, "Moved"),  # title match, moved line
     ]
     assert find_addressed(prior, new, "a" * 40) == [
         {"path": "src/a.py", "line": 50, "title": "Gone", "head_sha": "a" * 40},
@@ -1892,8 +2215,11 @@ def test_worker_annotates_addressed_prior_findings_in_result(tmp_path, monkeypat
     job = _job(store)
     monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
     worker = DeliveryWorker(
-        store, cast(GitHubApp, FakeGitHub()), _settings(),
-        budget_usd="0.01", max_completion_tokens=100,
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
     )
     result = worker.run_once(worker_id="test", now=time.time())
     assert result is not None and result["status"] == "dry_run"
@@ -1906,12 +2232,16 @@ def test_worker_annotates_addressed_prior_findings_in_result(tmp_path, monkeypat
 def test_review_body_includes_addressed_section_and_keeps_default(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     worker = DeliveryWorker(
-        store, cast(GitHubApp, FakeGitHub()), _settings(),
-        budget_usd="0.01", max_completion_tokens=100,
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
         comment_body="Pascal at your service 🐶\n\n",
     )
-    addressed = [{"path": "src/a.py", "line": 50, "title": "Old bug",
-                  "head_sha": "a" * 40}]
+    addressed = [
+        {"path": "src/a.py", "line": 50, "title": "Old bug", "head_sha": "a" * 40}
+    ]
     body = worker._review_body(
         {"summary": "Update.", "addressed": addressed}, "COMMENT"
     )
@@ -1936,8 +2266,12 @@ def _enqueue_mode(store, pass_mode):
     return store.enqueue_review(
         delivery_id=f"delivery-{pass_mode}",
         payload_sha256="a" * 64,
-        repo="owner/repo", number=17, head_sha="a" * 40,
-        installation_id=3, prompt_version=PROMPT_VERSION, pass_mode=pass_mode,
+        repo="owner/repo",
+        number=17,
+        head_sha="a" * 40,
+        installation_id=3,
+        prompt_version=PROMPT_VERSION,
+        pass_mode=pass_mode,
     )
 
 
@@ -1953,8 +2287,11 @@ def test_worker_executes_claimed_pass_mode(tmp_path, monkeypatch):
 
     monkeypatch.setattr("delivery.worker.review_pr", capture_review)
     worker = DeliveryWorker(
-        store, cast(GitHubApp, FakeGitHub()), _settings(pass_mode="single"),
-        budget_usd="0.01", max_completion_tokens=100,
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(pass_mode="single"),
+        budget_usd="0.01",
+        max_completion_tokens=100,
     )
     result = worker.run_once(worker_id="test", now=time.time())
     assert result is not None and result["status"] == "dry_run"
@@ -1973,8 +2310,11 @@ def test_worker_single_claim_falls_back_to_env_pass_mode(tmp_path, monkeypatch):
 
     monkeypatch.setattr("delivery.worker.review_pr", capture_review)
     worker = DeliveryWorker(
-        store, cast(GitHubApp, FakeGitHub()), _settings(pass_mode="experts"),
-        budget_usd="0.01", max_completion_tokens=100,
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(pass_mode="experts"),
+        budget_usd="0.01",
+        max_completion_tokens=100,
     )
     result = worker.run_once(worker_id="test", now=time.time())
     assert result is not None and result["status"] == "dry_run"
@@ -1995,8 +2335,11 @@ def test_worker_blocks_unknown_claimed_pass_mode(tmp_path, monkeypatch):
 
     monkeypatch.setattr("delivery.worker.review_pr", fail_review)
     worker = DeliveryWorker(
-        store, cast(GitHubApp, FakeGitHub()), _settings(),
-        budget_usd="0.01", max_completion_tokens=100,
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
     )
     result = worker.run_once(worker_id="test", now=time.time())
     assert result is not None and result["status"] == "blocked"
@@ -2005,10 +2348,15 @@ def test_worker_blocks_unknown_claimed_pass_mode(tmp_path, monkeypatch):
 def _seed_ready_result(store, *, comments, rejected):
     job = _job(store)
     result = {
-        "repo": "owner/repo", "number": 17, "head_sha": "a" * 40,
-        "prompt_version": PROMPT_VERSION, "summary": "",
-        "comments": comments, "rejected_comments": rejected,
-        "attestation": {"valid": True}, "outcome": "ready",
+        "repo": "owner/repo",
+        "number": 17,
+        "head_sha": "a" * 40,
+        "prompt_version": PROMPT_VERSION,
+        "summary": "",
+        "comments": comments,
+        "rejected_comments": rejected,
+        "attestation": {"valid": True},
+        "outcome": "ready",
     }
     store.save_review_result(job.job_id, f"marker-{job.job_id}", result, state="ready")
     return job
@@ -2024,8 +2372,12 @@ def test_worker_resume_never_approves_when_findings_were_rejected(
     )
     github = ConversationalGitHub()
     worker = DeliveryWorker(
-        store, cast(GitHubApp, github), _settings(),
-        budget_usd="0.01", max_completion_tokens=100, dry_run=False,
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
     )
     result = worker.run_once(worker_id="test", now=time.time())
     assert result is not None and result["status"] == "no_comments"
@@ -2038,18 +2390,36 @@ def test_worker_resume_approves_only_truly_clean_result(tmp_path, monkeypatch):
     events = []
 
     class RecordingGitHub(ConversationalGitHub):
-        def create_review(self, repo, number, installation_id, *, commit_id,
-                          body, comments, event="COMMENT"):
+        def create_review(
+            self,
+            repo,
+            number,
+            installation_id,
+            *,
+            commit_id,
+            body,
+            comments,
+            event="COMMENT",
+        ):
             events.append(event)
             return super().create_review(
-                repo, number, installation_id, commit_id=commit_id,
-                body=body, comments=comments, event=event,
+                repo,
+                number,
+                installation_id,
+                commit_id=commit_id,
+                body=body,
+                comments=comments,
+                event=event,
             )
 
     github = RecordingGitHub()
     worker = DeliveryWorker(
-        store, cast(GitHubApp, github), _settings(),
-        budget_usd="0.01", max_completion_tokens=100, dry_run=False,
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
     )
     result = worker.run_once(worker_id="test", now=time.time())
     assert result is not None and result["status"] == "posted"
@@ -2059,22 +2429,31 @@ def test_worker_resume_approves_only_truly_clean_result(tmp_path, monkeypatch):
 def test_claim_lease_not_born_expired_after_slow_drain(tmp_path, monkeypatch):
     """Regression #980: claim sampled after drain, not at tick start."""
     import time as _time
+
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     _job(store)
     worker = DeliveryWorker(
-        store, cast(GitHubApp, FakeGitHub()), _settings(),
-        budget_usd="0.01", max_completion_tokens=100, lease_seconds=0.2,
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        lease_seconds=0.2,
     )
+
     def slow_drain():
         _time.sleep(0.6)
+
     monkeypatch.setattr(worker, "_drain_commands", slow_drain)
     monkeypatch.setattr(worker, "_maybe_prune_retention", lambda current: None)
     monkeypatch.setattr(worker, "_record_heartbeat", lambda wid, cur: None)
     # Capture claim lease_until via _run_claimed stub
     seen = {}
+
     def fake_run(claim, current):
         seen["claim"] = claim
         return {"status": "dry_run"}
+
     monkeypatch.setattr(worker, "_run_claimed", fake_run)
     result = worker.run_once(worker_id="test")  # now=None -> fresh sample
     assert result is not None
@@ -2112,8 +2491,12 @@ def test_worker_renews_lease_during_long_review(tmp_path, monkeypatch):
 
     monkeypatch.setattr("delivery.worker.review_pr", slow_review)
     worker = DeliveryWorker(
-        store, cast(GitHubApp, FakeGitHub()), _settings(),
-        budget_usd="0.01", max_completion_tokens=100, lease_seconds=0.3,
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        lease_seconds=0.3,
     )
     result = worker.run_once(worker_id="test", now=_time.time())
     assert result is not None and result["status"] == "dry_run"
@@ -2126,26 +2509,35 @@ def test_lease_renewal_retries_next_tick_after_transient_failure(tmp_path, monke
     import time as _time
     import types as _types
     import delivery.worker as worker_mod
+
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     attempt_times = []
     calls = {"n": 0}
+
     def flaky_renew(job_id, lease_token, **kw):
         calls["n"] += 1
         attempt_times.append(_time.monotonic())
         if calls["n"] <= 2:
             raise RuntimeError("database is locked")
         return True
+
     store.renew_lease = flaky_renew
     worker = DeliveryWorker(
-        store, cast(GitHubApp, FakeGitHub()), _settings(),
-        budget_usd="0.01", max_completion_tokens=100, lease_seconds=1.2,
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        lease_seconds=1.2,
     )
     # interval = 0.4s; slice = min(0.4, _HEARTBEAT_REFRESH_S=30) = 0.4.
     # Shrink heartbeat slice so retries distinguishable from interval.
     monkeypatch.setattr(worker_mod, "_HEARTBEAT_REFRESH_S", 0.05)
     claim = _types.SimpleNamespace(job_id="job-x", lease_token="tok")
     stop = threading.Event()
-    thread = threading.Thread(target=worker._renew_lease_loop, args=(claim, stop), daemon=True)
+    thread = threading.Thread(
+        target=worker._renew_lease_loop, args=(claim, stop), daemon=True
+    )
     thread.start()
     # Wait until 3rd attempt (2 failures + success) lands
     deadline = _time.monotonic() + 5
@@ -2155,7 +2547,9 @@ def test_lease_renewal_retries_next_tick_after_transient_failure(tmp_path, monke
     thread.join(timeout=5)
     assert calls["n"] >= 3
     # Retry gaps: with fix next_renewal = now+slice(0.05) -> gap1, gap2 << interval(0.4)
-    gaps = [attempt_times[i+1]-attempt_times[i] for i in range(len(attempt_times)-1)]
+    gaps = [
+        attempt_times[i + 1] - attempt_times[i] for i in range(len(attempt_times) - 1)
+    ]
     assert gaps and max(gaps[:2]) < 0.35, gaps
 
 
@@ -2182,8 +2576,12 @@ def test_lease_renewal_loop_stops_at_max_total_age(tmp_path, monkeypatch):
     # loop still exits via the deadline when renewals succeed/fail.
     monkeypatch.setattr(worker_mod, "_MAX_TOTAL_LEASE_S", 2.0)
     worker = DeliveryWorker(
-        store, cast(GitHubApp, FakeGitHub()), _settings(),
-        budget_usd="0.01", max_completion_tokens=100, lease_seconds=0.06,
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        lease_seconds=0.06,
     )
     claim = _types.SimpleNamespace(job_id="job-x", lease_token="tok")
     stop = threading.Event()
@@ -2217,8 +2615,12 @@ def test_lease_renewal_loop_warns_on_persistent_failure(tmp_path, monkeypatch, c
     # loop still exits via the deadline when renewals succeed/fail.
     monkeypatch.setattr(worker_mod, "_MAX_TOTAL_LEASE_S", 2.0)
     worker = DeliveryWorker(
-        store, cast(GitHubApp, FakeGitHub()), _settings(),
-        budget_usd="0.01", max_completion_tokens=100, lease_seconds=0.06,
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        lease_seconds=0.06,
     )
     claim = _types.SimpleNamespace(job_id="job-x", lease_token="tok")
     stop = threading.Event()
@@ -2244,8 +2646,12 @@ def test_worker_finish_reports_lease_lost_to_stale_worker(tmp_path, monkeypatch)
 
     github = ConversationalGitHub()
     worker = DeliveryWorker(
-        store, cast(GitHubApp, github), _settings(),
-        budget_usd="0.01", max_completion_tokens=100, dry_run=False,
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
     )
     prior = store.get_review_result(job.job_id)
     result = worker._resume(stale, prior, now=1002.0)
@@ -2259,8 +2665,11 @@ def test_worker_finish_helper_true_for_current_owner(tmp_path):
     claim = store.claim_next(worker_id="w1", now=1000.0, lease_seconds=1800.0)
     assert claim is not None
     worker = DeliveryWorker(
-        store, cast(GitHubApp, FakeGitHub()), _settings(),
-        budget_usd="0.01", max_completion_tokens=100,
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
     )
     assert worker._finish(claim, now=1001.0, state="complete") is True
 
@@ -2276,8 +2685,11 @@ def test_worker_records_verify_failed_in_result(tmp_path, monkeypatch):
 
     monkeypatch.setattr("delivery.worker.review_pr", flagging_review)
     worker = DeliveryWorker(
-        store, cast(GitHubApp, FakeGitHub()), _settings(),
-        budget_usd="0.01", max_completion_tokens=100,
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
     )
     result = worker.run_once(worker_id="test", now=time.time())
     assert result is not None and result["status"] == "dry_run"
@@ -2305,8 +2717,11 @@ def test_worker_threads_rpc_cap_for_split_pass_modes(tmp_path, monkeypatch):
 
         monkeypatch.setattr("delivery.worker.review_pr", capture_review)
         worker = DeliveryWorker(
-            store, cast(GitHubApp, FakeGitHub()), _settings(pass_mode=mode),
-            budget_usd="0.30", max_completion_tokens=100,
+            store,
+            cast(GitHubApp, FakeGitHub()),
+            _settings(pass_mode=mode),
+            budget_usd="0.30",
+            max_completion_tokens=100,
         )
         result = worker.run_once(worker_id="test", now=time.time())
         assert result is not None and result["status"] == "dry_run", mode
@@ -2319,10 +2734,12 @@ def test_worker_fetches_contract_context_from_base_sha(tmp_path, monkeypatch):
     """#27: config-named in-repo contracts ride along as prompt context."""
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     _job(store)
-    github = RepoRulesGitHub(files={
-        ".pascal/review.toml": 'context_files = ["@file:openapi.yaml"]\n',
-        "openapi.yaml": "openapi: 3.0.0\n",
-    })
+    github = RepoRulesGitHub(
+        files={
+            ".pascal/review.toml": 'context_files = ["@file:openapi.yaml"]\n',
+            "openapi.yaml": "openapi: 3.0.0\n",
+        }
+    )
     captured = {}
     worker = _repo_rules_worker(store, github, monkeypatch, captured)
     result = worker.run_once(worker_id="test", now=time.time())
@@ -2337,8 +2754,11 @@ def test_review_body_renders_walkthrough_extras(tmp_path):
     """#28: effort/merge_risk render above findings; bogus values ignored."""
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     worker = DeliveryWorker(
-        store, cast(GitHubApp, FakeGitHub()), _settings(),
-        budget_usd="0.01", max_completion_tokens=100,
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
         comment_body="Pascal at your service 🐶\n\n",
     )
     body = worker._review_body(
@@ -2360,12 +2780,9 @@ def test_review_body_renders_walkthrough_extras(tmp_path):
         "## Proof\n\nNo proof attached in the PR description.\n\n"
         "Pascal at your service 🐶\n\n"
     )
-    body = worker._review_body(
-        {"effort": True, "merge_risk": "low"}, "COMMENT"
-    )
+    body = worker._review_body({"effort": True, "merge_risk": "low"}, "COMMENT")
     assert body == (
-        "## Review details\n\n- **Merge risk:** low\n\n"
-        "Pascal at your service 🐶\n\n"
+        "## Review details\n\n- **Merge risk:** low\n\nPascal at your service 🐶\n\n"
     )
 
 
@@ -2410,7 +2827,8 @@ def test_worker_skips_content_free_cross_repo_hits(tmp_path, monkeypatch):
     result = worker.run_once(worker_id="test", now=time.time())
     assert result is not None and result["status"] == "dry_run"
     cross_repo = [
-        c for c in captured["pr"]["contracts"]
+        c
+        for c in captured["pr"]["contracts"]
         if c["source"].startswith("owner/sibling:")
     ]
     # The real hit past three unusable ones still reaches the prompt...
@@ -2511,7 +2929,15 @@ def test_worker_prepends_summary_to_posted_review_body(tmp_path, monkeypatch):
 
     class SummarizingGitHub(FakeGitHub):
         def create_review(
-            self, repo, number, installation_id, *, commit_id, body, comments, event="COMMENT"
+            self,
+            repo,
+            number,
+            installation_id,
+            *,
+            commit_id,
+            body,
+            comments,
+            event="COMMENT",
         ) -> int:
             self.create_count += 1
             self.bodies.append(body)
@@ -2540,12 +2966,16 @@ def test_worker_prepends_summary_to_posted_review_body(tmp_path, monkeypatch):
 
     assert result is not None and result["status"] == "posted"
     body = github.bodies[0]
-    assert body.startswith("## Intent\n\nAdds the refund flow and tightens auth.\n\n## Proof\n\n")
+    assert body.startswith(
+        "## Intent\n\nAdds the refund flow and tightens auth.\n\n## Proof\n\n"
+    )
     assert "Pascal at your service 🐶\n\n" in body
     assert "<!-- pascal:" in body  # idempotency marker preserved
 
 
-@pytest.mark.parametrize("comment_body", ["Pascal at your service 🐶", "Pascal at your service 🐶\n\n\n"])
+@pytest.mark.parametrize(
+    "comment_body", ["Pascal at your service 🐶", "Pascal at your service 🐶\n\n\n"]
+)
 def test_worker_never_glues_idempotency_marker_to_body(
     tmp_path, monkeypatch, comment_body
 ):
@@ -2556,7 +2986,15 @@ def test_worker_never_glues_idempotency_marker_to_body(
 
     class SummarizingGitHub(FakeGitHub):
         def create_review(
-            self, repo, number, installation_id, *, commit_id, body, comments, event="COMMENT"
+            self,
+            repo,
+            number,
+            installation_id,
+            *,
+            commit_id,
+            body,
+            comments,
+            event="COMMENT",
         ) -> int:
             self.create_count += 1
             self.bodies.append(body)
@@ -2567,8 +3005,12 @@ def test_worker_never_glues_idempotency_marker_to_body(
     github.bodies = []
     monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
     worker = DeliveryWorker(
-        store, cast(GitHubApp, github), _settings(),
-        budget_usd="0.01", max_completion_tokens=100, dry_run=False,
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
         comment_body=comment_body,
     )
     result = worker.run_once(worker_id="test", now=time.time())
@@ -2598,8 +3040,10 @@ def test_worker_stores_summary_in_dry_run_result(tmp_path, monkeypatch):
     result = worker.run_once(worker_id="test", now=time.time())
 
     assert result is not None and result["status"] == "dry_run"
-    assert store.get_review_result(job.job_id)["result"]["summary"] == "Dry-run summary text."
-
+    assert (
+        store.get_review_result(job.job_id)["result"]["summary"]
+        == "Dry-run summary text."
+    )
 
 
 def test_signed_webhook_flows_through_queue_to_dry_run_result(tmp_path, monkeypatch):
@@ -2674,7 +3118,9 @@ def _main_env(monkeypatch, tmp_path, **overrides):
     monkeypatch.setattr(sys, "argv", ["worker.py"])
 
 
-@pytest.mark.parametrize("bad_budget", ["abc", "-5", "0", "inf", "nan", "1e999", "1E+999999", "9" * 5000])
+@pytest.mark.parametrize(
+    "bad_budget", ["abc", "-5", "0", "inf", "nan", "1e999", "1E+999999", "9" * 5000]
+)
 def test_main_malformed_budget_exits_cleanly_not_traceback(
     monkeypatch, tmp_path, bad_budget
 ):
@@ -2757,8 +3203,12 @@ def test_run_once_records_worker_heartbeat(tmp_path):
     fresh (no false positive on an empty queue)."""
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     worker = DeliveryWorker(
-        store, FakeGitHub(), _settings(),
-        budget_usd="1.00", max_completion_tokens=100, dry_run=True,
+        store,
+        FakeGitHub(),
+        _settings(),
+        budget_usd="1.00",
+        max_completion_tokens=100,
+        dry_run=True,
     )
     assert worker.run_once(now=5000.0) is None  # empty queue
     live = store.worker_liveness(now=5005.0)
@@ -2777,8 +3227,12 @@ def test_renewal_loop_keeps_heartbeat_fresh_during_long_job(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     store.record_worker_heartbeat("review-worker", now=time.time() - 3600.0)
     worker = DeliveryWorker(
-        store, cast(GitHubApp, FakeGitHub()), _settings(),
-        budget_usd="0.01", max_completion_tokens=100, lease_seconds=0.3,
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        lease_seconds=0.3,
     )
     # A claimed job so renew_lease succeeds instead of exiting the loop.
     job = _job(store)
@@ -2811,8 +3265,11 @@ def test_poll_sleep_keeps_heartbeat_fresh_at_long_poll_interval(tmp_path, monkey
     The inter-tick sleep must be sliced and refresh the heartbeat."""
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     worker = DeliveryWorker(
-        store, cast(GitHubApp, FakeGitHub()), _settings(),
-        budget_usd="0.01", max_completion_tokens=100,
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
     )
     sleeps: list[float] = []
     phase = {"n": 0}
@@ -2826,8 +3283,7 @@ def test_poll_sleep_keeps_heartbeat_fresh_at_long_poll_interval(tmp_path, monkey
         if len(sleeps) == 3:
             raise KeyboardInterrupt
         if phase["n"] == 2:
-            store.record_worker_heartbeat(
-                "review-worker", now=time.time() - 3600.0)
+            store.record_worker_heartbeat("review-worker", now=time.time() - 3600.0)
 
     monkeypatch.setattr("delivery.worker.time.sleep", fake_sleep)
     # Phase 1: single long sleep (pre-fix shape) — drain 3 sleeps.
@@ -2887,14 +3343,21 @@ def test_feedback_memory_budget_covers_serialized_entries(tmp_path):
     class StubStore:
         def feedback_memory(self, repo):
             return [
-                {"path": "src/long/module/name.py", "finding_title": "t" * 33,
-                 "positive": 10, "negative": 0}
+                {
+                    "path": "src/long/module/name.py",
+                    "finding_title": "t" * 33,
+                    "positive": 10,
+                    "negative": 0,
+                }
                 for _ in range(100)
             ]
 
     worker = DeliveryWorker(
-        cast(DeliveryStore, StubStore()), cast(GitHubApp, FakeGitHub()),
-        _settings(), budget_usd="0.01", max_completion_tokens=100,
+        cast(DeliveryStore, StubStore()),
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
     )
     entries = worker._feedback_memory(claim)
     assert entries
@@ -2912,16 +3375,17 @@ def test_cross_repo_budget_covers_serialized_entries(tmp_path, monkeypatch):
     class ManyHitsGitHub(RepoRulesGitHub):
         def search_code(self, repo, query, installation_id):
             return [
-                {"path": f"src/caller{i}.py", "snippet": "s" * 400}
-                for i in range(3)
+                {"path": f"src/caller{i}.py", "snippet": "s" * 400} for i in range(3)
             ]
 
     github = ManyHitsGitHub(
         files={".pascal/review.toml": 'linked_repos = ["owner/sibling"]\n'},
-        pull_files=[{
-            "filename": "src/a.py",
-            "patch": f"@@ -1 +1,10 @@\n{defs}\n",
-        }],
+        pull_files=[
+            {
+                "filename": "src/a.py",
+                "patch": f"@@ -1 +1,10 @@\n{defs}\n",
+            }
+        ],
     )
     captured = {}
     worker = _repo_rules_worker(store, github, monkeypatch, captured)
@@ -2954,7 +3418,9 @@ def test_find_addressed_compares_full_normalized_titles():
     assert find_addressed(prior_case, new_case, "b" * 40) == []
 
 
-def test_worker_skip_and_always_review_labels_match_case_insensitively(tmp_path, monkeypatch):
+def test_worker_skip_and_always_review_labels_match_case_insensitively(
+    tmp_path, monkeypatch
+):
     """Regression #604: label matching was exact-case on both sides —
     a 'Go-Away' GitHub label never matched config skip_labels
     ['go-away'], so the PR was reviewed despite its skip label (and
@@ -2973,8 +3439,11 @@ def test_worker_skip_and_always_review_labels_match_case_insensitively(tmp_path,
         files={".pascal/review.toml": config_toml}, labels=["Go-Away"]
     )
     worker = DeliveryWorker(
-        store, cast(GitHubApp, github), _settings(),
-        budget_usd="0.01", max_completion_tokens=100,
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
     )
     result = worker.run_once(worker_id="test", now=time.time())
     assert result is not None and result["status"] == "skipped"
@@ -2989,8 +3458,11 @@ def test_worker_skip_and_always_review_labels_match_case_insensitively(tmp_path,
         labels=["Go-Away", "MUST-REVIEW"],
     )
     worker2 = DeliveryWorker(
-        store2, cast(GitHubApp, github2), _settings(),
-        budget_usd="0.01", max_completion_tokens=100,
+        store2,
+        cast(GitHubApp, github2),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
     )
     result2 = worker2.run_once(worker_id="test", now=time.time())
     assert result2 is not None and result2["status"] == "dry_run"
@@ -3012,15 +3484,23 @@ def test_definite_validation_rejection_blocks_immediately(tmp_path, monkeypatch,
         def create_review(self, *args, **kwargs) -> int:
             self.create_count += 1
             raise HTTPError(
-                "https://api.github.com/reviews", code, "bad payload", Message(), None,
+                "https://api.github.com/reviews",
+                code,
+                "bad payload",
+                Message(),
+                None,
             )
 
     github = RejectingGitHub()
     monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
     worker = DeliveryWorker(
-        store, cast(GitHubApp, github), _settings(),
-        budget_usd="0.01", max_completion_tokens=100,
-        dry_run=False, lease_seconds=10,
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+        lease_seconds=10,
     )
     now = time.time()
     first = worker.run_once(worker_id="first", now=now)
@@ -3042,7 +3522,9 @@ class _UpdateFakeGitHub(FakeGitHub):
         self.compare_error = compare_error
         self.compare_calls = []
 
-    def compare_pull_files(self, repo, number, installation_id, prev_head_sha, head_sha):
+    def compare_pull_files(
+        self, repo, number, installation_id, prev_head_sha, head_sha
+    ):
         self.compare_calls.append((prev_head_sha, head_sha))
         if self.compare_error is not None:
             raise self.compare_error
@@ -3060,8 +3542,10 @@ def _seed_prior_posted(store, prior_head="b" * 40):
         prompt_version=PROMPT_VERSION,
     )
     store.save_review_result(
-        prior_job.job_id, "marker-prior",
-        {"summary": "old", "comments": []}, state="ready",
+        prior_job.job_id,
+        "marker-prior",
+        {"summary": "old", "comments": []},
+        state="ready",
     )
     store.mark_review_posted(prior_job.job_id, "marker-prior", 7)
     return prior_job
@@ -3085,12 +3569,13 @@ def test_followup_review_scopes_summary_to_update_diff(tmp_path, monkeypatch):
     update = [{"filename": "src/a.py", "patch": "@@ -1 +1 @@\n-x\n+y"}]
     github = _UpdateFakeGitHub(update_files=update)
     seen = []
-    monkeypatch.setattr(
-        "delivery.worker.review_pr", _capturing_review(store, seen)
-    )
+    monkeypatch.setattr("delivery.worker.review_pr", _capturing_review(store, seen))
     worker = DeliveryWorker(
-        store, cast(GitHubApp, github), _settings(),
-        budget_usd="0.01", max_completion_tokens=100,
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
     )
     result = worker.run_once(worker_id="test", now=time.time())
     assert result is not None and result["status"] == "dry_run"
@@ -3110,12 +3595,13 @@ def test_followup_compare_failure_falls_back_to_full_summary(tmp_path, monkeypat
     _seed_prior_posted(store)
     github = _UpdateFakeGitHub(compare_error=RuntimeError("compare down"))
     seen = []
-    monkeypatch.setattr(
-        "delivery.worker.review_pr", _capturing_review(store, seen)
-    )
+    monkeypatch.setattr("delivery.worker.review_pr", _capturing_review(store, seen))
     worker = DeliveryWorker(
-        store, cast(GitHubApp, github), _settings(),
-        budget_usd="0.01", max_completion_tokens=100,
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
     )
     result = worker.run_once(worker_id="test", now=time.time())
     assert result is not None and result["status"] == "dry_run"
@@ -3134,12 +3620,13 @@ def test_first_round_review_has_no_update_scope(tmp_path, monkeypatch):
         update_files=[{"filename": "src/a.py", "patch": "@@ -1 +1 @@\n-x\n+y"}]
     )
     seen = []
-    monkeypatch.setattr(
-        "delivery.worker.review_pr", _capturing_review(store, seen)
-    )
+    monkeypatch.setattr("delivery.worker.review_pr", _capturing_review(store, seen))
     worker = DeliveryWorker(
-        store, cast(GitHubApp, github), _settings(),
-        budget_usd="0.01", max_completion_tokens=100,
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
     )
     result = worker.run_once(worker_id="test", now=time.time())
     assert result is not None and result["status"] == "dry_run"
@@ -3199,9 +3686,7 @@ def test_review_body_renders_intent_and_proof_sections():
     assert "## Proof" not in bad
     assert bad.startswith("Approved.")
     # Malformed proof under a valid intent must not leak either.
-    bad2 = worker._review_body(
-        {"intent": "Real intent.", "proof": True}, "COMMENT"
-    )
+    bad2 = worker._review_body({"intent": "Real intent.", "proof": True}, "COMMENT")
     assert "True" not in bad2
     assert "No proof attached in the PR description." in bad2
     # Proof without intent still renders (reviewer finding).
@@ -3273,8 +3758,11 @@ def test_label_skipped_pr_pays_only_for_the_config_fetch(tmp_path, monkeypatch):
         labels=["skip-review"],
     )
     worker = DeliveryWorker(
-        store, cast(GitHubApp, github), _settings(),
-        budget_usd="0.01", max_completion_tokens=100,
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
     )
     result = worker.run_once(worker_id="test", now=time.time())
     assert result is not None and result["status"] == "skipped"
@@ -3306,9 +3794,7 @@ def test_valid_spend_attempt_rejects_unhashable_limit_parameter():
 
     assert _valid_spend_attempt(_valid_attempt_details()) is True
     assert (
-        _valid_spend_attempt(
-            _valid_attempt_details(completion_limit_parameter=[])
-        )
+        _valid_spend_attempt(_valid_attempt_details(completion_limit_parameter=[]))
         is False
     )
     assert (
@@ -3413,8 +3899,11 @@ def test_review_body_escapes_marker_injection_via_intent_proof_and_path():
             "intent": f"Fixes it. {marker}",
             "proof": f"- evidence {marker}",
             "addressed": [
-                {"path": f"x.py`\n\n{marker}\n\n## Forged", "line": 3,
-                 "title": f"Done {marker}"},
+                {
+                    "path": f"x.py`\n\n{marker}\n\n## Forged",
+                    "line": 3,
+                    "title": f"Done {marker}",
+                },
             ],
         },
         "COMMENT",
@@ -3423,10 +3912,7 @@ def test_review_body_escapes_marker_injection_via_intent_proof_and_path():
     assert "<!-- pascal:" not in body
     # No forged section heading: every line starting with ## is one
     # of Pascal's own (Intent/Proof/Addressed).
-    assert all(
-        not line.startswith("## Forged")
-        for line in body.splitlines()
-    )
+    assert all(not line.startswith("## Forged") for line in body.splitlines())
     # the real marker still appends cleanly at the end (the _deliver join)
     posted = body.rstrip("\n") + "\n\n" + marker
     assert posted.endswith(marker)
@@ -3449,8 +3935,12 @@ def test_slow_explain_handler_renews_claim_no_duplicate_reply(tmp_path, monkeypa
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     _seed_stored_review(store, [_STORED_FINDING])
     store.record_command(
-        repo="owner/repo", number=17, installation_id=3,
-        command="explain", argument="1", actor="alice",
+        repo="owner/repo",
+        number=17,
+        installation_id=3,
+        command="explain",
+        argument="1",
+        actor="alice",
     )
     monkeypatch.setattr(store, "_COMMAND_LEASE_S", 0.6)
     clock = {"now": 1000.0}
@@ -3474,12 +3964,20 @@ def test_slow_explain_handler_renews_claim_no_duplicate_reply(tmp_path, monkeypa
     github_a = SlowGitHub()
     github_b = ConversationalGitHub()
     worker_a = DeliveryWorker(
-        store, cast(GitHubApp, github_a), _settings(),
-        budget_usd="0.01", max_completion_tokens=100, dry_run=False,
+        store,
+        cast(GitHubApp, github_a),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
     )
     worker_b = DeliveryWorker(
-        store, cast(GitHubApp, github_b), _settings(),
-        budget_usd="0.01", max_completion_tokens=100, dry_run=False,
+        store,
+        cast(GitHubApp, github_b),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
     )
     github_a.other_worker = worker_b
     worker_a._drain_commands()
@@ -3507,8 +4005,12 @@ def test_worker_resume_blocks_non_object_stored_result(tmp_path, payload):
         conn.close()
     github = ConversationalGitHub()
     worker = DeliveryWorker(
-        store, cast(GitHubApp, github), _settings(),
-        budget_usd="0.01", max_completion_tokens=100, dry_run=False,
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
     )
     result = worker.run_once(worker_id="test", now=time.time())
     assert result is not None and result["status"] == "blocked"
@@ -3533,8 +4035,11 @@ def test_repo_context_unusable_rows_do_not_starve_valid_files(tmp_path, monkeypa
             return f"// {path}"
 
     worker = DeliveryWorker(
-        store, cast(GitHubApp, ContextGitHub()), _settings(repo_context=True),
-        budget_usd="0.01", max_completion_tokens=100,
+        store,
+        cast(GitHubApp, ContextGitHub()),
+        _settings(repo_context=True),
+        budget_usd="0.01",
+        max_completion_tokens=100,
     )
     claim = store.claim_next(worker_id="w")
     assert claim is not None
@@ -3546,13 +4051,10 @@ def test_repo_context_unusable_rows_do_not_starve_valid_files(tmp_path, monkeypa
     assert "context" in files[-1]
 
     # Control: 21 usable rows — the smallest patch still misses the cap.
-    files = [
-        {"filename": f"src/f{i}.py", "patch": "p" * (100 - i)}
-        for i in range(21)
-    ]
+    files = [{"filename": f"src/f{i}.py", "patch": "p" * (100 - i)} for i in range(21)]
     worker._add_repo_context(claim, files)
-    assert "context" in files[0]          # largest patch kept
-    assert "context" not in files[-1]     # smallest patch beyond the cap
+    assert "context" in files[0]  # largest patch kept
+    assert "context" not in files[-1]  # smallest patch beyond the cap
 
 
 def test_attestation_invalid_when_spend_blocked_by_breach(tmp_path):
@@ -3565,36 +4067,49 @@ def test_attestation_invalid_when_spend_blocked_by_breach(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     job = _job(store)
     worker = DeliveryWorker(
-        store, cast(GitHubApp, FakeGitHub()), _settings(),
-        budget_usd="0.01", max_completion_tokens=100,
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
     )
     store.set_review_budget(job.job_id, "0.01")
     claim = SimpleNamespace(
-        job_id=job.job_id, repo="owner/repo", number=17,
-        head_sha="a" * 40, prompt_version=PROMPT_VERSION,
+        job_id=job.job_id,
+        repo="owner/repo",
+        number=17,
+        head_sha="a" * 40,
+        prompt_version=PROMPT_VERSION,
     )
     det = {
-        "model": "model-x", "provider": "ProviderX", "prompt_tokens": 10,
-        "completion_tokens": 4, "max_prompt_tokens": 1000,
+        "model": "model-x",
+        "provider": "ProviderX",
+        "prompt_tokens": 10,
+        "completion_tokens": 4,
+        "max_prompt_tokens": 1000,
         "max_completion_tokens": 100,
         "completion_limit_parameter": "max_completion_tokens",
         "attestation_valid": True,
     }
     store.reserve_attempt(job.job_id, "good", "0.001")
     store.record_attempt_response(
-        job.job_id, "good", {"generation_id": "g1", "response_content": "[]"})
-    store.settle_attempt(job.job_id, "good", "0.0005",
-                         details=dict(det, actual_cost_usd="0.0005"))
+        job.job_id, "good", {"generation_id": "g1", "response_content": "[]"}
+    )
+    store.settle_attempt(
+        job.job_id, "good", "0.0005", details=dict(det, actual_cost_usd="0.0005")
+    )
     # Control: settled-only spend attests valid.
     assert worker._attestation(claim)["valid"] is True
     assert store.spend_state(job.job_id)["blocked"] is False
 
     store.reserve_attempt(job.job_id, "overrun", "0.001")
     store.record_attempt_response(
-        job.job_id, "overrun", {"generation_id": "g2", "response_content": "[]"})
+        job.job_id, "overrun", {"generation_id": "g2", "response_content": "[]"}
+    )
     with pytest.raises(BudgetExceeded):
-        store.settle_attempt(job.job_id, "overrun", "0.002",
-                             details=dict(det, actual_cost_usd="0.002"))
+        store.settle_attempt(
+            job.job_id, "overrun", "0.002", details=dict(det, actual_cost_usd="0.002")
+        )
     assert store.spend_state(job.job_id)["blocked"] is True
     assert worker._attestation(claim)["valid"] is False
 
@@ -3617,12 +4132,11 @@ def test_valid_spend_attempt_rejects_invalid_attestation():
     from delivery.worker import _valid_spend_attempt
 
     assert _valid_spend_attempt(_valid_attempt_details()) is True
-    assert _valid_spend_attempt(
-        _valid_attempt_details(attestation_valid=False)) is False
-    assert _valid_spend_attempt(
-        _valid_attempt_details(attestation_valid=1)) is False
-    assert _valid_spend_attempt(
-        _valid_attempt_details(attestation_valid=None)) is False
+    assert (
+        _valid_spend_attempt(_valid_attempt_details(attestation_valid=False)) is False
+    )
+    assert _valid_spend_attempt(_valid_attempt_details(attestation_valid=1)) is False
+    assert _valid_spend_attempt(_valid_attempt_details(attestation_valid=None)) is False
 
 
 def test_attestation_invalid_with_outstanding_reservation(tmp_path):
@@ -3633,26 +4147,37 @@ def test_attestation_invalid_with_outstanding_reservation(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     job = _job(store)
     worker = DeliveryWorker(
-        store, cast(GitHubApp, FakeGitHub()), _settings(),
-        budget_usd="0.01", max_completion_tokens=100,
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
     )
     store.set_review_budget(job.job_id, "0.01")
     claim = SimpleNamespace(
-        job_id=job.job_id, repo="owner/repo", number=17,
-        head_sha="a" * 40, prompt_version=PROMPT_VERSION,
+        job_id=job.job_id,
+        repo="owner/repo",
+        number=17,
+        head_sha="a" * 40,
+        prompt_version=PROMPT_VERSION,
     )
     det = {
-        "model": "model-x", "provider": "ProviderX", "prompt_tokens": 10,
-        "completion_tokens": 4, "max_prompt_tokens": 1000,
+        "model": "model-x",
+        "provider": "ProviderX",
+        "prompt_tokens": 10,
+        "completion_tokens": 4,
+        "max_prompt_tokens": 1000,
         "max_completion_tokens": 100,
         "completion_limit_parameter": "max_completion_tokens",
         "attestation_valid": True,
     }
     store.reserve_attempt(job.job_id, "good", "0.001")
     store.record_attempt_response(
-        job.job_id, "good", {"generation_id": "g1", "response_content": "[]"})
-    store.settle_attempt(job.job_id, "good", "0.0005",
-                         details=dict(det, actual_cost_usd="0.0005"))
+        job.job_id, "good", {"generation_id": "g1", "response_content": "[]"}
+    )
+    store.settle_attempt(
+        job.job_id, "good", "0.0005", details=dict(det, actual_cost_usd="0.0005")
+    )
     # Control: no outstanding reservation attests valid.
     assert worker._attestation(claim)["valid"] is True
     assert store.spend_state(job.job_id)["reserved_usd"] == "0"
@@ -3678,11 +4203,12 @@ def test_deliver_blocks_non_dict_attestation_instead_of_crashing(tmp_path):
         store = DeliveryStore(tmp_path / f"att-{type(corrupt).__name__}.sqlite3")
         job = _job(store)
         result = {
-            "repo": "owner/repo", "number": 17, "head_sha": "a" * 40,
-            "prompt_version": PROMPT_VERSION, "summary": "s",
-            "comments": [
-                {"path": "src/a.py", "line": 1, "side": "RIGHT", "body": "b"}
-            ],
+            "repo": "owner/repo",
+            "number": 17,
+            "head_sha": "a" * 40,
+            "prompt_version": PROMPT_VERSION,
+            "summary": "s",
+            "comments": [{"path": "src/a.py", "line": 1, "side": "RIGHT", "body": "b"}],
             "rejected_comments": [],
             "attestation": copy.deepcopy(corrupt),
             "outcome": "ready",
@@ -3692,8 +4218,12 @@ def test_deliver_blocks_non_dict_attestation_instead_of_crashing(tmp_path):
         )
         github = FakeGitHub()
         worker = DeliveryWorker(
-            store, cast(GitHubApp, github), _settings(),
-            budget_usd="0.01", max_completion_tokens=100, dry_run=False,
+            store,
+            cast(GitHubApp, github),
+            _settings(),
+            budget_usd="0.01",
+            max_completion_tokens=100,
+            dry_run=False,
         )
         outcome = worker.run_once(worker_id="test", now=time.time())
         assert outcome is not None and outcome["status"] == "blocked", corrupt
@@ -3718,11 +4248,11 @@ def test_deliver_blocks_missing_head_sha_instead_of_crashing(tmp_path):
         store = DeliveryStore(tmp_path / f"sha-{tag}.sqlite3")
         job = _job(store)
         result = {
-            "repo": "owner/repo", "number": 17,
-            "prompt_version": PROMPT_VERSION, "summary": "s",
-            "comments": [
-                {"path": "src/a.py", "line": 1, "side": "RIGHT", "body": "b"}
-            ],
+            "repo": "owner/repo",
+            "number": 17,
+            "prompt_version": PROMPT_VERSION,
+            "summary": "s",
+            "comments": [{"path": "src/a.py", "line": 1, "side": "RIGHT", "body": "b"}],
             "rejected_comments": [],
             "attestation": {"valid": True},
             "outcome": "ready",
@@ -3734,8 +4264,12 @@ def test_deliver_blocks_missing_head_sha_instead_of_crashing(tmp_path):
         )
         github = FakeGitHub()
         worker = DeliveryWorker(
-            store, cast(GitHubApp, github), _settings(),
-            budget_usd="0.01", max_completion_tokens=100, dry_run=False,
+            store,
+            cast(GitHubApp, github),
+            _settings(),
+            budget_usd="0.01",
+            max_completion_tokens=100,
+            dry_run=False,
         )
         outcome = worker.run_once(worker_id="test", now=time.time())
         assert outcome is not None and outcome["status"] == "blocked", corrupt
@@ -3766,6 +4300,7 @@ class _PostingGitHub(FakeGitHub):
             {"id": 42, "body": body, "commit_id": commit_id, "comments": comments}
         )
         return 42
+
 
 def test_worker_ctor_rejects_non_string_review_bodies(tmp_path):
     """Regression #876: the ctor never type-checked review_body /
@@ -3807,6 +4342,7 @@ def test_worker_ctor_rejects_non_string_review_bodies(tmp_path):
         review_body="approve body",
         comment_body="comment body",
     )
+
 
 def test_deliver_builds_body_before_claiming_the_post(tmp_path, monkeypatch):
     """Regression #876: _deliver claimed the one-shot POST
@@ -3893,11 +4429,14 @@ def test_non_finite_spend_details_block_instead_of_crashing_the_save(
         store.set_review_budget(job.job_id, "0.01")
         store.reserve_attempt(job.job_id, "model-attempt", "0.001")
         store.record_attempt_response(
-            job.job_id, "model-attempt",
+            job.job_id,
+            "model-attempt",
             {"generation_id": "gen-test", "response_content": "[]"},
         )
         store.settle_attempt(
-            job.job_id, "model-attempt", "0.0005",
+            job.job_id,
+            "model-attempt",
+            "0.0005",
             details=_valid_attempt_details()["details"],
         )
         # Rewrite the persisted details with the non-finite literal
@@ -3908,12 +4447,13 @@ def test_non_finite_spend_details_block_instead_of_crashing_the_save(
                 (_json.dumps(details), job.job_id),
             )
 
-        monkeypatch.setattr(
-            "delivery.worker.review_pr", lambda *a, **kw: []
-        )
+        monkeypatch.setattr("delivery.worker.review_pr", lambda *a, **kw: [])
         worker = DeliveryWorker(
-            store, cast(GitHubApp, FakeGitHub()), _settings(),
-            budget_usd="0.01", max_completion_tokens=100,
+            store,
+            cast(GitHubApp, FakeGitHub()),
+            _settings(),
+            budget_usd="0.01",
+            max_completion_tokens=100,
         )
         outcome = worker.run_once(worker_id="test", now=time.time())
         assert outcome is not None and outcome["status"] == "blocked", (
@@ -3945,13 +4485,18 @@ def test_review_command_with_bool_pr_number_is_rejected(tmp_path):
             tmp_path / f"num-{cmd_number}-{type(bad_number).__name__}.sqlite3"
         )
         store.record_command(
-            repo="owner/repo", number=cmd_number, installation_id=3,
-            command="review", actor="alice",
+            repo="owner/repo",
+            number=cmd_number,
+            installation_id=3,
+            command="review",
+            actor="alice",
         )
         worker = DeliveryWorker(
             store,
             cast(GitHubApp, _CorruptHeadGitHub("a" * 40, number=bad_number)),
-            _settings(), budget_usd="0.01", max_completion_tokens=100,
+            _settings(),
+            budget_usd="0.01",
+            max_completion_tokens=100,
         )
         assert worker.run_once(worker_id="test", now=time.time()) is None, bad_number
         assert store.pending_commands() == [], bad_number
@@ -3987,14 +4532,22 @@ def test_review_command_with_invalid_head_sha_is_consumed_not_poisoned(tmp_path)
     no infinite retry). (Mutation-verified: dropping the shape
     check re-poisons this test.)"""
     for bad_sha in ("", "   ", "abc123", "z" * 40, "a" * 39, "a" * 41, 123, None):
-        store = DeliveryStore(tmp_path / f"cmd-{type(bad_sha).__name__}-{len(str(bad_sha))}.sqlite3")
+        store = DeliveryStore(
+            tmp_path / f"cmd-{type(bad_sha).__name__}-{len(str(bad_sha))}.sqlite3"
+        )
         store.record_command(
-            repo="owner/repo", number=17, installation_id=3,
-            command="review", actor="alice",
+            repo="owner/repo",
+            number=17,
+            installation_id=3,
+            command="review",
+            actor="alice",
         )
         worker = DeliveryWorker(
-            store, cast(GitHubApp, _CorruptHeadGitHub(bad_sha)), _settings(),
-            budget_usd="0.01", max_completion_tokens=100,
+            store,
+            cast(GitHubApp, _CorruptHeadGitHub(bad_sha)),
+            _settings(),
+            budget_usd="0.01",
+            max_completion_tokens=100,
         )
         assert worker.run_once(worker_id="test", now=time.time()) is None, bad_sha
         assert store.pending_commands() == [], bad_sha  # consumed, not released
@@ -4008,7 +4561,9 @@ def test_lease_seconds_rejects_a_bool_text_or_non_positive(tmp_path, bad):
     """#1285: the sibling knobs reject bool and non-numbers; lease_seconds must too."""
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
 
-    with pytest.raises(ValueError, match="lease_seconds must be a finite positive number"):
+    with pytest.raises(
+        ValueError, match="lease_seconds must be a finite positive number"
+    ):
         DeliveryWorker(
             store,
             cast(GitHubApp, FakeGitHub()),
@@ -4051,26 +4606,37 @@ def test_attestation_sanitizes_top_level_non_finite_details(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     job = _job(store)
     worker = DeliveryWorker(
-        store, cast(GitHubApp, FakeGitHub()), _settings(),
-        budget_usd="0.01", max_completion_tokens=100,
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
     )
     store.set_review_budget(job.job_id, "0.01")
     claim = SimpleNamespace(
-        job_id=job.job_id, repo="owner/repo", number=17,
-        head_sha="a" * 40, prompt_version=PROMPT_VERSION,
+        job_id=job.job_id,
+        repo="owner/repo",
+        number=17,
+        head_sha="a" * 40,
+        prompt_version=PROMPT_VERSION,
     )
     det = {
-        "model": "model-x", "provider": "ProviderX", "prompt_tokens": 10,
-        "completion_tokens": 4, "max_prompt_tokens": 1000,
+        "model": "model-x",
+        "provider": "ProviderX",
+        "prompt_tokens": 10,
+        "completion_tokens": 4,
+        "max_prompt_tokens": 1000,
         "max_completion_tokens": 100,
         "completion_limit_parameter": "max_completion_tokens",
         "attestation_valid": True,
     }
     store.reserve_attempt(job.job_id, "good", "0.001")
     store.record_attempt_response(
-        job.job_id, "good", {"generation_id": "g1", "response_content": "[]"})
-    store.settle_attempt(job.job_id, "good", "0.0005",
-                         details=dict(det, actual_cost_usd="0.0005"))
+        job.job_id, "good", {"generation_id": "g1", "response_content": "[]"}
+    )
+    store.settle_attempt(
+        job.job_id, "good", "0.0005", details=dict(det, actual_cost_usd="0.0005")
+    )
     # Poison the persisted details the way a legacy #873 row looks:
     # json.loads accepts Infinity/NaN literals, so the row reads back
     # with non-finite floats.
@@ -4119,12 +4685,18 @@ def test_review_command_on_draft_pr_enqueues_allow_draft_job(tmp_path):
     False) on the same draft head stays stale."""
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     store.record_command(
-        repo="owner/repo", number=17, installation_id=3,
-        command="review", actor="alice",
+        repo="owner/repo",
+        number=17,
+        installation_id=3,
+        command="review",
+        actor="alice",
     )
     worker = DeliveryWorker(
-        store, cast(GitHubApp, _DraftGitHub(True)), _settings(),
-        budget_usd="0.01", max_completion_tokens=100,
+        store,
+        cast(GitHubApp, _DraftGitHub(True)),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
     )
     # Drain via the same path run_once uses for commands (claim_next
     # would otherwise claim the enqueued job in the same drain).
@@ -4141,15 +4713,22 @@ def test_webhook_job_on_draft_pr_stays_stale(tmp_path):
     still not reviewable (webhook ingestion stays draft-blind)."""
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     store.enqueue_review(
-        delivery_id="d1", payload_sha256="0" * 64, repo="owner/repo",
-        number=17, head_sha="a" * 40, installation_id=3,
+        delivery_id="d1",
+        payload_sha256="0" * 64,
+        repo="owner/repo",
+        number=17,
+        head_sha="a" * 40,
+        installation_id=3,
         prompt_version="v-test",
     )
     claim = store.claim_next(worker_id="probe")
     assert claim is not None and claim.allow_draft is False
     worker = DeliveryWorker(
-        store, cast(GitHubApp, _DraftGitHub(True)), _settings(),
-        budget_usd="0.01", max_completion_tokens=100,
+        store,
+        cast(GitHubApp, _DraftGitHub(True)),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
     )
     try:
         worker._current_pr(claim)
@@ -4167,8 +4746,12 @@ def test_explicit_draft_review_upgrades_deduped_webhook_job(tmp_path):
 
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     first = store.enqueue_review(
-        delivery_id="d1", payload_sha256="0" * 64, repo="owner/repo",
-        number=17, head_sha="b" * 40, installation_id=3,
+        delivery_id="d1",
+        payload_sha256="0" * 64,
+        repo="owner/repo",
+        number=17,
+        head_sha="b" * 40,
+        installation_id=3,
         prompt_version="v-test",
     )
     # Simulate draft-blocked terminal state for the webhook job.
@@ -4180,9 +4763,14 @@ def test_explicit_draft_review_upgrades_deduped_webhook_job(tmp_path):
     conn.commit()
     conn.close()
     second = store.enqueue_review(
-        delivery_id="command:c1", payload_sha256="1" * 64,
-        repo="owner/repo", number=17, head_sha="b" * 40,
-        installation_id=3, prompt_version="v-test", allow_draft=True,
+        delivery_id="command:c1",
+        payload_sha256="1" * 64,
+        repo="owner/repo",
+        number=17,
+        head_sha="b" * 40,
+        installation_id=3,
+        prompt_version="v-test",
+        allow_draft=True,
     )
     assert second.job_id == first.job_id and second.created is False
     claim = store.claim_next(worker_id="probe")
@@ -4197,9 +4785,14 @@ def test_explicit_draft_review_requeues_already_tagged_blocked_job(tmp_path):
 
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     first = store.enqueue_review(
-        delivery_id="d1", payload_sha256="0" * 64, repo="owner/repo",
-        number=17, head_sha="c" * 40, installation_id=3,
-        prompt_version="v-test", allow_draft=True,
+        delivery_id="d1",
+        payload_sha256="0" * 64,
+        repo="owner/repo",
+        number=17,
+        head_sha="c" * 40,
+        installation_id=3,
+        prompt_version="v-test",
+        allow_draft=True,
     )
     conn = sqlite3.connect(store.path)
     conn.execute(
@@ -4209,9 +4802,14 @@ def test_explicit_draft_review_requeues_already_tagged_blocked_job(tmp_path):
     conn.commit()
     conn.close()
     store.enqueue_review(
-        delivery_id="command:c2", payload_sha256="2" * 64,
-        repo="owner/repo", number=17, head_sha="c" * 40,
-        installation_id=3, prompt_version="v-test", allow_draft=True,
+        delivery_id="command:c2",
+        payload_sha256="2" * 64,
+        repo="owner/repo",
+        number=17,
+        head_sha="c" * 40,
+        installation_id=3,
+        prompt_version="v-test",
+        allow_draft=True,
     )
     claim = store.claim_next(worker_id="probe")
     assert claim is not None and claim.job_id == first.job_id
@@ -4223,12 +4821,18 @@ def test_review_command_with_non_bool_draft_is_dropped(tmp_path):
     rejected by identity, not equality — no doomed job enqueued."""
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     store.record_command(
-        repo="owner/repo", number=17, installation_id=3,
-        command="review", actor="alice",
+        repo="owner/repo",
+        number=17,
+        installation_id=3,
+        command="review",
+        actor="alice",
     )
     worker = DeliveryWorker(
-        store, cast(GitHubApp, _DraftGitHub(1)), _settings(),
-        budget_usd="0.01", max_completion_tokens=100,
+        store,
+        cast(GitHubApp, _DraftGitHub(1)),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
     )
     worker._drain_commands(limit=5)
     assert store.pending_commands() == []
@@ -4294,8 +4898,11 @@ def test_reconcile_enqueues_missed_open_pr_head(tmp_path, monkeypatch):
     github = ReconcilingGitHub([_open_pull(99, "c" * 40)])
     monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
     worker = DeliveryWorker(
-        store, cast(GitHubApp, github), _settings(),
-        budget_usd="0.01", max_completion_tokens=100,
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
     )
     t0 = time.time()
     worker.run_once(worker_id="test", now=t0)
@@ -4310,18 +4917,23 @@ def test_reconcile_is_idempotent_and_skips_draft_closed_and_junk(tmp_path):
     draft/closed/malformed records are skipped, never enqueued."""
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     _job(store)
-    github = ReconcilingGitHub([
-        _open_pull(99, "c" * 40),
-        _open_pull(100, "d" * 40, draft=True),
-        _open_pull(101, "e" * 40, state="closed"),
-        _open_pull(True, "f" * 40),
-        _open_pull(102, "not-a-sha"),
-        "junk",
-        {"number": 103},
-    ])
+    github = ReconcilingGitHub(
+        [
+            _open_pull(99, "c" * 40),
+            _open_pull(100, "d" * 40, draft=True),
+            _open_pull(101, "e" * 40, state="closed"),
+            _open_pull(True, "f" * 40),
+            _open_pull(102, "not-a-sha"),
+            "junk",
+            {"number": 103},
+        ]
+    )
     worker = DeliveryWorker(
-        store, cast(GitHubApp, github), _settings(),
-        budget_usd="0.01", max_completion_tokens=100,
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
     )
     t0 = time.time()
     worker._maybe_reconcile(t0)
@@ -4344,8 +4956,11 @@ def test_reconcile_cadence_and_failure_degrade(tmp_path):
     _job(store)
     github = ReconcilingGitHub(RuntimeError("api down"))
     worker = DeliveryWorker(
-        store, cast(GitHubApp, github), _settings(),
-        budget_usd="0.01", max_completion_tokens=100,
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
     )
     t0 = time.time()
     worker._maybe_reconcile(t0)
@@ -4388,14 +5003,22 @@ def test_reconcile_rotates_window_beyond_first_twenty(tmp_path):
     for i in range(25):
         # Distinct timestamps: repo-00 most recent ... repo-24 oldest.
         store.enqueue_review(
-            delivery_id=f"seed-{i}", payload_sha256="a" * 64,
-            repo=f"owner/repo-{i:02d}", number=1, head_sha="a" * 40,
-            installation_id=3, prompt_version="v15", pass_mode="single",
+            delivery_id=f"seed-{i}",
+            payload_sha256="a" * 64,
+            repo=f"owner/repo-{i:02d}",
+            number=1,
+            head_sha="a" * 40,
+            installation_id=3,
+            prompt_version="v15",
+            pass_mode="single",
         )
     github = _ListFakeGitHub({})
     worker = DeliveryWorker(
-        store, cast(GitHubApp, github), _settings(),
-        budget_usd="0.01", max_completion_tokens=100,
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
     )
     t = time.time()
     worker._maybe_reconcile(t)
@@ -4418,8 +5041,11 @@ def test_reconcile_non_list_response_is_failed_pass(tmp_path):
     _job(store)
     github = _ListFakeGitHub({"owner/repo": {"not": "a list"}})
     worker = DeliveryWorker(
-        store, cast(GitHubApp, github), _settings(),
-        budget_usd="0.01", max_completion_tokens=100,
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
     )
     t0 = time.time()
     worker._maybe_reconcile(t0)
@@ -4432,13 +5058,14 @@ def test_reconcile_enqueue_cap_stops_listing_remaining_repos(tmp_path):
     repos whose heads could not be enqueued anyway."""
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     store.known_repos = lambda: [("owner/a", 3), ("owner/b", 3)]
-    pulls = [
-        _open_pull(i, f"{i:040x}") for i in range(1, 102)
-    ]
+    pulls = [_open_pull(i, f"{i:040x}") for i in range(1, 102)]
     github = _ListFakeGitHub({"owner/a": pulls, "owner/b": [_open_pull(999, "f" * 40)]})
     worker = DeliveryWorker(
-        store, cast(GitHubApp, github), _settings(),
-        budget_usd="0.01", max_completion_tokens=100,
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
     )
     worker._maybe_reconcile(time.time())
     assert github.list_calls == [("owner/a", 3)]
@@ -4459,8 +5086,11 @@ def test_reconcile_known_repos_failure_schedules_bounded_retry(tmp_path, monkeyp
     monkeypatch.setattr(store, "known_repos", boom)
     github = _ListFakeGitHub({})
     worker = DeliveryWorker(
-        store, cast(GitHubApp, github), _settings(),
-        budget_usd="0.01", max_completion_tokens=100,
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
     )
     t0 = 10_000.0
     worker._maybe_reconcile(t0)

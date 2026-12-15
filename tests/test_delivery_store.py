@@ -26,7 +26,7 @@ def _enqueue(
     head_sha="a" * 40,
     installation_id=3,
     prompt_version="v5",
-    pass_mode="single"
+    pass_mode="single",
 ):
     return store.enqueue_review(
         delivery_id=delivery_id,
@@ -43,8 +43,13 @@ def _enqueue(
 def test_commands_are_recorded_drained_once_and_validated(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     command_id = store.record_command(
-        repo="owner/repo", number=17, installation_id=3, command="explain",
-        argument="2", actor="alice", source_comment_id=42,
+        repo="owner/repo",
+        number=17,
+        installation_id=3,
+        command="explain",
+        argument="2",
+        actor="alice",
+        source_comment_id=42,
     )
     pending = store.pending_commands()
     assert [c["command_id"] for c in pending] == [command_id]
@@ -53,9 +58,13 @@ def test_commands_are_recorded_drained_once_and_validated(tmp_path):
     assert store.mark_command_processed(command_id) is False  # already processed
     assert store.pending_commands() == []
     with pytest.raises(ValueError):
-        store.record_command(repo="owner/repo", number=17, installation_id=3, command="merge")
+        store.record_command(
+            repo="owner/repo", number=17, installation_id=3, command="merge"
+        )
     with pytest.raises(ValueError):
-        store.record_command(repo="not-a-repo", number=17, installation_id=3, command="review")
+        store.record_command(
+            repo="not-a-repo", number=17, installation_id=3, command="review"
+        )
 
 
 @pytest.mark.parametrize("source_kind", [None, "issue_comment"])
@@ -63,9 +72,16 @@ def test_command_recording_is_idempotent_per_source_comment(tmp_path, source_kin
     # Kindless rows never dedupe (#346: the partial unique index only
     # covers rows carrying both id and kind); kinded rows do.
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
-    kwargs = dict(repo="owner/repo", number=17, installation_id=3,
-                  command="explain", argument="1", actor="alice",
-                  source_comment_id=42, source_kind=source_kind)
+    kwargs = dict(
+        repo="owner/repo",
+        number=17,
+        installation_id=3,
+        command="explain",
+        argument="1",
+        actor="alice",
+        source_comment_id=42,
+        source_kind=source_kind,
+    )
     first = store.record_command(**kwargs)
     second = store.record_command(**kwargs)  # redelivered webhook
     if source_kind is None:
@@ -83,11 +99,17 @@ def test_command_dedupe_scopes_to_comment_kind(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     common = dict(repo="owner/repo", installation_id=3, source_comment_id=555)
     issue_cmd = store.record_command(
-        number=17, command="review", source_kind="issue_comment", **common,
+        number=17,
+        command="review",
+        source_kind="issue_comment",
+        **common,
     )
     review_cmd = store.record_command(
-        number=18, command="explain", argument="1",
-        source_kind="pull_request_review_comment", **common,
+        number=18,
+        command="explain",
+        argument="1",
+        source_kind="pull_request_review_comment",
+        **common,
     )
     assert review_cmd != issue_cmd
     pending = store.pending_commands(limit=5)
@@ -97,13 +119,22 @@ def test_command_dedupe_scopes_to_comment_kind(tmp_path):
         (18, "explain", "pull_request_review_comment"),
     ]
     # Redelivery of the same kind+id still returns the original id.
-    assert store.record_command(
-        number=17, command="review", source_kind="issue_comment", **common,
-    ) == issue_cmd
+    assert (
+        store.record_command(
+            number=17,
+            command="review",
+            source_kind="issue_comment",
+            **common,
+        )
+        == issue_cmd
+    )
     assert len(store.pending_commands(limit=5)) == 2
     with pytest.raises(ValueError, match="source comment kind"):
         store.record_command(
-            number=17, command="review", source_kind="bogus", **common,
+            number=17,
+            command="review",
+            source_kind="bogus",
+            **common,
         )
 
 
@@ -135,16 +166,30 @@ def test_command_source_kind_migrates_legacy_rows(tmp_path):
     pending = store.pending_commands()
     assert [p["source_kind"] for p in pending] == ["issue_comment"]
     # The other namespace's id 555 now queues instead of colliding.
-    assert store.record_command(
-        repo="owner/repo", number=18, installation_id=3, command="explain",
-        argument="1", source_comment_id=555,
-        source_kind="pull_request_review_comment",
-    ) != "legacy-1"
+    assert (
+        store.record_command(
+            repo="owner/repo",
+            number=18,
+            installation_id=3,
+            command="explain",
+            argument="1",
+            source_comment_id=555,
+            source_kind="pull_request_review_comment",
+        )
+        != "legacy-1"
+    )
     # And the legacy row still dedupes within its backfilled kind.
-    assert store.record_command(
-        repo="owner/repo", number=17, installation_id=3, command="review",
-        source_comment_id=555, source_kind="issue_comment",
-    ) == "legacy-1"
+    assert (
+        store.record_command(
+            repo="owner/repo",
+            number=17,
+            installation_id=3,
+            command="review",
+            source_comment_id=555,
+            source_kind="issue_comment",
+        )
+        == "legacy-1"
+    )
 
 
 def test_command_source_kind_migration_repairs_interrupted_swap(tmp_path):
@@ -183,15 +228,29 @@ def test_command_source_kind_migration_repairs_interrupted_swap(tmp_path):
     assert store.pending_commands()[0]["source_kind"] == "issue_comment"
     # The kind-scoped index replaced the old one: the other namespace
     # queues, and upserts stop erroring with an unmatched conflict target.
-    assert store.record_command(
-        repo="owner/repo", number=18, installation_id=3, command="explain",
-        argument="1", source_comment_id=555,
-        source_kind="pull_request_review_comment",
-    ) != "legacy-1"
-    assert store.record_command(
-        repo="owner/repo", number=17, installation_id=3, command="review",
-        source_comment_id=555, source_kind="issue_comment",
-    ) == "legacy-1"
+    assert (
+        store.record_command(
+            repo="owner/repo",
+            number=18,
+            installation_id=3,
+            command="explain",
+            argument="1",
+            source_comment_id=555,
+            source_kind="pull_request_review_comment",
+        )
+        != "legacy-1"
+    )
+    assert (
+        store.record_command(
+            repo="owner/repo",
+            number=17,
+            installation_id=3,
+            command="review",
+            source_comment_id=555,
+            source_kind="issue_comment",
+        )
+        == "legacy-1"
+    )
     # Re-running init on the repaired DB is a stable no-op.
     DeliveryStore(path)
     assert len(store.pending_commands(limit=5)) == 2
@@ -200,7 +259,10 @@ def test_command_source_kind_migration_repairs_interrupted_swap(tmp_path):
 def test_command_claim_lease_excludes_concurrent_workers(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     command_id = store.record_command(
-        repo="owner/repo", number=17, installation_id=3, command="review",
+        repo="owner/repo",
+        number=17,
+        installation_id=3,
+        command="review",
     )
     assert store.claim_command(command_id, "token-a", now=1000.0) is True
     assert store.claim_command(command_id, "token-b", now=1001.0) is False
@@ -209,11 +271,17 @@ def test_command_claim_lease_excludes_concurrent_workers(tmp_path):
     assert store.mark_command_processed(command_id, claim_token="token-b") is False
     assert store.release_command(command_id, "token-a") is True
     assert store.claim_command(command_id, "token-b", now=1002.0) is True
-    assert store.mark_command_processed(command_id, claim_token="token-b", now=1003.0) is True
+    assert (
+        store.mark_command_processed(command_id, claim_token="token-b", now=1003.0)
+        is True
+    )
     assert store.pending_commands(now=1004.0) == []
     # An expired lease (crashed worker) becomes reclaimable.
     other = store.record_command(
-        repo="owner/repo", number=18, installation_id=3, command="review",
+        repo="owner/repo",
+        number=18,
+        installation_id=3,
+        command="review",
     )
     assert store.claim_command(other, "token-a", now=1000.0) is True
     assert store.claim_command(other, "token-b", now=1000.0 + 301.0) is True
@@ -221,12 +289,27 @@ def test_command_claim_lease_excludes_concurrent_workers(tmp_path):
 
 def test_feedback_upserts_reaction_counts(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
-    store.record_feedback(repo="owner/repo", number=17, comment_id=9,
-                          sentiment="positive", reaction_count=2)
-    store.record_feedback(repo="owner/repo", number=17, comment_id=9,
-                          sentiment="positive", reaction_count=5)
-    store.record_feedback(repo="owner/repo", number=17, comment_id=9,
-                          sentiment="negative", reaction_count=1)
+    store.record_feedback(
+        repo="owner/repo",
+        number=17,
+        comment_id=9,
+        sentiment="positive",
+        reaction_count=2,
+    )
+    store.record_feedback(
+        repo="owner/repo",
+        number=17,
+        comment_id=9,
+        sentiment="positive",
+        reaction_count=5,
+    )
+    store.record_feedback(
+        repo="owner/repo",
+        number=17,
+        comment_id=9,
+        sentiment="negative",
+        reaction_count=1,
+    )
     # feedback_for was deleted (#388): read the rows back via SQL.
     with sqlite3.connect(tmp_path / "delivery.sqlite3") as conn:
         rows = conn.execute(
@@ -236,8 +319,13 @@ def test_feedback_upserts_reaction_counts(tmp_path):
         ).fetchall()
     assert rows == [(9, "negative", 1), (9, "positive", 5)]
     with pytest.raises(ValueError):
-        store.record_feedback(repo="owner/repo", number=17, comment_id=9,
-                              sentiment="meh", reaction_count=1)
+        store.record_feedback(
+            repo="owner/repo",
+            number=17,
+            comment_id=9,
+            sentiment="meh",
+            reaction_count=1,
+        )
 
 
 def test_feedback_memory_aggregates_by_finding_key(tmp_path):
@@ -245,9 +333,14 @@ def test_feedback_memory_aggregates_by_finding_key(tmp_path):
 
     def record(number, comment_id, sentiment, count, key):
         store.record_feedback(
-            repo="owner/repo", number=number, comment_id=comment_id,
-            sentiment=sentiment, reaction_count=count,
-            finding_key=key, path="src/a.py", finding_title="Bug",
+            repo="owner/repo",
+            number=number,
+            comment_id=comment_id,
+            sentiment=sentiment,
+            reaction_count=count,
+            finding_key=key,
+            path="src/a.py",
+            finding_title="Bug",
         )
 
     # Same finding across two PRs/comments: 3 positive, 1 negative total.
@@ -257,18 +350,32 @@ def test_feedback_memory_aggregates_by_finding_key(tmp_path):
     # Below the min_total threshold: excluded.
     record(17, 203, "positive", 1, "key-b")
     # No finding identity (pre-#18 rows): never in the memory window.
-    store.record_feedback(repo="owner/repo", number=17, comment_id=204,
-                          sentiment="positive", reaction_count=9)
+    store.record_feedback(
+        repo="owner/repo",
+        number=17,
+        comment_id=204,
+        sentiment="positive",
+        reaction_count=9,
+    )
 
     memory = store.feedback_memory("owner/repo")
-    assert memory == [{
-        "finding_key": "key-a", "path": "src/a.py", "finding_title": "Bug",
-        "positive": 3, "negative": 1,
-    }]
+    assert memory == [
+        {
+            "finding_key": "key-a",
+            "path": "src/a.py",
+            "finding_title": "Bug",
+            "positive": 3,
+            "negative": 1,
+        }
+    ]
     with pytest.raises(ValueError):
         store.record_feedback(
-            repo="owner/repo", number=17, comment_id=205, sentiment="positive",
-            reaction_count=1, finding_title="x" * 301,
+            repo="owner/repo",
+            number=17,
+            comment_id=205,
+            sentiment="positive",
+            reaction_count=1,
+            finding_title="x" * 301,
         )
 
 
@@ -286,10 +393,16 @@ def test_previous_review_result_excludes_current_head(tmp_path):
 
     prior = store.previous_review_result("owner/repo", 17, exclude_head_sha="d" * 40)
     assert prior == {"head_sha": "c" * 40, "result": {"comments": []}}
-    assert store.previous_review_result(
-        "owner/repo", 17, exclude_head_sha="c" * 40
-    )["head_sha"] == "d" * 40
-    assert store.previous_review_result("owner/repo", 99, exclude_head_sha="d" * 40) is None
+    assert (
+        store.previous_review_result("owner/repo", 17, exclude_head_sha="c" * 40)[
+            "head_sha"
+        ]
+        == "d" * 40
+    )
+    assert (
+        store.previous_review_result("owner/repo", 99, exclude_head_sha="d" * 40)
+        is None
+    )
     with pytest.raises(ValueError):
         store.previous_review_result("owner/repo", 17, exclude_head_sha="nope")
 
@@ -299,27 +412,37 @@ def test_previous_review_result_skips_blocked_and_dry_run(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     posted = _enqueue(store, delivery_id="d-posted", digest="b" * 64, head_sha="b" * 40)
     dry = _enqueue(store, delivery_id="d-dry", digest="c" * 64, head_sha="c" * 40)
-    blocked = _enqueue(store, delivery_id="d-blocked", digest="d" * 64, head_sha="d" * 40)
+    blocked = _enqueue(
+        store, delivery_id="d-blocked", digest="d" * 64, head_sha="d" * 40
+    )
     _save_posted(store, posted, "marker-posted", {"comments": [{"path": "real"}]})
-    store.save_review_result(dry.job_id, "marker-dry", {"comments": [{"path": "dry"}]},
-                             state="dry_run")
-    store.save_review_result(blocked.job_id, "marker-blocked",
-                             {"comments": [{"path": "blocked"}]}, state="blocked")
+    store.save_review_result(
+        dry.job_id, "marker-dry", {"comments": [{"path": "dry"}]}, state="dry_run"
+    )
+    store.save_review_result(
+        blocked.job_id,
+        "marker-blocked",
+        {"comments": [{"path": "blocked"}]},
+        state="blocked",
+    )
 
     # Newest different-head rows are blocked/dry-run: both skipped in
     # favor of the older posted review.
     prior = store.previous_review_result("owner/repo", 17, exclude_head_sha="d" * 40)
     assert prior == {"head_sha": "b" * 40, "result": {"comments": [{"path": "real"}]}}
     # Excluding the posted head too: nothing posted remains.
-    assert store.previous_review_result(
-        "owner/repo", 17, exclude_head_sha="b" * 40
-    ) is None
+    assert (
+        store.previous_review_result("owner/repo", 17, exclude_head_sha="b" * 40)
+        is None
+    )
 
 
 def test_latest_review_comments_reads_newest_posted_result(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     job = _enqueue(store)
-    comments = [{"path": "src/a.py", "line": 1, "body": "**[major] Bug**\n\nIt breaks."}]
+    comments = [
+        {"path": "src/a.py", "line": 1, "body": "**[major] Bug**\n\nIt breaks."}
+    ]
     _save_posted(store, job, "marker-1", {"comments": comments})
     assert store.latest_review_comments("owner/repo", 17) == comments
     assert store.latest_review_comments("owner/repo", 99) == []
@@ -336,7 +459,9 @@ def test_latest_review_comments_skips_dry_run_and_blocked(tmp_path):
         dry.job_id, "marker-dry", {"comments": [{"body": "dry"}]}, state="dry_run"
     )
     store.save_review_result(
-        blocked.job_id, "marker-blocked", {"comments": [{"body": "blocked"}]},
+        blocked.job_id,
+        "marker-blocked",
+        {"comments": [{"body": "blocked"}]},
         state="blocked",
     )
     assert store.latest_review_comments("owner/repo", 17) == [{"body": "posted"}]
@@ -379,19 +504,37 @@ def test_pre_pass_mode_db_migrates_and_allows_two_pass_modes(tmp_path):
 
     # Same head+version in two pass modes now coexist (the #47 scenario).
     single = store.enqueue_review(
-        delivery_id="m1", payload_sha256="a" * 64, repo="owner/repo", number=17,
-        head_sha="b" * 40, installation_id=3, prompt_version="v5", pass_mode="single",
+        delivery_id="m1",
+        payload_sha256="a" * 64,
+        repo="owner/repo",
+        number=17,
+        head_sha="b" * 40,
+        installation_id=3,
+        prompt_version="v5",
+        pass_mode="single",
     )
     per_file = store.enqueue_review(
-        delivery_id="m2", payload_sha256="b" * 64, repo="owner/repo", number=17,
-        head_sha="b" * 40, installation_id=3, prompt_version="v5", pass_mode="per_file",
+        delivery_id="m2",
+        payload_sha256="b" * 64,
+        repo="owner/repo",
+        number=17,
+        head_sha="b" * 40,
+        installation_id=3,
+        prompt_version="v5",
+        pass_mode="per_file",
     )
     assert single.created is True and per_file.created is True
     assert single.job_id != per_file.job_id
     # Same pass_mode again still dedups to the same job.
     again = store.enqueue_review(
-        delivery_id="m3", payload_sha256="c" * 64, repo="owner/repo", number=17,
-        head_sha="b" * 40, installation_id=3, prompt_version="v5", pass_mode="single",
+        delivery_id="m3",
+        payload_sha256="c" * 64,
+        repo="owner/repo",
+        number=17,
+        head_sha="b" * 40,
+        installation_id=3,
+        prompt_version="v5",
+        pass_mode="single",
     )
     assert again.job_id == single.job_id and again.created is False
 
@@ -399,8 +542,14 @@ def test_pre_pass_mode_db_migrates_and_allows_two_pass_modes(tmp_path):
     # sees the already-migrated schema and changes nothing).
     store2 = DeliveryStore(path)
     reopened = store2.enqueue_review(
-        delivery_id="m4", payload_sha256="d" * 64, repo="owner/repo", number=17,
-        head_sha="b" * 40, installation_id=3, prompt_version="v5", pass_mode="per_file",
+        delivery_id="m4",
+        payload_sha256="d" * 64,
+        repo="owner/repo",
+        number=17,
+        head_sha="b" * 40,
+        installation_id=3,
+        prompt_version="v5",
+        pass_mode="per_file",
     )
     assert reopened.job_id == per_file.job_id and reopened.created is False
 
@@ -419,22 +568,27 @@ def test_benchmark_experiment_registration_and_binding(tmp_path):
     """Regression #51: register+bind against a store-created DB, no fixtures."""
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     store.register_spend_cap("campaign", "1.00")
-    assert store.register_benchmark_experiment(
-        "exp-1", "a" * 64, spend_cap_id="campaign"
-    ) is True
+    assert (
+        store.register_benchmark_experiment("exp-1", "a" * 64, spend_cap_id="campaign")
+        is True
+    )
     # Idempotent re-register; conflicting scope is immutable.
-    assert store.register_benchmark_experiment(
-        "exp-1", "a" * 64, spend_cap_id="campaign"
-    ) is False
+    assert (
+        store.register_benchmark_experiment("exp-1", "a" * 64, spend_cap_id="campaign")
+        is False
+    )
     with pytest.raises(SpendSettlementConflict):
         store.register_benchmark_experiment("exp-1", "b" * 64)
     with pytest.raises(KeyError):
         store.register_benchmark_experiment("exp-2", "a" * 64, spend_cap_id="nope")
 
     job = _enqueue(store)
-    assert store.set_review_budget(
-        job.job_id, "0.50", spend_cap_id="campaign", benchmark_experiment_id="exp-1"
-    ) is True
+    assert (
+        store.set_review_budget(
+            job.job_id, "0.50", spend_cap_id="campaign", benchmark_experiment_id="exp-1"
+        )
+        is True
+    )
     store.reserve_attempt(job.job_id, "attempt-1", "0.10")
 
     # Unregistered experiment fails closed with the precise error.
@@ -450,15 +604,24 @@ def test_claim_next_dead_letters_after_max_attempts(tmp_path):
     job = _enqueue(store)
     for t in (100.0, 101.0, 102.0):
         claim = store.claim_next(
-            worker_id="w", now=t, lease_seconds=0.1, max_attempts=3,
+            worker_id="w",
+            now=t,
+            lease_seconds=0.1,
+            max_attempts=3,
         )
         assert claim is not None and claim.job_id == job.job_id
     # Fourth claim: exhausted -> dead-lettered, never returned again.
     dead_lettered: list[DeadLetter] = []
-    assert store.claim_next(
-        worker_id="w", now=103.0, lease_seconds=0.1, max_attempts=3,
-        dead_lettered=dead_lettered,
-    ) is None
+    assert (
+        store.claim_next(
+            worker_id="w",
+            now=103.0,
+            lease_seconds=0.1,
+            max_attempts=3,
+            dead_lettered=dead_lettered,
+        )
+        is None
+    )
     assert [d.job_id for d in dead_lettered] == [job.job_id]
     with sqlite3.connect(path) as conn:
         state = conn.execute(
@@ -484,7 +647,10 @@ def test_claim_next_dead_letter_unblocks_queue(tmp_path):
         conn.commit()
     dead_lettered: list[DeadLetter] = []
     claim = store.claim_next(
-        worker_id="w", now=1000.0, max_attempts=5, dead_lettered=dead_lettered,
+        worker_id="w",
+        now=1000.0,
+        max_attempts=5,
+        dead_lettered=dead_lettered,
     )
     assert claim is not None and claim.job_id == good.job_id
     assert dead_lettered == [
@@ -501,15 +667,20 @@ def test_claim_next_dead_letter_unblocks_queue(tmp_path):
     assert state == "failed"
 
 
-@pytest.mark.parametrize("result_kind,expected_job,expected_result,reported", [
-    ("posted", "complete", "posted", False),
-    ("dry_run", "complete", "dry_run", False),
-    ("blocked", "blocked", "blocked", True),
-    ("posting", "blocked", "blocked", True),
-    ("ready", "blocked", "blocked", True),
-    ("none", "failed", None, True),
-])
-def test_claim_next_exhausted_follows_result_state(tmp_path, result_kind, expected_job, expected_result, reported):
+@pytest.mark.parametrize(
+    "result_kind,expected_job,expected_result,reported",
+    [
+        ("posted", "complete", "posted", False),
+        ("dry_run", "complete", "dry_run", False),
+        ("blocked", "blocked", "blocked", True),
+        ("posting", "blocked", "blocked", True),
+        ("ready", "blocked", "blocked", True),
+        ("none", "failed", None, True),
+    ],
+)
+def test_claim_next_exhausted_follows_result_state(
+    tmp_path, result_kind, expected_job, expected_result, reported
+):
     """Regression #347: exhaustion must not stamp a posted review's job
     failed, nor strand a posting result forever."""
     path = tmp_path / "delivery.sqlite3"
@@ -517,7 +688,9 @@ def test_claim_next_exhausted_follows_result_state(tmp_path, result_kind, expect
     job = _enqueue(store)
     if result_kind != "none":
         state = "ready" if result_kind in ("posted", "posting") else result_kind
-        assert store.save_review_result(job.job_id, "marker-347", {"ok": True}, state=state)
+        assert store.save_review_result(
+            job.job_id, "marker-347", {"ok": True}, state=state
+        )
         if result_kind == "posting":
             assert store.begin_review_post(job.job_id, "marker-347")
         if result_kind == "posted":
@@ -528,9 +701,15 @@ def test_claim_next_exhausted_follows_result_state(tmp_path, result_kind, expect
         )
         conn.commit()
     dead_lettered: list[DeadLetter] = []
-    assert store.claim_next(
-        worker_id="w", now=600.0, max_attempts=5, dead_lettered=dead_lettered,
-    ) is None
+    assert (
+        store.claim_next(
+            worker_id="w",
+            now=600.0,
+            max_attempts=5,
+            dead_lettered=dead_lettered,
+        )
+        is None
+    )
     assert [d.job_id for d in dead_lettered] == ([job.job_id] if reported else [])
     with sqlite3.connect(path) as conn:
         job_state = conn.execute(
@@ -556,8 +735,12 @@ def test_enqueue_rejects_unknown_pass_mode(tmp_path):
         with pytest.raises(ValueError, match="unknown pass_mode"):
             store.enqueue_review(
                 delivery_id=f"bad-{bad}",
-                payload_sha256="a" * 64, repo="owner/repo", number=17,
-                head_sha="a" * 40, installation_id=3, prompt_version="v5",
+                payload_sha256="a" * 64,
+                repo="owner/repo",
+                number=17,
+                head_sha="a" * 40,
+                installation_id=3,
+                prompt_version="v5",
                 pass_mode=bad,
             )
 
@@ -735,10 +918,7 @@ def test_concurrent_attempt_reservations_cannot_overlap_one_review(tmp_path):
 def test_concurrent_review_jobs_share_one_durable_spend_cap(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     store.register_spend_cap("week35", "0.001")
-    jobs = [
-        _enqueue(store, delivery_id=f"delivery-{n}", number=n)
-        for n in (1, 2)
-    ]
+    jobs = [_enqueue(store, delivery_id=f"delivery-{n}", number=n) for n in (1, 2)]
     for job in jobs:
         store.set_review_budget(job.job_id, "0.01", spend_cap_id="week35")
 
@@ -984,21 +1164,37 @@ def test_prune_retention_deletes_only_stale_terminal_rows(tmp_path):
     conn.close()
 
     old_cmd = store.record_command(
-        repo="owner/repo", number=17, installation_id=3, command="review",
-        source_comment_id=101, source_kind="issue_comment",
+        repo="owner/repo",
+        number=17,
+        installation_id=3,
+        command="review",
+        source_comment_id=101,
+        source_kind="issue_comment",
     )
     assert store.mark_command_processed(old_cmd, now=old) is True
     pending_cmd = store.record_command(
-        repo="owner/repo", number=17, installation_id=3, command="explain",
-        argument="2", source_comment_id=102, source_kind="issue_comment",
+        repo="owner/repo",
+        number=17,
+        installation_id=3,
+        command="explain",
+        argument="2",
+        source_comment_id=102,
+        source_kind="issue_comment",
     )
     claimed_cmd = store.record_command(
-        repo="owner/repo", number=17, installation_id=3, command="review",
-        source_comment_id=103, source_kind="issue_comment",
+        repo="owner/repo",
+        number=17,
+        installation_id=3,
+        command="review",
+        source_comment_id=103,
+        source_kind="issue_comment",
     )
     assert store.claim_command(claimed_cmd, "tok", now=old) is True
     conn = sqlite3.connect(store.path)
-    conn.execute("UPDATE pascal_commands SET created_at = ? WHERE command_id = ?", (old, pending_cmd))
+    conn.execute(
+        "UPDATE pascal_commands SET created_at = ? WHERE command_id = ?",
+        (old, pending_cmd),
+    )
     conn.commit()
     conn.close()
     assert _counts(store) == {"webhook_deliveries": 3, "pascal_commands": 3}
@@ -1009,7 +1205,8 @@ def test_prune_retention_deletes_only_stale_terminal_rows(tmp_path):
     assert _counts(store) == {"webhook_deliveries": 2, "pascal_commands": 2}
     # Nothing left to prune on a second sweep.
     assert store.prune_retention(max_age_seconds=30 * day, now=now) == {
-        "webhook_deliveries": 0, "pascal_commands": 0,
+        "webhook_deliveries": 0,
+        "pascal_commands": 0,
     }
     # Audit surfaces untouched.
     conn = sqlite3.connect(store.path)
@@ -1118,16 +1315,27 @@ def test_store_huge_int_timestamps_raise_value_error_not_overflow(tmp_path):
     Every now/since/lease/retry parameter must map OverflowError
     to ValueError, like prune_retention already does."""
     import pytest as _pytest
+
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     job = store.enqueue_review(
-        delivery_id="d-huge", payload_sha256="a" * 64, repo="o/r", number=1,
-        head_sha="a" * 40, installation_id=1, prompt_version="v1",
+        delivery_id="d-huge",
+        payload_sha256="a" * 64,
+        repo="o/r",
+        number=1,
+        head_sha="a" * 40,
+        installation_id=1,
+        prompt_version="v1",
         received_at=1000.0,
     )
     with _pytest.raises(ValueError):
         store.enqueue_review(
-            delivery_id="d2", payload_sha256="b" * 64, repo="o/r", number=2,
-            head_sha="b" * 40, installation_id=1, prompt_version="v1",
+            delivery_id="d2",
+            payload_sha256="b" * 64,
+            repo="o/r",
+            number=2,
+            head_sha="b" * 40,
+            installation_id=1,
+            prompt_version="v1",
             received_at=HUGE_INT,
         )
     with _pytest.raises(ValueError):
@@ -1148,9 +1356,15 @@ def test_store_huge_int_timestamps_raise_value_error_not_overflow(tmp_path):
         store.mark_command_processed("c", claim_token="tok", now=HUGE_INT)
     with _pytest.raises(ValueError):
         store.record_feedback(
-            repo="o/r", number=1, comment_id=1, sentiment="positive",
-            reaction_count=1, finding_key="k", path="a.py",
-            finding_title="t", now=HUGE_INT,
+            repo="o/r",
+            number=1,
+            comment_id=1,
+            sentiment="positive",
+            reaction_count=1,
+            finding_key="k",
+            path="a.py",
+            finding_title="t",
+            now=HUGE_INT,
         )
     with _pytest.raises(ValueError):
         store.review_metrics(since=HUGE_INT)
@@ -1243,10 +1457,16 @@ def test_pre_pass_mode_rebuild_detects_lowercase_unique(tmp_path):
     conn.close()
     store = DeliveryStore(path)
     # pass_mode now part of the key: second pass_mode for same head queues.
-    res1 = _enqueue(store, delivery_id="d1", digest="a" * 64,
-                    head_sha="a" * 40, pass_mode="single")
-    res2 = _enqueue(store, delivery_id="d2", digest="b" * 64,
-                    head_sha="a" * 40, pass_mode="per_file")
+    res1 = _enqueue(
+        store, delivery_id="d1", digest="a" * 64, head_sha="a" * 40, pass_mode="single"
+    )
+    res2 = _enqueue(
+        store,
+        delivery_id="d2",
+        digest="b" * 64,
+        head_sha="a" * 40,
+        pass_mode="per_file",
+    )
     assert res1.job_id == "legacy-job"  # dedupe onto rebuilt row
     assert res2.created or res2.job_id != res1.job_id
 
@@ -1256,8 +1476,13 @@ def test_pascal_commands_column_order_not_contract(tmp_path):
     # Fresh path (source_kind before created_at in _SCHEMA).
     fresh = DeliveryStore(tmp_path / "fresh.sqlite3")
     fresh.record_command(
-        repo="owner/repo", number=17, installation_id=3, command="review",
-        actor="alice", source_comment_id=99, source_kind="issue_comment",
+        repo="owner/repo",
+        number=17,
+        installation_id=3,
+        command="review",
+        actor="alice",
+        source_comment_id=99,
+        source_kind="issue_comment",
     )
     assert fresh.pending_commands()
     # Migrated path: exact pre-kind shape from the #346 migration test
@@ -1285,8 +1510,13 @@ def test_pascal_commands_column_order_not_contract(tmp_path):
         conn.commit()
     legacy = DeliveryStore(path)
     legacy.record_command(
-        repo="owner/repo", number=17, installation_id=3, command="explain",
-        argument="2", actor="bob", source_comment_id=7,
+        repo="owner/repo",
+        number=17,
+        installation_id=3,
+        command="explain",
+        argument="2",
+        actor="bob",
+        source_comment_id=7,
         source_kind="issue_comment",
     )
     kinds = [p_["source_kind"] for p_ in legacy.pending_commands(limit=5)]
@@ -1344,8 +1574,12 @@ def test_uq_review_jobs_unique_converges_with_fresh_schema(tmp_path):
     conn.close()
     DeliveryStore(src)  # reopen must drop the duplicate
     conn = sqlite3.connect(src)
-    names = [r[0] for r in conn.execute(
-        "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='review_jobs'")]
+    names = [
+        r[0]
+        for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='review_jobs'"
+        )
+    ]
     conn.close()
     assert "uq_review_jobs_unique" not in names
     # And #970-style duplicate insert still rejected by table constraint.
@@ -1353,6 +1587,7 @@ def test_uq_review_jobs_unique_converges_with_fresh_schema(tmp_path):
     _enqueue(store, delivery_id="d1", digest="a" * 64, head_sha="a" * 40)
     conn = sqlite3.connect(src)
     import pytest as _pt
+
     with _pt.raises(sqlite3.IntegrityError):
         conn.execute(
             "INSERT INTO review_jobs (job_id, repo, number, head_sha, "
@@ -1363,13 +1598,10 @@ def test_uq_review_jobs_unique_converges_with_fresh_schema(tmp_path):
     conn.close()
 
 
-
 def test_pre_pass_mode_migration_drops_stale_scratch_table(tmp_path):
     """Regression #702: a leftover review_jobs_new from an interrupted
     legacy rebuild must not wedge DeliveryStore init forever."""
-    path = _legacy_pre_pass_mode_db(
-        tmp_path / "stale.sqlite3", stale_scratch=True
-    )
+    path = _legacy_pre_pass_mode_db(tmp_path / "stale.sqlite3", stale_scratch=True)
     store = DeliveryStore(path)
     claim = store.claim_next(worker_id="migration-check")
     assert claim is not None and claim.job_id == "legacy-job"
@@ -1419,16 +1651,41 @@ def test_read_only_store_rejects_every_write(tmp_path):
     with pytest.raises(ValueError):
         store.begin_review_post("job-1", "marker-1")
     with pytest.raises(ValueError):
-        store.record_command(repo="owner/repo", number=17, installation_id=3, command="explain", argument="2", actor="alice", source_comment_id=42)
+        store.record_command(
+            repo="owner/repo",
+            number=17,
+            installation_id=3,
+            command="explain",
+            argument="2",
+            actor="alice",
+            source_comment_id=42,
+        )
     with pytest.raises(ValueError):
         store.prune_retention(max_age_seconds=3600)
     with pytest.raises(ValueError):
-        store.record_feedback(repo="owner/repo", number=17, comment_id=1, sentiment="positive", reaction_count=1)
+        store.record_feedback(
+            repo="owner/repo",
+            number=17,
+            comment_id=1,
+            sentiment="positive",
+            reaction_count=1,
+        )
     with pytest.raises(ValueError):
         store.record_worker_heartbeat("worker-1")
 
 
-@pytest.mark.parametrize("poison", ["NOT-JSON", '"junk"', "[1,2]", "42", "null", "[" * 3000 + "]" * 3000, '{"cost_usd": ' + "9" * 5000 + "}"])
+@pytest.mark.parametrize(
+    "poison",
+    [
+        "NOT-JSON",
+        '"junk"',
+        "[1,2]",
+        "42",
+        "null",
+        "[" * 3000 + "]" * 3000,
+        '{"cost_usd": ' + "9" * 5000 + "}",
+    ],
+)
 def test_corrupt_spend_details_do_not_wedge_spend_lifecycle(tmp_path, poison):
     """Regression #1042/#1245: a corrupt/non-dict persisted details_json reads
     as {} — reserve raises the typed unresolved error, settle/record
@@ -1459,22 +1716,20 @@ def test_corrupt_spend_details_do_not_wedge_spend_lifecycle(tmp_path, poison):
     assert store.request_response(job_id, "a" * 64) is None
     # Fingerprinted reserve: reserved row still fails closed, typed.
     with pytest.raises(UnresolvedSpendAttempt):
-        store.reserve_attempt(
-            job_id, "att2", "0.10", request_fingerprint="c" * 64)
+        store.reserve_attempt(job_id, "att2", "0.10", request_fingerprint="c" * 64)
 
     # record_attempt_response self-heals the row.
     store, job_id = poisoned_store("record.sqlite3")
-    assert store.record_attempt_response(
-        job_id, "att1", {"generation_id": "g1"}) is True
+    assert (
+        store.record_attempt_response(job_id, "att1", {"generation_id": "g1"}) is True
+    )
     assert store.spend_attempts(job_id)[0]["details"]["generation_id"] == "g1"
 
     # settle_attempt self-heals and replays consistently.
     store, job_id = poisoned_store("settle.sqlite3")
-    assert store.settle_attempt(
-        job_id, "att1", "0.05", details={"model": "m"}) is True
+    assert store.settle_attempt(job_id, "att1", "0.05", details={"model": "m"}) is True
     assert store.spend_attempts(job_id)[0]["details"] == {"model": "m"}
-    assert store.settle_attempt(
-        job_id, "att1", "0.05", details={"model": "m"}) is False
+    assert store.settle_attempt(job_id, "att1", "0.05", details={"model": "m"}) is False
     # Row on disk is well-formed dict JSON again.
     conn = sqlite3.connect(tmp_path / "settle.sqlite3")
     raw = conn.execute(
@@ -1490,14 +1745,20 @@ def test_recent_jobs_comments_limit_caps_list_but_keeps_true_count(tmp_path):
     total; the default (None) still returns the full list."""
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     job = store.enqueue_review(
-        delivery_id="d1", payload_sha256="a" * 64, repo="owner/repo",
-        number=17, head_sha="a" * 40, installation_id=3, prompt_version="v15",
+        delivery_id="d1",
+        payload_sha256="a" * 64,
+        repo="owner/repo",
+        number=17,
+        head_sha="a" * 40,
+        installation_id=3,
+        prompt_version="v15",
     )
     comments = [
-        {"path": "src/a.py", "line": i, "body": f"finding {i}"}
-        for i in range(15)
+        {"path": "src/a.py", "line": i, "body": f"finding {i}"} for i in range(15)
     ]
-    store.save_review_result(job.job_id, "marker-1", {"comments": comments}, state="dry_run")
+    store.save_review_result(
+        job.job_id, "marker-1", {"comments": comments}, state="dry_run"
+    )
 
     capped = store.recent_jobs(limit=1, comments_limit=10)
     assert len(capped[0]["comments"]) == 10
@@ -1527,21 +1788,36 @@ def test_recent_jobs_surfaces_verify_failed(tmp_path):
     + dashboard) never showed a silently broken verifier."""
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     job = store.enqueue_review(
-        delivery_id="d1", payload_sha256="a" * 64, repo="owner/repo",
-        number=17, head_sha="a" * 40, installation_id=3, prompt_version="v15",
+        delivery_id="d1",
+        payload_sha256="a" * 64,
+        repo="owner/repo",
+        number=17,
+        head_sha="a" * 40,
+        installation_id=3,
+        prompt_version="v15",
     )
     store.save_review_result(
-        job.job_id, "marker-1",
-        {"comments": [], "verify_failed": True}, state="dry_run",
+        job.job_id,
+        "marker-1",
+        {"comments": [], "verify_failed": True},
+        state="dry_run",
     )
     assert store.recent_jobs(limit=1)[0]["verify_failed"] is True
 
     job2 = store.enqueue_review(
-        delivery_id="d2", payload_sha256="b" * 64, repo="owner/repo",
-        number=18, head_sha="b" * 40, installation_id=3, prompt_version="v15",
+        delivery_id="d2",
+        payload_sha256="b" * 64,
+        repo="owner/repo",
+        number=18,
+        head_sha="b" * 40,
+        installation_id=3,
+        prompt_version="v15",
     )
     store.save_review_result(
-        job2.job_id, "marker-2", {"comments": []}, state="dry_run",
+        job2.job_id,
+        "marker-2",
+        {"comments": []},
+        state="dry_run",
     )
     rows = {r["number"]: r for r in store.recent_jobs(limit=2)}
     assert rows[18]["verify_failed"] is False
@@ -1555,8 +1831,13 @@ def test_recent_jobs_reads_non_finite_columns_as_none(tmp_path):
     path = tmp_path / "delivery.sqlite3"
     store = DeliveryStore(path)
     job = store.enqueue_review(
-        delivery_id="d1", payload_sha256="a" * 64, repo="owner/repo",
-        number=17, head_sha="a" * 40, installation_id=3, prompt_version="v15",
+        delivery_id="d1",
+        payload_sha256="a" * 64,
+        repo="owner/repo",
+        number=17,
+        head_sha="a" * 40,
+        installation_id=3,
+        prompt_version="v15",
     )
     with sqlite3.connect(path) as conn:
         conn.execute(
@@ -1576,8 +1857,13 @@ def test_recent_jobs_reads_non_finite_columns_as_none(tmp_path):
 
     # A normal job keeps its numbers.
     store.enqueue_review(
-        delivery_id="d2", payload_sha256="b" * 64, repo="owner/repo",
-        number=23, head_sha="b" * 40, installation_id=3, prompt_version="v15",
+        delivery_id="d2",
+        payload_sha256="b" * 64,
+        repo="owner/repo",
+        number=23,
+        head_sha="b" * 40,
+        installation_id=3,
+        prompt_version="v15",
     )
     good = [r for r in store.recent_jobs(limit=2) if r["job_id"] != job.job_id][0]
     assert good["number"] == 23
@@ -1616,7 +1902,9 @@ def test_finish_rejects_non_terminal_state(tmp_path):
             store.finish(queued.job_id, claim.lease_token, now=110, state=bad_state)
     # The rejections left the lease intact: a terminal finish works
     # and the job is not reclaimable afterwards.
-    assert store.finish(queued.job_id, claim.lease_token, now=120, state="blocked") is True
+    assert (
+        store.finish(queued.job_id, claim.lease_token, now=120, state="blocked") is True
+    )
     assert store.claim_next(worker_id="worker-b", now=200, lease_seconds=10) is None
 
 
@@ -1653,8 +1941,9 @@ def test_mark_review_posted_refuses_blocked_and_dry_run(tmp_path):
 
     # dry_run: saved directly in dry_run state, mark-posted refuses.
     dry_job = _enqueue(store, delivery_id="dry-2", number=22)
-    store.save_review_result(dry_job.job_id, "marker-d", {"comments": []},
-                             state="dry_run")
+    store.save_review_result(
+        dry_job.job_id, "marker-d", {"comments": []}, state="dry_run"
+    )
     with pytest.raises(SpendSettlementConflict, match="cannot be marked posted"):
         store.mark_review_posted(dry_job.job_id, "marker-d", 42)
     assert store.get_review_result(dry_job.job_id)["state"] == "dry_run"
@@ -1673,14 +1962,15 @@ def test_reserve_attempt_refused_under_closed_spend_cap(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     job = _enqueue(store)
     store.register_spend_cap("cap-1", "1.00")
-    assert store.set_review_budget(
-        job.job_id, "0.50", spend_cap_id="cap-1") is True
+    assert store.set_review_budget(job.job_id, "0.50", spend_cap_id="cap-1") is True
 
     # Control: reserving under the open cap works; settle it so the
     # next reserve reaches the cap check, not the unresolved guard.
     assert store.reserve_attempt(job.job_id, "before-close", "0.10") is True
-    assert store.settle_attempt(
-        job.job_id, "before-close", "0.05", details={"model": "m"}) is True
+    assert (
+        store.settle_attempt(job.job_id, "before-close", "0.05", details={"model": "m"})
+        is True
+    )
 
     assert store.close_spend_cap("cap-1") is True
     with pytest.raises(BudgetExceeded, match="shared spend cap is closed"):
@@ -1698,18 +1988,22 @@ def test_record_attempt_response_must_precede_settlement(tmp_path):
     assert store.reserve_attempt(job.job_id, "attempt-1", "0.10") is True
 
     # Control: recording while reserved works.
-    assert store.record_attempt_response(
-        job.job_id, "attempt-1",
-        {"generation_id": "g1", "response_content": "[]"}) is True
-    assert store.settle_attempt(
-        job.job_id, "attempt-1", "0.05", details={"model": "m"}) is True
+    assert (
+        store.record_attempt_response(
+            job.job_id, "attempt-1", {"generation_id": "g1", "response_content": "[]"}
+        )
+        is True
+    )
+    assert (
+        store.settle_attempt(job.job_id, "attempt-1", "0.05", details={"model": "m"})
+        is True
+    )
 
     # After settlement, a late record refuses.
-    with pytest.raises(SpendSettlementConflict,
-                       match="must precede settlement"):
+    with pytest.raises(SpendSettlementConflict, match="must precede settlement"):
         store.record_attempt_response(
-            job.job_id, "attempt-1",
-            {"generation_id": "g2", "response_content": "[]"})
+            job.job_id, "attempt-1", {"generation_id": "g2", "response_content": "[]"}
+        )
 
 
 def test_release_attempt_refuses_settled_attempt(tmp_path):
@@ -1721,14 +2015,15 @@ def test_release_attempt_refuses_settled_attempt(tmp_path):
     store.set_review_budget(job.job_id, "0.50")
     assert store.reserve_attempt(job.job_id, "attempt-1", "0.20") is True
     store.record_attempt_response(
-        job.job_id, "attempt-1",
-        {"generation_id": "g1", "response_content": "[]"})
-    assert store.settle_attempt(
-        job.job_id, "attempt-1", "0.20", details={"model": "m"}) is True
+        job.job_id, "attempt-1", {"generation_id": "g1", "response_content": "[]"}
+    )
+    assert (
+        store.settle_attempt(job.job_id, "attempt-1", "0.20", details={"model": "m"})
+        is True
+    )
     assert store.spend_state(job.job_id)["charged_usd"] == "0.20"
 
-    with pytest.raises(SpendSettlementConflict,
-                       match="only an unresolved reservation"):
+    with pytest.raises(SpendSettlementConflict, match="only an unresolved reservation"):
         store.release_attempt(job.job_id, "attempt-1", proof="never sent")
     assert store.spend_state(job.job_id)["charged_usd"] == "0.20"
     assert store.spend_attempts(job.job_id)[0]["state"] == "settled"
@@ -1745,22 +2040,26 @@ def test_reserve_attempt_refused_under_closed_benchmark_experiment(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     job = _enqueue(store)
     store.register_spend_cap("cap-1", "1.00")
-    store.register_benchmark_experiment(
-        "exp-1", "a" * 64, spend_cap_id="cap-1")
-    assert store.set_review_budget(
-        job.job_id, "0.50", benchmark_experiment_id="exp-1") is True
+    store.register_benchmark_experiment("exp-1", "a" * 64, spend_cap_id="cap-1")
+    assert (
+        store.set_review_budget(job.job_id, "0.50", benchmark_experiment_id="exp-1")
+        is True
+    )
 
     # Control: reserving under the open experiment works; settle it so
     # the next reserve reaches the experiment check.
     assert store.reserve_attempt(job.job_id, "before-close", "0.10") is True
-    assert store.settle_attempt(
-        job.job_id, "before-close", "0.05", details={"model": "m"}) is True
+    assert (
+        store.settle_attempt(job.job_id, "before-close", "0.05", details={"model": "m"})
+        is True
+    )
 
     conn = store._connect()
     try:
         conn.execute(
             "UPDATE benchmark_spend_experiments SET status = 'closed' "
-            "WHERE experiment_id = 'exp-1'")
+            "WHERE experiment_id = 'exp-1'"
+        )
         conn.commit()
     finally:
         conn.close()
@@ -1778,11 +2077,14 @@ def test_save_review_result_rejects_non_initial_state(tmp_path):
     for bad_state in ("posted", "posting", "bogus", ""):
         with pytest.raises(ValueError, match="initial result state"):
             store.save_review_result(
-                job.job_id, f"m-{bad_state}", {"comments": []}, state=bad_state)
+                job.job_id, f"m-{bad_state}", {"comments": []}, state=bad_state
+            )
 
     # Control: an initial state saves.
-    assert store.save_review_result(
-        job.job_id, "m-ok", {"comments": []}, state="ready") is True
+    assert (
+        store.save_review_result(job.job_id, "m-ok", {"comments": []}, state="ready")
+        is True
+    )
     assert store.get_review_result(job.job_id)["state"] == "ready"
 
 
@@ -1822,8 +2124,9 @@ def test_block_review_result_refuses_posted_and_dry_run(tmp_path):
 
     # dry_run: saved directly in dry_run state, block refuses.
     dry_job = _enqueue(store, delivery_id="dry-1", number=19)
-    store.save_review_result(dry_job.job_id, "marker-d", {"comments": []},
-                             state="dry_run")
+    store.save_review_result(
+        dry_job.job_id, "marker-d", {"comments": []}, state="dry_run"
+    )
     with pytest.raises(SpendSettlementConflict, match="cannot be blocked"):
         store.block_review_result(dry_job.job_id, "marker-d", "why")
     assert store.get_review_result(dry_job.job_id)["state"] == "dry_run"
@@ -1850,13 +2153,22 @@ def test_claim_next_rejects_non_list_dead_lettered_up_front(tmp_path):
     store = DeliveryStore(path)
     job = _enqueue(store)
     for t in (100.0, 101.0, 102.0):
-        assert store.claim_next(
-            worker_id="w", now=t, lease_seconds=0.1, max_attempts=3,
-        ) is not None
+        assert (
+            store.claim_next(
+                worker_id="w",
+                now=t,
+                lease_seconds=0.1,
+                max_attempts=3,
+            )
+            is not None
+        )
     for bad in ((), "x", 5, {"a": 1}):
         with pytest.raises(ValueError, match="dead_lettered"):
             store.claim_next(
-                worker_id="w", now=103.0, lease_seconds=0.1, max_attempts=3,
+                worker_id="w",
+                now=103.0,
+                lease_seconds=0.1,
+                max_attempts=3,
                 dead_lettered=bad,
             )
     with sqlite3.connect(path) as conn:
@@ -1866,10 +2178,16 @@ def test_claim_next_rejects_non_list_dead_lettered_up_front(tmp_path):
     assert state == "processing"  # untouched: no partial dead-letter
     # Control: a real list dead-letters normally afterwards.
     out = []
-    assert store.claim_next(
-        worker_id="w", now=103.0, lease_seconds=0.1, max_attempts=3,
-        dead_lettered=out,
-    ) is None
+    assert (
+        store.claim_next(
+            worker_id="w",
+            now=103.0,
+            lease_seconds=0.1,
+            max_attempts=3,
+            dead_lettered=out,
+        )
+        is None
+    )
     assert [d.job_id for d in out] == [job.job_id]
 
 
@@ -1942,8 +2260,12 @@ def test_unbindable_identity_params_take_unknown_id_surface(tmp_path):
             lambda b=bad: store.set_review_budget(b, "0.10"),
             lambda b=bad: store.settle_attempt(b, "att-854", "0.10", details={}),
             lambda b=bad: store.settle_attempt(job.job_id, b, "0.10", details={}),
-            lambda b=bad: store.record_attempt_response(b, "att-854", details={"generation_id": "g"}),
-            lambda b=bad: store.record_attempt_response(job.job_id, b, details={"generation_id": "g"}),
+            lambda b=bad: store.record_attempt_response(
+                b, "att-854", details={"generation_id": "g"}
+            ),
+            lambda b=bad: store.record_attempt_response(
+                job.job_id, b, details={"generation_id": "g"}
+            ),
             lambda b=bad: store.spend_job_identity(b),
             lambda b=bad: store.release_attempt(b, "att-854", proof="p"),
             lambda b=bad: store.release_attempt(job.job_id, b, proof="p"),
@@ -1984,13 +2306,16 @@ def test_int64_overflow_params_raise_value_error(tmp_path):
     # enqueue_review: number / installation_id
     for kw in ({"number": big}, {"installation_id": big}):
         with pytest.raises(ValueError):
-            _enqueue(store, delivery_id=f"d-{kw}", **{
-                k: v for k, v in kw.items()})
+            _enqueue(store, delivery_id=f"d-{kw}", **{k: v for k, v in kw.items()})
     ok = _enqueue(store, delivery_id="d-max", number=top, head_sha="b" * 40)
     assert ok.job_id
     # record_command: number / installation_id / source_comment_id
-    base = {"repo": "owner/repo", "number": 17, "installation_id": 3,
-            "command": "review"}
+    base = {
+        "repo": "owner/repo",
+        "number": 17,
+        "installation_id": 3,
+        "command": "review",
+    }
     for kw in (
         {"number": big},
         {"installation_id": big},
@@ -2005,8 +2330,11 @@ def test_int64_overflow_params_raise_value_error(tmp_path):
         store.previous_review_result("owner/repo", big, exclude_head_sha="a" * 40)
     with pytest.raises(ValueError):
         store.record_feedback(
-            repo="owner/repo", number=big, comment_id=1,
-            sentiment="positive", reaction_count=1,
+            repo="owner/repo",
+            number=big,
+            comment_id=1,
+            sentiment="positive",
+            reaction_count=1,
         )
     # Int64-max read-side number is accepted (returns empty).
     assert store.latest_review_comments("owner/repo", top) == []
@@ -2033,14 +2361,15 @@ def test_save_review_result_wraps_serialization_errors_as_value_error(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     job = _enqueue(store)
     bad_results = [
-        {1: "a", "b": 2},                    # mixed keys: sort TypeError
-        {"v": Decimal("1.0")},              # Decimal: not serializable
-        {"v": {1, 2}},                      # set: not serializable
-        {"v": object()},                    # object: not serializable
+        {1: "a", "b": 2},  # mixed keys: sort TypeError
+        {"v": Decimal("1.0")},  # Decimal: not serializable
+        {"v": {1, 2}},  # set: not serializable
+        {"v": object()},  # object: not serializable
     ]
     for i, bad in enumerate(bad_results):
         with pytest.raises(ValueError):
             store.save_review_result(job.job_id, f"marker-856-{i}", bad)
+
     # Deep nesting: a 2000-deep structure must surface RecursionError
     # as ValueError. The depth is calibrated against the LIVE
     # recursion limit via a local round-trip (depth at which a bare
@@ -2060,6 +2389,7 @@ def test_save_review_result_wraps_serialization_errors_as_value_error(tmp_path):
         except RecursionError:
             return True
         return False
+
     deep_depth = 50
     while not _raises_recursion(deep_depth):
         deep_depth *= 2
@@ -2106,9 +2436,7 @@ def test_store_json_helpers_huge_int_uses_documented_message(tmp_path):
     # message stay rejected; a big-but-representable int still dumps.
     with pytest.raises(ValueError, match=documented):
         _store_module._dumps_json({(1, 2): 3})
-    assert _store_module._dumps_json({"x": 10**100}) == (
-        '{"x":1' + "0" * 100 + "}"
-    )
+    assert _store_module._dumps_json({"x": 10**100}) == ('{"x":1' + "0" * 100 + "}")
     # Store-level: a settle carrying a huge-int detail surfaces
     # the documented message and leaves the reservation intact.
     store = DeliveryStore(tmp_path / "huge.sqlite3")
@@ -2116,9 +2444,7 @@ def test_store_json_helpers_huge_int_uses_documented_message(tmp_path):
     store.set_review_budget(job.job_id, "0.50")
     assert store.reserve_attempt(job.job_id, "attempt-1475", "0.40") is True
     with pytest.raises(ValueError, match=documented):
-        store.settle_attempt(
-            job.job_id, "attempt-1475", "0.20", details={"n": huge}
-        )
+        store.settle_attempt(job.job_id, "attempt-1475", "0.20", details={"n": huge})
     assert store.spend_attempts(job.job_id)[0]["state"] == "reserved"
 
 
@@ -2136,12 +2462,14 @@ def test_settle_attempt_int_key_details_replay_idempotently(tmp_path):
     job = _enqueue(store)
     store.set_review_budget(job.job_id, "0.50")
     assert store.reserve_attempt(job.job_id, "attempt-856", "0.40") is True
-    assert store.settle_attempt(
-        job.job_id, "attempt-856", "0.20", details={7: "seven"}
-    ) is True
-    assert store.settle_attempt(
-        job.job_id, "attempt-856", "0.20", details={7: "seven"}
-    ) is False
+    assert (
+        store.settle_attempt(job.job_id, "attempt-856", "0.20", details={7: "seven"})
+        is True
+    )
+    assert (
+        store.settle_attempt(job.job_id, "attempt-856", "0.20", details={7: "seven"})
+        is False
+    )
     assert store.spend_attempts(job.job_id)[0]["details"] == {"7": "seven"}
     # Unserializable details values are ValueError on settle.
     assert store.reserve_attempt(job.job_id, "attempt-856b", "0.10") is True
@@ -2151,12 +2479,18 @@ def test_settle_attempt_int_key_details_replay_idempotently(tmp_path):
         )
     # The failed settle left the reservation intact and settleable;
     # mixed int/str keys normalize to their stored str form (#856).
-    assert store.settle_attempt(
-        job.job_id, "attempt-856b", "0.10", details={1: "a", "b": 2}
-    ) is True
-    assert store.settle_attempt(
-        job.job_id, "attempt-856b", "0.10", details={1: "a", "b": 2}
-    ) is False
+    assert (
+        store.settle_attempt(
+            job.job_id, "attempt-856b", "0.10", details={1: "a", "b": 2}
+        )
+        is True
+    )
+    assert (
+        store.settle_attempt(
+            job.job_id, "attempt-856b", "0.10", details={1: "a", "b": 2}
+        )
+        is False
+    )
 
 
 def test_settle_attempt_nested_int_key_details_normalize_recursively(tmp_path):
@@ -2176,24 +2510,22 @@ def test_settle_attempt_nested_int_key_details_normalize_recursively(tmp_path):
     store.set_review_budget(job.job_id, "0.50")
     nested = {"meta": {7: "seven", "b": [{"n": {3: "three"}}]}, "top": 1}
     assert store.reserve_attempt(job.job_id, "attempt-856n", "0.40") is True
-    assert store.settle_attempt(
-        job.job_id, "attempt-856n", "0.20", details=nested
-    ) is True
+    assert (
+        store.settle_attempt(job.job_id, "attempt-856n", "0.20", details=nested) is True
+    )
     assert store.spend_attempts(job.job_id)[0]["details"] == {
-        "meta": {"7": "seven", "b": [{"n": {"3": "three"}}]}, "top": 1,
+        "meta": {"7": "seven", "b": [{"n": {"3": "three"}}]},
+        "top": 1,
     }
-    assert store.settle_attempt(
-        job.job_id, "attempt-856n", "0.20", details=nested
-    ) is False
+    assert (
+        store.settle_attempt(job.job_id, "attempt-856n", "0.20", details=nested)
+        is False
+    )
     # record_attempt_response merges nested details too (same walk).
     assert store.reserve_attempt(job.job_id, "attempt-856r", "0.10") is True
     response = {"generation_id": "gen-856", "meta": {7: "seven"}}
-    assert store.record_attempt_response(
-        job.job_id, "attempt-856r", response
-    ) is True
-    assert store.record_attempt_response(
-        job.job_id, "attempt-856r", response
-    ) is False
+    assert store.record_attempt_response(job.job_id, "attempt-856r", response) is True
+    assert store.record_attempt_response(job.job_id, "attempt-856r", response) is False
     # Tuple values persist as JSON arrays and reload as lists, so an
     # identical tuple-valued replay must compare equal and return
     # False instead of SpendSettlementConflict (#856 review).
@@ -2204,12 +2536,18 @@ def test_settle_attempt_nested_int_key_details_normalize_recursively(tmp_path):
     tuple_store.set_review_budget(tuple_job.job_id, "0.50")
     assert tuple_store.reserve_attempt(tuple_job.job_id, "attempt-856t", "0.10") is True
     tuple_response = {"generation_id": "gen-856t", "v": (1, 2)}
-    assert tuple_store.record_attempt_response(
-        tuple_job.job_id, "attempt-856t", tuple_response
-    ) is True
-    assert tuple_store.record_attempt_response(
-        tuple_job.job_id, "attempt-856t", tuple_response
-    ) is False
+    assert (
+        tuple_store.record_attempt_response(
+            tuple_job.job_id, "attempt-856t", tuple_response
+        )
+        is True
+    )
+    assert (
+        tuple_store.record_attempt_response(
+            tuple_job.job_id, "attempt-856t", tuple_response
+        )
+        is False
+    )
     # Circular nested details: documented ValueError, not a hang.
     circular: dict = {}
     circular["self"] = circular
@@ -2241,12 +2579,14 @@ def test_settle_attempt_nested_int_key_details_normalize_recursively(tmp_path):
         # own row. (Leaving one reserved would wedge later reserves
         # with UnresolvedSpendAttempt, per reserve_attempt's guard.)
         assert restricted.reserve_attempt(job3.job_id, attempt, "0.40") is True
-        assert restricted.settle_attempt(
-            job3.job_id, attempt, "0.01", details=details
-        ) is True
-        assert restricted.settle_attempt(
-            job3.job_id, attempt, "0.01", details=details
-        ) is False
+        assert (
+            restricted.settle_attempt(job3.job_id, attempt, "0.01", details=details)
+            is True
+        )
+        assert (
+            restricted.settle_attempt(job3.job_id, attempt, "0.01", details=details)
+            is False
+        )
         rows = [
             a
             for a in restricted.spend_attempts(job3.job_id)
@@ -2274,7 +2614,9 @@ def test_settle_attempt_nested_int_key_details_normalize_recursively(tmp_path):
         illegal_store = DeliveryStore(tmp_path / f"illegal{index}.sqlite3")
         illegal_job = _enqueue(illegal_store)
         illegal_store.set_review_budget(illegal_job.job_id, "0.50")
-        assert illegal_store.reserve_attempt(illegal_job.job_id, attempt, "0.10") is True
+        assert (
+            illegal_store.reserve_attempt(illegal_job.job_id, attempt, "0.10") is True
+        )
         with pytest.raises(ValueError):
             illegal_store.settle_attempt(
                 illegal_job.job_id, attempt, "0.01", details=details
@@ -2304,8 +2646,12 @@ def test_settle_attempt_nested_int_key_details_normalize_recursively(tmp_path):
     deep_store = DeliveryStore(tmp_path / "deep.sqlite3")
     deep_job = _enqueue(deep_store)
     deep_store.set_review_budget(deep_job.job_id, "0.50")
-    assert deep_store.reserve_attempt(deep_job.job_id, "attempt-856-deep", "0.10") is True
-    _REPO_ROOT = __import__("pathlib").Path(_store_module.__file__).resolve().parent.parent
+    assert (
+        deep_store.reserve_attempt(deep_job.job_id, "attempt-856-deep", "0.10") is True
+    )
+    _REPO_ROOT = (
+        __import__("pathlib").Path(_store_module.__file__).resolve().parent.parent
+    )
     child_code = textwrap.dedent(
         """
         import sys
@@ -2327,8 +2673,11 @@ def test_settle_attempt_nested_int_key_details_normalize_recursively(tmp_path):
     ).format(root=str(_REPO_ROOT))
     completed = subprocess.run(
         [_sys.executable, "-c", child_code],
-        capture_output=True, text=True, timeout=30,
-        cwd=str(_REPO_ROOT), env={"PATH": "/usr/bin:/bin", "PYTHONPATH": ""},
+        capture_output=True,
+        text=True,
+        timeout=30,
+        cwd=str(_REPO_ROOT),
+        env={"PATH": "/usr/bin:/bin", "PYTHONPATH": ""},
     )
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout.strip() == "ValueError"
@@ -2346,9 +2695,12 @@ def test_settle_attempt_nested_int_key_details_normalize_recursively(tmp_path):
         assert deep_store.spend_attempts(deep_job.job_id)[0]["state"] == "reserved"
     else:
         assert settled is True
-        assert deep_store.settle_attempt(
-            deep_job.job_id, "attempt-856-deep", "0.01", details=deep
-        ) is False
+        assert (
+            deep_store.settle_attempt(
+                deep_job.job_id, "attempt-856-deep", "0.01", details=deep
+            )
+            is False
+        )
 
 
 def test_unhashable_enum_params_and_decimal_lease_take_value_error(tmp_path):
@@ -2360,9 +2712,7 @@ def test_unhashable_enum_params_and_decimal_lease_take_value_error(tmp_path):
     must take the ValueError surface; hashable controls already did.
     (Mutation-verified per leg.)"""
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
-    job = _enqueue(
-        store, number=853, head_sha="c" * 40, delivery_id="delivery-853"
-    )
+    job = _enqueue(store, number=853, head_sha="c" * 40, delivery_id="delivery-853")
     for bad_state in ([], {}, {"ready"}):
         with pytest.raises(ValueError):
             store.save_review_result(
@@ -2383,13 +2733,9 @@ def test_unhashable_enum_params_and_decimal_lease_take_value_error(tmp_path):
     with pytest.raises(ValueError):
         store.record_command(**base, source_kind=123)
     with pytest.raises(ValueError):
-        store.renew_lease(
-            job.job_id, "tok", now=100.0, lease_seconds=Decimal("10")
-        )
+        store.renew_lease(job.job_id, "tok", now=100.0, lease_seconds=Decimal("10"))
     with pytest.raises(ValueError):
-        store.renew_lease(
-            job.job_id, "tok", now=100.0, lease_seconds="10"
-        )
+        store.renew_lease(job.job_id, "tok", now=100.0, lease_seconds="10")
     # Valid control: a real int/float lease still renews (False: the job
     # was never claimed, so no live lease row matches).
     assert store.renew_lease(job.job_id, "tok", now=100.0, lease_seconds=60.0) is False
@@ -2400,6 +2746,7 @@ def test_normalize_detail_keys_shared_tuple_dag_is_linear():
     under BEGIN IMMEDIATE; cyclic list->tuple->list must stay a cycle."""
     import time
     from delivery.store import _normalize_detail_keys
+
     shared = (1, 2)
     nested = shared
     for _ in range(22):
@@ -2538,13 +2885,18 @@ def test_absurd_stored_limit_magnitude_refuses_cleanly(tmp_path, poison):
     with pytest.raises(SpendError):
         store.register_spend_cap("cap1", "5")
 
-    _poison("UPDATE review_budgets SET limit_usd = ? WHERE job_id = ?", (poison, job.job_id))
+    _poison(
+        "UPDATE review_budgets SET limit_usd = ? WHERE job_id = ?", (poison, job.job_id)
+    )
     with pytest.raises(SpendError):
         store.spend_state(job.job_id)
     with pytest.raises(SpendError):
         store.set_review_budget(job.job_id, "5")
 
-    _poison("UPDATE spend_attempts SET actual_usd = ? WHERE job_id = ?", (poison, job.job_id))
+    _poison(
+        "UPDATE spend_attempts SET actual_usd = ? WHERE job_id = ?",
+        (poison, job.job_id),
+    )
     with pytest.raises(SpendError):
         store.spend_state(job.job_id)
 
@@ -2564,14 +2916,19 @@ def _seed_posted_numbers(store, entries):
             "INSERT INTO review_jobs "
             "(job_id, repo, number, head_sha, installation_id, prompt_version, pass_mode, "
             "state, created_at, updated_at) VALUES (?, ?, ?, ?, 1, 'v1', 'single', 'complete', ?, ?)",
-            ((str(i), repo, number, f"{i:040x}", at, at)
-             for i, (repo, number, at, _) in enumerate(entries)),
+            (
+                (str(i), repo, number, f"{i:040x}", at, at)
+                for i, (repo, number, at, _) in enumerate(entries)
+            ),
         )
         conn.executemany(
             "INSERT INTO review_results "
             "(job_id, marker, result_json, state, created_at, updated_at) "
             "VALUES (?, ?, '{}', ?, ?, ?)",
-            ((str(i), str(i), state, at, at) for i, (_, _, at, state) in enumerate(entries)),
+            (
+                (str(i), str(i), state, at, at)
+                for i, (_, _, at, state) in enumerate(entries)
+            ),
         )
 
 
@@ -2580,9 +2937,11 @@ def test_recent_posted_numbers_stops_before_old_history(tmp_path, monkeypatch):
     _seed_posted_numbers(
         store,
         [("owner/repo", i + 1, i, "posted") for i in range(8_000)]
-        + [("owner/repo", 8_000, 8_000, "posted"),
-           ("owner/repo", 1, 8_001, "dry_run"),
-           ("owner/else", 1, 8_002, "posted")],
+        + [
+            ("owner/repo", 8_000, 8_000, "posted"),
+            ("owner/repo", 1, 8_001, "dry_run"),
+            ("owner/else", 1, 8_002, "posted"),
+        ],
     )
     connect = store._connect
 
@@ -2601,10 +2960,12 @@ def test_recent_posted_numbers_falls_back_when_other_repos_fill_window(tmp_path)
     _seed_posted_numbers(
         store,
         [("owner/else", i + 1, i + 100, "posted") for i in range(300)]
-        + [("owner/repo", 6, 10, "posted"),
-           ("owner/repo", 5, 20, "posted"),
-           ("owner/repo", 6, 20, "posted"),
-           ("owner/repo", 1, 50, "ready")],
+        + [
+            ("owner/repo", 6, 10, "posted"),
+            ("owner/repo", 5, 20, "posted"),
+            ("owner/repo", 6, 20, "posted"),
+            ("owner/repo", 1, 50, "ready"),
+        ],
     )
     assert store.recent_posted_numbers("owner/repo", limit=1) == [5]
     assert store.recent_posted_numbers("owner/repo", limit=3) == [5, 6]
@@ -2638,9 +2999,14 @@ def test_money_write_validator_bounds_magnitude_1764(tmp_path):
     with pytest.raises(ValueError):
         store.register_spend_cap("campaign", "1e999")
     job = store.enqueue_review(
-        delivery_id="d1764", payload_sha256="a" * 64, repo="owner/repo",
-        number=1, head_sha="a" * 40, installation_id=3,
-        prompt_version="v15", pass_mode="single",
+        delivery_id="d1764",
+        payload_sha256="a" * 64,
+        repo="owner/repo",
+        number=1,
+        head_sha="a" * 40,
+        installation_id=3,
+        prompt_version="v15",
+        pass_mode="single",
     )
     with pytest.raises(ValueError):
         store.set_review_budget(job.job_id, "1e999")

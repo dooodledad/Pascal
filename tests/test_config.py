@@ -1,5 +1,6 @@
 """TDD for engine.config: .env loading, the Hermes-conformant route chain
 (including route groups), and explicit-arg override."""
+
 import os
 from dataclasses import replace
 
@@ -59,9 +60,7 @@ def test_load_dotenv_skips_empty_key_lines(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     for var in ("FUZZ_A", "FUZZ_B"):
         monkeypatch.delenv(var, raising=False)
-    (tmp_path / ".env").write_text(
-        "=orphan\nFUZZ_A=one\n   =two\nFUZZ_B=three\n"
-    )
+    (tmp_path / ".env").write_text("=orphan\nFUZZ_A=one\n   =two\nFUZZ_B=three\n")
     load_dotenv()
     assert os.environ["FUZZ_A"] == "one"
     assert os.environ["FUZZ_B"] == "three"
@@ -74,8 +73,8 @@ def test_load_dotenv_only_strips_matched_quote_pair(tmp_path, monkeypatch):
     for var in ("PROBE_A", "PROBE_B", "PROBE_C", "PROBE_D"):
         monkeypatch.delenv(var, raising=False)
     (tmp_path / ".env").write_text(
-        'PROBE_A="pytest -k \'slow\'"\n'
-        "PROBE_B=pytest -k \"slow\"\n"
+        "PROBE_A=\"pytest -k 'slow'\"\n"
+        'PROBE_B=pytest -k "slow"\n'
         'PROBE_C=""x""\n'
         "PROBE_D='pytest -k slow'\n"
     )
@@ -93,7 +92,9 @@ def test_load_dotenv_directory_path_is_noop(tmp_path, monkeypatch):
     load_dotenv(tmp_path)  # must not raise
 
 
-def test_load_dotenv_unreadable_file_is_noop_with_warning(tmp_path, monkeypatch, caplog):
+def test_load_dotenv_unreadable_file_is_noop_with_warning(
+    tmp_path, monkeypatch, caplog
+):
     """Regression #1693: an existing-but-unreadable .env (chmod 000)
     must no-op with a warning like a missing file, not escape a raw
     PermissionError/OSError that traceback-tops every entrypoint."""
@@ -129,7 +130,7 @@ def _clear_route_env(monkeypatch):
         "REVIEW_TIMEOUT_S",
         "REVIEW_BATCH_WAIT_S",
         "REVIEW_REPO_CONTEXT",
-                "NOUS_API_KEY",
+        "NOUS_API_KEY",
         "NVIDIA_API_KEY",
         "CROWLLM_API_KEY",
         # #835: a present LOCAL_API_KEY builds a local route and
@@ -146,20 +147,32 @@ def _clear_route_env(monkeypatch):
 def test_expert_categories_env_parsing_and_settings_validation(tmp_path, monkeypatch):
     _clear_route_env(monkeypatch)
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("REVIEW_EXPERT_CATEGORIES", "security,performance,bogus,security")
+    monkeypatch.setenv(
+        "REVIEW_EXPERT_CATEGORIES", "security,performance,bogus,security"
+    )
     assert Settings.from_env().expert_categories == ("security", "performance")
 
     monkeypatch.setenv("REVIEW_EXPERT_CATEGORIES", "bogus-only")
     assert Settings.from_env().expert_categories == (
-        "correctness", "security", "performance",
+        "correctness",
+        "security",
+        "performance",
     )
 
     route = Settings.from_env().routes[0]
-    base = dict(base_url=route.base_url, api_key=route.api_key, model=route.model,
-                min_confidence=0.7, allow_nits=False, routes=(route,))
+    base = dict(
+        base_url=route.base_url,
+        api_key=route.api_key,
+        model=route.model,
+        min_confidence=0.7,
+        allow_nits=False,
+        routes=(route,),
+    )
     with pytest.raises(ValueError):
         Settings(**base, expert_categories=("correctness",))
-    deduped = Settings(**base, expert_categories=["security", "security", "performance"])
+    deduped = Settings(
+        **base, expert_categories=["security", "security", "performance"]
+    )
     assert deduped.expert_categories == ("security", "performance")
 
 
@@ -171,8 +184,14 @@ def test_settings_expert_categories_normalized_and_validated(tmp_path, monkeypat
     _clear_route_env(monkeypatch)
     monkeypatch.chdir(tmp_path)
     route = Settings.from_env().routes[0]
-    base = dict(base_url=route.base_url, api_key=route.api_key, model=route.model,
-                min_confidence=0.7, allow_nits=False, routes=(route,))
+    base = dict(
+        base_url=route.base_url,
+        api_key=route.api_key,
+        model=route.model,
+        min_confidence=0.7,
+        allow_nits=False,
+        routes=(route,),
+    )
 
     normalized = Settings(
         **base, expert_categories=(" Correctness ", "SECURITY", "correctness")
@@ -187,8 +206,12 @@ def test_settings_expert_categories_normalized_and_validated(tmp_path, monkeypat
     all_known = Settings(
         **base,
         expert_categories=(
-            "correctness", "security", "performance",
-            "style", "documentation", "maintainability",
+            "correctness",
+            "security",
+            "performance",
+            "style",
+            "documentation",
+            "maintainability",
         ),
     )
     assert len(all_known.expert_categories) == 6
@@ -200,8 +223,14 @@ def test_settings_reject_unknown_pass_mode_and_prompt_version(tmp_path, monkeypa
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("NVIDIA_API_KEY", "nv")
     route = Settings.from_env().routes[0]
-    base = dict(base_url=route.base_url, api_key=route.api_key, model=route.model,
-                min_confidence=0.7, allow_nits=False, routes=(route,))
+    base = dict(
+        base_url=route.base_url,
+        api_key=route.api_key,
+        model=route.model,
+        min_confidence=0.7,
+        allow_nits=False,
+        routes=(route,),
+    )
 
     for mode in ("single", "per_file", "checklist", "experts"):
         assert Settings(**base, pass_mode=mode).pass_mode == mode
@@ -260,12 +289,14 @@ def test_settings_reject_unknown_pass_mode_and_prompt_version(tmp_path, monkeypa
 
 @pytest.mark.parametrize(
     "var",
-    ["REVIEW_MIN_CONFIDENCE", "REVIEW_TIMEOUT_S",
-     "REVIEW_MAX_BLENDED_RATE", "REVIEW_BATCH_WAIT_S"],
+    [
+        "REVIEW_MIN_CONFIDENCE",
+        "REVIEW_TIMEOUT_S",
+        "REVIEW_MAX_BLENDED_RATE",
+        "REVIEW_BATCH_WAIT_S",
+    ],
 )
-def test_numeric_env_vars_name_the_variable_on_parse_error(
-    tmp_path, monkeypatch, var
-):
+def test_numeric_env_vars_name_the_variable_on_parse_error(tmp_path, monkeypatch, var):
     """Regression #93: typo'd numerics name the variable, not bare float()."""
     _clear_route_env(monkeypatch)
     monkeypatch.chdir(tmp_path)
@@ -298,7 +329,6 @@ def test_default_chain_is_the_keyed_hermes_routes_in_order(tmp_path, monkeypatch
         "https://openrouter.ai/api/v1",
         "or",
     )
-
 
 
 def test_a_key_for_a_route_outside_the_table_never_opens_a_provider(
@@ -385,7 +415,9 @@ def test_explicit_base_url_pins_single_route(tmp_path, monkeypatch):
     assert len(s.routes) == 1
 
 
-def test_explicit_hatch_without_model_defaults_to_endpoint_routestable_model(tmp_path, monkeypatch):
+def test_explicit_hatch_without_model_defaults_to_endpoint_routestable_model(
+    tmp_path, monkeypatch
+):
     """Regression #746: the documented two-variable hatch (REVIEW_BASE_URL +
     REVIEW_API_KEY, no REVIEW_MODEL) used to fall back to the paid
     DEFAULT_MODEL (z-ai/glm-5.3, ~$0.73/Mtok) and die on its own
@@ -400,7 +432,9 @@ def test_explicit_hatch_without_model_defaults_to_endpoint_routestable_model(tmp
     assert s.model != "z-ai/glm-5.3"
 
 
-def test_explicit_hatch_without_model_defaults_to_first_routestable_model_offtable(tmp_path, monkeypatch):
+def test_explicit_hatch_without_model_defaults_to_first_routestable_model_offtable(
+    tmp_path, monkeypatch
+):
     """Regression #746: an endpoint outside the ROUTES table still gets
     the chain HEAD's first candidate, not a paid hardcoded fallback."""
     _clear_route_env(monkeypatch)
@@ -470,16 +504,32 @@ def test_openrouter_group_stays_one_route(tmp_path, monkeypatch):
     at the group's first candidate."""
     _clear_route_env(monkeypatch)
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(config, "ROUTES", [
-        RouteSpec("openrouter", _OR,
-                  ["openai/gpt-6.2-astra-pro", "openai/gpt-6.2-astra", "anthropic/claude-fable-5.2"],
-                  "OPENROUTER_API_KEY", ("StreamLake", "Sail Research")),
-    ])
+    monkeypatch.setattr(
+        config,
+        "ROUTES",
+        [
+            RouteSpec(
+                "openrouter",
+                _OR,
+                [
+                    "openai/gpt-6.2-astra-pro",
+                    "openai/gpt-6.2-astra",
+                    "anthropic/claude-fable-5.2",
+                ],
+                "OPENROUTER_API_KEY",
+                ("StreamLake", "Sail Research"),
+            ),
+        ],
+    )
     monkeypatch.setenv("OPENROUTER_API_KEY", "or")
     s = Settings.from_env()
     assert len(s.routes) == 1
     # stripped, de-duplicated, order kept
-    assert s.routes[0].models == ("openai/gpt-6.2-astra-pro", "openai/gpt-6.2-astra", "anthropic/claude-fable-5.2")
+    assert s.routes[0].models == (
+        "openai/gpt-6.2-astra-pro",
+        "openai/gpt-6.2-astra",
+        "anthropic/claude-fable-5.2",
+    )
     assert s.routes[0].allowed_providers == ("StreamLake", "Sail Research")
     assert (s.model, s.base_url, s.api_key) == ("openai/gpt-6.2-astra-pro", _OR, "or")
 
@@ -489,10 +539,15 @@ def test_non_openrouter_list_expands_to_ordered_fallbacks(tmp_path, monkeypatch)
     route per entry, in order."""
     _clear_route_env(monkeypatch)
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(config, "ROUTES", [
-        RouteSpec("nvidia", _NV,
-                  ["moonshotai/kimi-k3", "z-ai/glm-5.3"], "NVIDIA_API_KEY"),
-    ])
+    monkeypatch.setattr(
+        config,
+        "ROUTES",
+        [
+            RouteSpec(
+                "nvidia", _NV, ["moonshotai/kimi-k3", "z-ai/glm-5.3"], "NVIDIA_API_KEY"
+            ),
+        ],
+    )
     monkeypatch.setenv("NVIDIA_API_KEY", "nv")
     s = Settings.from_env()
     assert [r.model for r in s.routes] == ["moonshotai/kimi-k3", "z-ai/glm-5.3"]
@@ -504,10 +559,14 @@ def test_review_model_inside_group_selects_whole_route(tmp_path, monkeypatch):
     over) and is not duplicated behind itself."""
     _clear_route_env(monkeypatch)
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(config, "ROUTES", [
-        RouteSpec("openrouter", _OR, ["m/one", "m/two"], "OPENROUTER_API_KEY"),
-        RouteSpec("nvidia", _NV, "m/three", "NVIDIA_API_KEY"),
-    ])
+    monkeypatch.setattr(
+        config,
+        "ROUTES",
+        [
+            RouteSpec("openrouter", _OR, ["m/one", "m/two"], "OPENROUTER_API_KEY"),
+            RouteSpec("nvidia", _NV, "m/three", "NVIDIA_API_KEY"),
+        ],
+    )
     monkeypatch.setenv("OPENROUTER_API_KEY", "or")
     monkeypatch.setenv("NVIDIA_API_KEY", "nv")
     s = Settings.from_env(model="m/two")
@@ -518,9 +577,13 @@ def test_review_model_outside_group_members_is_refused(tmp_path, monkeypatch):
     """The refusal set is the flattened model list — group members count."""
     _clear_route_env(monkeypatch)
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(config, "ROUTES", [
-        RouteSpec("openrouter", _OR, ["m/one", "m/two"], "OPENROUTER_API_KEY"),
-    ])
+    monkeypatch.setattr(
+        config,
+        "ROUTES",
+        [
+            RouteSpec("openrouter", _OR, ["m/one", "m/two"], "OPENROUTER_API_KEY"),
+        ],
+    )
     monkeypatch.setenv("OPENROUTER_API_KEY", "or")
     with pytest.raises(ValueError, match="m/one.*m/two"):
         Settings.from_env(model="m/other")
@@ -530,9 +593,13 @@ def test_review_model_in_unkeyed_group_refuses_keyless(tmp_path, monkeypatch):
     _clear_route_env(monkeypatch)
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(config, "ROUTES", [
-        RouteSpec("openrouter", _OR, ["m/one", "m/two"], "OPENROUTER_API_KEY"),
-    ])
+    monkeypatch.setattr(
+        config,
+        "ROUTES",
+        [
+            RouteSpec("openrouter", _OR, ["m/one", "m/two"], "OPENROUTER_API_KEY"),
+        ],
+    )
     with pytest.raises(ValueError, match="refusing to run keyless"):
         Settings.from_env(model="m/two")
 
@@ -541,20 +608,25 @@ def test_empty_model_list_is_refused(tmp_path, monkeypatch):
     """A route that names no models is a config error, not a skip."""
     _clear_route_env(monkeypatch)
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(config, "ROUTES", [
-        RouteSpec("openrouter", _OR, [], "OPENROUTER_API_KEY"),
-    ])
+    monkeypatch.setattr(
+        config,
+        "ROUTES",
+        [
+            RouteSpec("openrouter", _OR, [], "OPENROUTER_API_KEY"),
+        ],
+    )
     with pytest.raises(ValueError, match="lists no models"):
         Settings.from_env()
 
 
 # ── max blended rate / batch wait ─────────────────────────────────────
 
+
 def test_max_blended_rate_default_env_and_arg(tmp_path, monkeypatch):
     _clear_route_env(monkeypatch)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("NVIDIA_API_KEY", "nv")
-    assert Settings.from_env().max_blended_rate == 0.3       # $0.30/Mtok default
+    assert Settings.from_env().max_blended_rate == 0.3  # $0.30/Mtok default
     monkeypatch.setenv("REVIEW_MAX_BLENDED_RATE", "0.5")
     assert Settings.from_env().max_blended_rate == 0.5
     assert Settings.from_env(max_blended_rate=0.1).max_blended_rate == 0.1  # arg wins
@@ -630,7 +702,9 @@ def test_batch_wait_s_default_env_and_arg(tmp_path, monkeypatch):
     assert Settings.from_env(batch_wait_s=5).batch_wait_s == 5.0  # arg wins
 
 
-@pytest.mark.parametrize("field", ["min_confidence", "timeout_s", "max_blended_rate", "batch_wait_s"])
+@pytest.mark.parametrize(
+    "field", ["min_confidence", "timeout_s", "max_blended_rate", "batch_wait_s"]
+)
 @pytest.mark.parametrize("bad", [True, False])
 def test_settings_rejects_bool_numeric_knobs(tmp_path, monkeypatch, field, bad):
     """Regression #607: __post_init__ checked only math.isfinite(),
@@ -739,7 +813,6 @@ def test_non_hermes_pin_without_local_key_still_refuses(tmp_path, monkeypatch):
         Settings.from_env(model="model-a")
 
 
-
 def test_readme_config_table_lists_live_delivery_vars():
     """Regression #811: the README Configuration table omitted nine
     live vars — the GitHub App creds, provider keys, PASCAL_PLATFORM,
@@ -776,9 +849,7 @@ def test_readme_structure_tree_describes_entrypoint_supervision():
     from pathlib import Path
 
     text = (Path(__file__).resolve().parent.parent / "README.md").read_text()
-    tree_line = next(
-        line for line in text.splitlines() if "entrypoint.sh #" in line
-    )
+    tree_line = next(line for line in text.splitlines() if "entrypoint.sh #" in line)
     assert "worker (fg)" not in tree_line
     assert "server (bg)" in tree_line
     assert "worker (bg)" in tree_line
@@ -827,7 +898,11 @@ def test_local_route_trails_cloud_chain_as_last_fallback(tmp_path, monkeypatch):
     # Cloud routes ahead of local are the keyed ones, unchanged order:
     # CrowLLM trails OpenRouter and precedes local.
     assert "crowllm" in providers
-    assert providers.index("openrouter") < providers.index("crowllm") < providers.index("local")
+    assert (
+        providers.index("openrouter")
+        < providers.index("crowllm")
+        < providers.index("local")
+    )
     assert "nvidia" not in providers
 
 
@@ -862,7 +937,9 @@ def test_local_fallback_absent_without_local_key(tmp_path, monkeypatch):
     assert all(r.provider != "local" for r in s.routes)
 
 
-def test_parse_category_thresholds_skips_invalid_entries_keeps_valid(monkeypatch, caplog):
+def test_parse_category_thresholds_skips_invalid_entries_keeps_valid(
+    monkeypatch, caplog
+):
     """Regression #948: one invalid REVIEW_CATEGORY_THRESHOLDS entry
     silently discarded ALL valid thresholds (fail-open gate). Invalid
     entries are skipped with a warning; valid ones survive."""
@@ -896,8 +973,14 @@ def test_settings_expert_categories_drops_blank_entries(tmp_path, monkeypatch):
     _clear_route_env(monkeypatch)
     monkeypatch.chdir(tmp_path)
     route = Settings.from_env().routes[0]
-    base = dict(base_url=route.base_url, api_key=route.api_key, model=route.model,
-                min_confidence=0.7, allow_nits=False, routes=(route,))
+    base = dict(
+        base_url=route.base_url,
+        api_key=route.api_key,
+        model=route.model,
+        min_confidence=0.7,
+        allow_nits=False,
+        routes=(route,),
+    )
 
     for cats in (("correctness", ""), ("correctness", "  ")):
         with pytest.raises(ValueError, match="at least two specialists"):
@@ -961,9 +1044,7 @@ def test_docker_local_model_docs_use_review_local_base_url(tmp_path, monkeypatch
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("LOCAL_API_KEY", "your-local-key")
     monkeypatch.setenv("REVIEW_MODEL", "auto")
-    monkeypatch.setenv(
-        "REVIEW_LOCAL_BASE_URL", "http://host.docker.internal:8080/v1"
-    )
+    monkeypatch.setenv("REVIEW_LOCAL_BASE_URL", "http://host.docker.internal:8080/v1")
     s = Settings.from_env()
     assert s.routes[0].provider == "local"
     assert s.base_url == "http://host.docker.internal:8080/v1"
@@ -1033,8 +1114,14 @@ def test_settings_rejects_nonsensical_finite_bounds(tmp_path, monkeypatch):
     _clear_route_env(monkeypatch)
     monkeypatch.chdir(tmp_path)
     route = Settings.from_env().routes[0]
-    base = dict(base_url=route.base_url, api_key=route.api_key, model=route.model,
-                min_confidence=0.7, allow_nits=False, routes=(route,))
+    base = dict(
+        base_url=route.base_url,
+        api_key=route.api_key,
+        model=route.model,
+        min_confidence=0.7,
+        allow_nits=False,
+        routes=(route,),
+    )
     for kwargs in (
         dict(timeout_s=-3600.0),
         dict(timeout_s=0.0),
@@ -1054,12 +1141,18 @@ def test_settings_rejects_nonsensical_finite_bounds(tmp_path, monkeypatch):
         with pytest.raises(ValueError):
             Settings(**{**base, **kwargs})
     # Boundary-valid values accepted.
-    ok = Settings(**{**base, "min_confidence": 0.0}, timeout_s=0.001,
-                  batch_wait_s=0.0, max_blended_rate=0.0,
-                  category_thresholds={"style": 0.5, "correctness": 1})
+    ok = Settings(
+        **{**base, "min_confidence": 0.0},
+        timeout_s=0.001,
+        batch_wait_s=0.0,
+        max_blended_rate=0.0,
+        category_thresholds={"style": 0.5, "correctness": 1},
+    )
     assert ok.min_confidence == 0.0
 
+
 # ── keyless Kilo route (#kilo-fallback) ───────────────────────────────
+
 
 def test_kilo_route_is_keyless_and_after_crowllm(tmp_path, monkeypatch):
     """Kilo rides the chain with no key configured: after CrowLLM,
@@ -1084,7 +1177,9 @@ def test_kilo_only_chain_resolves_keyless(tmp_path, monkeypatch):
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     monkeypatch.chdir(tmp_path)
     s = Settings.from_env()
-    assert [(r.provider, r.model) for r in s.routes] == [("kilo", "muse-ember-1.1:free")]
+    assert [(r.provider, r.model) for r in s.routes] == [
+        ("kilo", "muse-ember-1.1:free")
+    ]
     assert s.base_url == "https://ai-gateway.kilo.ai/api/v1"
     assert s.api_key == ""
 
@@ -1101,6 +1196,7 @@ def test_kilo_model_pin_selects_kilo_without_a_key(tmp_path, monkeypatch):
 
 
 # ── operator base-URL validation (#1334) ─────────────────────────────
+
 
 @pytest.mark.parametrize(
     "bad_url",

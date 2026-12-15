@@ -93,7 +93,9 @@ class Rule:
         # os.path.normcase, and non-string source/text or an off-set
         # severity flow unchecked into the prompt payload.
         if not isinstance(self.source, str):
-            raise TypeError(f"Rule.source must be str, got {type(self.source).__name__}")
+            raise TypeError(
+                f"Rule.source must be str, got {type(self.source).__name__}"
+            )
         if not isinstance(self.text, str):
             raise TypeError(f"Rule.text must be str, got {type(self.text).__name__}")
         if isinstance(self.paths, str):
@@ -124,9 +126,11 @@ class Rule:
         # fnmatch's OS-case folding is preserved (#749 review).
         if self.paths:
             normcased = [os.path.normcase(g) for g in self.paths]
-            combined = "(?:" + "|".join(
-                fnmatch.translate(g).removesuffix("\\Z") for g in normcased
-            ) + ")\\Z"
+            combined = (
+                "(?:"
+                + "|".join(fnmatch.translate(g).removesuffix("\\Z") for g in normcased)
+                + ")\\Z"
+            )
             object.__setattr__(self, "_matcher", re.compile(combined))
             runs = [_glob_literal_runs(g) for g in normcased]
             object.__setattr__(
@@ -150,9 +154,7 @@ class Rule:
             self._required_prefix
         ):
             return False
-        if self._required_suffix and not normcased_path.endswith(
-            self._required_suffix
-        ):
+        if self._required_suffix and not normcased_path.endswith(self._required_suffix):
             return False
         return self._matcher.match(normcased_path) is not None
 
@@ -284,7 +286,11 @@ def _clean_context_files(value: object) -> tuple[str, ...]:
         stripped = raw.strip()
         if not stripped:
             continue
-        path = stripped[len("@file:"):].strip() if stripped.startswith("@file:") else stripped
+        path = (
+            stripped[len("@file:") :].strip()
+            if stripped.startswith("@file:")
+            else stripped
+        )
         if (
             not path
             or path.startswith("/")
@@ -332,7 +338,7 @@ def parse_rule_file(source: str, text: str) -> Rule:
         end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
         if end is not None:
             fm = lines[1:end]
-            body = "\n".join(lines[end + 1:])
+            body = "\n".join(lines[end + 1 :])
             current_key: str | None = None
             collected: list[str] = []
             for line in fm:
@@ -548,7 +554,9 @@ def fetch_repo_config(github, repo: str, ref: str | None, installation_id: int):
     return parse_repo_config(text if isinstance(text, str) and text else None)
 
 
-def fetch_repo_rules(github, repo: str, ref: str | None, installation_id: int, config=None):
+def fetch_repo_rules(
+    github, repo: str, ref: str | None, installation_id: int, config=None
+):
     """Fetch (config, rules, contracts) at a pinned ref; best-effort.
 
     ``github`` is duck-typed like ``GitHubApp`` (``get_file_contents`` /

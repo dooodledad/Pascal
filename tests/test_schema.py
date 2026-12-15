@@ -1,10 +1,18 @@
 """TDD for engine.schema: construction and ordering."""
+
 from engine.schema import Comment
 
 
 def _c(**kw):
-    base = dict(path="a.py", line=10, severity="minor", category="correctness",
-                title="t", body="b", confidence=0.8)
+    base = dict(
+        path="a.py",
+        line=10,
+        severity="minor",
+        category="correctness",
+        title="t",
+        body="b",
+        confidence=0.8,
+    )
     base.update(kw)
     return Comment(**base)
 

@@ -3,6 +3,7 @@
 The blended rate, eligibility filters, and the pin shape are the
 contract; the catalog fetch is mocked so tests never touch the network.
 """
+
 from __future__ import annotations
 
 import email.message
@@ -18,8 +19,12 @@ from engine import providers
 
 
 def _ep(name, prompt, completion, status=0, **extra):
-    e = {"name": f"{name} | m-v", "provider_name": name, "status": status,
-         "pricing": {"prompt": prompt, "completion": completion}}
+    e = {
+        "name": f"{name} | m-v",
+        "provider_name": name,
+        "status": status,
+        "pricing": {"prompt": prompt, "completion": completion},
+    }
     e.update(extra)
     return e
 
@@ -51,35 +56,58 @@ def test_blended_rate_applies_pricing_discount():
     assert providers.blended_rate(pricing) == pytest.approx(0.000000208)
     # No discount keeps the undiscounted blend.
     assert providers.blended_rate(
-        {"prompt": "0.00000012", "completion": "0.0000004"}) == pytest.approx(0.00000026)
+        {"prompt": "0.00000012", "completion": "0.0000004"}
+    ) == pytest.approx(0.00000026)
     # Markup / out-of-range / bool discounts are unusable, never under-reserve.
     for bad in (-0.1, 1.0, True, "x"):
-        assert providers.blended_rate(
-            {"prompt": "0.00000012", "completion": "0.0000004", "discount": bad}) is None
+        assert (
+            providers.blended_rate(
+                {"prompt": "0.00000012", "completion": "0.0000004", "discount": bad}
+            )
+            is None
+        )
 
 
 def test_cost_bounds_apply_pricing_discount(monkeypatch):
     """Regression #1005: bounded rates are discounted; markup refuses."""
-    ep = _ep("Crusoe", "0.00000012", "0.0000004", context_length=4000,
-             max_prompt_tokens=3000, supported_parameters=["max_completion_tokens"])
+    ep = _ep(
+        "Crusoe",
+        "0.00000012",
+        "0.0000004",
+        context_length=4000,
+        max_prompt_tokens=3000,
+        supported_parameters=["max_completion_tokens"],
+    )
     ep["pricing"]["discount"] = 0.2
     monkeypatch.setattr(providers, "fetch_endpoints", lambda *a: [ep])
     bounds = providers.provider_cost_bounds(
-        "https://openrouter.ai/api/v1", "m/x", "Crusoe", "k")
+        "https://openrouter.ai/api/v1", "m/x", "Crusoe", "k"
+    )
     assert bounds.prompt_rate == Decimal("0.000000096")
     assert bounds.completion_rate == Decimal("0.00000032")
     ep["pricing"]["discount"] = -0.1
     with pytest.raises(providers.UnpriceableRoute):
         providers.provider_cost_bounds(
-            "https://openrouter.ai/api/v1", "m/x", "Crusoe", "k")
+            "https://openrouter.ai/api/v1", "m/x", "Crusoe", "k"
+        )
+
 
 def test_blended_rate_equal_weights():
-    assert providers.blended_rate({"prompt": "0.0000002", "completion": "0.0000004"}) == 0.0000003
+    assert (
+        providers.blended_rate({"prompt": "0.0000002", "completion": "0.0000004"})
+        == 0.0000003
+    )
 
 
-@pytest.mark.parametrize("pricing", [
-    {}, {"prompt": "x", "completion": "y"}, {"prompt": None, "completion": None}, None,
-])
+@pytest.mark.parametrize(
+    "pricing",
+    [
+        {},
+        {"prompt": "x", "completion": "y"},
+        {"prompt": None, "completion": None},
+        None,
+    ],
+)
 def test_blended_rate_unpriced_returns_none(pricing):
     assert providers.blended_rate(pricing) is None
 
@@ -100,12 +128,21 @@ def test_nan_first_does_not_poison_selection():
 
 # ── provider slug ─────────────────────────────────────────────────────
 
+
 def test_provider_slug_prefers_provider_name():
-    assert providers._provider_slug({"provider_name": "Sail Research", "name": "Sail Research | v"}) == "Sail Research"
+    assert (
+        providers._provider_slug(
+            {"provider_name": "Sail Research", "name": "Sail Research | v"}
+        )
+        == "Sail Research"
+    )
 
 
 def test_provider_slug_falls_back_to_name_prefix():
-    assert providers._provider_slug({"name": "StreamLake | z-ai/glm-5.3-flash-20260826"}) == "StreamLake"
+    assert (
+        providers._provider_slug({"name": "StreamLake | z-ai/glm-5.3-flash-20260826"})
+        == "StreamLake"
+    )
     assert providers._provider_slug({"name": "StreamLake"}) == "StreamLake"
 
 
@@ -119,14 +156,20 @@ def test_provider_slug_none_when_name_prefix_blank():
     assert providers._provider_slug({"name": " | m/x-1"}) is None
     assert providers._provider_slug({"name": "   | m/x-1"}) is None
     # A usable dedicated field still wins over a blank-prefixed name.
-    assert providers._provider_slug({"provider_name": "Good", "name": " | m/x-1"}) == "Good"
+    assert (
+        providers._provider_slug({"provider_name": "Good", "name": " | m/x-1"})
+        == "Good"
+    )
 
 
 def test_blank_prefix_row_does_not_shadow_legitimate_provider():
     """The cheapest row with a blank provider prefix must not win (#454)."""
     eps = [
-        {"name": " | m/x-1", "status": 0,
-         "pricing": {"prompt": "0.0000001", "completion": "0.0000001"}},
+        {
+            "name": " | m/x-1",
+            "status": 0,
+            "pricing": {"prompt": "0.0000001", "completion": "0.0000001"},
+        },
         _ep("Good", "0.001", "0.001"),
     ]
     assert providers.cheapest_provider_slug(eps) == "Good"
@@ -136,40 +179,53 @@ def test_blank_prefix_row_does_not_shadow_legitimate_provider():
 
 # ── eligibility: status, capacity, price ──────────────────────────────
 
+
 def test_cheapest_slug_picks_lowest_blend():
-    assert providers.cheapest_provider_slug(ENDPOINTS["data"]["endpoints"]) == "CheapBlend"
+    assert (
+        providers.cheapest_provider_slug(ENDPOINTS["data"]["endpoints"]) == "CheapBlend"
+    )
 
 
 def test_disrupted_provider_is_skipped():
     """status != 0 plus allow_fallbacks: false strands the request; the
     cheapest live endpoint for the benchmark model is currently -2, so
     this filter is load-bearing."""
-    eps = [_ep("CheapButDisrupted", "0.00000001", "0.00000001", status=-2),
-           _ep("Healthy", "0.0000001", "0.0000001")]
+    eps = [
+        _ep("CheapButDisrupted", "0.00000001", "0.00000001", status=-2),
+        _ep("Healthy", "0.0000001", "0.0000001"),
+    ]
     assert providers.cheapest_provider_slug(eps) == "Healthy"
 
 
 def test_provider_pin_never_pins_empty_slug():
     """provider_pin emits no pin when only blank-prefix rows exist (#454)."""
     import unittest.mock as mock
-    eps = [{"name": " | m/x-1", "status": 0,
-            "pricing": {"prompt": "0.0000001", "completion": "0.0000001"}}]
+
+    eps = [
+        {
+            "name": " | m/x-1",
+            "status": 0,
+            "pricing": {"prompt": "0.0000001", "completion": "0.0000001"},
+        }
+    ]
     with mock.patch.object(providers, "fetch_endpoints", return_value=eps):
-        assert providers.provider_pin(
-            "https://openrouter.ai/api", "m/x-1", "key") is None
+        assert (
+            providers.provider_pin("https://openrouter.ai/api", "m/x-1", "key") is None
+        )
 
 
 def test_duplicate_slug_rows_price_the_slug_at_its_worst_row():
     """A slug with a cheap row and a dear row is priced at the dear
     row: a provider pin selects the upstream, not the row (#452)."""
     eps = [
-        _ep("Dup", "0.0000001", "0.0000001"),          # $0.10/Mtok blended
-        _ep("Dup", "0.00002", "0.00002"),              # $20/Mtok blended
-        _ep("Good", "0.000001", "0.000001"),           # $1.00/Mtok blended
+        _ep("Dup", "0.0000001", "0.0000001"),  # $0.10/Mtok blended
+        _ep("Dup", "0.00002", "0.00002"),  # $20/Mtok blended
+        _ep("Good", "0.000001", "0.000001"),  # $1.00/Mtok blended
     ]
     candidates = providers._endpoint_candidates(eps)
     assert [(round(c[0] * 1e6, 2), c[3]) for c in candidates] == [
-        (20.0, "Dup"), (1.0, "Good"),
+        (20.0, "Dup"),
+        (1.0, "Good"),
     ]  # catalog order of each slug's first row; Dup priced at $20
 
 
@@ -215,9 +271,10 @@ def test_endpoint_is_eligible_only_with_explicit_integer_zero_status(
         endpoint["status"] = status
     monkeypatch.setattr(providers, "fetch_endpoints", lambda *_: [endpoint])
 
-    assert providers.select_target(
-        "https://openrouter.ai/api/v1", ["m/x"], "test-key"
-    ) is None
+    assert (
+        providers.select_target("https://openrouter.ai/api/v1", ["m/x"], "test-key")
+        is None
+    )
     with pytest.raises(providers.UnpriceableRoute, match="no eligible endpoint"):
         providers.provider_cost_bounds(
             "https://openrouter.ai/api/v1", "m/x", "A", "test-key"
@@ -226,8 +283,8 @@ def test_endpoint_is_eligible_only_with_explicit_integer_zero_status(
 
 def test_unpriced_and_slugless_skipped():
     eps = ENDPOINTS["data"]["endpoints"] + [
-        {"pricing": {"prompt": "0", "completion": "0"}},        # no slug
-        _ep("NoPrice", None, None) | {"pricing": {}},           # unpriced
+        {"pricing": {"prompt": "0", "completion": "0"}},  # no slug
+        _ep("NoPrice", None, None) | {"pricing": {}},  # unpriced
     ]
     assert providers.cheapest_provider_slug(eps) == "CheapBlend"
 
@@ -235,25 +292,32 @@ def test_unpriced_and_slugless_skipped():
 def test_capacity_moves_pin_to_provider_that_fits():
     """Providers serve the same model at different context sizes; a pin
     on a too-small provider fails outright when fallbacks are off."""
-    eps = [_ep("Small", "0.00000001", "0.00000001", context_length=4096),
-           _ep("Large", "0.0000001", "0.0000001", context_length=200000)]
+    eps = [
+        _ep("Small", "0.00000001", "0.00000001", context_length=4096),
+        _ep("Large", "0.0000001", "0.0000001", context_length=200000),
+    ]
     small_prompt = providers.estimate_prompt_tokens(
-        [{"role": "user", "content": "x" * 300}])            # ~100 tokens
+        [{"role": "user", "content": "x" * 300}]
+    )  # ~100 tokens
     big_prompt = providers.estimate_prompt_tokens(
-        [{"role": "user", "content": "x" * 60000}])          # ~20000 tokens
+        [{"role": "user", "content": "x" * 60000}]
+    )  # ~20000 tokens
     assert providers.cheapest_provider_slug(eps, small_prompt) == "Small"
     assert providers.cheapest_provider_slug(eps, big_prompt) == "Large"
 
 
 def test_capacity_too_small_everywhere_drops_pin():
     eps = [_ep("A", "0.00000001", "0.00000001", context_length=4096)]
-    big_prompt = providers.estimate_prompt_tokens([{"role": "user", "content": "x" * 60000}])
+    big_prompt = providers.estimate_prompt_tokens(
+        [{"role": "user", "content": "x" * 60000}]
+    )
     assert providers.cheapest_provider_slug(eps, big_prompt) is None
 
 
 def test_capacity_uses_stricter_of_two_fields():
-    ep = _ep("A", "0.00000001", "0.00000001",
-             context_length=200000, max_prompt_tokens=4096)
+    ep = _ep(
+        "A", "0.00000001", "0.00000001", context_length=200000, max_prompt_tokens=4096
+    )
     assert providers._usable_capacity(ep) == 4096
     assert not providers._capacity_fits(ep, 4000)
 
@@ -269,16 +333,17 @@ def test_unusable_capacity_field_treated_as_unstated(capacity):
 
 def test_capacity_boundary_at_margin():
     ep = _ep("A", "0.00000001", "0.00000001", context_length=10000)
-    assert providers._capacity_fits(ep, 9000)     # 10000 * 0.9 == 9000
+    assert providers._capacity_fits(ep, 9000)  # 10000 * 0.9 == 9000
     assert not providers._capacity_fits(ep, 9001)
 
 
 # ── prompt-size estimate ──────────────────────────────────────────────
 
+
 def test_estimate_prompt_tokens_conservative():
     msgs = [{"role": "user", "content": "x" * 3000}]
     est = providers.estimate_prompt_tokens(msgs)
-    assert est == 1000                              # chars/3
+    assert est == 1000  # chars/3
 
 
 def test_estimate_prompt_tokens_multimodal_content():
@@ -293,18 +358,24 @@ def test_estimate_prompt_tokens_empty():
 
 # ── the pin ───────────────────────────────────────────────────────────
 
+
 def test_provider_pin_shape_and_selection(monkeypatch):
-    monkeypatch.setattr(providers, "fetch_endpoints",
-                        lambda base_url, model, api_key: ENDPOINTS["data"]["endpoints"])
+    monkeypatch.setattr(
+        providers,
+        "fetch_endpoints",
+        lambda base_url, model, api_key: ENDPOINTS["data"]["endpoints"],
+    )
     pin = providers.provider_pin("https://openrouter.ai/api/v1", "m/x", "k")
     assert pin == {"provider": {"only": ["CheapBlend"], "allow_fallbacks": False}}
 
 
 def test_provider_pin_caches_per_model(monkeypatch):
     calls = []
+
     def fake_fetch(base_url, model, api_key):
         calls.append(model)
         return ENDPOINTS["data"]["endpoints"]
+
     monkeypatch.setattr(providers, "fetch_endpoints", fake_fetch)
     for _ in range(3):
         providers.provider_pin("https://openrouter.ai/api/v1", "m/x", "k")
@@ -315,11 +386,13 @@ def test_provider_pin_reselects_without_refetch(monkeypatch):
     """Eligibility is re-evaluated per call against the cached catalog —
     a prompt-size change re-selects with no second fetch."""
     fetches = []
-    eps = [_ep("Small", "0.00000001", "0.00000001", context_length=4096),
-           _ep("Large", "0.0000001", "0.0000001", context_length=200000)]
+    eps = [
+        _ep("Small", "0.00000001", "0.00000001", context_length=4096),
+        _ep("Large", "0.0000001", "0.0000001", context_length=200000),
+    ]
     monkeypatch.setattr(
-        providers, "fetch_endpoints",
-        lambda *a: (fetches.append(1), eps)[1])
+        providers, "fetch_endpoints", lambda *a: (fetches.append(1), eps)[1]
+    )
     small = providers.provider_pin("https://openrouter.ai/api/v1", "m/x", "k", 100)
     big = providers.provider_pin("https://openrouter.ai/api/v1", "m/x", "k", 10**6)
     assert small is not None and small["provider"]["only"] == ["Small"]
@@ -330,8 +403,11 @@ def test_provider_pin_reselects_without_refetch(monkeypatch):
 def test_provider_pin_free_model_never_pinned(monkeypatch):
     def fail(*a, **kw):
         raise AssertionError("catalog must not be queried for :free models")
+
     monkeypatch.setattr(providers, "fetch_endpoints", fail)
-    assert providers.provider_pin("https://openrouter.ai/api/v1", "m/x:free", "k") is None
+    assert (
+        providers.provider_pin("https://openrouter.ai/api/v1", "m/x:free", "k") is None
+    )
 
 
 def test_provider_pin_none_when_catalog_empty(monkeypatch):
@@ -364,30 +440,46 @@ def test_catalog_keys_on_the_full_model_ref(monkeypatch):
 
     _patch_catalog_open(monkeypatch, fake_open)
     providers.fetch_endpoints(
-        "https://openrouter.ai/api/v1", "nvidia/nemotron-3-ultra-550b-a55b:free", "k")
+        "https://openrouter.ai/api/v1", "nvidia/nemotron-3-ultra-550b-a55b:free", "k"
+    )
     assert seen["url"].endswith(
-        "/models/nvidia/nemotron-3-ultra-550b-a55b:free/endpoints")
+        "/models/nvidia/nemotron-3-ultra-550b-a55b:free/endpoints"
+    )
 
 
 def test_select_target_prices_free_variant_from_its_own_catalog(monkeypatch):
-    monkeypatch.setattr(providers, "fetch_endpoints", _catalog({
-        "m/paid": [_ep("P", "0.000001", "0.000001")],
-        "m/free:free": [_ep("F", "0", "0")],     # the variant's OWN endpoints
-    }))
+    monkeypatch.setattr(
+        providers,
+        "fetch_endpoints",
+        _catalog(
+            {
+                "m/paid": [_ep("P", "0.000001", "0.000001")],
+                "m/free:free": [_ep("F", "0", "0")],  # the variant's OWN endpoints
+            }
+        ),
+    )
     picked = providers.select_target(
-        "https://openrouter.ai/api/v1", ["m/paid", "m/free:free"], "k")
+        "https://openrouter.ai/api/v1", ["m/paid", "m/free:free"], "k"
+    )
     assert picked == ("m/free:free", "F", 0.0)
 
 
 def test_select_target_free_variant_with_no_catalog_does_not_rank(monkeypatch):
     """A ``:free`` ref with no endpoint list of its own is skipped — it
     must not inherit the base model's paid prices."""
-    monkeypatch.setattr(providers, "fetch_endpoints", _catalog({
-        "m/paid": [_ep("P", "0.000001", "0.000001")],
-        "m/ghost:free": [],                      # no free variant served
-    }))
+    monkeypatch.setattr(
+        providers,
+        "fetch_endpoints",
+        _catalog(
+            {
+                "m/paid": [_ep("P", "0.000001", "0.000001")],
+                "m/ghost:free": [],  # no free variant served
+            }
+        ),
+    )
     picked = providers.select_target(
-        "https://openrouter.ai/api/v1", ["m/paid", "m/ghost:free"], "k")
+        "https://openrouter.ai/api/v1", ["m/paid", "m/ghost:free"], "k"
+    )
     assert picked == ("m/paid", "P", 0.000001)
 
 
@@ -407,11 +499,22 @@ def test_is_openrouter_requires_the_official_https_host(base_url, expected):
 
 # ── latency/throughput metadata ───────────────────────────────────────
 
-@pytest.mark.parametrize("value,expected", [
-    ("12.5", 12.5), (12, 12.0), (0, 0.0),
-    (None, None), ("x", None), ("NaN", None), ("-1", None),
-    (float("inf"), None), (float("-inf"), None), (10**400, None),
-])
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ("12.5", 12.5),
+        (12, 12.0),
+        (0, 0.0),
+        (None, None),
+        ("x", None),
+        ("NaN", None),
+        ("-1", None),
+        (float("inf"), None),
+        (float("-inf"), None),
+        (10**400, None),
+    ],
+)
 def test_meta_float_coercion(value, expected):
     """Garbage metadata is treated as absent so it can never win a
     tie-break it should not even enter."""
@@ -420,11 +523,16 @@ def test_meta_float_coercion(value, expected):
 
 # ── upstream allowlist ────────────────────────────────────────────────
 
+
 def test_allowlist_restricts_candidates_case_insensitively():
-    eps = [_ep("StreamLake", "0.0000001", "0.0000001"),
-           _ep("Other", "0.00000001", "0.00000001")]
-    assert providers.cheapest_provider_slug(
-        eps, allowed_providers=("streamlake",)) == "StreamLake"
+    eps = [
+        _ep("StreamLake", "0.0000001", "0.0000001"),
+        _ep("Other", "0.00000001", "0.00000001"),
+    ]
+    assert (
+        providers.cheapest_provider_slug(eps, allowed_providers=("streamlake",))
+        == "StreamLake"
+    )
     assert providers.cheapest_provider_slug(eps, allowed_providers=("Nobody",)) is None
 
 
@@ -435,8 +543,9 @@ def test_allowlist_blank_entries_mean_no_restriction():
 
 # ── price cap ─────────────────────────────────────────────────────────
 
+
 def test_cap_boundary_equal_passes_above_raises():
-    eps = [_ep("A", "0.0000003", "0.0000003")]      # blended $0.30/Mtok
+    eps = [_ep("A", "0.0000003", "0.0000003")]  # blended $0.30/Mtok
     assert providers.cheapest_provider_slug(eps, max_rate=0.3e-6) == "A"
     with pytest.raises(providers.OverBudgetError):
         providers.cheapest_provider_slug(eps, max_rate=0.29e-6)
@@ -450,65 +559,93 @@ def test_cap_with_no_eligible_candidate_degrades_not_raises():
 
 
 def test_provider_pin_honors_cap(monkeypatch):
-    monkeypatch.setattr(providers, "fetch_endpoints",
-                        lambda *a: ENDPOINTS["data"]["endpoints"])
+    monkeypatch.setattr(
+        providers, "fetch_endpoints", lambda *a: ENDPOINTS["data"]["endpoints"]
+    )
     # cheapest blend in ENDPOINTS is $0.08/Mtok
-    assert providers.provider_pin("https://openrouter.ai/api/v1", "m/x", "k",
-                                  max_rate=0.08e-6) is not None
+    assert (
+        providers.provider_pin(
+            "https://openrouter.ai/api/v1", "m/x", "k", max_rate=0.08e-6
+        )
+        is not None
+    )
     with pytest.raises(providers.OverBudgetError):
-        providers.provider_pin("https://openrouter.ai/api/v1", "m/x", "k",
-                               max_rate=0.05e-6)
+        providers.provider_pin(
+            "https://openrouter.ai/api/v1", "m/x", "k", max_rate=0.05e-6
+        )
 
 
 def test_provider_pin_honors_allowlist(monkeypatch):
-    monkeypatch.setattr(providers, "fetch_endpoints",
-                        lambda *a: ENDPOINTS["data"]["endpoints"])
-    pin = providers.provider_pin("https://openrouter.ai/api/v1", "m/x", "k",
-                                 allowed_providers=("PricyPrompt",))
+    monkeypatch.setattr(
+        providers, "fetch_endpoints", lambda *a: ENDPOINTS["data"]["endpoints"]
+    )
+    pin = providers.provider_pin(
+        "https://openrouter.ai/api/v1", "m/x", "k", allowed_providers=("PricyPrompt",)
+    )
     assert pin == {"provider": {"only": ["PricyPrompt"], "allow_fallbacks": False}}
 
 
 # ── equal-price tie-break: latency, then throughput ───────────────────
 
+
 def test_equal_price_breaks_on_lower_latency():
-    eps = [_ep("Slow", "0.0000001", "0.0000001", latency=2.0, throughput=100.0),
-           _ep("Fast", "0.0000001", "0.0000001", latency=0.5, throughput=100.0)]
+    eps = [
+        _ep("Slow", "0.0000001", "0.0000001", latency=2.0, throughput=100.0),
+        _ep("Fast", "0.0000001", "0.0000001", latency=0.5, throughput=100.0),
+    ]
     assert providers.cheapest_provider_slug(eps) == "Fast"
 
 
 def test_equal_price_and_latency_breaks_on_higher_throughput():
-    eps = [_ep("Slower", "0.0000001", "0.0000001", latency=1.0, throughput=50.0),
-           _ep("Faster", "0.0000001", "0.0000001", latency=1.0, throughput=80.0)]
+    eps = [
+        _ep("Slower", "0.0000001", "0.0000001", latency=1.0, throughput=50.0),
+        _ep("Faster", "0.0000001", "0.0000001", latency=1.0, throughput=80.0),
+    ]
     assert providers.cheapest_provider_slug(eps) == "Faster"
 
 
 def test_unreported_metadata_ranks_last():
-    eps = [_ep("NoMeta", "0.0000001", "0.0000001"),
-           _ep("WithMeta", "0.0000001", "0.0000001", latency=5.0, throughput=1.0)]
+    eps = [
+        _ep("NoMeta", "0.0000001", "0.0000001"),
+        _ep("WithMeta", "0.0000001", "0.0000001", latency=5.0, throughput=1.0),
+    ]
     assert providers.cheapest_provider_slug(eps) == "WithMeta"
 
 
 def test_tie_break_reads_live_percentile_stats():
     """The live payload reports latency/throughput as last-30m percentile
     objects, not flat numbers — the p50s decide the tie."""
-    eps = [{"name": "Morph | m", "provider_name": "Morph", "status": 0,
+    eps = [
+        {
+            "name": "Morph | m",
+            "provider_name": "Morph",
+            "status": 0,
             "pricing": {"prompt": "0.0000001", "completion": "0.0000001"},
             "latency_last_30m": {"p50": 2344, "p99": 28707},
-            "throughput_last_30m": {"p50": 10, "p99": 2}},
-           {"name": "Reka | m", "provider_name": "Reka", "status": 0,
+            "throughput_last_30m": {"p50": 10, "p99": 2},
+        },
+        {
+            "name": "Reka | m",
+            "provider_name": "Reka",
+            "status": 0,
             "pricing": {"prompt": "0.0000001", "completion": "0.0000001"},
             "latency_last_30m": {"p50": 1202, "p99": 8087},
-            "throughput_last_30m": {"p50": 31, "p99": 5}}]
-    assert providers.cheapest_provider_slug(eps) == "Reka"   # lower p50 latency
+            "throughput_last_30m": {"p50": 31, "p99": 5},
+        },
+    ]
+    assert providers.cheapest_provider_slug(eps) == "Reka"  # lower p50 latency
 
 
 def test_full_tie_keeps_catalog_order():
-    eps = [_ep("First", "0.0000001", "0.0000001", latency=1.0, throughput=10.0),
-           _ep("Second", "0.0000001", "0.0000001", latency=1.0, throughput=10.0)]
+    eps = [
+        _ep("First", "0.0000001", "0.0000001", latency=1.0, throughput=10.0),
+        _ep("Second", "0.0000001", "0.0000001", latency=1.0, throughput=10.0),
+    ]
     assert providers.cheapest_provider_slug(eps) == "First"
 
 
 # ── fetch failure policy ──────────────────────────────────────────────
+
 
 class _FakeResp:
     def __init__(self, body):
@@ -519,10 +656,10 @@ class _FakeResp:
         # http.client.HTTPResponse.read(n) semantics (#146): up to n
         # bytes, short reads allowed; read_bounded chunks at 64KiB.
         if size is None or size < 0:
-            out = self._body[self._offset:]
+            out = self._body[self._offset :]
             self._offset = len(self._body)
             return out
-        out = self._body[self._offset:self._offset + size]
+        out = self._body[self._offset : self._offset + size]
         self._offset += len(out)
         return out
 
@@ -550,27 +687,25 @@ def test_fetch_endpoints_empty_on_valid_json_non_object(monkeypatch):
     _patch_catalog_open(
         monkeypatch, lambda *a, **kw: _FakeResp(b'["unexpected","shape"]')
     )
-    assert providers.fetch_endpoints(
-        "https://openrouter.ai/api/v1", "m/x", "k") == []
+    assert providers.fetch_endpoints("https://openrouter.ai/api/v1", "m/x", "k") == []
 
 
 def test_fetch_endpoints_empty_on_oversized_body(monkeypatch):
     """#146: an over-cap catalog body degrades to [] (unpinned)."""
     oversized = b"x" * (providers.MAX_FETCH_BYTES + 1)
     _patch_catalog_open(monkeypatch, lambda *a, **kw: _FakeResp(oversized))
-    assert providers.fetch_endpoints(
-        "https://openrouter.ai/api/v1", "m/x", "k") == []
+    assert providers.fetch_endpoints("https://openrouter.ai/api/v1", "m/x", "k") == []
 
 
 def test_canonical_model_slug_none_on_oversized_body(monkeypatch):
     """#146: a 5MB canonical_slug must not be accepted verbatim."""
-    payload = json.dumps(
-        {"data": {"canonical_slug": "m/" + "x" * 5_000_000}}
-    ).encode()
+    payload = json.dumps({"data": {"canonical_slug": "m/" + "x" * 5_000_000}}).encode()
     assert len(payload) > providers.MAX_FETCH_BYTES
     _patch_catalog_open(monkeypatch, lambda *a, **kw: _FakeResp(payload))
-    assert providers.canonical_model_slug(
-        "https://openrouter.ai/api/v1", "m/x", "k") is None
+    assert (
+        providers.canonical_model_slug("https://openrouter.ai/api/v1", "m/x", "k")
+        is None
+    )
 
 
 def test_generation_stats_raises_on_oversized_body(monkeypatch):
@@ -592,6 +727,7 @@ def test_generation_stats_raises_on_oversized_body(monkeypatch):
 
 def test_read_bounded_boundary():
     """#146: exactly-cap passes, cap+1 raises, empty returns b''."""
+
     class _Chunky:
         def __init__(self, data, chunk=7):
             self._data, self._chunk, self._off = data, chunk, 0
@@ -600,7 +736,7 @@ def test_read_bounded_boundary():
             if self._off >= len(self._data):
                 return b""
             n = self._chunk if size < 0 else min(size, self._chunk)
-            out = self._data[self._off:self._off + n]
+            out = self._data[self._off : self._off + n]
             self._off += len(out)
             return out
 
@@ -643,6 +779,7 @@ def test_read_bounded_slow_drip_times_out():
 
 def test_read_bounded_within_deadline_reads_fully():
     """#547: a body that finishes inside the deadline is unaffected."""
+
     class _Chunky:
         def __init__(self, data, chunk=7):
             self._data, self._chunk, self._off = data, chunk, 0
@@ -651,13 +788,14 @@ def test_read_bounded_within_deadline_reads_fully():
             if self._off >= len(self._data):
                 return b""
             n = self._chunk if size < 0 else min(size, self._chunk)
-            out = self._data[self._off:self._off + n]
+            out = self._data[self._off : self._off + n]
             self._off += len(out)
             return out
 
-    assert providers.read_bounded(
-        _Chunky(b"x" * 100), cap=100, timeout_s=30.0
-    ) == b"x" * 100
+    assert (
+        providers.read_bounded(_Chunky(b"x" * 100), cap=100, timeout_s=30.0)
+        == b"x" * 100
+    )
 
 
 def test_fetch_endpoints_empty_on_raising_transport(monkeypatch):
@@ -665,115 +803,155 @@ def test_fetch_endpoints_empty_on_raising_transport(monkeypatch):
         raise RuntimeError("simulated catalog infrastructure failure")
 
     _patch_catalog_open(monkeypatch, boom)
-    assert providers.fetch_endpoints(
-        "https://openrouter.ai/api/v1", "m/x", "k") == []
+    assert providers.fetch_endpoints("https://openrouter.ai/api/v1", "m/x", "k") == []
 
 
 # ── select_target: route groups ───────────────────────────────────────
 
+
 def _catalog(model_endpoints):
     def fake_fetch(base_url, model, api_key):
         return model_endpoints[model]
+
     return fake_fetch
 
 
 def test_select_target_picks_cheapest_across_models(monkeypatch):
-    monkeypatch.setattr(providers, "fetch_endpoints", _catalog({
-        "m/pricey": [_ep("P", "0.000001", "0.000001")],
-        "m/cheap": [_ep("C", "0.0000001", "0.0000001")],
-    }))
+    monkeypatch.setattr(
+        providers,
+        "fetch_endpoints",
+        _catalog(
+            {
+                "m/pricey": [_ep("P", "0.000001", "0.000001")],
+                "m/cheap": [_ep("C", "0.0000001", "0.0000001")],
+            }
+        ),
+    )
     assert providers.select_target(
-        "https://openrouter.ai/api/v1", ["m/pricey", "m/cheap"], "k") \
-        == ("m/cheap", "C", 0.0000001)
+        "https://openrouter.ai/api/v1", ["m/pricey", "m/cheap"], "k"
+    ) == ("m/cheap", "C", 0.0000001)
 
 
 def test_select_target_free_wins_by_reported_price(monkeypatch):
     """A quietly-free model wins by its reported 0 price, never by slug."""
-    monkeypatch.setattr(providers, "fetch_endpoints", _catalog({
-        "m/free": [_ep("F", "0", "0")],
-        "m/paid": [_ep("P", "0.0000001", "0.0000001")],
-    }))
+    monkeypatch.setattr(
+        providers,
+        "fetch_endpoints",
+        _catalog(
+            {
+                "m/free": [_ep("F", "0", "0")],
+                "m/paid": [_ep("P", "0.0000001", "0.0000001")],
+            }
+        ),
+    )
     assert providers.select_target(
-        "https://openrouter.ai/api/v1", ["m/paid", "m/free"], "k") \
-        == ("m/free", "F", 0.0)
+        "https://openrouter.ai/api/v1", ["m/paid", "m/free"], "k"
+    ) == ("m/free", "F", 0.0)
 
 
 def test_select_target_tie_breaks_on_speed_then_order(monkeypatch):
-    eps = {"m/a": [_ep("A", "0.0000001", "0.0000001", latency=1.0)],
-           "m/b": [_ep("B", "0.0000001", "0.0000001", latency=0.5)]}
+    eps = {
+        "m/a": [_ep("A", "0.0000001", "0.0000001", latency=1.0)],
+        "m/b": [_ep("B", "0.0000001", "0.0000001", latency=0.5)],
+    }
     monkeypatch.setattr(providers, "fetch_endpoints", _catalog(eps))
     faster = providers.select_target(
-        "https://openrouter.ai/api/v1", ["m/a", "m/b"], "k")
+        "https://openrouter.ai/api/v1", ["m/a", "m/b"], "k"
+    )
     assert faster is not None and faster[0] == "m/b"
     # full tie → the configured order decides (fresh cache: the catalogs
     # above were frozen into the TTL cache by the first selection)
     eps["m/b"] = [_ep("B", "0.0000001", "0.0000001", latency=1.0)]
     providers._catalog_cache.clear()
-    tied = providers.select_target(
-        "https://openrouter.ai/api/v1", ["m/a", "m/b"], "k")
+    tied = providers.select_target("https://openrouter.ai/api/v1", ["m/a", "m/b"], "k")
     assert tied is not None and tied[0] == "m/a"
 
 
 def test_select_target_skips_unrankable_models(monkeypatch):
     """A failed fetch or a model with no eligible endpoint just doesn't
     rank; the group still resolves from the survivors."""
-    monkeypatch.setattr(providers, "fetch_endpoints", _catalog({
-        "m/dead": [],                                     # fetch failed / unknown
-        "m/disrupted": [_ep("D", "0", "0", status=-2)],   # nothing eligible
-        "m/live": [_ep("L", "0.0000001", "0.0000001")],
-    }))
+    monkeypatch.setattr(
+        providers,
+        "fetch_endpoints",
+        _catalog(
+            {
+                "m/dead": [],  # fetch failed / unknown
+                "m/disrupted": [_ep("D", "0", "0", status=-2)],  # nothing eligible
+                "m/live": [_ep("L", "0.0000001", "0.0000001")],
+            }
+        ),
+    )
     assert providers.select_target(
-        "https://openrouter.ai/api/v1",
-        ["m/dead", "m/disrupted", "m/live"], "k") == ("m/live", "L", 0.0000001)
+        "https://openrouter.ai/api/v1", ["m/dead", "m/disrupted", "m/live"], "k"
+    ) == ("m/live", "L", 0.0000001)
 
 
 def test_select_target_prices_slug_by_worst_row(monkeypatch):
     """select_target's returned rate is the slug's worst serveable
     row, so client.check_rate gates the dearest quantization the
     pin may serve (#452)."""
-    monkeypatch.setattr(providers, "fetch_endpoints", _catalog({
-        "m/dup": [
-            _ep("Dup", "0.0000001", "0.0000001"),
-            _ep("Dup", "0.00002", "0.00002"),
-        ],
-        "m/pricey": [_ep("P", "0.000001", "0.000001")],
-    }))
+    monkeypatch.setattr(
+        providers,
+        "fetch_endpoints",
+        _catalog(
+            {
+                "m/dup": [
+                    _ep("Dup", "0.0000001", "0.0000001"),
+                    _ep("Dup", "0.00002", "0.00002"),
+                ],
+                "m/pricey": [_ep("P", "0.000001", "0.000001")],
+            }
+        ),
+    )
     # Dup prices at its worst row ($20/Mtok), so the $1/Mtok model wins.
     assert providers.select_target(
-        "https://openrouter.ai/api/v1", ["m/dup", "m/pricey"], "k") \
-        == ("m/pricey", "P", 0.000001)
+        "https://openrouter.ai/api/v1", ["m/dup", "m/pricey"], "k"
+    ) == ("m/pricey", "P", 0.000001)
     providers._catalog_cache.clear()
-    assert providers.select_target(
-        "https://openrouter.ai/api/v1", ["m/dup"], "k") == ("m/dup", "Dup", 0.00002)
+    assert providers.select_target("https://openrouter.ai/api/v1", ["m/dup"], "k") == (
+        "m/dup",
+        "Dup",
+        0.00002,
+    )
 
 
 def test_select_target_none_when_nothing_eligible(monkeypatch):
     monkeypatch.setattr(providers, "fetch_endpoints", _catalog({"m/x": []}))
-    assert providers.select_target(
-        "https://openrouter.ai/api/v1", ["m/x"], "k") is None
+    assert providers.select_target("https://openrouter.ai/api/v1", ["m/x"], "k") is None
     assert providers.select_target("https://openrouter.ai/api/v1", [], "k") is None
 
 
 def test_select_target_caches_one_fetch_per_model(monkeypatch):
     calls = []
+
     def fake_fetch(base_url, model, api_key):
         calls.append(model)
         return [_ep("A", "0.0000001", "0.0000001")]
+
     monkeypatch.setattr(providers, "fetch_endpoints", fake_fetch)
     for _ in range(3):
         providers.select_target(
-            "https://openrouter.ai/api/v1", ["m/a", "m/a", "m/b"], "k")
-    assert calls == ["m/a", "m/b"]      # deduped, one fetch per TTL window
+            "https://openrouter.ai/api/v1", ["m/a", "m/a", "m/b"], "k"
+        )
+    assert calls == ["m/a", "m/b"]  # deduped, one fetch per TTL window
 
 
 def test_select_target_respects_allowlist(monkeypatch):
-    monkeypatch.setattr(providers, "fetch_endpoints", _catalog({
-        "m/x": [_ep("Sneaky", "0.00000001", "0.00000001"),
-                _ep("Approved", "0.0000001", "0.0000001")],
-    }))
+    monkeypatch.setattr(
+        providers,
+        "fetch_endpoints",
+        _catalog(
+            {
+                "m/x": [
+                    _ep("Sneaky", "0.00000001", "0.00000001"),
+                    _ep("Approved", "0.0000001", "0.0000001"),
+                ],
+            }
+        ),
+    )
     assert providers.select_target(
-        "https://openrouter.ai/api/v1", ["m/x"], "k",
-        allowed_providers=("Approved",)) == ("m/x", "Approved", 0.0000001)
+        "https://openrouter.ai/api/v1", ["m/x"], "k", allowed_providers=("Approved",)
+    ) == ("m/x", "Approved", 0.0000001)
 
 
 def test_cost_bound_covers_every_live_quantization_for_pinned_provider(monkeypatch):
@@ -867,6 +1045,7 @@ def test_cost_bound_served_model_names_cover_the_free_tier_variant(monkeypatch):
 
     assert bounds.served_model_names == ("minimax/m3.1-flash-20261019:free",)
 
+
 def test_served_model_name_without_delimiter_contributes_no_name():
     """#903: an endpoint whose catalog name has no " | " delimiter is
     malformed — it contributes no served model name instead of crashing
@@ -880,13 +1059,14 @@ def test_served_model_name_without_delimiter_contributes_no_name():
     assert providers._served_model_name({}) is None
     assert providers._served_model_name({"name": "trail | "}) is None
     # Controls: a delimited name yields the served model verbatim.
-    assert providers._served_model_name(
-        {"name": "Provider | model-x"}) == "model-x"
-    assert providers._served_model_name(
-        {"name": "Provider | m | extra"}) == "m | extra"
-    assert providers._served_model_name(
-        {"name": "Minimax | minimax/m3.1-flash-20261019:free"}
-    ) == "minimax/m3.1-flash-20261019:free"
+    assert providers._served_model_name({"name": "Provider | model-x"}) == "model-x"
+    assert providers._served_model_name({"name": "Provider | m | extra"}) == "m | extra"
+    assert (
+        providers._served_model_name(
+            {"name": "Minimax | minimax/m3.1-flash-20261019:free"}
+        )
+        == "minimax/m3.1-flash-20261019:free"
+    )
 
 
 @pytest.mark.parametrize(
@@ -927,10 +1107,15 @@ def test_cost_bound_refuses_endpoint_without_supported_parameter_list(monkeypatc
     not a list of strings has no sound completion-limit list —
     provider_cost_bounds refuses it as UnpriceableRoute instead of
     crashing on set(supported) and escaping the route fallback loop."""
+
     def endpoint_with(supported):
         endpoint = _ep(
-            "Pinned", "0.000001", "0.000002", context_length=4000,
-            supported_parameters=supported)
+            "Pinned",
+            "0.000001",
+            "0.000002",
+            context_length=4000,
+            supported_parameters=supported,
+        )
         if supported is _MISSING:
             del endpoint["supported_parameters"]
         return endpoint
@@ -939,26 +1124,36 @@ def test_cost_bound_refuses_endpoint_without_supported_parameter_list(monkeypatc
         pass
 
     _MISSING = _Missing()
-    for supported in (_MISSING, None, "max_completion_tokens",
-                      ("max_completion_tokens",), [5],
-                      ["max_completion_tokens", None]):
+    for supported in (
+        _MISSING,
+        None,
+        "max_completion_tokens",
+        ("max_completion_tokens",),
+        [5],
+        ["max_completion_tokens", None],
+    ):
         monkeypatch.setattr(
-            providers, "fetch_endpoints",
-            lambda *a, e=endpoint_with(supported): [e])
+            providers, "fetch_endpoints", lambda *a, e=endpoint_with(supported): [e]
+        )
         with pytest.raises(
-                providers.UnpriceableRoute,
-                match="no supported-parameter list"):
+            providers.UnpriceableRoute, match="no supported-parameter list"
+        ):
             providers._catalog_cache.clear()
             providers.provider_cost_bounds(
-                "https://openrouter.ai/api/v1", "m/x", "Pinned", "k")
+                "https://openrouter.ai/api/v1", "m/x", "Pinned", "k"
+            )
     # Control: a proper list prices and names its limit parameter.
     monkeypatch.setattr(
-        providers, "fetch_endpoints",
-        lambda *a: [endpoint_with(["max_completion_tokens"])])
+        providers,
+        "fetch_endpoints",
+        lambda *a: [endpoint_with(["max_completion_tokens"])],
+    )
     providers._catalog_cache.clear()
     bounds = providers.provider_cost_bounds(
-        "https://openrouter.ai/api/v1", "m/x", "Pinned", "k")
+        "https://openrouter.ai/api/v1", "m/x", "Pinned", "k"
+    )
     assert bounds.completion_limit_parameter == "max_completion_tokens"
+
 
 def test_cost_bound_refuses_provider_outside_route_allowlist(monkeypatch):
     """#900: a pinned provider not in the route allowlist is refused by
@@ -966,25 +1161,42 @@ def test_cost_bound_refuses_provider_outside_route_allowlist(monkeypatch):
     filtering); an allowlist entry matching case-insensitively, or a
     blank-only allowlist (no restriction), still prices."""
     endpoint = _ep(
-        "Pinned", "0.000001", "0.000002", context_length=4000,
-        supported_parameters=["max_completion_tokens"])
+        "Pinned",
+        "0.000001",
+        "0.000002",
+        context_length=4000,
+        supported_parameters=["max_completion_tokens"],
+    )
     monkeypatch.setattr(providers, "fetch_endpoints", lambda *a: [endpoint])
     with pytest.raises(
-            providers.UnpriceableRoute, match="violates the route allowlist"):
+        providers.UnpriceableRoute, match="violates the route allowlist"
+    ):
         providers._catalog_cache.clear()
         providers.provider_cost_bounds(
-            "https://openrouter.ai/api/v1", "m/x", "Pinned", "k",
-            allowed_providers=("Other",))
+            "https://openrouter.ai/api/v1",
+            "m/x",
+            "Pinned",
+            "k",
+            allowed_providers=("Other",),
+        )
     # Control: case-insensitive match, and blank-only allowlist, price.
     providers._catalog_cache.clear()
     bounds = providers.provider_cost_bounds(
-        "https://openrouter.ai/api/v1", "m/x", "Pinned", "k",
-        allowed_providers=("pinned",))
+        "https://openrouter.ai/api/v1",
+        "m/x",
+        "Pinned",
+        "k",
+        allowed_providers=("pinned",),
+    )
     assert bounds.prompt_rate == Decimal("0.000001")
     providers._catalog_cache.clear()
     bounds = providers.provider_cost_bounds(
-        "https://openrouter.ai/api/v1", "m/x", "Pinned", "k",
-        allowed_providers=("", None))
+        "https://openrouter.ai/api/v1",
+        "m/x",
+        "Pinned",
+        "k",
+        allowed_providers=("", None),
+    )
     assert bounds.prompt_rate == Decimal("0.000001")
 
 
@@ -1067,6 +1279,7 @@ def test_generation_stats_refuses_record_for_another_generation(monkeypatch):
     """#892: a generation record whose id does not match the requested
     generation must be refused, not accepted as the cost cross-check
     for this request."""
+
     class FakeOpener:
         def open(self, request, timeout):
             return _FakeResp(
@@ -1230,8 +1443,11 @@ def test_fetch_endpoints_does_not_forward_credentials_on_redirect():
 def test_openai_cost_bounds_are_conservative_for_the_pinned_model():
     messages = [{"role": "user", "content": "hi"}]
     encoded = json.dumps(
-        messages, sort_keys=True, separators=(",", ":"),
-        ensure_ascii=True, allow_nan=False,
+        messages,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
     ).encode("utf-8")
 
     bounds = providers.openai_cost_bounds(
@@ -1289,11 +1505,17 @@ def test_every_direct_bound_carries_a_complete_attestation_identity():
     routes = [
         ("openai", "https://api.openai.com/v1", "gpt-6-luna"),
         ("nvidia", "https://integrate.api.nvidia.com/v1", "stepfun-ai/step-5-preview"),
-        ("nous", "https://inference-api.nousresearch.com/v1", "stepfun/step-5-preview:free"),
+        (
+            "nous",
+            "https://inference-api.nousresearch.com/v1",
+            "stepfun/step-5-preview:free",
+        ),
     ]
     for provider, base_url, model in routes:
         bounds = providers.direct_cost_bounds(provider, base_url, model, messages)
-        assert isinstance(bounds.price_policy_id, str) and bounds.price_policy_id.strip()
+        assert (
+            isinstance(bounds.price_policy_id, str) and bounds.price_policy_id.strip()
+        )
         assert isinstance(bounds.quantization, str) and bounds.quantization.strip()
 
 
@@ -1319,18 +1541,26 @@ def test_direct_route_bounds_refuse_deprecated_or_unknown_nvidia_models():
 def test_chat_temperature_policy_omits_temperature_for_reasoning_gpt6():
     api_url = "https://api.openai.com/v1"
 
-    assert providers.chat_temperature_for_request(
-        "openai", api_url, "gpt-6-luna", "medium"
-    ) is None
-    assert providers.chat_temperature_for_request(
-        "openai", api_url, "gpt-6-luna", None
-    ) is None
-    assert providers.chat_temperature_for_request(
-        "openai", api_url, "gpt-6-luna", "none"
-    ) == 0
-    assert providers.chat_temperature_for_request(
-        "openrouter", "https://openrouter.ai/api/v1", "gpt-6-luna", "medium"
-    ) == 0
+    assert (
+        providers.chat_temperature_for_request(
+            "openai", api_url, "gpt-6-luna", "medium"
+        )
+        is None
+    )
+    assert (
+        providers.chat_temperature_for_request("openai", api_url, "gpt-6-luna", None)
+        is None
+    )
+    assert (
+        providers.chat_temperature_for_request("openai", api_url, "gpt-6-luna", "none")
+        == 0
+    )
+    assert (
+        providers.chat_temperature_for_request(
+            "openrouter", "https://openrouter.ai/api/v1", "gpt-6-luna", "medium"
+        )
+        == 0
+    )
 
 
 def test_openai_cost_bounds_apply_the_high_context_price_tier():
@@ -1345,6 +1575,7 @@ def test_openai_cost_bounds_apply_the_high_context_price_tier():
         + Decimal("0.75") / Decimal("1000000") * 1024
     )
 
+
 def test_openai_cost_bounds_refuse_prompt_bound_beyond_luna_context():
     """#899: a serialized prompt bound over 1,050,000 exceeds the direct
     GPT-6 Luna context — openai_cost_bounds refuses it as UnpriceableRoute
@@ -1352,14 +1583,18 @@ def test_openai_cost_bounds_refuse_prompt_bound_beyond_luna_context():
     still prices with its conservative bound."""
     over_context = [{"role": "user", "content": "x" * 1_100_000}]
     with pytest.raises(
-            providers.UnpriceableRoute,
-            match="conservative prompt bound exceeds GPT-6 Luna context"):
+        providers.UnpriceableRoute,
+        match="conservative prompt bound exceeds GPT-6 Luna context",
+    ):
         providers.openai_cost_bounds(
-            "https://api.openai.com/v1", "gpt-6-luna", over_context)
+            "https://api.openai.com/v1", "gpt-6-luna", over_context
+        )
     # Control: a small prompt prices at its serialized bound.
     bounds = providers.openai_cost_bounds(
-        "https://api.openai.com/v1", "gpt-6-luna",
-        [{"role": "user", "content": "hello"}])
+        "https://api.openai.com/v1",
+        "gpt-6-luna",
+        [{"role": "user", "content": "hello"}],
+    )
     assert bounds.max_prompt_tokens == 4259
 
 
@@ -1384,13 +1619,17 @@ def test_bounded_cache_put_clears_on_overflow():
     cache_dict: dict = {}
     for i in range(providers._MAX_CATALOG_CACHE_ENTRIES):
         providers._bounded_cache_put(
-            cache_dict, ("u", f"m{i}"), (0.0, []),
+            cache_dict,
+            ("u", f"m{i}"),
+            (0.0, []),
             providers._MAX_CATALOG_CACHE_ENTRIES,
         )
     assert len(cache_dict) == providers._MAX_CATALOG_CACHE_ENTRIES
     # Next new key evicts exactly the oldest entry, never grows past bound.
     providers._bounded_cache_put(
-        cache_dict, ("u", "overflow"), (0.0, []),
+        cache_dict,
+        ("u", "overflow"),
+        (0.0, []),
         providers._MAX_CATALOG_CACHE_ENTRIES,
     )
     assert len(cache_dict) == providers._MAX_CATALOG_CACHE_ENTRIES
@@ -1399,7 +1638,9 @@ def test_bounded_cache_put_clears_on_overflow():
     assert ("u", "m1") in cache_dict and ("u", "m63") in cache_dict
     # Updating an existing key never evicts another key.
     providers._bounded_cache_put(
-        cache_dict, ("u", "overflow"), (1.0, []),
+        cache_dict,
+        ("u", "overflow"),
+        (1.0, []),
         providers._MAX_CATALOG_CACHE_ENTRIES,
     )
     assert cache_dict[("u", "overflow")] == (1.0, [])
@@ -1428,8 +1669,9 @@ def test_provider_pin_single_flights_cold_catalog_fetch(monkeypatch):
     results = []
 
     def pin():
-        results.append(providers.provider_pin(
-            "https://openrouter.ai/api/v1", "model-x", "key"))
+        results.append(
+            providers.provider_pin("https://openrouter.ai/api/v1", "model-x", "key")
+        )
 
     threads = [threading.Thread(target=pin) for _ in range(10)]
     for t in threads:
@@ -1438,7 +1680,9 @@ def test_provider_pin_single_flights_cold_catalog_fetch(monkeypatch):
         t.join(timeout=10)
     assert not any(t.is_alive() for t in threads)
     assert calls["n"] == 1, f"expected single-flight, got {calls['n']} fetches"
-    assert results == [{"provider": {"only": ["prov-a"], "allow_fallbacks": False}}] * 10
+    assert (
+        results == [{"provider": {"only": ["prov-a"], "allow_fallbacks": False}}] * 10
+    )
 
 
 def test_catalog_single_flight_does_not_serialize_distinct_models(monkeypatch):
@@ -1468,10 +1712,13 @@ def test_catalog_single_flight_does_not_serialize_distinct_models(monkeypatch):
         assert slow_started.wait(timeout=5)
         started = time.monotonic()
         pin = providers.provider_pin(
-            "https://openrouter.ai/api/v1", "fast-model", "key")
+            "https://openrouter.ai/api/v1", "fast-model", "key"
+        )
         elapsed = time.monotonic() - started
         assert pin == {"provider": {"only": ["prov-a"], "allow_fallbacks": False}}
-        assert elapsed < 0.8, f"distinct model blocked behind slow fetch: {elapsed:.2f}s"
+        assert elapsed < 0.8, (
+            f"distinct model blocked behind slow fetch: {elapsed:.2f}s"
+        )
     finally:
         thread.join(timeout=10)
 
@@ -1480,13 +1727,21 @@ def test_provider_reserve_prices_actual_prompt_not_capacity(monkeypatch):
     """Regression #768: the budgeted OpenRouter reserve priced the
     prompt at maximum stated capacity (1M tokens) instead of the
     actual serialized prompt, deterministically refusing under cap."""
-    eps = [_ep("Pinned", "0.00000059", "0.00000001",
-               context_length=1_000_000, max_prompt_tokens=1_000_000,
-               supported_parameters=["max_completion_tokens"])]
+    eps = [
+        _ep(
+            "Pinned",
+            "0.00000059",
+            "0.00000001",
+            context_length=1_000_000,
+            max_prompt_tokens=1_000_000,
+            supported_parameters=["max_completion_tokens"],
+        )
+    ]
     monkeypatch.setattr(providers, "fetch_endpoints", lambda *a: eps)
     messages = [{"role": "user", "content": "hello"}]
     bounds = providers.provider_cost_bounds(
-        "https://openrouter.ai/api/v1", "m/x", "Pinned", "k", messages=messages)
+        "https://openrouter.ai/api/v1", "m/x", "Pinned", "k", messages=messages
+    )
     # Capacity stays the attestation bound...
     assert bounds.max_prompt_tokens == 1_000_000
     # ...but the reserve prices the actual prompt bound, not capacity.
@@ -1550,7 +1805,10 @@ def test_serialized_prompt_bound_refuses_deeply_nested_messages():
         providers._serialized_prompt_bound(messages, "OpenRouter")
     with pytest.raises(providers.UnpriceableRoute, match="not safely serializable"):
         providers.direct_cost_bounds(
-            "openai", "https://api.openai.com/v1", "gpt-6-luna", messages)
+            "openai", "https://api.openai.com/v1", "gpt-6-luna", messages
+        )
+
+
 def test_delayed_catalog_miss_does_not_overwrite_fresh_entry(monkeypatch):
     """Regression #1038: a caller paused between its cache read and
     leader registration must honor the entry a completed fetch
@@ -1626,7 +1884,8 @@ def test_catalog_single_flight_waiters_share_one_fetch(monkeypatch):
 
     def run(name, model):
         out[name] = providers._fetch_endpoints_cached(
-            "https://openrouter.ai/api/v1", model, "")
+            "https://openrouter.ai/api/v1", model, ""
+        )
 
     leader = threading.Thread(target=run, args=("leader", "a/model"), name="leader")
     leader.start()
@@ -1655,8 +1914,12 @@ def test_maximum_charge_rejects_non_positive_tokens():
     from engine.providers import ProviderCostBounds
 
     bounds = ProviderCostBounds(
-        Decimal("0.001"), Decimal("0.002"), 1000,
-        price_policy_id="test:p", quantization="not-reported")
+        Decimal("0.001"),
+        Decimal("0.002"),
+        1000,
+        price_policy_id="test:p",
+        quantization="not-reported",
+    )
     for bad in (0, -5, True, 2.5, "100", None):
         with pytest.raises(ValueError, match="positive integer"):
             bounds.maximum_charge(bad)
@@ -1680,8 +1943,10 @@ def test_serialized_prompt_bound_rejects_empty_messages():
     with pytest.raises(UnpriceableRoute, match="non-empty chat messages"):
         direct_cost_bounds("local", "http://localhost:1234/v1", "m", [])
     # Control: non-empty messages bound.
-    assert _serialized_prompt_bound(
-        [{"role": "user", "content": "hi"}], "test-route") == 4256
+    assert (
+        _serialized_prompt_bound([{"role": "user", "content": "hi"}], "test-route")
+        == 4256
+    )
 
 
 def test_upper_charge_rejects_out_of_bounds_usage():
@@ -1691,12 +1956,25 @@ def test_upper_charge_rejects_out_of_bounds_usage():
     from engine.providers import ProviderCostBounds
 
     bounds = ProviderCostBounds(
-        Decimal("0.001"), Decimal("0.002"), 1000,
-        price_policy_id="test:p", quantization="not-reported")
+        Decimal("0.001"),
+        Decimal("0.002"),
+        1000,
+        price_policy_id="test:p",
+        quantization="not-reported",
+    )
     for prompt_tokens, completion_tokens in (
-        (2000, 10), (1001, 0), (-1, 0), (0, -1),
-        (True, 0), (0, True), (2.5, 0), (0, 2.5),
-        ("100", 0), (0, "100"), (None, 0), (0, None),
+        (2000, 10),
+        (1001, 0),
+        (-1, 0),
+        (0, -1),
+        (True, 0),
+        (0, True),
+        (2.5, 0),
+        (0, 2.5),
+        ("100", 0),
+        (0, "100"),
+        (None, 0),
+        (0, None),
     ):
         with pytest.raises(ValueError, match="outside the priced route bounds"):
             bounds.upper_charge(prompt_tokens, completion_tokens)
@@ -1741,7 +2019,10 @@ def test_provider_cost_bounds_rejects_string_allowed_providers():
     for bad in ("StreamLake", b"StreamLake"):
         with pytest.raises(TypeError, match="allowed_providers"):
             providers.provider_cost_bounds(
-                "https://openrouter.ai/api/v1", "m", "StreamLake", "k",
+                "https://openrouter.ai/api/v1",
+                "m",
+                "StreamLake",
+                "k",
                 allowed_providers=bad,
             )
 
@@ -1762,24 +2043,27 @@ def test_get_generation_stats_rejects_bad_wait_s_before_polling(monkeypatch):
     class FakeOpener:
         def open(self, request, timeout=None):
             opens.append(request)
-            raise urllib.error.HTTPError(
-                request.full_url, 404, "Not Found", {}, None)
+            raise urllib.error.HTTPError(request.full_url, 404, "Not Found", {}, None)
 
     monkeypatch.setattr(
-        providers.urllib.request, "build_opener", lambda *_: FakeOpener())
+        providers.urllib.request, "build_opener", lambda *_: FakeOpener()
+    )
     for bad in (math.nan, math.inf, -1.0):
         with pytest.raises(ValueError):
             providers.get_generation_stats(
-                "https://openrouter.ai/api/v1", "k", "gen-abc", wait_s=bad)
+                "https://openrouter.ai/api/v1", "k", "gen-abc", wait_s=bad
+            )
     for bad in ("10", True, None):
         with pytest.raises(TypeError):
             providers.get_generation_stats(
-                "https://openrouter.ai/api/v1", "k", "gen-abc", wait_s=bad)
+                "https://openrouter.ai/api/v1", "k", "gen-abc", wait_s=bad
+            )
     assert opens == []  # validation precedes any I/O
     # Control: wait_s=0 reads exactly once, then surfaces the 404.
     with pytest.raises(urllib.error.HTTPError):
         providers.get_generation_stats(
-            "https://openrouter.ai/api/v1", "k", "gen-abc", wait_s=0)
+            "https://openrouter.ai/api/v1", "k", "gen-abc", wait_s=0
+        )
     assert len(opens) == 1
 
 
@@ -1845,14 +2129,15 @@ def test_canonical_model_slug_returns_stripped_slug(monkeypatch):
     slug is stripped; a clean slug is unchanged (control).
     (Mutation-verified: returning the raw canonical re-fails
     this test.)"""
-    payload = json.dumps(
-        {"data": {"canonical_slug": "  z-ai/glm-x-2026  "}}
-    ).encode()
+    payload = json.dumps({"data": {"canonical_slug": "  z-ai/glm-x-2026  "}}).encode()
     _patch_catalog_open(monkeypatch, lambda *a, **kw: _FakeResp(payload))
     providers._canonical_slug_cache.clear()
-    assert providers.canonical_model_slug(
-        "https://openrouter.ai/api/v1", "z-ai/glm-x", "k"
-    ) == "z-ai/glm-x-2026"
+    assert (
+        providers.canonical_model_slug(
+            "https://openrouter.ai/api/v1", "z-ai/glm-x", "k"
+        )
+        == "z-ai/glm-x-2026"
+    )
 
 
 def test_inline_spend_facts_strip_model_names():
@@ -1867,17 +2152,23 @@ def test_inline_spend_facts_strip_model_names():
 
     response = _types.SimpleNamespace(
         usage=_types.SimpleNamespace(
-            cost=0.0003, prompt_tokens=10, completion_tokens=20),
+            cost=0.0003, prompt_tokens=10, completion_tokens=20
+        ),
         provider="ProviderX",
-        openrouter_metadata={"endpoints": {"available": [
-            {"model": "  m/x-dated  ", "selected": True},
-            {"model": "other/m "},
-            {"model": "   "},
-            {"model": 42},
-        ]}},
+        openrouter_metadata={
+            "endpoints": {
+                "available": [
+                    {"model": "  m/x-dated  ", "selected": True},
+                    {"model": "other/m "},
+                    {"model": "   "},
+                    {"model": 42},
+                ]
+            }
+        },
     )
     facts = providers.openrouter_inline_spend_facts(
-        response, "https://openrouter.ai/api/v1")
+        response, "https://openrouter.ai/api/v1"
+    )
     assert facts["selected_model"] == "m/x-dated"
     assert facts["served_models"] == ["m/x-dated", "other/m"]
 

@@ -75,9 +75,7 @@ _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 # (octopus) hunks would carry wider prefixes the two-column body
 # logic cannot read, so they fail closed (right_line=None skips
 # the hunk) instead of mis-numbering later additions.
-_COMBINED_HUNK = re.compile(
-    r"^@@@ -\d+(?:,\d+)? -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@@"
-)
+_COMBINED_HUNK = re.compile(r"^@@@ -\d+(?:,\d+)? -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@@")
 
 
 def _hunk_start(match) -> int | None:
@@ -89,6 +87,7 @@ def _hunk_start(match) -> int | None:
         return int(match.group(1))
     except ValueError:
         return None
+
 
 def changed_right_lines(patch: str | None) -> set[int]:
     """Return new-side added lines from a unified diff patch.
@@ -163,9 +162,7 @@ def filter_added_line_comments(
                 # assignment kept only the last entry's hunks, so a
                 # finding on an earlier entry's added line was
                 # rejected line_not_added.
-                added_by_path.setdefault(path, set()).update(
-                    changed_right_lines(patch)
-                )
+                added_by_path.setdefault(path, set()).update(changed_right_lines(patch))
 
     valid = []
     rejected = []
@@ -280,14 +277,20 @@ def apply_gate(
     ):
         raise ValueError("max_comments must be a positive integer or None")
     gated = dedupe(
-        [c for c in comments if passes_gate(c, min_confidence, allow_nits, category_thresholds)]
+        [
+            c
+            for c in comments
+            if passes_gate(c, min_confidence, allow_nits, category_thresholds)
+        ]
     )
     if max_comments is not None and len(gated) > max_comments:
         gated = sorted(gated, key=lambda c: c.sort_key())[:max_comments]
     return gated
 
 
-def filter_expert_agreement(comments: list[Comment], min_experts: int = 2) -> list[Comment]:
+def filter_expert_agreement(
+    comments: list[Comment], min_experts: int = 2
+) -> list[Comment]:
     """Require at least min_experts distinct experts to agree on a finding.
 
     Agreement = same file, and (line within ±3 or identical normalized
@@ -342,11 +345,8 @@ def filter_expert_agreement(comments: list[Comment], min_experts: int = 2) -> li
             experts.update(by_title.get((c.path, t), ()))
         return experts
 
-    result = [
-        c for c in attributed if len(agreeing_experts(c)) >= min_experts
-    ]
+    result = [c for c in attributed if len(agreeing_experts(c)) >= min_experts]
     # Also keep comments without expert_origin (single-expert fallback)
     result.extend(c for c in comments if not c.expert_origin)
     # Dedupe result
     return dedupe(result)
-

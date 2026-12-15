@@ -1,4 +1,5 @@
 """Adversarial verification pass (Arm V). Separate prompt/version from v6."""
+
 from __future__ import annotations
 
 import json
@@ -47,7 +48,10 @@ def build_verify_messages(
     # Same capped payload shaping as the review prompt (#74): the
     # verify pass must not re-bill (or overflow on) the full diff.
     pr_json = json.dumps(
-        {"title": pr.get("title") or "", "files": build_payload_files(pr.get("files", []))},
+        {
+            "title": pr.get("title") or "",
+            "files": build_payload_files(pr.get("files", [])),
+        },
         ensure_ascii=False,
     )
     findings_json = json.dumps(findings, ensure_ascii=False)

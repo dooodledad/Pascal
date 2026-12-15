@@ -1,4 +1,5 @@
 """TDD for engine.rules: .pascal/review.toml + .pascal/rules/*.md (issue #14)."""
+
 import json
 
 import pytest
@@ -18,7 +19,9 @@ BASE_SHA = "b" * 40
 
 
 def _settings(**kw):
-    base = dict(base_url="u", api_key="k", model="m", min_confidence=0.7, allow_nits=False)
+    base = dict(
+        base_url="u", api_key="k", model="m", min_confidence=0.7, allow_nits=False
+    )
     base.update(kw)
     return Settings(**base)
 
@@ -72,11 +75,13 @@ def test_parse_repo_config_context_files_drops_empty_segments():
 def test_fetch_repo_rules_fetches_contracts_capped(tmp_path):
     from engine.rules import MAX_CONTRACT_CHARS, fetch_repo_rules
 
-    github = FakeRulesGitHub(files={
-        ".pascal/review.toml": 'context_files = ["@file:openapi.yaml", "big.yaml", "missing.yaml"]\n',
-        "openapi.yaml": "openapi: 3.0\n",
-        "big.yaml": "x" * (MAX_CONTRACT_CHARS + 100),
-    })
+    github = FakeRulesGitHub(
+        files={
+            ".pascal/review.toml": 'context_files = ["@file:openapi.yaml", "big.yaml", "missing.yaml"]\n',
+            "openapi.yaml": "openapi: 3.0\n",
+            "big.yaml": "x" * (MAX_CONTRACT_CHARS + 100),
+        }
+    )
     _config, _rules, contracts = fetch_repo_rules(github, "owner/repo", BASE_SHA, 3)
     assert contracts[0] == {"source": "openapi.yaml", "text": "openapi: 3.0\n"}
     assert len(contracts[1]["text"]) == MAX_CONTRACT_CHARS - len("openapi: 3.0\n")
@@ -88,18 +93,22 @@ def test_contract_context_preserves_truncation_from_base_file_fetch():
     from engine.prompt import build_messages_v16
     from engine.rules import MAX_CONTRACT_CHARS
 
-    github = FakeRulesGitHub(files={
-        ".pascal/review.toml": 'context_files = ["docs/contract.md"]',
-        "docs/contract.md": "内容" * MAX_CONTRACT_CHARS,
-    })
+    github = FakeRulesGitHub(
+        files={
+            ".pascal/review.toml": 'context_files = ["docs/contract.md"]',
+            "docs/contract.md": "内容" * MAX_CONTRACT_CHARS,
+        }
+    )
     _, _, contracts = fetch_repo_rules(github, "owner/repo", BASE_SHA, 3)
     user_message = build_messages_v16("t", "", [], contracts=contracts)[1]["content"]
     payload = json.loads(user_message.split("\n", 1)[1])
-    assert payload["contract_context"] == [{
-        "source": "docs/contract.md",
-        "text": "内容" * (MAX_CONTRACT_CHARS // 2),
-        "truncated": True,
-    }]
+    assert payload["contract_context"] == [
+        {
+            "source": "docs/contract.md",
+            "text": "内容" * (MAX_CONTRACT_CHARS // 2),
+            "truncated": True,
+        }
+    ]
     assert all(ref == BASE_SHA for ref in github.refs)
 
 
@@ -253,7 +262,9 @@ def test_rules_for_files_filters_by_globs_and_keeps_pathless_rules():
     ]
     files = [{"filename": "src/db/q.sql"}, {"path": "main.py"}]
     assert [r.source for r in rules_for_files(rules, files)] == ["a.md", "b.md", "c.md"]
-    assert [r.source for r in rules_for_files(rules, [{"filename": "README.md"}])] == ["c.md"]
+    assert [r.source for r in rules_for_files(rules, [{"filename": "README.md"}])] == [
+        "c.md"
+    ]
 
 
 def _rules_for_files_reference(rules, files):
@@ -411,15 +422,18 @@ def test_fetch_repo_rules_reads_config_rules_and_auto_detected_files():
 def test_fetch_repo_rules_survives_misbehaving_list_directory(mode):
     """#355: a None/raising listing must yield defaults, not escape —
     the docstring promises repo config never blocks a review."""
+
     class Misbehaving(FakeRulesGitHub):
         def list_directory(self, repo, path, ref, installation_id):
             if mode == "none":
                 return None
             if mode == "raising":
                 raise RuntimeError("boom")
+
             def gen():
                 yield "a.md"
                 raise RuntimeError("boom mid-iteration")
+
             return gen()
 
     github = Misbehaving(files={"AGENTS.md": "Agent guidance.\n"})
@@ -437,7 +451,9 @@ def test_fetch_repo_rules_is_best_effort_and_ref_gated():
     assert rules == []
 
     recording = FakeRulesGitHub(files={".pascal/review.toml": "min_confidence = 0.1\n"})
-    config, rules, _contracts = fetch_repo_rules(recording, "owner/repo", "not-a-sha", 3)
+    config, rules, _contracts = fetch_repo_rules(
+        recording, "owner/repo", "not-a-sha", 3
+    )
     assert config == RepoConfig() and rules == []
     assert recording.refs == []  # invalid ref: no fetch attempted at all
 
@@ -464,9 +480,7 @@ def test_parse_rule_file_capitalized_keys_scope_identically():
     assert rule.applies_to("README.md") is False
     assert rule.applies_to("src/a.py") is True
 
-    block = parse_rule_file(
-        "r.md", "---\nPATHS:\n- src/*.py\n- lib/*.py\n---\nBody\n"
-    )
+    block = parse_rule_file("r.md", "---\nPATHS:\n- src/*.py\n- lib/*.py\n---\nBody\n")
     assert block.paths == ("src/*.py", "lib/*.py")
 
 
@@ -501,9 +515,9 @@ def test_parse_repo_config_duplicates_do_not_evict_trailing_entries():
     occurrence, before the cap — mirroring `_clean_linked_repos`."""
     dups = ", ".join(['"dup"'] * 100)
     config = parse_repo_config(
-        f"skip_labels = [{dups}, \"skip-review\"]\n"
-        f"skip_paths = [{', '.join(['\"x/**\"'] * 100)}, \"secret.py\"]\n"
-        f"always_review_labels = [{dups}, \"must-review\"]\n"
+        f'skip_labels = [{dups}, "skip-review"]\n'
+        f'skip_paths = [{", ".join(['"x/**"'] * 100)}, "secret.py"]\n'
+        f'always_review_labels = [{dups}, "must-review"]\n'
     )
     assert config.skip_labels == ("dup", "skip-review")
     assert config.skip_paths == ("x/**", "secret.py")
@@ -533,7 +547,7 @@ def test_rule_applies_to_matches_fnmatch_semantics():
 
     cases = [
         (("*.py",), "a.py", True),
-        (("*.py",), "a/b.py", True),          # fnmatch `*` crosses `/`
+        (("*.py",), "a/b.py", True),  # fnmatch `*` crosses `/`
         (("*.py",), "a.pyc", False),
         (("src/*.py",), "src/a.py", True),
         (("src/*.py",), "src/sub/a.py", True),
@@ -547,13 +561,13 @@ def test_rule_applies_to_matches_fnmatch_semantics():
         (("literal.py",), "literal.py", True),
         (("literal.py",), "literal0.py", False),
         (("**/*.py",), "a/b/c.py", True),
-        (("**/*.py",), "c.py", False),        # fnmatch: `**/` needs a `/`
+        (("**/*.py",), "c.py", False),  # fnmatch: `**/` needs a `/`
         (("*.py", "*.sql"), "q.sql", True),
         (("*.py", "*.sql"), "q.txt", False),
         (("",), "", True),
         (("",), "x", False),
-        (("*.py",), "a\nb.py", True),        # newline in name: DOTALL
-        ((r"a\?b",), r"a\xb", True),          # fnmatch: backslash literal
+        (("*.py",), "a\nb.py", True),  # newline in name: DOTALL
+        ((r"a\?b",), r"a\xb", True),  # fnmatch: backslash literal
         ((r"a\?b",), "a?b", False),
     ]
     for globs, path, expected in cases:
@@ -622,7 +636,9 @@ def test_rules_for_files_tolerates_malformed_file_containers():
     ]
     # Non-iterable containers degrade to "no files".
     for bad_files in (None, 123, True, 1.5, object()):
-        assert [r.source for r in rules_for_files(rules, bad_files)] == ["c.md"], bad_files
+        assert [r.source for r in rules_for_files(rules, bad_files)] == ["c.md"], (
+            bad_files
+        )
     # Non-dict entries are skipped, valid siblings still apply.
     assert [
         r.source
@@ -630,13 +646,11 @@ def test_rules_for_files_tolerates_malformed_file_containers():
     ] == ["a.md", "c.md"]
     # A truthy non-string filename must not shadow a valid path.
     assert [
-        r.source
-        for r in rules_for_files(rules, [{"filename": 123, "path": "main.py"}])
+        r.source for r in rules_for_files(rules, [{"filename": 123, "path": "main.py"}])
     ] == ["a.md", "c.md"]
     # Controls: empty filename falls back; valid file matches.
     assert [
-        r.source
-        for r in rules_for_files(rules, [{"filename": "", "path": "main.py"}])
+        r.source for r in rules_for_files(rules, [{"filename": "", "path": "main.py"}])
     ] == ["a.md", "c.md"]
     assert rules_for_files(rules, [{"filename": "x.txt"}])[0].source == "c.md"
 
@@ -653,13 +667,12 @@ def test_empty_path_is_not_a_path():
     assert file_path_key({"filename": "", "path": "main.py"}) == "main.py"
     assert file_path_key({"filename": 123, "path": "main.py"}) == "main.py"
     assert path_skipped({"filename": "", "path": ""}, ("*",)) is False
-    assert rules_for_files(
-        [Rule("s", "t", paths=("*",))], [{"filename": "", "path": ""}]
-    ) == []
+    assert (
+        rules_for_files([Rule("s", "t", paths=("*",))], [{"filename": "", "path": ""}])
+        == []
+    )
     # Control: a real path still matches the catch-all.
-    assert rules_for_files(
-        [Rule("s", "t", paths=("*",))], [{"filename": "a.py"}]
-    ) != []
+    assert rules_for_files([Rule("s", "t", paths=("*",))], [{"filename": "a.py"}]) != []
 
 
 def test_rule_validation_refuses_unscoped_and_poisoned_fields():
@@ -692,6 +705,7 @@ def test_rule_validation_refuses_unscoped_and_poisoned_fields():
     assert "severity" not in _Rule(source="s", text="t").as_payload()
     assert _Rule(source="s", text="t", severity="nit").as_payload()["severity"] == "nit"
 
+
 def test_context_files_invalid_entries_do_not_evict_valid_tail():
     """Regression #158: _clean_context_files capped (5) BEFORE
     filtering invalid paths — five ../ entries evicted the valid
@@ -700,6 +714,8 @@ def test_context_files_invalid_entries_do_not_evict_valid_tail():
     toml = 'context_files = ["../a", "../b", "../c", "../d", "../e", "good.yaml", "later.yaml"]\n'
     assert parse_repo_config(toml).context_files == ("good.yaml", "later.yaml")
     # Duplicates likewise spend no slots (dedupe before the cap).
-    toml2 = ('context_files = ["dup.yaml", "dup.yaml", "dup.yaml", '
-             '"dup.yaml", "dup.yaml", "dup.yaml", "tail.yaml"]\n')
+    toml2 = (
+        'context_files = ["dup.yaml", "dup.yaml", "dup.yaml", '
+        '"dup.yaml", "dup.yaml", "dup.yaml", "tail.yaml"]\n'
+    )
     assert parse_repo_config(toml2).context_files == ("dup.yaml", "tail.yaml")

@@ -1,4 +1,5 @@
 """The one type the whole spike passes around: a review comment."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -27,5 +28,9 @@ class Comment:
 
     def sort_key(self) -> tuple:
         """Blockers first, then by confidence, then stable by location."""
-        rank = SEVERITIES.index(self.severity) if self.severity in SEVERITIES else len(SEVERITIES)
+        rank = (
+            SEVERITIES.index(self.severity)
+            if self.severity in SEVERITIES
+            else len(SEVERITIES)
+        )
         return (rank, -self.confidence, self.path, self.line)

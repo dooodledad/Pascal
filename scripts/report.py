@@ -60,15 +60,20 @@ def main(argv: list[str] | None = None) -> int:
         description="Delivery metrics from the review ledger (read-only).",
     )
     parser.add_argument(
-        "--format", choices=("json", "csv"), default="json",
+        "--format",
+        choices=("json", "csv"),
+        default="json",
         help="output format (default: json)",
     )
     parser.add_argument(
-        "--since-days", type=int, default=None,
+        "--since-days",
+        type=int,
+        default=None,
         help="only include jobs created within the last N days (UTC)",
     )
     parser.add_argument(
-        "--db", default=None,
+        "--db",
+        default=None,
         help="ledger path (default: $REVIEW_DELIVERY_DB or data/delivery.sqlite3)",
     )
     args = parser.parse_args(argv)
@@ -97,9 +102,17 @@ def main(argv: list[str] | None = None) -> int:
         writer = csv.DictWriter(
             sys.stdout,
             fieldnames=[
-                "repo", "jobs", "completed", "posted_reviews",
-                "findings_total", "blocker", "major", "minor", "nit",
-                "unknown", "cost_usd",
+                "repo",
+                "jobs",
+                "completed",
+                "posted_reviews",
+                "findings_total",
+                "blocker",
+                "major",
+                "minor",
+                "nit",
+                "unknown",
+                "cost_usd",
             ],
         )
         writer.writeheader()

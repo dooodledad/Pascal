@@ -1,4 +1,5 @@
 """TDD for engine.cache pruning/bounds (issue #56)."""
+
 import pytest
 import os
 import time
@@ -17,8 +18,12 @@ def test_cache_key_route_identity_distinguishes_routes():
     """Regression #982: different routes must not collide."""
     msgs = [{"role": "user", "content": "hi"}]
     legacy = cache.cache_key("m", "v1", None, msgs)
-    direct = cache.cache_key("m", "v1", None, msgs, route="openai|https://api.openai.com/v1|temp=None")
-    orr = cache.cache_key("m", "v1", None, msgs, route="openrouter|https://openrouter.ai/api/v1|temp=0")
+    direct = cache.cache_key(
+        "m", "v1", None, msgs, route="openai|https://api.openai.com/v1|temp=None"
+    )
+    orr = cache.cache_key(
+        "m", "v1", None, msgs, route="openrouter|https://openrouter.ai/api/v1|temp=0"
+    )
     assert legacy != direct != orr
     assert cache.cache_key("m", "v1", None, msgs, route="") == legacy
 
@@ -26,11 +31,11 @@ def test_cache_key_route_identity_distinguishes_routes():
 def test_cache_dir_whitespace_only_defaults(tmp_path, monkeypatch):
     """Regression #978: REVIEW_CACHE_DIR=" " must default, not create " /"."""
     monkeypatch.setenv("REVIEW_CACHE_DIR", "   ")
-    assert cache.cache_dir() == __import__('pathlib').Path("data/cache")
+    assert cache.cache_dir() == __import__("pathlib").Path("data/cache")
     monkeypatch.setenv("REVIEW_CACHE_DIR", "  data/x  ")
-    assert cache.cache_dir() == __import__('pathlib').Path("data/x")
+    assert cache.cache_dir() == __import__("pathlib").Path("data/x")
     monkeypatch.setenv("REVIEW_CACHE_DIR", "")
-    assert cache.cache_dir() == __import__('pathlib').Path("data/cache")
+    assert cache.cache_dir() == __import__("pathlib").Path("data/cache")
 
 
 def test_prune_deletes_aged_and_overflow_oldest(tmp_path):
@@ -79,7 +84,9 @@ def test_dotenv_values_take_effect_after_import(tmp_path, monkeypatch):
     )
     # load_dotenv writes os.environ directly (monkeypatch can't undo
     # what it didn't set), so snapshot/restore both vars by hand.
-    saved = {k: os.environ.get(k) for k in ("REVIEW_CACHE_DIR", "REVIEW_CACHE_MAX_FILES")}
+    saved = {
+        k: os.environ.get(k) for k in ("REVIEW_CACHE_DIR", "REVIEW_CACHE_MAX_FILES")
+    }
     for key in saved:
         os.environ.pop(key, None)
     try:
@@ -222,12 +229,16 @@ def test_cache_key_lone_surrogates_raise_unkeyable_not_encode_error():
 
     with _pytest.raises(cache.UnkeyableMessages):
         cache.cache_key(
-            "m", "v", None,
+            "m",
+            "v",
+            None,
             [{"role": "user", "content": "bad \ud800 x"}],
         )
     with _pytest.raises(cache.UnkeyableMessages):
         cache.cache_key(
-            "m\ud800", "v", None,
+            "m\ud800",
+            "v",
+            None,
             [{"role": "user", "content": "ok"}],
         )
 
@@ -242,8 +253,7 @@ def test_cache_key_unkeyable_messages_raise_typed():
     for _ in range(3000):
         cur["a"] = {}
         cur = cur["a"]
-    for msgs in ([{"content": deep}], [{"content": {1, 2}}],
-                 [{"content": b"\xff"}]):
+    for msgs in ([{"content": deep}], [{"content": {1, 2}}], [{"content": b"\xff"}]):
         with pytest.raises(cache.UnkeyableMessages):
             cache.cache_key("m", "v1", None, msgs)
     assert cache.cache_key("m", "v1", None, [{"content": "hi"}])
@@ -254,11 +264,19 @@ def test_cache_key_seed_has_no_field_boundary_collisions():
     shift a field boundary and collide with a different request,
     and reasoning=None stringified to collide with "None"."""
     msgs = [{"content": "hi"}]
-    assert cache.cache_key("a::v", "p", None, msgs) != cache.cache_key("a", "v::p", None, msgs)
-    assert cache.cache_key("m", "v", None, msgs) != cache.cache_key("m", "v", "None", msgs)
+    assert cache.cache_key("a::v", "p", None, msgs) != cache.cache_key(
+        "a", "v::p", None, msgs
+    )
+    assert cache.cache_key("m", "v", None, msgs) != cache.cache_key(
+        "m", "v", "None", msgs
+    )
     assert cache.cache_key("m", "v", None, msgs, route="r::pin=z") != cache.cache_key(
-        "m", "v", None, msgs, route="r", pin="z")
+        "m", "v", None, msgs, route="r", pin="z"
+    )
     assert cache.cache_key("m", "v", None, msgs, route="r::p") != cache.cache_key(
-        "m", "v", None, msgs, pin="p")
+        "m", "v", None, msgs, pin="p"
+    )
     # Defaults still hash identically whether omitted or explicit.
-    assert cache.cache_key("m", "v1", None, msgs, route="", pin="") == cache.cache_key("m", "v1", None, msgs)
+    assert cache.cache_key("m", "v1", None, msgs, route="", pin="") == cache.cache_key(
+        "m", "v1", None, msgs
+    )

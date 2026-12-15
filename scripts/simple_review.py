@@ -20,6 +20,7 @@ def _settings() -> Settings:
         dotenv_install_dir=True, default_prompt_version=PROMPT_VERSION
     )
 
+
 def _load_pr(path: Path) -> dict:
     if not path.is_file():
         raise FileNotFoundError(f"PR file not found: {path}")
@@ -35,6 +36,7 @@ def _load_pr(path: Path) -> dict:
                 raise ValueError("PR file must be a JSON object")
             return pr
     raise ValueError(f"PR file {path} contains no JSON data")
+
 
 def _bounded_number(value):
     # #1739: a huge-int line/confidence (10**5000) crashes json.dumps
@@ -65,9 +67,8 @@ def _serialize_comments(comments: list[Comment]) -> str:
         row["line"] = _bounded_number(row.get("line"))
         row["confidence"] = _bounded_number(row.get("confidence"))
         rows.append(row)
-    return json.dumps(
-        rows, ensure_ascii=False, indent=2, allow_nan=False
-    )
+    return json.dumps(rows, ensure_ascii=False, indent=2, allow_nan=False)
+
 
 def main(argv: list[str] | None = None) -> int:
     # Explicit [] means "no args" (usage error), not "read sys.argv" (#62).
@@ -105,6 +106,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     print(output)
     return 0
+
 
 if __name__ == "__main__":
     sys.exit(main())

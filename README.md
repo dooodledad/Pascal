@@ -240,9 +240,22 @@ added line carry a GitHub `suggestion` block you can apply in one click.
 Pascal uses a **route chain** — each entry in `engine/config.py:ROUTES` defines a provider endpoint, model(s), and the environment variable that must be set for the route to be active. A route without its key is **skipped entirely** (never invented, never billed). The local route is not in `ROUTES`: it is built on demand from `LOCAL_API_KEY` + `REVIEW_LOCAL_BASE_URL` (default `http://localhost:8080/v1`), because an operator-hosted endpoint (Ollama/vLLM/llama.cpp) names its own models, which are deliberately outside the Hermes set.
 
 ```python
-RouteSpec("openrouter","https://openrouter.ai/api/v1", ["meta/muse-ember-1.1:free"], "OPENROUTER_API_KEY"),  # ERNIE commented out
-RouteSpec("crowllm",   "https://crowllm.com/v1", "muse-ember-1-1:free", "CROWLLM_API_KEY"),  # fallback after OpenRouter, before local
-RouteSpec("kilo",      "https://ai-gateway.kilo.ai/api/v1", "muse-ember-1.1:free", ""),  # keyless fallback after CrowLLM, before local
+(
+    RouteSpec(
+        "openrouter",
+        "https://openrouter.ai/api/v1",
+        ["meta/muse-ember-1.1:free"],
+        "OPENROUTER_API_KEY",
+    ),
+)  # ERNIE commented out
+(
+    RouteSpec(
+        "crowllm", "https://crowllm.com/v1", "muse-ember-1-1:free", "CROWLLM_API_KEY"
+    ),
+)  # fallback after OpenRouter, before local
+(
+    RouteSpec("kilo", "https://ai-gateway.kilo.ai/api/v1", "muse-ember-1.1:free", ""),
+)  # keyless fallback after CrowLLM, before local
 # RouteSpec("nvidia", "https://integrate.api.nvidia.com/v1", "z-ai/glm-5.3-flash", "NVIDIA_API_KEY"),
 # local: LOCAL_API_KEY + REVIEW_LOCAL_BASE_URL, REVIEW_MODEL names the served model (or "auto")
 ```

@@ -28,9 +28,9 @@ class _Response:
         # short reads allowed. The bounded reader (#144) chunks by
         # 64KiB, so honor size or tests would hang on b'' loops.
         if size is None or size < 0:
-            out, self.body = self.body[self._offset:], b""
+            out, self.body = self.body[self._offset :], b""
             return out
-        out = self.body[self._offset:self._offset + size]
+        out = self.body[self._offset : self._offset + size]
         self._offset += len(out)
         return out
 
@@ -68,6 +68,7 @@ def test_app_jwt_uses_rs256_and_github_claim_window(tmp_path, monkeypatch):
 
 def test_read_bounded_enforces_cap_and_exact_boundary():
     """#144: chunked reader stops at cap+1 in retained bytes."""
+
     class _Chunky:
         def __init__(self, data, chunk=7):
             self._data, self._chunk, self._off = data, chunk, 0
@@ -76,7 +77,7 @@ def test_read_bounded_enforces_cap_and_exact_boundary():
             if self._off >= len(self._data):
                 return b""
             n = self._chunk if size < 0 else min(size, self._chunk)
-            out = self._data[self._off:self._off + n]
+            out = self._data[self._off : self._off + n]
             self._off += len(out)
             return out
 
@@ -129,9 +130,7 @@ def test_api_json_refuses_oversized_response(tmp_path, monkeypatch):
 
     app = GitHubApp(app_id="12345", private_key_path=path)
     app._opener = FakeOpener()
-    monkeypatch.setattr(
-        app, "installation_token", lambda _installation_id: "tok"
-    )
+    monkeypatch.setattr(app, "installation_token", lambda _installation_id: "tok")
     with pytest.raises(ValueError, match="exceeds"):
         app._api_json("GET", "/repos/o/r/pulls/1", 3)
 
@@ -208,8 +207,10 @@ def test_installation_token_fetch_does_not_block_other_installation(
     path, _ = _key_file(tmp_path)
     now = 1_800_000_000
     monkeypatch.setattr(github.time, "time", lambda: now)
-    expires = datetime.fromtimestamp(now + 3600, tz=timezone.utc).isoformat().replace(
-        "+00:00", "Z"
+    expires = (
+        datetime.fromtimestamp(now + 3600, tz=timezone.utc)
+        .isoformat()
+        .replace("+00:00", "Z")
     )
     slow_started = threading.Event()
     release_slow = threading.Event()
@@ -250,8 +251,10 @@ def test_installation_token_concurrent_same_id_fetches_once(tmp_path, monkeypatc
     path, _ = _key_file(tmp_path)
     now = 1_800_000_000
     monkeypatch.setattr(github.time, "time", lambda: now)
-    expires = datetime.fromtimestamp(now + 3600, tz=timezone.utc).isoformat().replace(
-        "+00:00", "Z"
+    expires = (
+        datetime.fromtimestamp(now + 3600, tz=timezone.utc)
+        .isoformat()
+        .replace("+00:00", "Z")
     )
     started = threading.Event()
     release = threading.Event()
@@ -286,8 +289,10 @@ def test_installation_token_registries_stay_bounded(tmp_path, monkeypatch):
     path, _ = _key_file(tmp_path)
     now = 1_800_000_000
     monkeypatch.setattr(github.time, "time", lambda: now)
-    expires = datetime.fromtimestamp(now + 3600, tz=timezone.utc).isoformat().replace(
-        "+00:00", "Z"
+    expires = (
+        datetime.fromtimestamp(now + 3600, tz=timezone.utc)
+        .isoformat()
+        .replace("+00:00", "Z")
     )
     calls = []
 
@@ -326,6 +331,7 @@ def test_installation_token_late_store_does_not_regress_cache(tmp_path, monkeypa
     slow_started = threading.Event()
     release = threading.Event()
     id1_calls = []
+
     class FakeOpener:
         def open(self, request, timeout):
             if "/installations/1/" in request.full_url:
@@ -336,10 +342,13 @@ def test_installation_token_late_store_does_not_regress_cache(tmp_path, monkeypa
                     return _Response({"token": "OLD-token", "expires_at": soon})
                 return _Response({"token": "NEW-token", "expires_at": far})
             return _Response({"token": "tok-other", "expires_at": far})
+
     app = GitHubApp(app_id="12345", private_key_path=path)
     app._opener = FakeOpener()
     results = {}
-    slow = threading.Thread(target=lambda: results.__setitem__(1, app.installation_token(1)))
+    slow = threading.Thread(
+        target=lambda: results.__setitem__(1, app.installation_token(1))
+    )
     slow.start()
     assert slow_started.wait(timeout=5)
     cap = github._MAX_TOKEN_LOCKS
@@ -353,7 +362,9 @@ def test_installation_token_late_store_does_not_regress_cache(tmp_path, monkeypa
     assert app._tokens[1][0] == "NEW-token"  # ...but must not regress the cache
 
 
-def test_installation_token_failure_is_shared_by_queued_followers(tmp_path, monkeypatch):
+def test_installation_token_failure_is_shared_by_queued_followers(
+    tmp_path, monkeypatch
+):
     """Regression #1663: concurrent followers queued behind a failed
     leader re-raise the failure instead of each serially re-minting;
     a fresh call after the failure retries. Followers synchronize on
@@ -367,26 +378,32 @@ def test_installation_token_failure_is_shared_by_queued_followers(tmp_path, monk
     started = threading.Event()
     release = threading.Event()
     queued = threading.Barrier(6)  # 5 followers + this thread
+
     class FakeOpener:
         def open(self, request, timeout):
             calls.append(1)
             started.set()
             assert release.wait(timeout=10)
             raise OSError("github down")
+
     app = GitHubApp(app_id="12345", private_key_path=path)
     _leader = []
+
     def _hook(_iid):
         # Leader passes straight through; followers rendezvous here.
         if threading.current_thread() is not _leader[0]:
             queued.wait(timeout=10)
+
     app._token_wait_hook = _hook
     app._opener = FakeOpener()
     errors = []
+
     def call():
         try:
             app.installation_token(7)
         except BaseException as exc:  # noqa: BLE001 - record every outcome
             errors.append(exc)
+
     leader = threading.Thread(target=call)
     _leader.append(leader)
     leader.start()
@@ -409,10 +426,12 @@ def test_installation_token_failure_is_shared_by_queued_followers(tmp_path, monk
     now = 1_800_000_000
     monkeypatch.setattr(github.time, "time", lambda: now)
     expires = datetime.fromtimestamp(now + 3600, tz=timezone.utc).isoformat()
+
     class GoodOpener:
         def open(self, request, timeout):
             calls.append(1)
             return _Response({"token": "tok-retry", "expires_at": expires})
+
     app._opener = GoodOpener()
     assert app.installation_token(7) == "tok-retry"
     assert len(calls) == 2
@@ -495,26 +514,35 @@ def test_list_pull_files_projects_platform_contract(tmp_path, monkeypatch):
     path, _ = _key_file(tmp_path)
     app = GitHubApp(app_id="12345", private_key_path=path)
     record = {
-        "filename": "a.py", "patch": "@@ -1 +1 @@\n-a\n+b",
-        "additions": 1, "deletions": 1, "changes": 2, "status": "modified",
-        "sha": "x", "blob_url": "u", "raw_url": "u", "contents_url": "u",
+        "filename": "a.py",
+        "patch": "@@ -1 +1 @@\n-a\n+b",
+        "additions": 1,
+        "deletions": 1,
+        "changes": 2,
+        "status": "modified",
+        "sha": "x",
+        "blob_url": "u",
+        "raw_url": "u",
+        "contents_url": "u",
         "previous_filename": "b.py",
     }
     monkeypatch.setattr(app, "_api_json", lambda *a, **k: [dict(record)])
     out = app.list_pull_files("owner/repo", 17, 3)
     assert out == [{"filename": "a.py", "patch": record["patch"]}]
     # Malformed filename/patch normalize instead of passing through.
-    monkeypatch.setattr(app, "_api_json", lambda *a, **k: [
-        {"filename": 42, "patch": None, "additions": 0, "deletions": 0}
-    ])
-    assert app.list_pull_files("owner/repo", 17, 3) == [
-        {"filename": "", "patch": ""}
-    ]
+    monkeypatch.setattr(
+        app,
+        "_api_json",
+        lambda *a, **k: [
+            {"filename": 42, "patch": None, "additions": 0, "deletions": 0}
+        ],
+    )
+    assert app.list_pull_files("owner/repo", 17, 3) == [{"filename": "", "patch": ""}]
     # compare twin shares the projection (control).
     monkeypatch.setattr(app, "_api_json", lambda *a, **k: {"files": [dict(record)]})
-    assert app.compare_pull_files(
-        "owner/repo", 17, 3, "a" * 40, "b" * 40
-    ) == [{"filename": "a.py", "patch": record["patch"]}]
+    assert app.compare_pull_files("owner/repo", 17, 3, "a" * 40, "b" * 40) == [
+        {"filename": "a.py", "patch": record["patch"]}
+    ]
 
 
 def test_list_pull_files_rejects_omitted_patch_with_changes(tmp_path, monkeypatch):
@@ -524,8 +552,21 @@ def test_list_pull_files_rejects_omitted_patch_with_changes(tmp_path, monkeypatc
     path, _ = _key_file(tmp_path)
     app = GitHubApp(app_id="12345", private_key_path=path)
     payload = [
-        {"filename": "img.png", "status": "added", "additions": 0, "deletions": 0, "changes": 0},
-        {"filename": "big.py", "status": "modified", "additions": 50, "deletions": 2, "changes": 52, "patch": None},
+        {
+            "filename": "img.png",
+            "status": "added",
+            "additions": 0,
+            "deletions": 0,
+            "changes": 0,
+        },
+        {
+            "filename": "big.py",
+            "status": "modified",
+            "additions": 50,
+            "deletions": 2,
+            "changes": 52,
+            "patch": None,
+        },
     ]
     monkeypatch.setattr(app, "_api_json", lambda *a, **k: list(payload))
     with pytest.raises(ValueError, match="omitted patch"):
@@ -535,7 +576,14 @@ def test_list_pull_files_rejects_omitted_patch_with_changes(tmp_path, monkeypatc
     out = app.list_pull_files("owner/repo", 17, 3)
     assert out[0]["patch"] == ""
     # String patches pass through untouched.
-    good = [{"filename": "a.py", "additions": 1, "deletions": 0, "patch": "@@ -1 +1 @@\n-a\n+b"}]
+    good = [
+        {
+            "filename": "a.py",
+            "additions": 1,
+            "deletions": 0,
+            "patch": "@@ -1 +1 @@\n-a\n+b",
+        }
+    ]
     monkeypatch.setattr(app, "_api_json", lambda *a, **k: [dict(good[0])])
     assert app.list_pull_files("owner/repo", 17, 3)[0]["patch"] == good[0]["patch"]
 
@@ -549,11 +597,21 @@ def test_list_pull_files_exempts_skipped_paths_from_patch_guard(tmp_path, monkey
     app = GitHubApp(app_id="12345", private_key_path=path)
     payload = [
         # Vendored bundle: counted change, no patch (the real #186 shape).
-        {"filename": "web/assets/vendor/chart.min.js", "additions": 14,
-         "deletions": 0, "changes": 14, "patch": None},
+        {
+            "filename": "web/assets/vendor/chart.min.js",
+            "additions": 14,
+            "deletions": 0,
+            "changes": 14,
+            "patch": None,
+        },
         # A real source change that must still be reviewable.
-        {"filename": "web/routes/assets.py", "additions": 22, "deletions": 0,
-         "changes": 22, "patch": "@@ -1 +1 @@\n-a\n+b"},
+        {
+            "filename": "web/routes/assets.py",
+            "additions": 22,
+            "deletions": 0,
+            "changes": 22,
+            "patch": "@@ -1 +1 @@\n-a\n+b",
+        },
     ]
     monkeypatch.setattr(app, "_api_json", lambda *a, **k: list(payload))
 
@@ -562,9 +620,7 @@ def test_list_pull_files_exempts_skipped_paths_from_patch_guard(tmp_path, monkey
         app.list_pull_files("owner/repo", 17, 3)
 
     # With the file skipped the fetch succeeds; worker filters it later.
-    out = app.list_pull_files(
-        "owner/repo", 17, 3, skip_globs=("web/assets/vendor/**",)
-    )
+    out = app.list_pull_files("owner/repo", 17, 3, skip_globs=("web/assets/vendor/**",))
     assert [f["filename"] for f in out] == [
         "web/assets/vendor/chart.min.js",
         "web/routes/assets.py",
@@ -572,10 +628,19 @@ def test_list_pull_files_exempts_skipped_paths_from_patch_guard(tmp_path, monkey
 
     # The exemption is scoped to matching paths: a non-skipped patchless
     # text change still refuses.
-    monkeypatch.setattr(app, "_api_json", lambda *a, **k: [
-        {"filename": "src/big.py", "additions": 50, "deletions": 2,
-         "changes": 52, "patch": None},
-    ])
+    monkeypatch.setattr(
+        app,
+        "_api_json",
+        lambda *a, **k: [
+            {
+                "filename": "src/big.py",
+                "additions": 50,
+                "deletions": 2,
+                "changes": 52,
+                "patch": None,
+            },
+        ],
+    )
     with pytest.raises(ValueError, match="omitted patch"):
         app.list_pull_files("owner/repo", 17, 3, skip_globs=("web/assets/vendor/**",))
 
@@ -610,9 +675,24 @@ def test_get_file_contents_skips_unusable_content(tmp_path, monkeypatch):
     app = GitHubApp(app_id="12345", private_key_path=path)
     responses = iter(
         [
-            {"type": "file", "encoding": "base64", "content": base64.b64encode(b"a\x00b").decode(), "size": 3},
-            {"type": "dir", "encoding": "base64", "content": base64.b64encode(b"x").decode(), "size": 1},
-            {"type": "file", "encoding": "base64", "content": base64.b64encode(b"x").decode(), "size": 100000},
+            {
+                "type": "file",
+                "encoding": "base64",
+                "content": base64.b64encode(b"a\x00b").decode(),
+                "size": 3,
+            },
+            {
+                "type": "dir",
+                "encoding": "base64",
+                "content": base64.b64encode(b"x").decode(),
+                "size": 1,
+            },
+            {
+                "type": "file",
+                "encoding": "base64",
+                "content": base64.b64encode(b"x").decode(),
+                "size": 100000,
+            },
             {"type": "file", "encoding": "text", "content": "abc", "size": 3},
         ]
     )
@@ -654,7 +734,9 @@ def test_list_directory_returns_only_plain_file_names(tmp_path, monkeypatch):
         app.list_directory("o/r", ".pascal/rules", "not-a-sha", 3)
 
 
-def test_create_status_posts_to_statuses_api_with_truncated_description(tmp_path, monkeypatch):
+def test_create_status_posts_to_statuses_api_with_truncated_description(
+    tmp_path, monkeypatch
+):
     path, _ = _key_file(tmp_path)
     app = GitHubApp(app_id="12345", private_key_path=path)
     calls = []
@@ -665,12 +747,14 @@ def test_create_status_posts_to_statuses_api_with_truncated_description(tmp_path
 
     monkeypatch.setattr(app, "_api_json", fake_api)
     app.create_status("owner/repo", "a" * 40, 3, "pending", "x" * 200)
-    assert calls == [(
-        "POST",
-        f"/repos/owner/repo/statuses/{'a' * 40}",
-        3,
-        {"state": "pending", "context": "pascal/review", "description": "x" * 140},
-    )]
+    assert calls == [
+        (
+            "POST",
+            f"/repos/owner/repo/statuses/{'a' * 40}",
+            3,
+            {"state": "pending", "context": "pascal/review", "description": "x" * 140},
+        )
+    ]
     with pytest.raises(ValueError, match="hex SHA"):
         app.create_status("o/r", "nope", 3, "success", "d")
     with pytest.raises(ValueError, match="state"):
@@ -691,7 +775,9 @@ def test_create_issue_comment_and_list_review_comments(tmp_path, monkeypatch):
     monkeypatch.setattr(app, "_api_json", fake_api)
     assert app.create_issue_comment("owner/repo", 17, 3, "hello") == 777
     assert calls[0] == (
-        "POST", "/repos/owner/repo/issues/17/comments", {"body": "hello"},
+        "POST",
+        "/repos/owner/repo/issues/17/comments",
+        {"body": "hello"},
     )
     comments = app.list_review_comments("owner/repo", 17, 3)
     # Missing body normalizes to "" (#805, the #700 list_reviews twin).
@@ -743,12 +829,18 @@ def test_search_code_skips_hits_without_usable_path(tmp_path, monkeypatch):
     cross-repo context budget."""
     path, _ = _key_file(tmp_path)
     app = GitHubApp(app_id="12345", private_key_path=path)
-    monkeypatch.setattr(app, "_api_json", lambda *a, **k: {"items": [
-        {"path": "src/ok.py", "text_matches": [{"fragment": "hit"}]},
-        {"path": 7, "text_matches": [{"fragment": "bad"}]},
-        {"path": "", "text_matches": [{"fragment": "bad2"}]},
-        {"text_matches": [{"fragment": "bad3"}]},
-    ]})
+    monkeypatch.setattr(
+        app,
+        "_api_json",
+        lambda *a, **k: {
+            "items": [
+                {"path": "src/ok.py", "text_matches": [{"fragment": "hit"}]},
+                {"path": 7, "text_matches": [{"fragment": "bad"}]},
+                {"path": "", "text_matches": [{"fragment": "bad2"}]},
+                {"text_matches": [{"fragment": "bad3"}]},
+            ]
+        },
+    )
     assert app.search_code("owner/sibling", "sym", 3) == [
         {"path": "src/ok.py", "snippet": "hit"}
     ]
@@ -760,16 +852,26 @@ def test_search_code_caps_hits_to_requested_page(tmp_path, monkeypatch):
     overlong path is capped like the snippet."""
     path, _ = _key_file(tmp_path)
     app = GitHubApp(app_id="12345", private_key_path=path)
-    monkeypatch.setattr(app, "_api_json", lambda *a, **k: {"items": [
-        {"path": f"src/{i}.py", "text_matches": [{"fragment": "x"}]}
-        for i in range(25)
-    ]})
+    monkeypatch.setattr(
+        app,
+        "_api_json",
+        lambda *a, **k: {
+            "items": [
+                {"path": f"src/{i}.py", "text_matches": [{"fragment": "x"}]}
+                for i in range(25)
+            ]
+        },
+    )
     hits = app.search_code("owner/sibling", "sym", 3)
     assert len(hits) == 10
     assert hits[0]["path"] == "src/0.py" and hits[-1]["path"] == "src/9.py"
-    monkeypatch.setattr(app, "_api_json", lambda *a, **k: {"items": [
-        {"path": "p" * 600, "text_matches": [{"fragment": "x" * 600}]}
-    ]})
+    monkeypatch.setattr(
+        app,
+        "_api_json",
+        lambda *a, **k: {
+            "items": [{"path": "p" * 600, "text_matches": [{"fragment": "x" * 600}]}]
+        },
+    )
     hits = app.search_code("owner/sibling", "sym", 3)
     assert len(hits[0]["path"]) == 500 and len(hits[0]["snippet"]) == 500
 
@@ -781,12 +883,16 @@ def test_search_code_maps_items_and_fragments(tmp_path, monkeypatch):
 
     def fake_api(method, api_path, installation_id, payload=None, **kw):
         calls.append((method, api_path, installation_id, kw.get("accept")))
-        return {"items": [
-            {"path": "src/caller.py",
-             "text_matches": [{"fragment": "helper() called here"}]},
-            {"path": "src/other.py"},
-            "not-a-dict",
-        ]}
+        return {
+            "items": [
+                {
+                    "path": "src/caller.py",
+                    "text_matches": [{"fragment": "helper() called here"}],
+                },
+                {"path": "src/other.py"},
+                "not-a-dict",
+            ]
+        }
 
     monkeypatch.setattr(app, "_api_json", fake_api)
     hits = app.search_code("owner/sibling", "helper", 3)
@@ -837,7 +943,9 @@ def test_get_file_contents_rejects_alphabet_free_garbage_base64(tmp_path, monkey
     assert app.get_file_contents("o/r", "d.py", "a" * 40, 3) == "wrapped ok\n"
 
 
-def test_create_status_rejects_non_string_description_and_target_url(tmp_path, monkeypatch):
+def test_create_status_rejects_non_string_description_and_target_url(
+    tmp_path, monkeypatch
+):
     """Regression #585: str(description) coerced None->'None' and
     target_url was posted verbatim, so malformed payloads reached the
     API (422) and were swallowed downstream. Both must validate
@@ -856,14 +964,16 @@ def test_create_status_rejects_non_string_description_and_target_url(tmp_path, m
             app.create_status("o/r", "a" * 40, 3, "success", bad_description)
     for bad_url in (123, ["x"]):
         with pytest.raises(ValueError, match="target_url"):
-            app.create_status(
-                "o/r", "a" * 40, 3, "success", "d", target_url=bad_url)
+            app.create_status("o/r", "a" * 40, 3, "success", "d", target_url=bad_url)
     assert calls == []  # nothing was posted
     # Valid string forms still post (target_url omitted when None/empty).
     app.create_status("o/r", "a" * 40, 3, "success", "d")
     app.create_status("o/r", "a" * 40, 3, "success", "d", target_url="https://x/y")
     assert calls[0] == {
-        "state": "success", "context": "pascal/review", "description": "d"}
+        "state": "success",
+        "context": "pascal/review",
+        "description": "d",
+    }
     assert calls[1]["target_url"] == "https://x/y"
 
 
@@ -889,10 +999,12 @@ def test_github_compare_pull_files_maps_and_validates(tmp_path, monkeypatch):
     def fake_api(method, api_path, installation_id, payload=None):
         calls.append(api_path)
         assert method == "GET"
-        return {"files": [
-            {"filename": "src/a.py", "patch": "@@ -1 +1 @@\n-x\n+y"},
-            {"filename": "src/z.py", "patch": None},
-        ]}
+        return {
+            "files": [
+                {"filename": "src/a.py", "patch": "@@ -1 +1 @@\n-x\n+y"},
+                {"filename": "src/z.py", "patch": None},
+            ]
+        }
 
     monkeypatch.setattr(app, "_api_json", fake_api)
     files = app.compare_pull_files("owner/repo", 17, 3, "b" * 40, "a" * 40)
@@ -977,6 +1089,7 @@ def test_list_review_comments_normalizes_nonstring_bodies(tmp_path):
     ]
     assert all(isinstance(c["body"], str) for c in out)
 
+
 def test_installation_token_refuses_missing_token_in_response(tmp_path, monkeypatch):
     """Regression #955: the mint-response token guard is load-bearing —
     deleting it cached None as a valid token (returns (None,
@@ -985,26 +1098,34 @@ def test_installation_token_refuses_missing_token_in_response(tmp_path, monkeypa
     path, _ = _key_file(tmp_path)
     clock = {"now": 1_800_000_000}
     monkeypatch.setattr(github.time, "time", lambda: clock["now"])
-    future_expiry = datetime.fromtimestamp(clock["now"] + 3600, timezone.utc).isoformat()
+    future_expiry = datetime.fromtimestamp(
+        clock["now"] + 3600, timezone.utc
+    ).isoformat()
 
     bodies = [
-        {"expires_at": future_expiry},                                  # token missing
-        {"token": "", "expires_at": future_expiry},                    # token empty
-        {"token": 123, "expires_at": future_expiry},                   # token non-str
-        {"token": "installation-token"},                               # expiry missing
-        {"token": "installation-token", "expires_at": 123},            # expiry non-str
+        {"expires_at": future_expiry},  # token missing
+        {"token": "", "expires_at": future_expiry},  # token empty
+        {"token": 123, "expires_at": future_expiry},  # token non-str
+        {"token": "installation-token"},  # expiry missing
+        {"token": "installation-token", "expires_at": 123},  # expiry non-str
     ]
     for body in bodies:
         app = GitHubApp(app_id="12345", private_key_path=path)
-        app._opener = type("FakeOpener", (), {
-            "open": lambda self, request, timeout, _body=body: _Response(_body),
-        })()
+        app._opener = type(
+            "FakeOpener",
+            (),
+            {
+                "open": lambda self, request, timeout, _body=body: _Response(_body),
+            },
+        )()
         with pytest.raises(ValueError, match="token"):
             app.installation_token(3)
         assert 3 not in app._tokens  # nothing cached
 
 
-def test_get_file_contents_rejects_non_base64_encoding_with_valid_b64(tmp_path, monkeypatch):
+def test_get_file_contents_rejects_non_base64_encoding_with_valid_b64(
+    tmp_path, monkeypatch
+):
     """Regression #957: the `encoding != "base64"` guard was masked —
     the existing case used invalid-b64 "abc", which returns None via
     decode failure anyway. With VALID base64 content, only the guard
@@ -1041,8 +1162,7 @@ def test_create_status_rejects_missing_or_empty_context(tmp_path, monkeypatch):
     monkeypatch.setattr(app, "_api_json", fake_api)
     for bad_context in ("", None, 123):
         with pytest.raises(ValueError, match="context is required"):
-            app.create_status(
-                "o/r", "a" * 40, 3, "success", "d", context=bad_context)
+            app.create_status("o/r", "a" * 40, 3, "success", "d", context=bad_context)
     assert calls == []  # nothing was posted
 
 
@@ -1051,11 +1171,24 @@ def test_repo_path_rejects_non_owner_name_pairs(tmp_path):
     the guard condition with `if False:` requested
     /repos/onlyone/pulls/17 for a bare "onlyone". Malformed repos
     must raise ValueError before any request is built."""
-    for bad in ("onlyone", "a/b/c", "/repo", "owner/", "", ".", "..",
-                "own er/repo", "owner/re po", None, 123):
+    for bad in (
+        "onlyone",
+        "a/b/c",
+        "/repo",
+        "owner/",
+        "",
+        ".",
+        "..",
+        "own er/repo",
+        "owner/re po",
+        None,
+        123,
+    ):
         with pytest.raises(ValueError, match="owner/name"):
             GitHubApp._repo_path(bad)
     assert GitHubApp._repo_path("owner/repo-1.x_y") == "/repos/owner/repo-1.x_y"
+
+
 def test_create_review_rejects_events_outside_comment_approve(tmp_path, monkeypatch):
     """Regression #958: create_review only posts COMMENT/APPROVE —
     deleting the allowlist posted REQUEST_CHANGES and returned its
@@ -1073,18 +1206,33 @@ def test_create_review_rejects_events_outside_comment_approve(tmp_path, monkeypa
     for bad_event in ("REQUEST_CHANGES", "DISMISS", "", None):
         with pytest.raises(ValueError, match="COMMENT or APPROVE"):
             app.create_review(
-                "owner/repo", 17, 3, commit_id="a" * 40, body="b",
-                comments=[comment], event=bad_event,
+                "owner/repo",
+                17,
+                3,
+                commit_id="a" * 40,
+                body="b",
+                comments=[comment],
+                event=bad_event,
             )
     assert calls == []  # nothing was posted
     # The two allowed events still post.
     app.create_review(
-        "owner/repo", 17, 3, commit_id="a" * 40, body="b",
-        comments=[comment], event="COMMENT",
+        "owner/repo",
+        17,
+        3,
+        commit_id="a" * 40,
+        body="b",
+        comments=[comment],
+        event="COMMENT",
     )
     app.create_review(
-        "owner/repo", 17, 3, commit_id="a" * 40, body="b",
-        comments=[], event="APPROVE",
+        "owner/repo",
+        17,
+        3,
+        commit_id="a" * 40,
+        body="b",
+        comments=[],
+        event="APPROVE",
     )
     assert [c["event"] for c in calls] == ["COMMENT", "APPROVE"]
 
@@ -1107,13 +1255,22 @@ def test_create_review_rejects_non_dict_inline_comments(tmp_path, monkeypatch):
     for bad_comments in ([123], [None], ["x"], [[1]], [valid, 123], [valid, None]):
         with pytest.raises(ValueError, match="inline comment must be an object"):
             app.create_review(
-                "owner/repo", 17, 3, commit_id="a" * 40, body="b",
+                "owner/repo",
+                17,
+                3,
+                commit_id="a" * 40,
+                body="b",
                 comments=bad_comments,
             )
     assert calls == []  # nothing was posted
     # A well-formed comment still posts.
     app.create_review(
-        "owner/repo", 17, 3, commit_id="a" * 40, body="b", comments=[valid],
+        "owner/repo",
+        17,
+        3,
+        commit_id="a" * 40,
+        body="b",
+        comments=[valid],
     )
     assert len(calls) == 1
 
@@ -1133,21 +1290,35 @@ def test_compare_pull_files_refuses_patchless_counted_files(tmp_path, monkeypatc
         def _fake(method, api_path, installation_id, payload_arg=None):
             assert method == "GET"
             return {"files": payload}
+
         return _fake
 
     counted = {"filename": "a.py", "patch": None, "additions": 5, "deletions": 0}
-    for bad in (counted, {k: v for k, v in counted.items() if k != "patch"},
-                {**counted, "additions": 0, "deletions": 3}):
+    for bad in (
+        counted,
+        {k: v for k, v in counted.items() if k != "patch"},
+        {**counted, "additions": 0, "deletions": 3},
+    ):
         monkeypatch.setattr(app, "_api_json", fake([bad]))
         with pytest.raises(ValueError, match="omitted patch"):
             app.compare_pull_files("owner/repo", 17, 3, "b" * 40, sha)
     # Zero-count patchless entries pass with patch normalized to "".
-    monkeypatch.setattr(app, "_api_json", fake([
-        {"filename": "b.bin", "patch": None, "additions": 0, "deletions": 0},
-        {"filename": "c.py", "patch": "@@ -1 +1 @@\n-x\n+y",
-         "additions": 1, "deletions": 1},
-        {"filename": "d.py", "patch": None, "additions": True, "deletions": 0},
-    ]))
+    monkeypatch.setattr(
+        app,
+        "_api_json",
+        fake(
+            [
+                {"filename": "b.bin", "patch": None, "additions": 0, "deletions": 0},
+                {
+                    "filename": "c.py",
+                    "patch": "@@ -1 +1 @@\n-x\n+y",
+                    "additions": 1,
+                    "deletions": 1,
+                },
+                {"filename": "d.py", "patch": None, "additions": True, "deletions": 0},
+            ]
+        ),
+    )
     assert app.compare_pull_files("owner/repo", 17, 3, "b" * 40, sha) == [
         {"filename": "b.bin", "patch": ""},
         {"filename": "c.py", "patch": "@@ -1 +1 @@\n-x\n+y"},
@@ -1161,6 +1332,7 @@ def test_stripped_copy_never_raises_on_broken_str():
     whose __str__ itself raises propagated out, masking the leader's
     real error, skipping the failure record, and reviving the #1663
     herd. The fallback must degrade to the type name / static message."""
+
     class Evil(Exception):
         def __copy__(self):
             raise RuntimeError("copy boom")
@@ -1189,8 +1361,11 @@ def test_stripped_copy_preserves_http_error_code_and_msg():
     import urllib.error
 
     err = urllib.error.HTTPError(
-        "https://api.github.com/x", 401, "unauth",
-        hdrs={"X-Test": "1"}, fp=io.BytesIO(b"body"),
+        "https://api.github.com/x",
+        401,
+        "unauth",
+        hdrs={"X-Test": "1"},
+        fp=io.BytesIO(b"body"),
     )
     clone = github._stripped_copy(err)
     assert isinstance(clone, urllib.error.HTTPError)
@@ -1216,13 +1391,23 @@ def test_list_open_pull_requests_paginates_and_maps(tmp_path, monkeypatch):
             assert "state=open" in request.full_url
             if page == 1:
                 body = [
-                    {"number": i, "state": "open", "draft": False,
-                     "head": {"sha": "a" * 40}}
+                    {
+                        "number": i,
+                        "state": "open",
+                        "draft": False,
+                        "head": {"sha": "a" * 40},
+                    }
                     for i in range(1, 101)
                 ]
             else:
-                body = [{"number": 101, "state": "open", "draft": True,
-                         "head": {"sha": "b" * 40}}]
+                body = [
+                    {
+                        "number": 101,
+                        "state": "open",
+                        "draft": True,
+                        "head": {"sha": "b" * 40},
+                    }
+                ]
             return _Response(body)
 
     monkeypatch.setattr(github.urllib.request, "build_opener", lambda *_: FakeOpener())
@@ -1257,20 +1442,29 @@ def test_list_open_pull_requests_exactly_at_page_bound_succeeds(tmp_path, monkey
         def open_(request, timeout):
             page = int(parse_qs(urlsplit(request.full_url).query)["page"][0])
             start = (page - 1) * 100
-            return _Response([
-                {"number": i, "state": "open", "draft": False,
-                 "head": {"sha": "a" * 40}}
-                for i in range(start + 1, min(start + 100, total) + 1)
-            ])
+            return _Response(
+                [
+                    {
+                        "number": i,
+                        "state": "open",
+                        "draft": False,
+                        "head": {"sha": "a" * 40},
+                    }
+                    for i in range(start + 1, min(start + 100, total) + 1)
+                ]
+            )
 
         return open_
 
     for total, should_raise in ((3000, False), (3100, True)):
+
         class FakeOpener:
             def open(self, request, timeout):
                 return responder(total)(request, timeout)
 
-        monkeypatch.setattr(github.urllib.request, "build_opener", lambda *_: FakeOpener())
+        monkeypatch.setattr(
+            github.urllib.request, "build_opener", lambda *_: FakeOpener()
+        )
         app = GitHubApp(app_id="12345", private_key_path=path)
         monkeypatch.setattr(app, "installation_token", lambda _id: "tok")
         if should_raise:

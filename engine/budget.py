@@ -132,7 +132,9 @@ class ReviewBudget:
         try:
             amount = Decimal(str(maximum_charge))
         except (InvalidOperation, TypeError, ValueError) as exc:
-            raise ValueError("maximum_charge must be a finite non-negative amount") from exc
+            raise ValueError(
+                "maximum_charge must be a finite non-negative amount"
+            ) from exc
         if not amount.is_finite() or amount < 0:
             raise ValueError("maximum_charge must be a finite non-negative amount")
         if self.max_rpc_cost_usd is not None and amount > self.max_rpc_cost_usd:
@@ -162,9 +164,10 @@ class ReviewBudget:
                 self.job_id, attempt_id, actual_charge, details=details
             )
         except Exception as exc:
-            if (
-                type(exc).__name__ == "BudgetExceeded"
-                and "exceeded the reserved maximum" in str(exc)
+            if type(
+                exc
+            ).__name__ == "BudgetExceeded" and "exceeded the reserved maximum" in str(
+                exc
             ):
                 raise SpendBreachError(str(exc)) from exc
             raise

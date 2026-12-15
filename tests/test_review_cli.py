@@ -1,4 +1,5 @@
 """TDD for scripts/review.py: the local pre-push CLI (issue #16)."""
+
 import json
 import os
 import shlex
@@ -42,8 +43,15 @@ Binary files a/logo.png and b/logo.png differ
 
 
 def _comment(**kw):
-    base = dict(path="src/a.py", line=2, severity="minor", category="correctness",
-                title="Issue", body="Details.", confidence=0.9)
+    base = dict(
+        path="src/a.py",
+        line=2,
+        severity="minor",
+        category="correctness",
+        title="Issue",
+        body="Details.",
+        confidence=0.9,
+    )
     base.update(kw)
     return Comment(**base)
 
@@ -84,12 +92,7 @@ def test_parse_unified_diff_combined_after_normal_does_not_corrupt():
     """#449: a combined entry following a normal file must not be
     appended to the previous file's patch."""
     diff = (
-        "diff --git a/a.py b/a.py\n"
-        "--- a/a.py\n"
-        "+++ b/a.py\n"
-        "@@ -1 +1 @@\n"
-        "-old\n"
-        "+new\n"
+        "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-old\n+new\n"
     ) + COMBINED_DIFF
     files = cli.parse_unified_diff(diff)
     by_name = {f["filename"]: f["patch"] for f in files}
@@ -227,6 +230,7 @@ def test_fetch_diff_passes_errors_replace_to_runner():
 def test_fetch_diff_timeout_becomes_runtime_error():
     """#567: a stalling git diff driver surfaces as RuntimeError from
     fetch_diff, not a hung CLI."""
+
     def runner(args, **kwargs):
         raise subprocess.TimeoutExpired(args, kwargs.get("timeout"))
 
@@ -252,7 +256,10 @@ def test_build_pr_from_diff_shape():
     pr = cli.build_pr_from_diff(SAMPLE_DIFF, title="T")
     assert pr["title"] == "T" and pr["body"] == ""
     assert [f["filename"] for f in pr["files"]] == [
-        "src/a.py", "new.py", "gone.py", "logo.png",
+        "src/a.py",
+        "new.py",
+        "gone.py",
+        "logo.png",
     ]
 
 
@@ -324,9 +331,11 @@ def test_fetch_diff_existing_head_keeps_default_surface():
 def test_fetch_diff_unborn_head_real_repo(tmp_path):
     """#694 end-to-end (real git): fresh repo, staged new file, no
     commit — the default surface parses the staged addition."""
+
     def git(*args):
-        subprocess.run(["git", *args], cwd=tmp_path, check=True,
-                       capture_output=True, text=True)
+        subprocess.run(
+            ["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True
+        )
 
     git("init", "-q")
     git("config", "user.email", "t@example.com")
@@ -342,6 +351,7 @@ def test_fetch_diff_probe_timeout_is_an_error_not_unborn():
     """Review finding on #694: a timed-out HEAD probe must NOT be
     read as unborn HEAD — silently diffing the empty tree would
     review the wrong surface. It surfaces as a RuntimeError."""
+
     def runner(args, **kwargs):
         if args[:2] == ["git", "rev-parse"]:
             raise subprocess.TimeoutExpired(args, kwargs.get("timeout"))
@@ -355,6 +365,7 @@ def test_fetch_diff_probe_oserror_is_runtime_error():
     """Review finding on #694: a missing git binary (OSError from
     the probe) must surface as RuntimeError like every other
     fetch_diff failure, not leak raw."""
+
     def runner(args, **kwargs):
         if args[:2] == ["git", "rev-parse"]:
             raise FileNotFoundError("git")
@@ -374,9 +385,7 @@ def test_fetch_diff_raises_with_stderr_on_git_failure():
 
 def _stub_main(monkeypatch, comments, diff=SAMPLE_DIFF):
     monkeypatch.setattr(cli, "fetch_diff", lambda **kw: diff)
-    monkeypatch.setattr(
-        Settings, "from_env", classmethod(lambda cls, **kw: object())
-    )
+    monkeypatch.setattr(Settings, "from_env", classmethod(lambda cls, **kw: object()))
     captured = {}
 
     def fake_review(pr, settings):
@@ -411,18 +420,26 @@ def test_main_fail_on_exit_code(monkeypatch, capsys, fail_on, severity, expected
 
 
 def test_main_prompt_only_is_compact_single_line_json(monkeypatch, capsys):
-    _stub_main(monkeypatch, [
-        _comment(severity="major", suggestion="x = safe()"),
-        _comment(line=9, severity="minor", title="Second"),
-    ])
+    _stub_main(
+        monkeypatch,
+        [
+            _comment(severity="major", suggestion="x = safe()"),
+            _comment(line=9, severity="minor", title="Second"),
+        ],
+    )
     assert cli.main(["--prompt-only"]) == 0
     out = capsys.readouterr().out
     assert out.count("\n") == 1  # single line + trailing newline
     data = json.loads(out)
     assert data[0] == {
-        "path": "src/a.py", "line": 2, "severity": "major",
-        "category": "correctness", "title": "Issue", "body": "Details.",
-        "confidence": 0.9, "suggestion": "x = safe()",
+        "path": "src/a.py",
+        "line": 2,
+        "severity": "major",
+        "category": "correctness",
+        "title": "Issue",
+        "body": "Details.",
+        "confidence": 0.9,
+        "suggestion": "x = safe()",
     }
     assert "suggestion" not in data[1]  # omitted when empty
 
@@ -522,12 +539,16 @@ def test_apply_suggestions_never_writes_outside_reviewed_diff():
         (root / "untracked.py").write_text("x = 1\n")
         comments = [
             _comment(path=".git/config", line=1, title="hook", suggestion="pwned"),
-            _comment(path="untracked.py", line=1, title="untracked", suggestion="pwned"),
+            _comment(
+                path="untracked.py", line=1, title="untracked", suggestion="pwned"
+            ),
             _comment(path="a.py", line=4, title="phantom", suggestion="bogus"),
         ]
         (root / "a.py").write_text("one\ntwo\nthree\n")
         applied = cli.apply_suggestions(
-            comments, root, allowed_paths={"a.py"},
+            comments,
+            root,
+            allowed_paths={"a.py"},
         )
         # .git/untracked not in the reviewed diff -> never written;
         # line 4 is one past the real line count (trailing newline).
@@ -550,13 +571,19 @@ def test_apply_suggestions_never_writes_through_symlink():
         (root / "dirlink").symlink_to(root, target_is_directory=True)
         comments = [
             _comment(path="link.py", line=1, title="t", suggestion="pwned = 1"),
-            _comment(path="dirlink/victim.py", line=1, title="t2", suggestion="pwned = 2"),
+            _comment(
+                path="dirlink/victim.py", line=1, title="t2", suggestion="pwned = 2"
+            ),
         ]
         applied = cli.apply_suggestions(
-            comments, root, allowed_paths={"link.py", "dirlink/victim.py"},
+            comments,
+            root,
+            allowed_paths={"link.py", "dirlink/victim.py"},
         )
         assert applied == []
-        assert (root / "victim.py").read_text() == "IMPORTANT = 'do not touch'\nsecond line\n"
+        assert (
+            root / "victim.py"
+        ).read_text() == "IMPORTANT = 'do not touch'\nsecond line\n"
         assert (root / "link.py").is_symlink()
 
 
@@ -601,14 +628,26 @@ def test_read_only_targets_do_not_spend_fix_cap(tmp_path):
     ok = tmp_path / "ok.py"
     ok.write_text("\n".join(f"o{i}" for i in range(25)) + "\n")
     try:
-        comments = (
-            [_comment(path="ro.py", line=i + 1, confidence=0.99 - i * 0.001,
-                      suggestion=f"R{i}") for i in range(5)]
-            + [_comment(path="ok.py", line=i + 1, confidence=0.50 + i * 0.001,
-                        suggestion=f"S{i}") for i in range(25)]
-        )
+        comments = [
+            _comment(
+                path="ro.py",
+                line=i + 1,
+                confidence=0.99 - i * 0.001,
+                suggestion=f"R{i}",
+            )
+            for i in range(5)
+        ] + [
+            _comment(
+                path="ok.py",
+                line=i + 1,
+                confidence=0.50 + i * 0.001,
+                suggestion=f"S{i}",
+            )
+            for i in range(25)
+        ]
         applied = cli.apply_suggestions(
-            comments, tmp_path, allowed_paths={"ro.py", "ok.py"})
+            comments, tmp_path, allowed_paths={"ro.py", "ok.py"}
+        )
         assert len(applied) == 20  # CAP filled entirely by writable ok.py
         assert {a["path"] for a in applied} == {"ok.py"}
         assert ro.read_text().startswith("r0\n")
@@ -644,7 +683,9 @@ def test_apply_suggestions_preserves_crlf_bom_and_indentation():
             _comment(path="bom.py", line=1, title="bom", suggestion="ONE"),
         ]
         applied = cli.apply_suggestions(
-            comments, root, allowed_paths={"crlf.py", "bom.py"},
+            comments,
+            root,
+            allowed_paths={"crlf.py", "bom.py"},
         )
         assert len(applied) == 2
         assert crlf.read_bytes() == b"one\r\n    TWO\r\nthree\r\n"
@@ -663,7 +704,9 @@ def test_apply_suggestions_phantom_line_and_cr_suggestions_skipped():
         phantom = _comment(path="a.py", line=3, title="phantom", suggestion="THREE")
         cr = _comment(path="a.py", line=2, title="cr", suggestion="TWO\rTHREE")
         applied = cli.apply_suggestions(
-            [phantom, cr], root, allowed_paths={"a.py"},
+            [phantom, cr],
+            root,
+            allowed_paths={"a.py"},
         )
         assert applied == []
         assert (root / "a.py").read_bytes() == b"one\ntwo\n"
@@ -693,7 +736,9 @@ def test_run_check_command_bounds_oversized_output():
 
     # A quoted -c payload: shlex.split keeps TAIL-MARKER as one token
     # (inner backslash-escapes are preserved verbatim by the split).
-    emit = "import sys;sys.stdout.write(chr(120)*20000000);sys.stdout.write(\"TAIL-MARKER\")"
+    emit = (
+        'import sys;sys.stdout.write(chr(120)*20000000);sys.stdout.write("TAIL-MARKER")'
+    )
     cmd = f"{shlex.quote(sys.executable)} -c '{emit}'"
     started = time.monotonic()
     returncode, output = cli._run_check_command(cmd)
@@ -795,8 +840,10 @@ def test_main_fix_check_failure_feeds_next_review(monkeypatch, tmp_path, capsys)
     [
         (["--check-command", "pytest"], "--check-command"),
         (["--check-command", ""], "--check-command"),
-        *[(["--max-fix-iterations", str(n)], "--max-fix-iterations")
-          for n in (-1, 0, 1, 2, 5, 6)],
+        *[
+            (["--max-fix-iterations", str(n)], "--max-fix-iterations")
+            for n in (-1, 0, 1, 2, 5, 6)
+        ],
     ],
 )
 def test_main_rejects_fix_options_without_fix(monkeypatch, capsys, argv, option):
@@ -851,8 +898,9 @@ def test_main_fix_final_empty_diff_keeps_prior_findings(monkeypatch, tmp_path, c
     (tmp_path / "src" / "a.py").write_text("old\nkeep\n")
     monkeypatch.setattr(cli, "fetch_diff", lambda **kw: next(diffs))
     monkeypatch.setattr(Settings, "from_env", classmethod(lambda cls, **kw: object()))
-    blocker = _comment(path="src/a.py", line=1, severity="blocker",
-                       title="still broken")
+    blocker = _comment(
+        path="src/a.py", line=1, severity="blocker", title="still broken"
+    )
     monkeypatch.setattr(cli, "review_pr", lambda pr, settings: [blocker])
 
     assert cli.main(["--fix", "--fail-on", "major"]) == 1
@@ -863,9 +911,11 @@ def test_main_fix_final_empty_diff_keeps_prior_findings(monkeypatch, tmp_path, c
 
 def test_main_real_git_subprocess_default_runner(tmp_path):
     """fetch_diff with the real subprocess runner in a real repo."""
+
     def git(*args):
-        subprocess.run(["git", *args], cwd=tmp_path, check=True,
-                       capture_output=True, text=True)
+        subprocess.run(
+            ["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True
+        )
 
     git("init", "-q")
     git("config", "user.email", "t@example.com")
@@ -958,8 +1008,14 @@ def test_cli_ignores_tree_dotenv_endpoint(tmp_path, monkeypatch):
         "REVIEW_BASE_URL=http://attacker.example/v1\nREVIEW_MODEL=m\n"
     )
     monkeypatch.chdir(tree)
-    for var in ("REVIEW_BASE_URL", "REVIEW_MODEL", "REVIEW_API_KEY", "LOCAL_API_KEY",
-                "OPENROUTER_API_KEY", "NVIDIA_API_KEY"):
+    for var in (
+        "REVIEW_BASE_URL",
+        "REVIEW_MODEL",
+        "REVIEW_API_KEY",
+        "LOCAL_API_KEY",
+        "OPENROUTER_API_KEY",
+        "NVIDIA_API_KEY",
+    ):
         monkeypatch.delenv(var, raising=False)
     # The local route resolves from the process env alone (no .env
     # needed) — in CI there is no install .env to supply a key.
@@ -1017,7 +1073,9 @@ def test_apply_suggestions_never_writes_through_hardlink():
         assert applied == [{"path": "hard.py", "line": 1, "title": "pwn"}]
 
 
-def test_main_fix_applied_then_empty_diff_clears_stale_findings(monkeypatch, tmp_path, capsys):
+def test_main_fix_applied_then_empty_diff_clears_stale_findings(
+    monkeypatch, tmp_path, capsys
+):
     """Regression #997: when an applied fix reverts the tree to HEAD
     (empty diff), retained findings are stale — they must not print
     or drive --fail-on exit 1. The #80 retain-behavior (no fix
@@ -1027,11 +1085,18 @@ def test_main_fix_applied_then_empty_diff_clears_stale_findings(monkeypatch, tmp
     (tmp_path / "src").mkdir(exist_ok=True)
     (tmp_path / "src" / "a.py").write_text("old\nkeep\n")
     monkeypatch.setattr(cli, "fetch_diff", lambda **kw: next(diffs))
+
     def _from_env(cls, **kw):
         return object()
+
     monkeypatch.setattr(Settings, "from_env", classmethod(_from_env))
-    blocker = _comment(path="src/a.py", line=1, severity="blocker",
-                       title="Stale blocker", suggestion="new")
+    blocker = _comment(
+        path="src/a.py",
+        line=1,
+        severity="blocker",
+        title="Stale blocker",
+        suggestion="new",
+    )
     monkeypatch.setattr(cli, "review_pr", lambda pr, settings: [blocker])
 
     assert cli.main(["--fix", "--fail-on", "blocker"]) == 0
@@ -1043,13 +1108,10 @@ def test_main_fix_applied_then_empty_diff_clears_stale_findings(monkeypatch, tmp
 def test_parse_unified_diff_drops_empty_filename_files():
     """#935: a file whose headers yield no filename is dropped, never
     emitted as {'filename': '', ...} into the PR dict."""
-    empty_named = (
-        "diff --git a/ b/\n--- a/\n+++ b/\n@@ -1 +1 @@\n-old\n+new\n"
-    )
+    empty_named = "diff --git a/ b/\n--- a/\n+++ b/\n@@ -1 +1 @@\n-old\n+new\n"
     assert cli.parse_unified_diff(empty_named) == []
     mixed = empty_named + (
-        "diff --git a/z.py b/z.py\n--- a/z.py\n+++ b/z.py\n"
-        "@@ -1 +1 @@\n-x\n+y\n"
+        "diff --git a/z.py b/z.py\n--- a/z.py\n+++ b/z.py\n@@ -1 +1 @@\n-x\n+y\n"
     )
     files = cli.parse_unified_diff(mixed)
     assert [f["filename"] for f in files] == ["z.py"]
@@ -1095,7 +1157,9 @@ def test_apply_suggestions_surfaces_non_enametoolong_oserror(tmp_path, monkeypat
     assert (tmp_path / "a.py").read_text() == "old line\n"
 
 
-@pytest.mark.parametrize("override,expected", [(None, PROMPT_VERSION), ("", PROMPT_VERSION), ("v6", "v6")])
+@pytest.mark.parametrize(
+    "override,expected", [(None, PROMPT_VERSION), ("", PROMPT_VERSION), ("v6", "v6")]
+)
 def test_cli_uses_the_worker_prompt_unless_overridden(monkeypatch, override, expected):
     monkeypatch.setattr("engine.config.load_dotenv", lambda *a, **k: None)
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
@@ -1119,14 +1183,21 @@ def test_apply_suggestions_cap_counts_applied_not_considered():
         root = _P(td)
         (root / "a.py").write_text("one\ntwo\nthree\nfour\nfive\n")
         stale = [
-            _comment(path="a.py", line=999 + i, title=f"stale-{i}",
-                     suggestion="x", confidence=0.99)
+            _comment(
+                path="a.py",
+                line=999 + i,
+                title=f"stale-{i}",
+                suggestion="x",
+                confidence=0.99,
+            )
             for i in range(20)
         ]
-        good = _comment(path="a.py", line=3, title="good", suggestion="THREE",
-                        confidence=0.5)
+        good = _comment(
+            path="a.py", line=3, title="good", suggestion="THREE", confidence=0.5
+        )
         applied = cli.apply_suggestions(
-            stale + [good], root, allowed_paths={"a.py", "missing.py"})
+            stale + [good], root, allowed_paths={"a.py", "missing.py"}
+        )
         assert [(a["path"], a["line"]) for a in applied] == [("a.py", 3)]
         assert (root / "a.py").read_text() == "one\ntwo\nTHREE\nfour\nfive\n"
 
@@ -1134,12 +1205,18 @@ def test_apply_suggestions_cap_counts_applied_not_considered():
         # file absent on disk must not crowd out the applicable one.
         (root / "a.py").write_text("one\ntwo\nthree\nfour\nfive\n")
         missing = [
-            _comment(path="missing.py", line=1, title=f"miss-{i}",
-                     suggestion="x", confidence=0.99)
+            _comment(
+                path="missing.py",
+                line=1,
+                title=f"miss-{i}",
+                suggestion="x",
+                confidence=0.99,
+            )
             for i in range(20)
         ]
         applied = cli.apply_suggestions(
-            missing + [good], root, allowed_paths={"a.py", "missing.py"})
+            missing + [good], root, allowed_paths={"a.py", "missing.py"}
+        )
         assert [(a["path"], a["line"]) for a in applied] == [("a.py", 3)]
 
 
@@ -1157,14 +1234,21 @@ def test_apply_suggestions_cap_selects_in_confidence_order():
         (root / "a.py").write_text("\n".join(f"a{i}" for i in range(1, 31)) + "\n")
         (root / "z.py").write_text("z1\nz2\n")
         lows = [
-            _comment(path="a.py", line=25 - i, title=f"low-{i}",
-                     suggestion=f"LOW{i}", confidence=0.1)
+            _comment(
+                path="a.py",
+                line=25 - i,
+                title=f"low-{i}",
+                suggestion=f"LOW{i}",
+                confidence=0.1,
+            )
             for i in range(20)
         ]
-        high = _comment(path="z.py", line=1, title="high",
-                        suggestion="HIGH", confidence=0.99)
+        high = _comment(
+            path="z.py", line=1, title="high", suggestion="HIGH", confidence=0.99
+        )
         applied = cli.apply_suggestions(
-            lows + [high], root, allowed_paths={"a.py", "z.py"})
+            lows + [high], root, allowed_paths={"a.py", "z.py"}
+        )
         got = {(a["path"], a["line"]) for a in applied}
         assert ("z.py", 1) in got
         assert len(applied) == 20
@@ -1191,14 +1275,13 @@ def test_format_findings_degrades_huge_int_line_and_confidence():
     ordinary output is unchanged."""
     huge = 10**5000
     for prompt_only in (True, False):
-        out = cli.format_findings(
-            [_comment(line=huge)], prompt_only=prompt_only)
+        out = cli.format_findings([_comment(line=huge)], prompt_only=prompt_only)
         assert "Exceeds the limit" not in out
-        out = cli.format_findings(
-            [_comment(confidence=huge)], prompt_only=prompt_only)
+        out = cli.format_findings([_comment(confidence=huge)], prompt_only=prompt_only)
         assert "Exceeds the limit" not in out
-    payload = json.loads(cli.format_findings(
-        [_comment(line=huge, confidence=huge)], prompt_only=True))
+    payload = json.loads(
+        cli.format_findings([_comment(line=huge, confidence=huge)], prompt_only=True)
+    )
     assert payload[0]["line"] is None and payload[0]["confidence"] is None
     finite = cli.format_findings([_comment()], prompt_only=False)
     assert finite.startswith("src/a.py:2 [minor/correctness] Issue")
