@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import urllib.request
 
 from delivery.github import GITHUB_API, GITHUB_API_VERSION, GitHubApp
@@ -50,8 +51,19 @@ def redeliver_failed(app: GitHubApp) -> int:
 
 def main() -> int:
     load_dotenv()
-    app = GitHubApp(app_id=os.environ.get("GITHUB_APP_ID", ""),
-                    private_key_path=os.environ.get("GITHUB_APP_PRIVATE_KEY_PATH", ""))
+    app_id = os.environ.get("GITHUB_APP_ID", "")
+    private_key_path = os.environ.get("GITHUB_APP_PRIVATE_KEY_PATH", "")
+    if not app_id or not private_key_path:
+        print(
+            "GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY_PATH are required",
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        app = GitHubApp(app_id=app_id, private_key_path=private_key_path)
+    except (ValueError, OSError) as exc:
+        print(f"cannot start redeliver: {exc}", file=sys.stderr)
+        return 1
     print(f"asked GitHub to resend {redeliver_failed(app)} failed deliveries")
     return 0
 

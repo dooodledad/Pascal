@@ -146,7 +146,7 @@ class GitLabClient:
             "title": mr.get("title") if isinstance(mr.get("title"), str) else "",
             "body": mr.get("description") if isinstance(mr.get("description"), str) else "",
             "state": {"opened": "open"}.get(state, state),
-            "draft": bool(mr.get("draft", mr.get("work_in_progress", False))),
+            "draft": mr.get("draft") is True or mr.get("work_in_progress") is True,
             "head": {"sha": diff_refs.get("head_sha") or mr.get("sha") or ""},
             "base": {
                 "sha": diff_refs.get("base_sha") or "",
@@ -176,7 +176,16 @@ class GitLabClient:
                     f"{diff.get('new_path') or diff.get('old_path')!r} "
                     "(too_large/collapsed): refusing empty patch"
                 )
-            filename = diff.get("new_path") or diff.get("old_path") or ""
+            # #1731 (#1685 _project_file twin): only a non-empty str
+            # filename may pass; a truthy non-str would vanish (or,
+            # for a list, crash unhashable consumers) downstream.
+            new_path = diff.get("new_path")
+            old_path = diff.get("old_path")
+            filename = (
+                new_path if isinstance(new_path, str) and new_path
+                else old_path if isinstance(old_path, str) and old_path
+                else ""
+            )
             patch = diff.get("diff")
             if isinstance(patch, str):
                 # GitLab diffs include ---/+++ file headers; the protocol
@@ -496,13 +505,21 @@ class GitLabClient:
             raise ValueError("GitLab returned an invalid search response")
         return [
             {
-                "path": entry.get("path") if isinstance(entry.get("path"), str) else "",
+                "path": (
+                    entry.get("path")[:500]
+                    if isinstance(entry.get("path"), str)
+                    else ""
+                ),
                 "snippet": (
                     entry["data"][:500] if isinstance(entry.get("data"), str) else ""
                 ),
             }
-            for entry in results
+            for entry in results[:10]  # #1676: enforce per_page=10 on the way in
             if isinstance(entry, dict)
+            # #1732 (#1684 GitHub twin): skip path-less hits instead of
+            # manufacturing {"path": ""} entries that spend the
+            # worker's cross-repo budget/slots uncited.
+            and isinstance(entry.get("path"), str) and entry["path"]
         ]
 
     def create_issue_comment(

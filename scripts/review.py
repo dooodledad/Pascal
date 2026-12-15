@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import errno
 import json
+import math
 import os
 import re
 import shlex
@@ -296,8 +297,28 @@ def fetch_diff(
     return _run_git_diff(args, cwd=cwd, runner=runner)
 
 
+def _bounded_number(value):
+    # #1738: a huge-int line/confidence (10**5000) crashes both
+    # output arms with the raw 4300-digit ValueError after the
+    # billed review. Degrade past-sane magnitudes (mirrors the
+    # worker's _bounded_int) so findings still print; ordinary
+    # values pass verbatim.
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and abs(value) >= 10**18:
+        return None
+    if isinstance(value, float):
+        # Non-finite floats pass through: allow_nan=False still
+        # raises loudly for them (#1712); only finite-huge degrades.
+        if math.isfinite(value) and abs(value) >= 10**18:
+            return None
+    return value
+
+
 def _finding_dict(comment: Comment) -> dict:
     data = {name: getattr(comment, name) for name in _PROMPT_ONLY_FIELDS}
+    data["line"] = _bounded_number(data["line"])
+    data["confidence"] = _bounded_number(data["confidence"])
     if not data["suggestion"]:
         del data["suggestion"]
     return data
@@ -305,15 +326,23 @@ def _finding_dict(comment: Comment) -> dict:
 
 def format_findings(comments: list[Comment], *, prompt_only: bool) -> str:
     if prompt_only:
+        # allow_nan=False (#1712): a directly-constructed Comment can
+        # carry non-finite confidence (to_comment guards the model
+        # path, but replace/rehydration bypass it) — bare NaN/Infinity
+        # literals are invalid JSON for every strict consumer. Raising
+        # loudly mirrors the store contract (_dumps_json).
         return json.dumps(
             [_finding_dict(c) for c in comments],
-            ensure_ascii=False, separators=(",", ":"),
+            ensure_ascii=False, separators=(",", ":"), allow_nan=False,
         )
     if not comments:
         return "No findings."
     lines = []
     for c in comments:
-        lines.append(f"{c.path}:{c.line} [{c.severity}/{c.category}] {c.title}")
+        lines.append(
+            f"{c.path}:{_bounded_number(c.line)} "
+            f"[{c.severity}/{c.category}] {c.title}"
+        )
         if c.body:
             lines.append(f"    {c.body}")
     return "\n".join(lines)
@@ -419,6 +448,14 @@ def apply_suggestions(
                     with target.open("r", encoding="utf-8", newline="") as fh:
                         text = fh.read()
                 except (OSError, UnicodeDecodeError):
+                    text = None
+                if text is not None and not (
+                    stat.S_IMODE(target.stat().st_mode) & stat.S_IWUSR
+                ):
+                    # A read-only target is inapplicable at selection
+                    # time (#1689):
+                    # its candidates must not spend the #1244 cap.
+                    # The write-time check stays as TOCTOU backstop.
                     text = None
                 if text is not None:
                     has_bom = text.startswith("\ufeff")
@@ -795,7 +832,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error reviewing diff: {exc}", file=sys.stderr)
         return 1
 
-    print(format_findings(comments, prompt_only=args.prompt_only))
+    try:
+        output = format_findings(comments, prompt_only=args.prompt_only)
+    except Exception as exc:  # noqa: BLE001 — same clean-error boundary (#1738)
+        print(f"Error reviewing diff: {exc}", file=sys.stderr)
+        return 1
+    print(output)
     return 1 if _meets_fail_threshold(comments, args.fail_on) else 0
 
 
@@ -865,7 +907,12 @@ def _run_fix_loop(args) -> int:
         f"within {args.max_fix_iterations} iteration(s).",
         file=sys.stderr,
     )
-    print(format_findings(comments, prompt_only=args.prompt_only))
+    try:
+        output = format_findings(comments, prompt_only=args.prompt_only)
+    except Exception as exc:  # noqa: BLE001 — same clean-error boundary (#1738)
+        print(f"Error reviewing diff: {exc}", file=sys.stderr)
+        return 1
+    print(output)
     if last_check_returncode not in (None, 0):
         print(
             f"Check command failed (exit {last_check_returncode}):\n{last_check_output}",

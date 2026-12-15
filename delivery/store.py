@@ -60,6 +60,21 @@ def _is_finite(value) -> bool:
     except OverflowError:
         return False
 
+
+def _json_number(value):
+    """A numeric column value that survives json.dumps (#1629, #1644).
+
+    SQLite stores REAL infinity in an INTEGER column whenever the value
+    cannot be converted (9e999, a 5000-digit TEXT number overflows the
+    INTEGER affinity) and its CHECK still passes. json.dumps then emits
+    literal ``Infinity``, which is invalid JSON: the dashboard's
+    ``r.json()`` throws and the whole history load dies. Non-finite or
+    non-numeric values read as None so the response stays valid JSON.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value if _is_finite(value) else None
+
 def _loads_spend_details(raw) -> dict:
     """Tolerant parse of persisted spend_attempts.details_json (#1042).
 
@@ -234,6 +249,7 @@ CREATE TABLE IF NOT EXISTS review_jobs (
     lease_owner     TEXT,
     lease_token     TEXT,
     lease_until     REAL,
+    allow_draft     INTEGER NOT NULL DEFAULT 0 CHECK (allow_draft IN (0, 1)),
     UNIQUE (repo, number, head_sha, prompt_version, pass_mode)
 );
 CREATE TABLE IF NOT EXISTS webhook_deliveries (
@@ -398,6 +414,7 @@ class JobClaim:
     lease_token: str
     lease_until: float
     pass_mode: str = "single"
+    allow_draft: bool = False
     # The job's durably registered spend ceiling, attached by the
     # worker after set_review_budget/spend_state (#358); None until
     # then. The store never reads it — _review derives the split-mode
@@ -441,6 +458,34 @@ def _money_text(value: Decimal) -> str:
     return format(value, "f")
 
 
+# Same magnitude bound the worker applies to env budgets (#977):
+# Decimal('1e999') is finite, so finiteness alone would let a corrupt
+# stored limit reclaim as an effectively infinite budget (#1740).
+_MAX_SANE_STORED_USD = Decimal("1e308")
+
+
+def _finite_money_text(text) -> Decimal:
+    """Parse stored money TEXT for spend sums/comparisons (#1713) and limit reads (#1726).
+
+    Canonical amounts are _money_text output (finite, non-negative).
+    Decimal() parses 'Infinity'/'NaN'/'-Infinity' cleanly, so a
+    legacy/hand-edited/corrupt row in those spellings must not poison
+    the sums: a -Infinity settled charge made reserve_attempt's
+    budget gate pass forever, Infinity/NaN charged text broke
+    spend_state, and NaN raised a raw InvalidOperation. Mirror the
+    review_metrics guard (#992) and refuse with SpendError instead.
+    """
+    if not isinstance(text, str) or text != text.strip() or "_" in text:
+        raise SpendError("stored spend amount is not canonical money text")
+    try:
+        amount = Decimal(text)
+    except InvalidOperation as exc:
+        raise SpendError("stored spend amount is not canonical money text") from exc
+    if not amount.is_finite() or amount < 0 or amount >= _MAX_SANE_STORED_USD:
+        raise SpendError("stored spend amount is not finite and non-negative")
+    return amount
+
+
 def _validate_request_fingerprint(value: str) -> str:
     if (
         not isinstance(value, str)
@@ -479,6 +524,25 @@ class DeliveryStore:
                 if "status" not in columns:
                     conn.execute(
                         "ALTER TABLE spend_caps ADD COLUMN status TEXT NOT NULL DEFAULT 'open'"
+                    )
+                # #1642: a legacy nullable status column can hold NULL
+                # rows (predate the column); backfill them to 'open' (the
+                # ALTER default's intent) instead of leaving the cap
+                # permanently wedged as closed/invalid.
+                conn.execute(
+                    "UPDATE spend_caps SET status = 'open' WHERE status IS NULL"
+                )
+                # #1747: jobs queued from an explicit @pascal review on
+                # a draft PR carry allow_draft=1 so _current_pr admits
+                # exactly those (webhook ingestion stays draft-blind).
+                # ALTER appends at the end; every read names columns.
+                job_scalar_columns = {
+                    row[1] for row in conn.execute("PRAGMA table_info(review_jobs)")
+                }
+                if "allow_draft" not in job_scalar_columns:
+                    conn.execute(
+                        "ALTER TABLE review_jobs ADD COLUMN "
+                        "allow_draft INTEGER NOT NULL DEFAULT 0"
                     )
                 command_columns = {
                     row[1] for row in conn.execute("PRAGMA table_info(pascal_commands)")
@@ -674,7 +738,7 @@ class DeliveryStore:
                             "installation_id", "prompt_version", "pass_mode",
                             "state", "created_at", "updated_at",
                             "attempt_count", "lease_owner", "lease_token",
-                            "lease_until",
+                            "lease_until", "allow_draft",
                         ]
                         columns = [
                             row[1]
@@ -707,7 +771,7 @@ class DeliveryStore:
                                 "installation_id", "prompt_version", "pass_mode",
                                 "state", "created_at", "updated_at",
                                 "attempt_count", "lease_owner", "lease_token",
-                                "lease_until",
+                                "lease_until", "allow_draft",
                             ]:
                                 logger.warning(
                                     "dropping stale review_jobs_new with "
@@ -733,6 +797,8 @@ class DeliveryStore:
                             "lease_owner TEXT, "
                             "lease_token TEXT, "
                             "lease_until REAL, "
+                            "allow_draft INTEGER NOT NULL DEFAULT 0 "
+                            "CHECK (allow_draft IN (0, 1)), "
                             "UNIQUE (repo, number, head_sha, prompt_version, pass_mode)"
                             ")"
                         )
@@ -855,6 +921,7 @@ class DeliveryStore:
         installation_id: int,
         prompt_version: str,
         pass_mode: str = "single",
+        allow_draft: bool = False,
         received_at: float | None = None,
     ) -> EnqueueResult:
         """Persist a webhook delivery and one job per PR head/prompt version."""
@@ -864,6 +931,8 @@ class DeliveryStore:
                 f"unknown pass_mode {pass_mode!r}: expected one of "
                 f"{sorted(KNOWN_PASS_MODES)}"
             )
+        if not isinstance(allow_draft, bool):
+            raise ValueError("allow_draft must be a bool")
         self._validate(
             delivery_id,
             payload_sha256,
@@ -893,7 +962,8 @@ class DeliveryStore:
                 return EnqueueResult(prior[1], created=False, duplicate_delivery=True)
 
             row = conn.execute(
-                "SELECT job_id FROM review_jobs WHERE repo = ? AND number = ? "
+                "SELECT job_id, allow_draft, state FROM review_jobs "
+                "WHERE repo = ? AND number = ? "
                 "AND head_sha = ? AND prompt_version = ? AND pass_mode = ?",
                 (repo, number, head_sha, prompt_version, pass_mode),
             ).fetchone()
@@ -903,7 +973,8 @@ class DeliveryStore:
                 conn.execute(
                     "INSERT INTO review_jobs "
                     "(job_id, repo, number, head_sha, installation_id, prompt_version, pass_mode, "
-                    "state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "allow_draft, state, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         job_id,
                         repo,
@@ -912,6 +983,7 @@ class DeliveryStore:
                         installation_id,
                         prompt_version,
                         pass_mode,
+                        1 if allow_draft else 0,
                         "queued",
                         now,
                         now,
@@ -924,6 +996,26 @@ class DeliveryStore:
                     "WHERE job_id = ?",
                     (installation_id, now, job_id),
                 )
+                if allow_draft:
+                    # #1747 (Pascal review): an explicit @pascal review
+                    # on a draft whose head already has a queued
+                    # webhook job must upgrade that job's tag, else
+                    # _current_pr drops it as stale. A draft-blocked
+                    # job (blocked before any result) is requeued;
+                    # terminal/posted jobs stay untouched.
+                    conn.execute(
+                        "UPDATE review_jobs SET allow_draft = 1, updated_at = ? "
+                        "WHERE job_id = ?",
+                        (now, job_id),
+                    )
+                    if row[2] == "blocked":
+                        conn.execute(
+                            "UPDATE review_jobs SET state = 'queued', "
+                            "lease_owner = NULL, lease_token = NULL, "
+                            "lease_until = NULL, updated_at = ? "
+                            "WHERE job_id = ?",
+                            (now, job_id),
+                        )
             conn.execute(
                 "INSERT INTO webhook_deliveries VALUES (?, ?, ?, ?)",
                 (delivery_id, payload_sha256, job_id, now),
@@ -996,7 +1088,7 @@ class DeliveryStore:
             while True:
                 row = conn.execute(
                     "SELECT job_id, repo, number, head_sha, installation_id, "
-                    "prompt_version, pass_mode, attempt_count FROM review_jobs "
+                    "prompt_version, pass_mode, attempt_count, allow_draft FROM review_jobs "
                     "WHERE state = 'queued' OR "
                     "(state = 'processing' AND lease_until <= ?) "
                     "ORDER BY created_at, job_id LIMIT 1",
@@ -1071,6 +1163,7 @@ class DeliveryStore:
                     token,
                     until,
                     pass_mode=row[6],
+                    allow_draft=bool(row[8]),
                 )
         except Exception:
             conn.rollback()
@@ -1152,7 +1245,11 @@ class DeliveryStore:
             if prior is not None:
                 if prior[1] != "open":
                     raise SpendSettlementConflict("shared spend cap is closed")
-                if Decimal(prior[0]) != limit:
+                # Corrupt non-finite stored limits refuse as
+                # SpendError (#1726), not a misleading immutability
+                # conflict: Decimal('Infinity') != limit is True and
+                # NaN != limit is True, so bare Decimal masqueraded.
+                if _finite_money_text(prior[0]) != limit:
                     raise SpendSettlementConflict("shared spend cap is immutable")
                 conn.commit()
                 return False
@@ -1338,7 +1435,10 @@ class DeliveryStore:
                 (job_id,),
             ).fetchone()
             if prior:
-                if Decimal(prior[0]) != limit:
+                # Same #1726 arm as register_spend_cap: a corrupt
+                # non-finite stored limit is a SpendError, never an
+                # immutability conflict (NaN/Infinity != any limit).
+                if _finite_money_text(prior[0]) != limit:
                     raise SpendSettlementConflict("review budget is immutable")
                 prior_experiment_id = prior[1]
                 if (
@@ -1506,13 +1606,13 @@ class DeliveryStore:
                 )
             used = sum(
                 (
-                    Decimal(actual)
+                    _finite_money_text(actual)
                     for state, _, actual, _ in rows
                     if state == "settled" and actual is not None
                 ),
                 Decimal("0"),
             )
-            limit = Decimal(budget[0])
+            limit = _finite_money_text(budget[0])
             if used + amount > limit:
                 raise BudgetExceeded(
                     "attempt reservation exceeds remaining review budget"
@@ -1535,13 +1635,15 @@ class DeliveryStore:
                     raise BudgetExceeded("shared spend cap has a settled overrun")
                 cap_used = sum(
                     (
-                        Decimal(reserved if state == "reserved" else actual)
+                        _finite_money_text(
+                            reserved if state == "reserved" else actual
+                        )
                         for state, reserved, actual in cap_rows
                         if state in {"reserved", "settled"}
                     ),
                     Decimal("0"),
                 )
-                if cap_used + amount > Decimal(cap[1]):
+                if cap_used + amount > _finite_money_text(cap[1]):
                     raise BudgetExceeded(
                         "attempt reservation exceeds remaining shared spend cap"
                     )
@@ -1610,16 +1712,17 @@ class DeliveryStore:
                 raise
             if row[2] in {"settled", "breach"}:
                 if (
-                    Decimal(row[1]) == actual
+                    _finite_money_text(row[1]) == actual
                     and row[3] == details_json
-                    and row[2] == ("breach" if actual > Decimal(row[0]) else "settled")
+                    and row[2]
+                    == ("breach" if actual > _finite_money_text(row[0]) else "settled")
                 ):
                     conn.commit()
                     return False
                 raise SpendSettlementConflict("attempt already settled differently")
             if row[2] != "reserved":
                 raise SpendSettlementConflict("attempt is not awaiting settlement")
-            overrun = actual > Decimal(row[0])
+            overrun = actual > _finite_money_text(row[0])
             conn.execute(
                 "UPDATE spend_attempts SET actual_usd = ?, state = ?, details_json = ?, "
                 "settled_at = ? WHERE job_id = ? AND attempt_id = ? AND state = 'reserved'",
@@ -1811,16 +1914,27 @@ class DeliveryStore:
             conn.close()
         charged = sum(
             (
-                Decimal(actual)
+                _finite_money_text(actual)
                 for state, _, actual in rows
                 if state in {"settled", "breach"} and actual is not None
             ),
             Decimal("0"),
         )
         reserved = sum(
-            (Decimal(amount) for state, amount, _ in rows if state == "reserved"),
+            (
+                _finite_money_text(amount)
+                for state, amount, _ in rows
+                if state == "reserved"
+            ),
             Decimal("0"),
         )
+        # Validate the stored limit before returning it verbatim
+        # (#1726): spend_cap_state already refuses a corrupt cap[0]
+        # via _finite_money_text, but spend_state never parsed its
+        # limit, handing the worker 'Infinity' as an unbounded
+        # per-RPC budget. SpendError is a ValueError, so the
+        # worker's spend_state guard catches it (fail-closed).
+        _finite_money_text(budget[0])
         return {
             "limit_usd": budget[0],
             "charged_usd": _money_text(charged),
@@ -1849,17 +1963,21 @@ class DeliveryStore:
             conn.close()
         charged = sum(
             (
-                Decimal(actual)
+                _finite_money_text(actual)
                 for state, _, actual in rows
                 if state in {"settled", "breach"} and actual is not None
             ),
             Decimal("0"),
         )
         reserved = sum(
-            (Decimal(amount) for state, amount, _ in rows if state == "reserved"),
+            (
+                _finite_money_text(amount)
+                for state, amount, _ in rows
+                if state == "reserved"
+            ),
             Decimal("0"),
         )
-        limit = Decimal(cap[0])
+        limit = _finite_money_text(cap[0])
         return {
             "limit_usd": cap[0],
             "charged_usd": _money_text(charged),
@@ -2833,9 +2951,15 @@ class DeliveryStore:
         for row in rows:
             comments: list[dict] = []
             comments_count = 0
+            verify_failed = False
             if row[10]:
                 result = _loads_result_json(row[10])
                 raw = result.get("comments") if isinstance(result, dict) else None
+                # #1677: surface the worker-recorded verify_failed flag
+                # so a silently broken verifier is visible in the
+                # operator UI instead of stripped at presentation.
+                if isinstance(result, dict):
+                    verify_failed = bool(result.get("verify_failed"))
                 if isinstance(raw, list):
                     parsed = [c for c in raw if isinstance(c, dict)]
                     total = len(parsed)
@@ -2844,13 +2968,16 @@ class DeliveryStore:
                     )
                     comments_count = total
             jobs.append({
-                "job_id": row[0], "repo": row[1], "number": row[2],
+                "job_id": row[0], "repo": row[1],
+                "number": _json_number(row[2]),
                 "head_sha": row[3], "state": row[4],
                 "prompt_version": row[5], "pass_mode": row[6],
-                "attempt_count": row[7], "created_at": row[8],
-                "updated_at": row[9],
+                "attempt_count": _json_number(row[7]),
+                "created_at": _json_number(row[8]),
+                "updated_at": _json_number(row[9]),
                 "comments_count": comments_count if row[10] else 0,
                 "comments": comments, "result_state": row[11],
+                "verify_failed": verify_failed,
             })
         return jobs
 

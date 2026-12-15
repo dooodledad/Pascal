@@ -787,6 +787,34 @@ def test_existing_spend_caps_migrate_to_open_status(tmp_path):
     assert store.register_spend_cap("legacy", "1.00") is False
 
 
+def test_spend_cap_null_status_backfilled_to_open(tmp_path):
+    """Regression #1642: a pre-existing nullable status column can
+    hold NULL rows (legacy/hand-migrated shape). Init only ALTERs
+    when the column is absent, so NULL rows stayed wedged:
+    register_spend_cap raised 'closed' and close_spend_cap raised
+    'invalid status' forever. Init must backfill NULL -> 'open'."""
+    path = tmp_path / "delivery.sqlite3"
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE spend_caps ("
+        "cap_id TEXT PRIMARY KEY, limit_usd TEXT NOT NULL, status TEXT)"
+    )
+    conn.execute("INSERT INTO spend_caps VALUES (?, ?, NULL)", ("legacy", "1.00"))
+    conn.commit()
+    conn.close()
+
+    store = DeliveryStore(path)
+
+    with sqlite3.connect(path) as conn:
+        status = conn.execute(
+            "SELECT status FROM spend_caps WHERE cap_id = 'legacy'"
+        ).fetchone()[0]
+    assert status == "open"
+    assert store.spend_cap_state("legacy")["closed"] is False
+    assert store.register_spend_cap("legacy", "1.00") is False
+    assert store.close_spend_cap("legacy") is True
+
+
 def test_unbound_legacy_budget_cannot_reserve_on_benchmark_cap(tmp_path):
     path = tmp_path / "delivery.sqlite3"
     store = DeliveryStore(path)
@@ -1491,6 +1519,70 @@ def test_recent_jobs_comments_limit_caps_list_but_keeps_true_count(tmp_path):
             pass
         else:
             raise AssertionError(f"comments_limit={bad!r} accepted")
+
+
+def test_recent_jobs_surfaces_verify_failed(tmp_path):
+    """Regression #1677: the worker persists verify_failed per result,
+    but recent_jobs stripped it, so the operator surface (/api/history
+    + dashboard) never showed a silently broken verifier."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = store.enqueue_review(
+        delivery_id="d1", payload_sha256="a" * 64, repo="owner/repo",
+        number=17, head_sha="a" * 40, installation_id=3, prompt_version="v15",
+    )
+    store.save_review_result(
+        job.job_id, "marker-1",
+        {"comments": [], "verify_failed": True}, state="dry_run",
+    )
+    assert store.recent_jobs(limit=1)[0]["verify_failed"] is True
+
+    job2 = store.enqueue_review(
+        delivery_id="d2", payload_sha256="b" * 64, repo="owner/repo",
+        number=18, head_sha="b" * 40, installation_id=3, prompt_version="v15",
+    )
+    store.save_review_result(
+        job2.job_id, "marker-2", {"comments": []}, state="dry_run",
+    )
+    rows = {r["number"]: r for r in store.recent_jobs(limit=2)}
+    assert rows[18]["verify_failed"] is False
+
+
+def test_recent_jobs_reads_non_finite_columns_as_none(tmp_path):
+    """#1629 / #1644: REAL infinity in number/attempt_count/created_at/
+    updated_at (9e999, or a huge digit string that overflows INTEGER
+    affinity) must not reach the response as literal Infinity — that is
+    invalid JSON and the dashboard's history load dies on r.json()."""
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    job = store.enqueue_review(
+        delivery_id="d1", payload_sha256="a" * 64, repo="owner/repo",
+        number=17, head_sha="a" * 40, installation_id=3, prompt_version="v15",
+    )
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "UPDATE review_jobs SET number = ?, attempt_count = ?, "
+            "created_at = ?, updated_at = ? WHERE job_id = ?",
+            (9e999, 9e999, 9e999, 9e999, job.job_id),
+        )
+        conn.commit()
+
+    row = store.recent_jobs(limit=1)[0]
+    assert row["number"] is None
+    assert row["attempt_count"] is None
+    assert row["created_at"] is None
+    assert row["updated_at"] is None
+    # The response body the handler sends must stay strict JSON.
+    json.dumps(row, allow_nan=False)
+
+    # A normal job keeps its numbers.
+    store.enqueue_review(
+        delivery_id="d2", payload_sha256="b" * 64, repo="owner/repo",
+        number=23, head_sha="b" * 40, installation_id=3, prompt_version="v15",
+    )
+    good = [r for r in store.recent_jobs(limit=2) if r["job_id"] != job.job_id][0]
+    assert good["number"] == 23
+    assert isinstance(good["attempt_count"], int)
+    assert isinstance(good["created_at"], float)
 
 
 def test_block_review_result_rejects_wrong_marker(tmp_path):
@@ -2322,3 +2414,144 @@ def test_normalize_detail_keys_shared_tuple_dag_is_linear():
     cyc.append(tup)
     out2 = _normalize_detail_keys({"x": tup})
     assert out2["x"][0][0] is out2["x"]
+
+
+@pytest.mark.parametrize("poison", ["Infinity", "-Infinity", "NaN"])
+def test_non_finite_money_text_never_poisons_spend_sums_or_gates(tmp_path, poison):
+    """Regression #1713: Decimal() parses Infinity/NaN/-Infinity
+    cleanly, so bare-Decimal sums over stored spend text poisoned:
+    a -Infinity settled charge made reserve_attempt's budget gate
+    pass forever (used+amount > limit was False), Infinity/NaN
+    charged text landed verbatim in spend_state, and NaN raised a
+    raw InvalidOperation. Every spend sum/comparison must refuse
+    non-finite stored text with SpendError instead."""
+    from delivery.store import SpendError
+
+    def _poisoned_store(field, value):
+        store = DeliveryStore(tmp_path / "delivery.sqlite3")
+        job = _enqueue(store)
+        store.set_review_budget(job.job_id, "0.50")
+        store.reserve_attempt(job.job_id, "attempt-1", "0.40")
+        store.settle_attempt(job.job_id, "attempt-1", "0.20", details={})
+        conn = sqlite3.connect(store.path)
+        conn.execute(
+            f"UPDATE spend_attempts SET {field} = ? WHERE job_id = ?",
+            (value, job.job_id),
+        )
+        conn.commit()
+        conn.close()
+        return store, job
+
+    # settled actual_usd poisoned: spend_state and the reserve gate refuse.
+    store, job = _poisoned_store("actual_usd", poison)
+    with pytest.raises(SpendError):
+        store.spend_state(job.job_id)
+    with pytest.raises(SpendError):
+        store.reserve_attempt(job.job_id, "attempt-2", "0.10")
+
+    # Finite control on a clean store still reserves and reports.
+    clean = DeliveryStore(tmp_path / "clean.sqlite3")
+    cjob = _enqueue(clean)
+    clean.set_review_budget(cjob.job_id, "0.50")
+    clean.reserve_attempt(cjob.job_id, "attempt-1", "0.40")
+    clean.settle_attempt(cjob.job_id, "attempt-1", "0.20", details={})
+    assert clean.spend_state(cjob.job_id)["charged_usd"] == "0.20"
+    assert clean.reserve_attempt(cjob.job_id, "attempt-2", "0.10") is True
+
+
+@pytest.mark.parametrize("poison", ["Infinity", "NaN", "-Infinity"])
+def test_non_finite_stored_limits_refuse_cleanly_not_as_conflicts(tmp_path, poison):
+    """#1726: _finite_money_text (#1713) guarded the spend sums but
+    missed every LIMIT read. A corrupt non-finite stored limit
+    (a) masqueraded as an immutability conflict on
+    register_spend_cap/set_review_budget replay (Infinity/NaN != any
+    limit is True), wedging reclaim, and (b) via spend_state handed
+    the worker 'Infinity' verbatim as an unbounded per-RPC budget.
+    Every limit read now routes through _finite_money_text and
+    refuses with SpendError (a ValueError) instead."""
+    from delivery.store import SpendError
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    store.register_spend_cap("cap1", "5")
+    store.set_review_budget(job.job_id, "5")
+
+    def _poison(table, key_column, key):
+        conn = sqlite3.connect(store.path)
+        conn.execute(
+            f"UPDATE {table} SET limit_usd = ? WHERE {key_column} = ?",
+            (poison, key),
+        )
+        conn.commit()
+        conn.close()
+
+    _poison("spend_caps", "cap_id", "cap1")
+    with pytest.raises(SpendError) as cap_exc:
+        store.register_spend_cap("cap1", "5")
+    assert not isinstance(cap_exc.value, SpendSettlementConflict)
+    with pytest.raises(SpendError):
+        store.spend_cap_state("cap1")
+
+    _poison("review_budgets", "job_id", job.job_id)
+    with pytest.raises(SpendError) as budget_exc:
+        store.set_review_budget(job.job_id, "5")
+    assert not isinstance(budget_exc.value, SpendSettlementConflict)
+    with pytest.raises(SpendError):
+        store.spend_state(job.job_id)
+
+    # Finite control: an intact stored limit still replays and reads.
+    clean = DeliveryStore(tmp_path / "clean.sqlite3")
+    cjob = _enqueue(clean)
+    clean.register_spend_cap("cap1", "5")
+    assert clean.register_spend_cap("cap1", "5") is False
+    clean.set_review_budget(cjob.job_id, "5")
+    assert clean.set_review_budget(cjob.job_id, "5") is False
+    assert clean.spend_state(cjob.job_id)["limit_usd"] == "5"
+    assert clean.spend_cap_state("cap1")["limit_usd"] == "5"
+
+
+@pytest.mark.parametrize("poison", ["1e999", "1e308", "9e308"])
+def test_absurd_stored_limit_magnitude_refuses_cleanly(tmp_path, poison):
+    """#1740: '1e999' is finite, so #1726's finiteness guard let a
+    corrupt stored limit reclaim as an effectively infinite budget
+    (worker _validate_budget rejects >=1e308 for env budgets, #977).
+    The stored-read guard now bounds magnitude too: SpendError (a
+    ValueError) on every limit read, sums included."""
+    from delivery.store import SpendError
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    store.register_spend_cap("cap1", "5")
+    store.set_review_budget(job.job_id, "5")
+    store.reserve_attempt(job.job_id, "attempt-1", "0.40")
+    store.settle_attempt(job.job_id, "attempt-1", "0.20", details={})
+
+    def _poison(sql, params):
+        conn = sqlite3.connect(store.path)
+        conn.execute(sql, params)
+        conn.commit()
+        conn.close()
+
+    _poison("UPDATE spend_caps SET limit_usd = ? WHERE cap_id = ?", (poison, "cap1"))
+    with pytest.raises(SpendError):
+        store.spend_cap_state("cap1")
+    with pytest.raises(SpendError):
+        store.register_spend_cap("cap1", "5")
+
+    _poison("UPDATE review_budgets SET limit_usd = ? WHERE job_id = ?", (poison, job.job_id))
+    with pytest.raises(SpendError):
+        store.spend_state(job.job_id)
+    with pytest.raises(SpendError):
+        store.set_review_budget(job.job_id, "5")
+
+    _poison("UPDATE spend_attempts SET actual_usd = ? WHERE job_id = ?", (poison, job.job_id))
+    with pytest.raises(SpendError):
+        store.spend_state(job.job_id)
+
+    # Finite control below the bound still reads byte-identically.
+    clean = DeliveryStore(tmp_path / "clean.sqlite3")
+    cjob = _enqueue(clean)
+    clean.register_spend_cap("cap1", "5")
+    clean.set_review_budget(cjob.job_id, "5")
+    assert clean.spend_state(cjob.job_id)["limit_usd"] == "5"
+    assert clean.spend_cap_state("cap1")["limit_usd"] == "5"

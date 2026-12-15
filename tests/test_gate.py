@@ -1,4 +1,6 @@
 """TDD for engine.gate: the precision rules."""
+import pytest
+
 from engine.gate import apply_gate, changed_right_lines, dedupe, filter_added_line_comments, passes_gate
 from engine.schema import Comment
 
@@ -299,6 +301,22 @@ def test_expert_agreement_min_experts_one_is_identity():
 
     a = _c(line=10, title="bug", expert_origin="correctness")
     assert filter_expert_agreement([a], min_experts=1) == [a]
+
+
+def test_expert_agreement_rejects_unvalidated_min_experts():
+    """#1724: str/None crashed raw TypeError; float/NaN/inf/bool
+    silently mis-gated (dropping every attributed finding or acting
+    as 1). Every unvalidated threshold now raises the named
+    ValueError, mirroring apply_gate's max_comments contract."""
+    from engine.gate import filter_expert_agreement
+
+    a = _c(line=10, title="bug", expert_origin="correctness")
+    for bad in ("2", None, 2.5, 0.5, True, False, float("nan"), float("inf"), 0, -1):
+        with pytest.raises(ValueError, match="min_experts must be a positive integer"):
+            filter_expert_agreement([a], min_experts=bad)
+    # Valid thresholds are unaffected.
+    assert filter_expert_agreement([a], min_experts=1) == [a]
+    assert filter_expert_agreement([a], min_experts=2) == []
 
 
 def test_expert_agreement_passes_unattributed_comments_through():

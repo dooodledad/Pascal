@@ -8,13 +8,14 @@ import logging
 import os
 import socket
 import stat
+import sys
 import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from engine.config import Settings, configure_logging, load_dotenv
+from engine.config import Settings, configure_logging, load_dotenv, log_file
 
 from .store import DeliveryStore
 from .webhook import MAX_BODY_BYTES, handle_webhook
@@ -57,6 +58,23 @@ class _DeliveryHTTPServer(ThreadingHTTPServer):
             super().process_request_thread(request, client_address)
         finally:
             self._request_slots.release()
+
+    def handle_error(self, request, client_address):
+        # #1666: a watchdog-killed partial request line makes stdlib
+        # send_error() raise BrokenPipeError on the shut-down socket;
+        # the default handler prints a full traceback per slow-drip
+        # connection (unbounded log flood). Connection/timeout errors
+        # are expected peer-gone noise — log one line, no traceback.
+        exc_type = sys.exc_info()[0]
+        if exc_type is not None and issubclass(
+            exc_type, (ConnectionError, TimeoutError)
+        ):
+            logger.warning(
+                "request handler ended early for %s (%s)",
+                client_address, exc_type.__name__,
+            )
+            return
+        super().handle_error(request, client_address)
 
 
 class _DeliveryHTTPServerV6(_DeliveryHTTPServer):
@@ -416,7 +434,8 @@ tr:hover td{background:rgba(34,211,238,.05)}
         details.className = 'job is-' + job.state;
         details.appendChild(el('summary',
           job.repo + '#' + job.number + ' [' + job.state + '] ' +
-          (job.head_sha || '').slice(0, 7) + ' — ' + job.comments_count + ' comment(s)'));
+          (job.head_sha || '').slice(0, 7) + ' — ' + job.comments_count + ' comment(s)' +
+          (job.verify_failed ? ' — verify_failed' : '')));
         if (job.comments_count === 0) {
           details.appendChild(el('p', 'No comments.'));
         }
@@ -735,8 +754,8 @@ def create_server(
 
 
 def main() -> int:
-    configure_logging()
     load_dotenv()
+    configure_logging(log_to=log_file("server"))
     secret = (os.environ.get("GITHUB_WEBHOOK_SECRET") or "").strip()
     if not secret:
         raise SystemExit("GITHUB_WEBHOOK_SECRET is required")
@@ -756,10 +775,17 @@ def main() -> int:
     except Exception:  # noqa: BLE001 — dashboard degrades to no route info
         logger.warning("dashboard settings unavailable; routes will be empty")
         dashboard_settings = None
-    server = create_server(
-        store=store, secret=secret, host=host, port=port,
-        settings=dashboard_settings, platform=platform,
-    )
+    try:
+        server = create_server(
+            store=store, secret=secret, host=host, port=port,
+            settings=dashboard_settings, platform=platform,
+        )
+    except OSError as exc:
+        # Occupied port / unresolvable host (#1622): clean one-line
+        # exit naming the bind target, not a raw socket traceback.
+        raise SystemExit(
+            f"cannot bind webhook server at {host}:{port}: {exc}"
+        ) from exc
     logger.info("webhook server listening at http://%s:%s%s", host, port, WEBHOOK_PATH)
     try:
         server.serve_forever()
