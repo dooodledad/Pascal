@@ -1214,3 +1214,19 @@ def test_configure_logging_falls_back_to_stderr_on_broken_log_path(tmp_path):
                 pass
         root.handlers[:] = old_handlers
         root.setLevel(old_level)
+
+
+def test_load_dotenv_unicode_line_separator_not_a_boundary_1814(tmp_path, monkeypatch):
+    """Regression #1814: U+2028 inside a value must not truncate it
+    nor inject the suffix as a separate env key."""
+    monkeypatch.chdir(tmp_path)
+    for key in ("REVIEW_REVIEW_BODY", "REVIEW_DRY_RUN", "OTHER"):
+        monkeypatch.delenv(key, raising=False)
+    (tmp_path / ".env").write_text(
+        'REVIEW_REVIEW_BODY="hello\u2028REVIEW_DRY_RUN=true"\nOTHER=ok\n',
+        encoding="utf-8",
+    )
+    load_dotenv()
+    assert os.environ["REVIEW_REVIEW_BODY"] == "hello\u2028REVIEW_DRY_RUN=true"
+    assert "REVIEW_DRY_RUN" not in os.environ
+    assert os.environ["OTHER"] == "ok"

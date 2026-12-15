@@ -541,7 +541,11 @@ def load_dotenv(path: str | Path = ".env", *, install_dir: bool = False) -> None
     # the first key, where .strip() cannot remove it (U+FEFF is not
     # whitespace): a BOM'd first line was silently stored under a
     # "\ufeffKEY" name nothing reads. No-BOM files decode identically.
-    for raw in text.splitlines():
+    # Split ONLY on "\n" (#1814): str.splitlines() also breaks on
+    # \x0b/\x0c/\x85/\u2028/\u2029, truncating values that contain
+    # them and turning suffixes into separate env keys. A trailing
+    # "\r" (CRLF) is stripped with the line below.
+    for raw in text.split("\n"):
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
