@@ -17,6 +17,7 @@ Everything downstream (eval, reports) sees only gated comments.
 
 from __future__ import annotations
 
+import fnmatch
 import re
 from collections.abc import Iterable
 from pathlib import PurePosixPath
@@ -31,8 +32,10 @@ def file_path_key(file) -> str | None:
 
     Only a non-empty *string* ``filename`` may shadow ``path``; any
     other ``filename`` value (truthy non-string such as an int, or an
-    empty string) defers to ``path``, and only a string ``path`` is
-    usable. The old ``file.get("filename") or file.get("path")`` picked
+    empty string) defers to ``path``, and only a non-empty string
+    ``path`` is usable (#1690: an empty ``path`` previously propagated
+    as "" and matched catch-all rules / counted as skip_paths-skipped).
+    The old ``file.get("filename") or file.get("path")`` picked
     the first truthy value regardless of type, so a malformed
     ``filename`` silently discarded a valid ``path``.
     """
@@ -42,7 +45,22 @@ def file_path_key(file) -> str | None:
     if isinstance(filename, str) and filename:
         return filename
     path = file.get("path")
-    return path if isinstance(path, str) else None
+    return path if isinstance(path, str) and path else None
+
+
+def path_skipped(file, globs) -> bool:
+    """True when this file's path matches one of the repo's skip globs.
+
+    Shared by the worker's review scope and the adapters' incomplete-diff
+    guard (#968/#1331): a file the repo excluded is never reviewed, so a
+    diff GitHub/GitLab withheld for it must not fail the whole fetch.
+    """
+    if not globs or not isinstance(file, dict):
+        return False
+    path = file_path_key(file)
+    return path is not None and any(fnmatch.fnmatch(path, g) for g in globs)
+
+
 _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 # Combined (diff --cc) header: one -start,count per parent, then the
 # new side — `@@@ -1,2 -1,2 +1,3 @@@`. Body lines carry TWO prefix
@@ -251,7 +269,15 @@ def filter_expert_agreement(comments: list[Comment], min_experts: int = 2) -> li
     Only comments with non-empty expert_origin are counted; unattributed
     comments pass through.
     """
-    if min_experts <= 1:
+    # Named ValueError for every non-int / non-positive threshold,
+    # mirroring apply_gate's max_comments validation (#1724): a str or
+    # None previously crashed raw TypeError at the comparison below,
+    # while float/NaN/inf thresholds silently dropped every finding.
+    if isinstance(min_experts, bool) or not isinstance(min_experts, int):
+        raise ValueError("min_experts must be a positive integer")
+    if min_experts < 1:
+        raise ValueError("min_experts must be a positive integer")
+    if min_experts == 1:
         return list(comments)
 
     attributed = [c for c in comments if c.expert_origin]

@@ -312,6 +312,112 @@ def test_installation_token_registries_stay_bounded(tmp_path, monkeypatch):
     assert len(calls) == 1
 
 
+def test_installation_token_late_store_does_not_regress_cache(tmp_path, monkeypatch):
+    """Regression #1664: an evicted-generation holder completing late
+    must not overwrite a fresher cached token with an earlier-expiring
+    one. Store only when absent or expiry is newer."""
+    import threading
+
+    path, _ = _key_file(tmp_path)
+    now = 1_800_000_000
+    monkeypatch.setattr(github.time, "time", lambda: now)
+    soon = datetime.fromtimestamp(now + 3600, tz=timezone.utc).isoformat()
+    far = datetime.fromtimestamp(now + 7200, tz=timezone.utc).isoformat()
+    slow_started = threading.Event()
+    release = threading.Event()
+    id1_calls = []
+    class FakeOpener:
+        def open(self, request, timeout):
+            if "/installations/1/" in request.full_url:
+                id1_calls.append(1)
+                if len(id1_calls) == 1:
+                    slow_started.set()
+                    assert release.wait(timeout=10)
+                    return _Response({"token": "OLD-token", "expires_at": soon})
+                return _Response({"token": "NEW-token", "expires_at": far})
+            return _Response({"token": "tok-other", "expires_at": far})
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    app._opener = FakeOpener()
+    results = {}
+    slow = threading.Thread(target=lambda: results.__setitem__(1, app.installation_token(1)))
+    slow.start()
+    assert slow_started.wait(timeout=5)
+    cap = github._MAX_TOKEN_LOCKS
+    app._token_locks.update({100000 + i: threading.Lock() for i in range(cap)})
+    assert app.installation_token(2) == "tok-other"  # overflow clears registries
+    assert app.installation_token(1) == "NEW-token"
+    assert app._tokens[1][0] == "NEW-token"
+    release.set()
+    slow.join(timeout=5)
+    assert results[1] == "OLD-token"  # the evicted holder still returns its token
+    assert app._tokens[1][0] == "NEW-token"  # ...but must not regress the cache
+
+
+def test_installation_token_failure_is_shared_by_queued_followers(tmp_path, monkeypatch):
+    """Regression #1663: concurrent followers queued behind a failed
+    leader re-raise the failure instead of each serially re-minting;
+    a fresh call after the failure retries. Followers synchronize on
+    the _token_wait_hook, which fires AFTER each follower's generation
+    snapshot and just before it blocks on the per-installation lock —
+    deterministic, no sleep/barrier guessing (PR #1711 review)."""
+    import threading
+
+    path, _ = _key_file(tmp_path)
+    calls = []
+    started = threading.Event()
+    release = threading.Event()
+    queued = threading.Barrier(6)  # 5 followers + this thread
+    class FakeOpener:
+        def open(self, request, timeout):
+            calls.append(1)
+            started.set()
+            assert release.wait(timeout=10)
+            raise OSError("github down")
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    _leader = []
+    def _hook(_iid):
+        # Leader passes straight through; followers rendezvous here.
+        if threading.current_thread() is not _leader[0]:
+            queued.wait(timeout=10)
+    app._token_wait_hook = _hook
+    app._opener = FakeOpener()
+    errors = []
+    def call():
+        try:
+            app.installation_token(7)
+        except BaseException as exc:  # noqa: BLE001 - record every outcome
+            errors.append(exc)
+    leader = threading.Thread(target=call)
+    _leader.append(leader)
+    leader.start()
+    assert started.wait(timeout=5)
+    followers = [threading.Thread(target=call) for _ in range(5)]
+    for t in followers:
+        t.start()
+    queued.wait(timeout=10)  # all followers snapshotted + about to block
+    release.set()
+    leader.join(timeout=5)
+    for t in followers:
+        t.join(timeout=5)
+    assert len(errors) == 6
+    assert all(isinstance(e, OSError) for e in errors), errors
+    # Per-follower instances: no two followers share one exception object.
+    assert len({id(e) for e in errors}) == 6, errors
+    assert len(calls) == 1, calls
+    app._token_wait_hook = None
+    # A fresh call after the shared failure retries the fetch.
+    now = 1_800_000_000
+    monkeypatch.setattr(github.time, "time", lambda: now)
+    expires = datetime.fromtimestamp(now + 3600, tz=timezone.utc).isoformat()
+    class GoodOpener:
+        def open(self, request, timeout):
+            calls.append(1)
+            return _Response({"token": "tok-retry", "expires_at": expires})
+    app._opener = GoodOpener()
+    assert app.installation_token(7) == "tok-retry"
+    assert len(calls) == 2
+
+
 def test_app_api_paginates_files_and_posts_one_review(tmp_path, monkeypatch):
     path, _ = _key_file(tmp_path)
     files = [
@@ -382,6 +488,35 @@ def test_app_api_paginates_files_and_posts_one_review(tmp_path, monkeypatch):
     assert payload["comments"][0]["side"] == "RIGHT"
 
 
+def test_list_pull_files_projects_platform_contract(tmp_path, monkeypatch):
+    """Regression #1685: list_pull_files must emit exactly
+    {"filename", "patch"} like compare_pull_files and GitLab, not
+    raw GitHub records; non-str filename/patch normalize to ""."""
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    record = {
+        "filename": "a.py", "patch": "@@ -1 +1 @@\n-a\n+b",
+        "additions": 1, "deletions": 1, "changes": 2, "status": "modified",
+        "sha": "x", "blob_url": "u", "raw_url": "u", "contents_url": "u",
+        "previous_filename": "b.py",
+    }
+    monkeypatch.setattr(app, "_api_json", lambda *a, **k: [dict(record)])
+    out = app.list_pull_files("owner/repo", 17, 3)
+    assert out == [{"filename": "a.py", "patch": record["patch"]}]
+    # Malformed filename/patch normalize instead of passing through.
+    monkeypatch.setattr(app, "_api_json", lambda *a, **k: [
+        {"filename": 42, "patch": None, "additions": 0, "deletions": 0}
+    ])
+    assert app.list_pull_files("owner/repo", 17, 3) == [
+        {"filename": "", "patch": ""}
+    ]
+    # compare twin shares the projection (control).
+    monkeypatch.setattr(app, "_api_json", lambda *a, **k: {"files": [dict(record)]})
+    assert app.compare_pull_files(
+        "owner/repo", 17, 3, "a" * 40, "b" * 40
+    ) == [{"filename": "a.py", "patch": record["patch"]}]
+
+
 def test_list_pull_files_rejects_omitted_patch_with_changes(tmp_path, monkeypatch):
     """Regression #968: missing/None patch with additions+deletions>0
     must fail closed, not pass through raw into a false-clean review;
@@ -403,6 +538,46 @@ def test_list_pull_files_rejects_omitted_patch_with_changes(tmp_path, monkeypatc
     good = [{"filename": "a.py", "additions": 1, "deletions": 0, "patch": "@@ -1 +1 @@\n-a\n+b"}]
     monkeypatch.setattr(app, "_api_json", lambda *a, **k: [dict(good[0])])
     assert app.list_pull_files("owner/repo", 17, 3)[0]["patch"] == good[0]["patch"]
+
+
+def test_list_pull_files_exempts_skipped_paths_from_patch_guard(tmp_path, monkeypatch):
+    """Regression #186: GitHub withholds the patch for large generated /
+    vendored files. A panicking client would fail the whole PR even
+    though `skip_paths` excludes those bytes from review entirely —
+    the guard must only fail closed for files that WILL be reviewed."""
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    payload = [
+        # Vendored bundle: counted change, no patch (the real #186 shape).
+        {"filename": "web/assets/vendor/chart.min.js", "additions": 14,
+         "deletions": 0, "changes": 14, "patch": None},
+        # A real source change that must still be reviewable.
+        {"filename": "web/routes/assets.py", "additions": 22, "deletions": 0,
+         "changes": 22, "patch": "@@ -1 +1 @@\n-a\n+b"},
+    ]
+    monkeypatch.setattr(app, "_api_json", lambda *a, **k: list(payload))
+
+    # Without the globs the guard still fails closed (#968 intact).
+    with pytest.raises(ValueError, match="omitted patch"):
+        app.list_pull_files("owner/repo", 17, 3)
+
+    # With the file skipped the fetch succeeds; worker filters it later.
+    out = app.list_pull_files(
+        "owner/repo", 17, 3, skip_globs=("web/assets/vendor/**",)
+    )
+    assert [f["filename"] for f in out] == [
+        "web/assets/vendor/chart.min.js",
+        "web/routes/assets.py",
+    ]
+
+    # The exemption is scoped to matching paths: a non-skipped patchless
+    # text change still refuses.
+    monkeypatch.setattr(app, "_api_json", lambda *a, **k: [
+        {"filename": "src/big.py", "additions": 50, "deletions": 2,
+         "changes": 52, "patch": None},
+    ])
+    with pytest.raises(ValueError, match="omitted patch"):
+        app.list_pull_files("owner/repo", 17, 3, skip_globs=("web/assets/vendor/**",))
 
 
 def test_get_file_contents_decodes_base64_at_pinned_ref(tmp_path, monkeypatch):
@@ -540,6 +715,63 @@ def test_get_issue_fetches_issue_record(tmp_path, monkeypatch):
     assert calls == [("GET", "/repos/owner/repo/issues/42", 3)]
     with pytest.raises(ValueError, match="positive integer"):
         app.get_issue("owner/repo", 0, 3)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"message": "Validation Failed"},
+        {"total_count": 0},
+        {"items": {"path": "a.py"}},
+        {"items": None},
+    ],
+)
+def test_search_code_refuses_malformed_payload(tmp_path, monkeypatch, payload):
+    """Regression #1684: a dict without a list `items` must raise
+    ValueError like every sibling list method, not fail open to []
+    (indistinguishable from "no matches")."""
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    monkeypatch.setattr(app, "_api_json", lambda *a, **k: payload)
+    with pytest.raises(ValueError, match="invalid code-search record"):
+        app.search_code("owner/sibling", "sym", 3)
+
+
+def test_search_code_skips_hits_without_usable_path(tmp_path, monkeypatch):
+    """Regression #1684: a hit whose path is not a non-empty string
+    is skipped instead of emitting {"path": ""} into the worker's
+    cross-repo context budget."""
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    monkeypatch.setattr(app, "_api_json", lambda *a, **k: {"items": [
+        {"path": "src/ok.py", "text_matches": [{"fragment": "hit"}]},
+        {"path": 7, "text_matches": [{"fragment": "bad"}]},
+        {"path": "", "text_matches": [{"fragment": "bad2"}]},
+        {"text_matches": [{"fragment": "bad3"}]},
+    ]})
+    assert app.search_code("owner/sibling", "sym", 3) == [
+        {"path": "src/ok.py", "snippet": "hit"}
+    ]
+
+
+def test_search_code_caps_hits_to_requested_page(tmp_path, monkeypatch):
+    """Regression #1676: per_page=10 requested must be enforced on
+    the way in — a 25-item response returns at most 10 hits, and an
+    overlong path is capped like the snippet."""
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    monkeypatch.setattr(app, "_api_json", lambda *a, **k: {"items": [
+        {"path": f"src/{i}.py", "text_matches": [{"fragment": "x"}]}
+        for i in range(25)
+    ]})
+    hits = app.search_code("owner/sibling", "sym", 3)
+    assert len(hits) == 10
+    assert hits[0]["path"] == "src/0.py" and hits[-1]["path"] == "src/9.py"
+    monkeypatch.setattr(app, "_api_json", lambda *a, **k: {"items": [
+        {"path": "p" * 600, "text_matches": [{"fragment": "x" * 600}]}
+    ]})
+    hits = app.search_code("owner/sibling", "sym", 3)
+    assert len(hits[0]["path"]) == 500 and len(hits[0]["snippet"]) == 500
 
 
 def test_search_code_maps_items_and_fragments(tmp_path, monkeypatch):
@@ -921,3 +1153,51 @@ def test_compare_pull_files_refuses_patchless_counted_files(tmp_path, monkeypatc
         {"filename": "c.py", "patch": "@@ -1 +1 @@\n-x\n+y"},
         {"filename": "d.py", "patch": ""},
     ]
+
+
+def test_stripped_copy_never_raises_on_broken_str():
+    """Regression #1715: _stripped_copy promises never to raise, but
+    its last-resort branch was RuntimeError(str(exc)) — an exception
+    whose __str__ itself raises propagated out, masking the leader's
+    real error, skipping the failure record, and reviving the #1663
+    herd. The fallback must degrade to the type name / static message."""
+    class Evil(Exception):
+        def __copy__(self):
+            raise RuntimeError("copy boom")
+
+        def __str__(self):
+            raise RuntimeError("str boom")
+
+    clone = github._stripped_copy(Evil("x"))
+    # The never-raises fallback may return a same-type reconstruction
+    # (type.__new__, #1714) or the guarded RuntimeError; either way it
+    # must not raise and must be traceback-stripped.
+    assert isinstance(clone, (Evil, RuntimeError))
+    assert clone.__traceback__ is None
+    assert clone.__context__ is None
+    assert clone.__cause__ is None
+
+
+def test_stripped_copy_preserves_http_error_code_and_msg():
+    """Regression #1714: copy.copy rejects HTTPError, and the fallback
+    used object.__new__(type(exc)) — unsafe for exception types, so it
+    always fell through to RuntimeError(str(exc)), stripping the
+    .code/.msg every follower needs to classify the token failure
+    (retryable 5xx vs fatal 401). Reconstruct via type.__new__ so the
+    clone keeps its type and payload attributes."""
+    import io
+    import urllib.error
+
+    err = urllib.error.HTTPError(
+        "https://api.github.com/x", 401, "unauth",
+        hdrs={"X-Test": "1"}, fp=io.BytesIO(b"body"),
+    )
+    clone = github._stripped_copy(err)
+    assert isinstance(clone, urllib.error.HTTPError)
+    assert clone.code == 401
+    assert clone.msg == "unauth"
+    assert clone.hdrs == {"X-Test": "1"}
+    assert clone.__traceback__ is None
+    assert clone.__context__ is None
+    assert clone.__cause__ is None
+    assert clone is not err

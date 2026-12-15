@@ -457,6 +457,24 @@ def test_to_comment_keeps_suggestion_and_drops_injection():
     assert huge is not None and huge.suggestion == ""
 
 
+@pytest.mark.parametrize("field", ["title", "body", "category", "reasoning"])
+def test_to_comment_huge_int_text_fields_do_not_raise(field):
+    """Regression #1694: str() on a huge-int title/body/category/
+    reasoning raises the CPython digit-limit ValueError out of
+    to_comment, killing the whole review. Present-but-non-str text
+    degrades (category -> correctness) without calling str()."""
+    c = reviewer.to_comment(
+        {"path": "a.py", "line": 1, "confidence": 0.9, field: 10**5000}
+    )
+    assert c is not None
+    assert getattr(c, field) == ("correctness" if field == "category" else "")
+    # Small numeric values keep the old coercion (control).
+    c2 = reviewer.to_comment(
+        {"path": "a.py", "line": 1, "confidence": 0.9, "title": 42}
+    )
+    assert c2 is not None and c2.title == "42"
+
+
 def test_to_comment_strips_whitespace_from_path():
     """Regression #580: path was the one string field not stripped —
     a whitespace-padded path could never match the gate's filename
@@ -867,3 +885,34 @@ def test_review_parsers_tolerate_deep_and_huge_int_model_output():
     ):
         summary, findings, _extras = parse_review_v15(text, {})
         assert findings == []
+
+
+def test_parse_review_v15_keeps_walkthrough_when_findings_missing_or_nonlist():
+    """Regression #1671: a valid-JSON envelope whose findings is
+    absent/non-list must keep its parsed summary/effort/merge_risk/
+    intent/proof (identical envelope with findings=[] keeps them in
+    both arms). Findings still fall back to the v8 parser."""
+    import json as _json
+
+    from engine.reviewer import parse_review_v15
+
+    pr = {"files": []}
+    envelope = {
+        "summary": "did things", "effort": 2, "merge_risk": "low",
+        "intent": "why", "proof": "tests",
+    }
+    expected_extras = {
+        "effort": 2, "merge_risk": "low", "intent": "why", "proof": "tests",
+    }
+    # Control: findings=[] keeps everything.
+    summary, findings, extras = parse_review_v15(
+        _json.dumps({**envelope, "findings": []}), pr
+    )
+    assert (summary, findings, extras) == ("did things", [], expected_extras)
+    for variant in ({}, {"findings": "nope"}, {"findings": None}, {"findings": 7}):
+        summary, findings, extras = parse_review_v15(
+            _json.dumps({**envelope, **variant}), pr
+        )
+        assert summary == "did things", variant
+        assert findings == [], variant
+        assert extras == expected_extras, variant

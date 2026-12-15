@@ -8,6 +8,7 @@ from delivery.webhook import (
     MAX_BODY_BYTES,
     allowed_installations,
     handle_webhook,
+    parse_pascal_command,
 )
 
 SECRET = "webhook-secret-for-tests"
@@ -117,6 +118,31 @@ def test_issue_comment_review_command_is_queued_for_worker(tmp_path):
     assert pending[0]["source_comment_id"] == 555
     # Nothing is enqueued as a review job by the webhook itself.
     assert store.claim_next(worker_id="test") is None
+
+
+def test_parse_pascal_command_argument_stays_on_command_line():
+    r"""Regression #1474: \s separators span newlines, so a comment
+    that ends its command line captured the next line's first token
+    as the argument ("@pascal explain\nsee above" -> ('explain',
+    'see')). Separators are horizontal-only now: the argument is
+    captured from the command's own line or not at all. Explicit
+    decision: "@pascal explain\n2" (number on the next line) is a
+    bare explain — the next-line number is not captured; same-line
+    behaviour ("@pascal explain 2") is unchanged."""
+    cases = [
+        ("@pascal review\n@gh-approve", ("review", None)),
+        ("@pascal review\nplease re-review", ("review", None)),
+        ("@pascal explain\nsee above", ("explain", None)),
+        ("@pascal explain\n2", ("explain", None)),
+        # Controls (same-line behaviour byte-identical):
+        ("@pascal explain 2", ("explain", "2")),
+        ("see @pascal explain 2\nthanks", ("explain", "2")),
+        ("@pascal review, now", ("review", None)),
+        ("@pascal\treview", ("review", None)),
+        ("@pascal explain\t2", ("explain", "2")),
+    ]
+    for text, expected in cases:
+        assert parse_pascal_command(text) == expected, text
 
 
 def test_review_comment_explain_command_carries_argument(tmp_path):

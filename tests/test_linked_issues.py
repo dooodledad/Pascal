@@ -171,6 +171,46 @@ def test_fetch_linked_issues_validates_and_dedupes_numbers():
     out = fetch_linked_issues(Gh(), "o/r", [True, 1.0, 2, 2, 0, -3, "3", 3], 1)
     assert [e["number"] for e in out] == [2, 3]
     assert sorted(calls) == [2, 3]
+
+
+def test_fetch_linked_issues_rejects_bytes_containers():
+    """#1722: bytes/bytearray iterate as ints (b"123" -> 49, 50, 51),
+    so treating one as issue numbers silently fetched unrelated
+    issues. It must degrade to no context with zero get_issue calls,
+    like the str case."""
+    class Gh:
+        def __init__(self):
+            self.calls = []
+
+        def get_issue(self, repo, number, installation_id):
+            self.calls.append(number)
+            return {"number": number, "title": "t", "body": "b"}
+
+    for container in (b"123", bytearray(b"12")):
+        gh = Gh()
+        assert fetch_linked_issues(gh, "o/r", container, 1) == []
+        assert gh.calls == []
+
+    # List/tuple/set inputs are unaffected.
+    gh = Gh()
+    out = fetch_linked_issues(gh, "o/r", (1, 2), 1)
+    assert [e["number"] for e in out] == [1, 2]
+
+
+def test_fetch_linked_issues_rejects_bool_float_response_numbers():
+    """#1721: True == 1 and 1.0 == 1, so a loose != check accepts a
+    bool/float response number as the requested issue; only a real
+    int equal to the requested number passes."""
+    github = FakeIssueGitHub({
+        1: {"number": True, "title": "bool", "body": "b"},
+        2: {"number": 2.0, "title": "float", "body": "b"},
+        3: {"number": "3", "title": "str", "body": "b"},
+        4: {"number": 4, "title": "int", "body": "b"},
+    })
+    fetched = fetch_linked_issues(github, "o/r", [1, 2, 3, 4], 1)
+    assert fetched == [{"number": 4, "title": "int", "body": "b"}]
+
+
 def test_parse_linked_issue_numbers_huge_ref_never_raises():
     """Regression #1238: a >4300-digit reference raised ValueError
     from int() (Python's int-string limit), escaping the worker's
@@ -181,3 +221,56 @@ def test_parse_linked_issue_numbers_huge_ref_never_raises():
     assert parse_linked_issue_numbers("Closes #" + "9" * 5000) == []
     assert parse_linked_issue_numbers("Closes #12") == [12]
     assert parse_linked_issue_numbers("Closes #12, fixes #" + "9" * 5000) == [12]
+def test_parse_linked_issue_numbers_ignores_code_spans_fences_and_indented_blocks():
+    """Regression #1039: `Closes #N` documented inside a code span, a
+    fenced block, or a blank-line-preceded indented block is not a real
+    closing reference — it must not trigger phantom fetches or crowd
+    real references out of the cap."""
+    # Issue repros.
+    assert parse_linked_issue_numbers("Use e.g. `Closes #123` in your PR body") == []
+    assert parse_linked_issue_numbers("```text\nCloses #42\n```") == []
+    assert parse_linked_issue_numbers(
+        "Commit message template:\n\n    Closes #ISSUE_NUMBER\n\nand `Fixes #7` inline."
+    ) == []
+    # Probe matrix.
+    assert parse_linked_issue_numbers(
+        "Example commit message:\n\n    Fixes #42 and closes #43\n") == []
+    assert parse_linked_issue_numbers(
+        "Badges section README excerpt:\n```\nCloses #99\n```") == []
+    # Regression contract: plain prose (and a prose ref beside a code
+    # span) still parses, exactly once for a shared number.
+    assert parse_linked_issue_numbers("Closes #5") == [5]
+    assert parse_linked_issue_numbers("fixes #1, resolves #2") == [1, 2]
+    assert parse_linked_issue_numbers("Closes #5 and `Fixes #7` inline") == [5]
+    assert parse_linked_issue_numbers("Closes #5 [`Fixes #5`]") == [5]
+    # Pathological input degrades gracefully, never raises.
+    assert parse_linked_issue_numbers("Closes #3 and ```\nFixes #9") == [3]
+    assert parse_linked_issue_numbers("Closes #3 ` stray Fixes #9") == [3, 9]
+    # Review regressions (#1039): double-backtick and multiline spans,
+    # indented blocks with internal blank lines / at start-of-text,
+    # and 1-3-space prose that is NOT an indented code block.
+    assert parse_linked_issue_numbers("``Closes #123`` double") == []
+    assert parse_linked_issue_numbers("`Closes #123\nstill code Fixes #124` after") == []
+    assert parse_linked_issue_numbers(
+        "Example:\n\n    Closes #42\n\n    Fixes #43\n") == []
+    assert parse_linked_issue_numbers("    Closes #42\n\n    Fixes #43\n") == []
+    assert parse_linked_issue_numbers("Summary:\n\n  Closes #123") == [123]
+    assert parse_linked_issue_numbers("Intro:\n\n  - Closes #5") == [5]
+
+    # Review regressions round 2 (#1039): variable-length/tilde fences,
+    # spans not crossing paragraph boundaries, CRLF/space blank lines.
+    assert parse_linked_issue_numbers("````\n```\nCloses #42\n```\n````") == []
+    assert parse_linked_issue_numbers("~~~\nCloses #42\n~~~") == []
+    assert parse_linked_issue_numbers("`stray\n\nCloses #5 and `Fixes #7`") == [5]
+    assert parse_linked_issue_numbers("Example:\r\n\r\n    Closes #42") == []
+    assert parse_linked_issue_numbers("Example:\n   \n    Closes #42") == []
+    assert parse_linked_issue_numbers("```\nCloses #42\n````\nCloses #5") == [5]
+    assert parse_linked_issue_numbers("```\r\nCloses #42\r\n```\r\nCloses #5") == [5]
+    assert parse_linked_issue_numbers("```Closes #1``` Closes #2") == [2]
+    assert parse_linked_issue_numbers("```code```\nCloses #5\n```\nCloses #42\n```\nCloses #6") == [5, 6]
+    assert parse_linked_issue_numbers("Summary:\n\n  `x` Closes #5") == [5]
+    assert parse_linked_issue_numbers("Text ``` stray\n\nCloses #5") == [5]
+    assert parse_linked_issue_numbers("    ~~~\n\nCloses #5") == [5]
+    assert parse_linked_issue_numbers("    ~~~\nCloses #5") == [5]
+    assert parse_linked_issue_numbers("~~~\nCloses #42\n~~~ Closes #43\nCloses #5") == []
+    assert parse_linked_issue_numbers("~~~Closes #42~~~\nCloses #5") == []

@@ -255,7 +255,12 @@ def _extract(body, batch_id: str, custom_id: str) -> str:
     retry allowed); plain BatchError → the completed batch has no result
     for us at all, a state that must not trigger a resubmit (claim kept).
     """
-    for r in _batch_of(body).get("results") or []:
+    results = _batch_of(body).get("results")
+    # A malformed result set cannot establish whether an answer was billed.
+    # Keep the claim and let reconciliation continue with the next batch.
+    if not isinstance(results, list):
+        results = []
+    for r in results:
         if not isinstance(r, dict) or r.get("custom_id") != custom_id:
             continue
         if r.get("error"):

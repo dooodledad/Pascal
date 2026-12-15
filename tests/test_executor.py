@@ -1,4 +1,5 @@
 """TDD for engine.executor bounded check execution (issue #25)."""
+
 import sys
 
 import pytest
@@ -35,8 +36,11 @@ def test_run_check_captures_stderr_tail_into_evidence(tmp_path):
     normal-exit path (deleting the inclusion lines used to keep the
     whole suite green while losing the diagnostics)."""
     result = run_check(
-        [sys.executable, "-c",
-         "import sys; print('diag-err', file=sys.stderr); sys.exit(3)"],
+        [
+            sys.executable,
+            "-c",
+            "import sys; print('diag-err', file=sys.stderr); sys.exit(3)",
+        ],
         workspace=tmp_path,
     )
     assert result.returncode == 3
@@ -49,9 +53,12 @@ def test_run_check_timeout_preserves_stderr_evidence(tmp_path):
     """#542: stderr emitted before a hang must survive into the
     timeout evidence, mirroring the stdout path."""
     result = run_check(
-        [sys.executable, "-c",
-         "import sys, time; "
-         "print('pre-hang-diag', file=sys.stderr, flush=True); time.sleep(5)"],
+        [
+            sys.executable,
+            "-c",
+            "import sys, time; "
+            "print('pre-hang-diag', file=sys.stderr, flush=True); time.sleep(5)",
+        ],
         workspace=tmp_path,
         # 1.0s (not 0.3s): the child must fork/exec a fresh
         # interpreter and flush stderr before the kill lands; on a
@@ -67,8 +74,11 @@ def test_run_check_timeout_preserves_stderr_evidence(tmp_path):
 def test_run_check_env_is_scrubbed(tmp_path, monkeypatch):
     monkeypatch.setenv("SUPER_SECRET_TOKEN", "leak-me-not")
     result = run_check(
-        [sys.executable, "-c",
-         "import os; print(os.environ.get('SUPER_SECRET_TOKEN', 'absent'))"],
+        [
+            sys.executable,
+            "-c",
+            "import os; print(os.environ.get('SUPER_SECRET_TOKEN', 'absent'))",
+        ],
         workspace=tmp_path,
     )
     assert result.stdout_tail.strip() == "absent"
@@ -77,8 +87,11 @@ def test_run_check_env_is_scrubbed(tmp_path, monkeypatch):
 
 def test_run_check_timeout_is_reported(tmp_path):
     result = run_check(
-        [sys.executable, "-c",
-         "import sys, time; print('progress', flush=True); time.sleep(5)"],
+        [
+            sys.executable,
+            "-c",
+            "import sys, time; print('progress', flush=True); time.sleep(5)",
+        ],
         workspace=tmp_path,
         timeout_s=0.3,
     )
@@ -102,7 +115,9 @@ def test_run_check_timeout_kills_grandchildren(tmp_path):
         "time.sleep(30)\n"
     )
     result = run_check(
-        [sys.executable, "-c", script], workspace=tmp_path, timeout_s=0.3,
+        [sys.executable, "-c", script],
+        workspace=tmp_path,
+        timeout_s=0.3,
     )
     assert result.timed_out is True
     time.sleep(2.0)  # grandchild would have written by now if it survived
@@ -130,12 +145,59 @@ def test_run_check_success_kills_lingering_grandchildren(tmp_path):
     assert not marker.exists()
 
 
+def test_run_check_forces_readers_off_pipes_held_by_escaped_descendant(tmp_path):
+    """Regression #1329: a setsid descendant (new session, so the
+    process-group kill cannot reach it) inheriting stdout/stderr
+    keeps the pipes open after the child exits. run_check must not
+    return with the reader threads still blocked in read() holding
+    the pipe fds forever, and must flag the capture incomplete
+    instead of silently dropping output. The escapee writes its pid
+    to a marker so the test can clean it up."""
+    import subprocess
+    import threading
+    import time
+
+    marker = tmp_path / "escapee.pid"
+    script = (
+        "import subprocess, sys\n"
+        f"gc = subprocess.Popen([sys.executable, '-c', "
+        f"\"import os, time; open({str(marker)!r}, 'w').write(str(os.getpid())); time.sleep(30)\"], "
+        "start_new_session=True)\n"
+        "print('child-done', flush=True)\n"
+    )
+    started = time.time()
+    result = run_check([sys.executable, "-c", script], workspace=tmp_path, timeout_s=20)
+    elapsed = time.time() - started
+    try:
+        assert result.returncode == 0
+        assert "child-done" in result.stdout_tail
+        assert result.capture_incomplete is True
+        assert "capture incomplete" in result.evidence_text()
+        # Bounded by the join/close/re-join ladder, not by the
+        # escapee's 30s life: run_check returned with readers dead
+        # (asserted below) while the escapee was still asleep.
+        assert marker.exists()
+        assert elapsed < 35
+        time.sleep(0.5)
+        leaked = [t for t in threading.enumerate()
+                  if t.is_alive() and "_drain_stream" in t.name]
+        assert leaked == []
+    finally:
+        # Clean up the escapee so CI does not leak a 30s sleeper.
+        if marker.exists():
+            try:
+                pid = int(marker.read_text().strip())
+                subprocess.run(["kill", "-9", str(pid)], capture_output=True)
+            except (OSError, ValueError):
+                pass
+
+
 def test_run_check_stdin_is_devnull(tmp_path):
     """A stdin-reading check gets EOF immediately, not the worker's stdin."""
     result = run_check(
-        [sys.executable, "-c",
-         "import sys; print(repr(sys.stdin.read()))"],
-        workspace=tmp_path, timeout_s=10,
+        [sys.executable, "-c", "import sys; print(repr(sys.stdin.read()))"],
+        workspace=tmp_path,
+        timeout_s=10,
     )
     assert result.returncode == 0
     assert result.stdout_tail.strip() == "''"
@@ -246,7 +308,79 @@ def test_run_check_bare_name_not_shadowed_by_planted_workspace_binary(
 def test_ephemeral_workspace_prefix_collision_raises_valueerror_before_write():
     """#1250: file/dir prefix collision ({"a","a/b"}) must raise the
     documented ValueError up front, not a raw FileExistsError mid-write."""
-    for files in ({"a": "x", "a/b": "y"}, {"a/b": "y", "a": "x"}, {"a/b": "1", "a/b/c": "2"}):
+    for files in (
+        {"a": "x", "a/b": "y"},
+        {"a/b": "y", "a": "x"},
+        {"a/b": "1", "a/b/c": "2"},
+    ):
         with pytest.raises(ValueError):
             with ephemeral_workspace(files):
                 pass
+
+
+# ── #1284: bad input comes back as an ExecutionResult, never an exception ──
+
+
+def test_bare_string_argv_is_refused(tmp_path):
+    result = run_check("true", workspace=tmp_path)  # type: ignore[arg-type]
+    assert result.returncode is None and result.timed_out is False
+    assert result.error == "argv must be a list of strings, not one bare string"
+
+
+def test_generator_argv_is_accepted(tmp_path):
+    result = run_check(
+        (part for part in [sys.executable, "-c", "print('gen')"]),
+        workspace=tmp_path,
+    )
+    assert result.returncode == 0 and result.stdout_tail.strip() == "gen"
+
+
+def test_non_iterable_argv_is_refused(tmp_path):
+    result = run_check(42, workspace=tmp_path)  # type: ignore[arg-type]
+    assert result.returncode is None
+    assert result.error == "argv must be an iterable of strings"
+
+
+@pytest.mark.parametrize(
+    "timeout_s", ["5", float("nan"), float("inf"), None, 0, -1, True]
+)
+def test_unusable_timeout_is_refused(tmp_path, timeout_s):
+    result = run_check(
+        [sys.executable, "-c", "print('x')"], workspace=tmp_path, timeout_s=timeout_s
+    )  # type: ignore[arg-type]
+    assert result.returncode is None and result.timed_out is False
+    assert (
+        result.error
+        == f"timeout_s must be a finite number above zero, got {timeout_s!r}"
+    )
+
+
+def test_run_check_refuses_a_timeout_too_nested_to_repr(tmp_path):
+    """repr() of a deeply nested value raises RecursionError; run_check must not."""
+    nested: list[object] = []
+    for _ in range(10000):
+        nested = [nested]
+    result = run_check(["true"], workspace=tmp_path, timeout_s=nested)  # type: ignore[arg-type]
+    assert result.returncode is None
+    assert result.timed_out is False
+    assert result.error == (
+        "timeout_s must be a finite number above zero, got <unrepresentable value>"
+    )
+
+
+def test_a_positive_timeout_still_runs(tmp_path):
+    result = run_check(
+        [sys.executable, "-c", "print('ok')"], workspace=tmp_path, timeout_s=30
+    )
+    assert result.returncode == 0 and result.stdout_tail.strip() == "ok"
+
+
+def test_run_check_refuses_a_timeout_too_large_for_a_float(tmp_path):
+    """A huge int must be refused, not raise OverflowError out of run_check."""
+    # 10**5000 is past int_max_str_digits, so even its repr raises ValueError.
+    for value in (10**400, 10**1000, 10**5000):
+        result = run_check(["true"], workspace=tmp_path, timeout_s=value)
+        assert result.returncode is None
+        assert result.timed_out is False
+        assert "finite number above zero" in result.error
+        assert len(result.error) < 200

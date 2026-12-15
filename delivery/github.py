@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import json
 import re
 import threading
@@ -13,6 +14,8 @@ from pathlib import Path
 from urllib.parse import quote, urlencode
 
 import jwt
+
+from engine.gate import path_skipped
 
 GITHUB_API = "https://api.github.com"
 GITHUB_API_VERSION = "2022-11-28"
@@ -69,6 +72,46 @@ def _read_bounded(response, *, cap: int = MAX_RESPONSE_BYTES,
     return b"".join(chunks)
 
 
+def _stripped_copy(exc: BaseException) -> BaseException:
+    """Traceback/context/cause-stripped copy of `exc` (#1663).
+
+    copy.copy reconstructs exceptions via type(*args) for types
+    without __copy__, which can itself raise for e.g. HTTPError /
+    JSONDecodeError — fall back to type(exc).__new__ reconstruction
+    (object.__new__(type(exc)) is unsafe for exception types and
+    always raised, degrading every copy-failure fallback to a bare
+    RuntimeError that dropped .code/.msg — #1714), then to
+    RuntimeError(str(exc)). Never raises: the leader's own failure
+    propagation must not be masked by the sharing machinery. The
+    last-resort str(exc) is itself guarded (#1715): an exception
+    with a broken __str__ must not let RuntimeError(str(exc)) raise
+    and replace the leader's real error (skipping the failure record,
+    reviving the #1663 herd) — fall back to the type name, and if
+    even that is unavailable, a static message.
+    """
+    try:
+        clone = copy.copy(exc)
+    except Exception:
+        try:
+            clone = type(exc).__new__(type(exc))
+            clone.args = exc.args
+            clone.__dict__.update(getattr(exc, "__dict__", {}))
+        except Exception:
+            try:
+                message = str(exc)
+            except Exception:
+                try:
+                    message = type(exc).__name__
+                except Exception:
+                    message = "shared token fetch failure"
+            return RuntimeError(message)
+    clone.__traceback__ = None
+    clone.__context__ = None
+    clone.__cause__ = None
+    clone.__suppress_context__ = True
+    return clone
+
+
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Never forward an app JWT or installation token through a redirect."""
 
@@ -114,6 +157,13 @@ class GitHubApp:
         # double-checked token cache re-validates after acquisition,
         # so the worst case is one duplicate fetch.
         self._token_locks: dict[int, threading.Lock] = {}
+        self._token_failures: dict[int, tuple[int, BaseException]] = {}
+        self._token_generations: dict[int, int] = {}
+        # Test seam (None in production): invoked just before a caller
+        # blocks on its per-installation lock, i.e. AFTER its generation
+        # snapshot — lets tests synchronize deterministically on
+        # followers actually queued behind the leader (PR #1711 review).
+        self._token_wait_hook = None
 
     def _make_jwt(self) -> str:
         now = int(time.time())
@@ -140,53 +190,101 @@ class GitHubApp:
                 if len(self._token_locks) >= _MAX_TOKEN_LOCKS:
                     self._token_locks.clear()
                     self._tokens.clear()
+                    self._token_failures.clear()
+                    self._token_generations.clear()
                 install_lock = threading.Lock()
                 self._token_locks[installation_id] = install_lock
-        # Fetch under only this installation's lock: same-installation
-        # callers dedup onto one fetch, other installations proceed.
+            generation = self._token_generations.get(installation_id, 0)
+        if self._token_wait_hook is not None:
+            self._token_wait_hook(installation_id)
         with install_lock:
+            waited = False
             with self._lock:
                 cached = self._tokens.get(installation_id)
                 if cached and cached[1] > now + _TOKEN_SKEW_S:
                     return cached[0]
-            request = urllib.request.Request(
-                f"{GITHUB_API}/app/installations/{installation_id}/access_tokens",
-                data=json.dumps(
-                    {
-                        "permissions": {
-                            "contents": "read",
-                            "pull_requests": "write",
-                        }
-                    }
-                ).encode("utf-8"),
-                method="POST",
-                headers={
-                    "Accept": "application/vnd.github+json",
-                    "Authorization": f"Bearer {self._make_jwt()}",
-                    "Content-Type": "application/json",
-                    "X-GitHub-Api-Version": GITHUB_API_VERSION,
-                },
-            )
-            with self._opener.open(request, timeout=self._timeout_s) as response:
-                payload = json.loads(_read_bounded(response, timeout_s=self._timeout_s))
-            token = payload.get("token") if isinstance(payload, dict) else None
-            expires = payload.get("expires_at") if isinstance(payload, dict) else None
-            if not isinstance(token, str) or not token:
-                raise ValueError("GitHub returned no installation token")
-            if not isinstance(expires, str):
-                raise ValueError("GitHub returned no installation-token expiry")
+                failure = self._token_failures.get(installation_id)
+                if failure is not None and failure[0] == generation:
+                    waited = True
+                    shared_exc = failure[1]
+            if waited:
+                # Fresh stripped copy per follower: type/args/__dict__
+                # preserved (no __init__ via copy.copy), but traceback,
+                # context AND cause cleared — the leader's cause chain
+                # retains _fetch frames with the Authorization header,
+                # and one shared instance would race raise-state.
+                raise _stripped_copy(shared_exc)
             try:
-                expiry_dt = datetime.fromisoformat(expires.replace("Z", "+00:00"))
-                if expiry_dt.tzinfo is None:
-                    raise ValueError("expiry has no timezone")
-                expiry = expiry_dt.timestamp()
-            except (ValueError, OverflowError) as exc:
-                raise ValueError("GitHub returned an invalid token expiry") from exc
-            if expiry <= now + _TOKEN_SKEW_S:
-                raise ValueError("GitHub returned a token that is already expiring")
-            with self._lock:
+                return self._fetch_installation_token(installation_id, now)
+            except BaseException as exc:
+                with self._lock:
+                    # Store a STRIPPED copy (live traceback frames keep
+                    # _fetch locals incl. the Authorization header).
+                    # Stamp with the CURRENT generation under _lock and
+                    # bump it: using the leader's stale snapshot would
+                    # regress the counter a newer leader already bumped
+                    # and overwrite its failure record (PR #1711 review).
+                    current = self._token_generations.get(installation_id, 0)
+                    self._token_failures[installation_id] = (
+                        current, _stripped_copy(exc),
+                    )
+                    self._token_generations[installation_id] = current + 1
+                raise
+
+    def _fetch_installation_token(self, installation_id: int, now: float) -> str:
+        request = urllib.request.Request(
+            f"{GITHUB_API}/app/installations/{installation_id}/access_tokens",
+            data=json.dumps(
+                {
+                    "permissions": {
+                        "contents": "read",
+                        "pull_requests": "write",
+                    }
+                }
+            ).encode("utf-8"),
+            method="POST",
+            headers={
+                "Accept": "application/vnd.github+json",
+                "Authorization": f"Bearer {self._make_jwt()}",
+                "Content-Type": "application/json",
+                "X-GitHub-Api-Version": GITHUB_API_VERSION,
+            },
+        )
+        with self._opener.open(request, timeout=self._timeout_s) as response:
+            payload = json.loads(_read_bounded(response, timeout_s=self._timeout_s))
+        token = payload.get("token") if isinstance(payload, dict) else None
+        expires = payload.get("expires_at") if isinstance(payload, dict) else None
+        if not isinstance(token, str) or not token:
+            raise ValueError("GitHub returned no installation token")
+        if not isinstance(expires, str):
+            raise ValueError("GitHub returned no installation-token expiry")
+        try:
+            expiry_dt = datetime.fromisoformat(expires.replace("Z", "+00:00"))
+            if expiry_dt.tzinfo is None:
+                raise ValueError("expiry has no timezone")
+            expiry = expiry_dt.timestamp()
+        except (ValueError, OverflowError) as exc:
+            raise ValueError("GitHub returned an invalid token expiry") from exc
+        if expiry <= now + _TOKEN_SKEW_S:
+            raise ValueError("GitHub returned a token that is already expiring")
+        with self._lock:
+            # Success clears any stale failure record for this
+            # installation (#1711 review): a delayed follower holding
+            # an old snapshot must fetch fresh, not match a record
+            # from before a later success. Bump the generation too so
+            # a delayed follower cannot match a LATER failure stamped
+            # with the same (pre-success) generation.
+            self._token_failures.pop(installation_id, None)
+            self._token_generations[installation_id] = (
+                self._token_generations.get(installation_id, 0) + 1
+            )
+            # #1664: store only if fresher — an evicted-generation
+            # holder completing late must not overwrite a fresher
+            # cached token with an earlier-expiring one.
+            existing = self._tokens.get(installation_id)
+            if existing is None or expiry > existing[1]:
                 self._tokens[installation_id] = (token, expiry)
-            return token
+        return token
 
     @staticmethod
     def _repo_path(repo: str) -> str:
@@ -198,6 +296,22 @@ class GitHubApp:
         ):
             raise ValueError("repo must be an owner/name pair")
         return "/repos/" + "/".join(quote(part, safe="") for part in parts)
+
+    @staticmethod
+    def _project_file(f: dict, patch) -> dict:
+        """Project one raw GitHub file record to the platform contract.
+
+        Both list_pull_files and compare_pull_files emit exactly
+        {"filename", "patch"} (#1685): a non-str/empty filename
+        becomes "" (downstream drops it as unusable via
+        file_path_key rather than mis-anchoring), a non-str patch
+        becomes "".
+        """
+        filename = f.get("filename")
+        return {
+            "filename": filename if isinstance(filename, str) and filename else "",
+            "patch": patch if isinstance(patch, str) else "",
+        }
 
     @staticmethod
     def _validate_pr_number(number: int) -> None:
@@ -242,7 +356,8 @@ class GitHubApp:
         return result
 
     def list_pull_files(
-        self, repo: str, number: int, installation_id: int
+        self, repo: str, number: int, installation_id: int,
+        skip_globs: tuple[str, ...] = (),
     ) -> list[dict]:
         """Fetch every changed file, failing rather than silently truncating."""
         self._validate_pr_number(number)
@@ -263,21 +378,23 @@ class GitHubApp:
             # Fail closed when a counted change has no patch; legit
             # patchless entries (binary/rename/mode-only) have zero
             # counts and pass, with patch normalized to "".
+            # Files the repo's skip_globs exclude are never reviewed, so
+            # their withheld patch cannot make the diff incomplete (#186).
             for f in result:
                 patch = f.get("patch")
-                if isinstance(patch, str):
-                    continue
-                def _count(key, _f=f):
-                    v = _f.get(key)
-                    return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else 0
-                if _count("additions") + _count("deletions") > 0:
-                    raise ValueError(
-                        "GitHub omitted patch for a changed text file "
-                        f"({f.get('filename')!r}): additions/deletions > 0 "
-                        "with no patch — refusing to review an incomplete diff"
-                    )
-                f["patch"] = ""
-            files.extend(result)
+                if not isinstance(patch, str):
+                    def _count(key, _f=f):
+                        v = _f.get(key)
+                        return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else 0
+                    if _count("additions") + _count("deletions") > 0 and not path_skipped(
+                        f, skip_globs
+                    ):
+                        raise ValueError(
+                            "GitHub omitted patch for a changed text file "
+                            f"({f.get('filename')!r}): additions/deletions > 0 "
+                            "with no patch — refusing to review an incomplete diff"
+                        )
+                files.append(self._project_file(f, patch))
             if len(result) < 100:
                 return files
         raise ValueError("pull request exceeds the supported 3000-file page bound")
@@ -328,10 +445,7 @@ class GitHubApp:
                         f"({f.get('filename')!r}): additions/deletions > 0 "
                         "with no patch — refusing to review an incomplete compare"
                     )
-            files.append({
-                "filename": f.get("filename") if isinstance(f.get("filename"), str) else "",
-                "patch": patch if isinstance(patch, str) else "",
-            })
+            files.append(self._project_file(f, patch))
         return files
 
     def get_file_contents(
@@ -462,19 +576,31 @@ class GitHubApp:
             raise ValueError("GitHub returned an invalid code-search record")
         items = result.get("items")
         if not isinstance(items, list):
-            return []
+            # #1684: fail closed like every sibling list method — a
+            # malformed 200 body must not read as "no matches" and
+            # silently strip cross-repo context. The sole caller
+            # (_cross_repo_context) already degrades on exception.
+            raise ValueError("GitHub returned an invalid code-search record")
         hits = []
-        for item in items:
+        # #1676: enforce on the way in the per_page=10 requested above —
+        # a misbehaving/proxied/mocked transport returning 100k items
+        # must not materialize 100k hit dicts (the worker uses only [:3]).
+        for item in items[:10]:
             if not isinstance(item, dict):
                 continue
             path = item.get("path")
+            # A hit with no usable path cannot be cited; skip it
+            # rather than emitting {"path": ""} into the worker's
+            # context budget (#1684).
+            if not isinstance(path, str) or not path:
+                continue
             snippet = ""
             matches = item.get("text_matches")
             if isinstance(matches, list) and matches and isinstance(matches[0], dict):
                 fragment = matches[0].get("fragment")
                 snippet = fragment if isinstance(fragment, str) else ""
             hits.append({
-                "path": path if isinstance(path, str) else "",
+                "path": path[:500],
                 "snippet": snippet[:500],
             })
         return hits

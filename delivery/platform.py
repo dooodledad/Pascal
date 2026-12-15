@@ -30,9 +30,14 @@ class DeliveryClient(Protocol):
         ...
 
     def list_pull_files(
-        self, repo: str, number: int, installation_id: int
+        self, repo: str, number: int, installation_id: int,
+        skip_globs: tuple[str, ...] = (),
     ) -> list[dict]:
-        """Changed files as {"filename": ..., "patch": ...} dicts."""
+        """Changed files as {"filename": ..., "patch": ...} dicts.
+
+        `skip_globs` are the repo's excluded paths: a diff withheld for a
+        path matching one of them must not fail the fetch (#186).
+        """
         ...
 
     def compare_pull_files(
