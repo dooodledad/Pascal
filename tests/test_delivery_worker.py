@@ -1326,6 +1326,27 @@ def test_worker_blocks_at_once_on_withheld_diff(tmp_path, monkeypatch):
     assert captured == {}
 
 
+def test_worker_blocks_on_withheld_diff_with_blank_filename(tmp_path, monkeypatch):
+    """Regression #1829: a withheld counted change with a missing/
+    non-str filename must still block the review — never be filtered
+    out of the omitted list and leave the PR false-clean."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    github = OmittedPatchGitHub(
+        files={},
+        pull_files=[
+            {"filename": "src/a.py", "patch": "@@ -1 +1 @@\n-old\n+new"},
+            {"filename": "", "patch": "", "patch_omitted": True},
+        ],
+    )
+    captured = {}
+    worker = _repo_rules_worker(store, github, monkeypatch, captured)
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "blocked"
+    assert result["reason"] == "diff too large to review: <unknown path>"
+    assert captured == {}
+
+
 def test_worker_reviews_when_withheld_diff_is_skip_path(tmp_path, monkeypatch):
     """#1218/#186: skip_paths filtering runs first, so a withheld diff
     on a skipped path never blocks the reviewable remainder."""

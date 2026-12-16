@@ -1489,12 +1489,14 @@ class DeliveryWorker:
         # deferring/retrying it as transient, and never review a
         # silently incomplete diff. skip_paths filtering above has
         # already removed excluded files, marked or not (#186).
+        # #1829: never filter withheld rows by name truthiness — a
+        # counted change whose filename arrived blank is still
+        # unreviewed, and silently dropping it risks a false-clean
+        # APPROVE.
         omitted = [
-            name
+            file_path_key(f) or "<unknown path>"
             for f in files
             if f.get("patch_omitted") is True
-            for name in [file_path_key(f)]
-            if name
         ]
         if omitted:
             reason = f"diff too large to review: {omitted[0]}"

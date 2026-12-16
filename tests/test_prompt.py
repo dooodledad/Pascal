@@ -10,6 +10,7 @@ from engine.prompt import (
     MAX_RULE_PATH_CHARS,
     MAX_RULE_PATHS,
     MAX_TOTAL_LINES,
+    MAX_PATCH_LINES,
     PROMPT_VERSION,
     SYSTEM_V15,
     _compute_caps,
@@ -582,22 +583,35 @@ def test_v9_drops_silence_anchors_keeps_v8_payload():
 def test_compute_caps_redistributes_unused_cap_from_tiny_patches():
     """Regression #610: floors were reserved per file and never
     returned when a tiny patch used 1 of its reserved lines, so
-    100x1-line + 1x3000-line capped the big file at ~98 lines and
-    left 1302 of the 1500 budget lines unsent — the largest,
-    riskiest file got ~7% of its diff reviewed. Clamp each cap to
-    its own line count and water-fill the freed lines to files
-    still over cap, preserving the MIN_FILE_LINES floor."""
-    counts = [1] * 100 + [3000]
+    many 1-line files starved the large files of budget. Clamp each
+    cap to its own line count and water-fill the freed lines to files
+    still over cap, preserving the MIN_FILE_LINES floor. (#1800 bounds
+    that redistribution at MAX_PATCH_LINES per file.)"""
+    counts = [1] * 100 + [400] * 10
     caps = _compute_caps(_files(counts))
     # Tiny patches keep their floor (>=1 actual line; cap clamped
     # to their own size is fine — _truncate sends whole patches).
     assert all(c >= 1 for c in caps[:100])
-    # The big file absorbs (almost) the whole budget.
-    assert caps[-1] >= 1300, caps[-1]
+    # Big files absorb the freed budget: far above their initial
+    # proportional share (~19), below the per-file cap.
+    assert all(c >= 100 for c in caps[-10:]), caps[-10:]
     assert sum(caps) <= MAX_TOTAL_LINES
-    # Lines actually sent: tiny patches fully, big file up to cap.
+    # Lines actually sent: tiny patches fully, big files near budget.
     sent = sum(min(c, n) for c, n in zip(caps, counts))
     assert sent >= 1400
+
+
+def test_compute_caps_over_budget_never_exceeds_per_file_cap():
+    """Regression #1800: the per-file line cap is a hard bound in the
+    over-budget branch too — a single huge file gets MAX_PATCH_LINES,
+    never its proportional share of the whole 1500-line budget."""
+    assert _compute_caps(_files([3000])) == [MAX_PATCH_LINES]
+    assert _compute_caps(_files([500, 2000])) == [MAX_PATCH_LINES] * 2
+    for counts in ([500, 2000], [3000, 3000], [1] * 100 + [3000]):
+        caps = _compute_caps(_files(counts))
+        assert all(c <= MAX_PATCH_LINES for c in caps), counts
+        assert sum(caps) <= MAX_TOTAL_LINES
+        assert len(caps) == len(counts)
 
 
 def test_v15_followup_summary_scoped_to_update_diff():

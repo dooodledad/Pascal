@@ -295,6 +295,15 @@ def test_null_user_review_does_not_crash_filter(tmp_path: Path) -> None:
                 )
             ]
         ],
+        # A later COMMENTED findings review on the same head invalidates
+        # an earlier APPROVED (#1821): the latest Pascal verdict is the
+        # findings review, not the clean one it superseded.
+        [
+            [
+                _review("APPROVED"),
+                _review("COMMENTED", body="**[major/correctness] Regression**"),
+            ]
+        ],
         # No decisive review at the head fails closed.
         [[]],
     ],
@@ -317,6 +326,21 @@ def test_verdict_changes_requested_then_approved_passes_across_pages(
     across paginated reviews, and a later APPROVED supersedes an
     earlier CHANGES_REQUESTED on the same head."""
     pages = [[_review("CHANGES_REQUESTED", body="fix")], [_review("APPROVED")]]
+    code, calls = _run_gate(tmp_path, head_repo=REPO, reviews_pages=pages)
+    assert code == 0
+    assert _posted_state(calls) == "success"
+
+
+def test_commented_then_approved_on_same_head_passes(tmp_path: Path) -> None:
+    """#1821 control: a later APPROVED still passes after an earlier
+    COMMENTED findings review on the same head — only the order of the
+    latest Pascal review decides."""
+    pages = [
+        [
+            _review("COMMENTED", body="**[minor] nit**"),
+            _review("APPROVED"),
+        ]
+    ]
     code, calls = _run_gate(tmp_path, head_repo=REPO, reviews_pages=pages)
     assert code == 0
     assert _posted_state(calls) == "success"

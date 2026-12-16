@@ -867,9 +867,11 @@ def _compute_caps(files: list[dict]) -> list[int]:
     budget, with MIN_FILE_LINES as a floor target so no changed file is
     dropped entirely. The floor is scaled down when the file count is high
     (``MAX_TOTAL_LINES // len(files)``) so the returned caps always sum to
-    at most MAX_TOTAL_LINES.
+    at most MAX_TOTAL_LINES. Every file stays within MAX_PATCH_LINES in
+    both branches (#1800): the per-file cap is a hard bound, so freed
+    budget is left unused rather than handed to one huge file.
     """
-    counts = [len(f["patch"].splitlines()) for f in files]
+    counts = [min(MAX_PATCH_LINES, len(f["patch"].splitlines())) for f in files]
     total = sum(counts)
     if total <= MAX_TOTAL_LINES:
         return [min(MAX_PATCH_LINES, n) for n in counts]
