@@ -761,6 +761,84 @@ def test_resurrection_leaves_journalled_reservation_for_recovery(tmp_path):
     assert attempt["details"]["generation_id"] == "gen-1"
 
 
+def test_resurrection_supersedes_settled_invalid_attempt(tmp_path):
+    """#1904 (live #1894/#1895): a settled-but-unattested attempt
+    (money accounted, attestation refused) blocks an explicitly
+    resurrected job at cached_response before any fresh send — the
+    #1838 orphan supersede never covered it. Explicit resurrection
+    supersedes it (fingerprint moved, charge kept); a plain
+    redelivery neither resurrects nor supersedes, and a valid
+    settled attempt underneath is untouched and recoverable. RED
+    on base: the invalid attempt keeps its fingerprint and
+    cached_response raises recoverable=False."""
+    from engine.budget import ReviewBudget
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    first = _enqueue(store)
+    store.set_review_budget(first.job_id, "0.50")
+    valid_fp, invalid_fp = "a" * 64, "b" * 64
+    assert store.reserve_attempt(
+        first.job_id, "attempt-valid", "0.10", request_fingerprint=valid_fp
+    )
+    store.settle_attempt(
+        first.job_id,
+        "attempt-valid",
+        "0.10",
+        details={
+            "request_fingerprint": valid_fp,
+            "attestation_valid": True,
+            "response_content": "older valid answer",
+            "actual_cost_usd": "0.10",
+        },
+    )
+    assert store.reserve_attempt(
+        first.job_id, "attempt-invalid", "0.10", request_fingerprint=invalid_fp
+    )
+    store.settle_attempt(
+        first.job_id,
+        "attempt-invalid",
+        "0.10",
+        details={
+            "request_fingerprint": invalid_fp,
+            "attestation_valid": False,
+            "response_content": "unattested answer",
+            "actual_cost_usd": "0.10",
+        },
+    )
+    conn = sqlite3.connect(store.path)
+    conn.execute(
+        "UPDATE review_jobs SET state = 'blocked', attempt_count = 5 WHERE job_id = ?",
+        (first.job_id,),
+    )
+    conn.commit()
+    conn.close()
+    # Plain redelivery: no resurrection, no supersede.
+    _enqueue(store, delivery_id="delivery-2", digest="c" * 64)
+    attempt = store.spend_attempts(first.job_id)[1]
+    assert attempt["details"].get("resurrection_superseded") is not True
+    assert attempt["details"]["request_fingerprint"] == invalid_fp
+    # Explicit retry: supersede the settled-invalid attempt only.
+    explicit = _explicit_resurrect(store)
+    assert explicit.job_id == first.job_id and explicit.created is False
+    attempts = store.spend_attempts(first.job_id)
+    valid_attempt, invalid_attempt = attempts[0], attempts[1]
+    assert valid_attempt["details"].get("resurrection_superseded") is not True
+    assert valid_attempt["details"]["request_fingerprint"] == valid_fp
+    assert invalid_attempt["state"] == "settled"
+    assert invalid_attempt["actual_usd"] == "0.10"
+    assert invalid_attempt["details"]["resurrection_superseded"] is True
+    assert invalid_attempt["details"]["superseded_request_fingerprint"] == invalid_fp
+    assert "request_fingerprint" not in invalid_attempt["details"]
+    budget = ReviewBudget(
+        ledger=store, job_id=first.job_id, max_completion_tokens=100
+    )
+    assert budget.cached_response() == "older valid answer"
+    # The fresh incarnation may re-send the superseded request.
+    assert store.reserve_attempt(
+        first.job_id, "attempt-3", "0.10", request_fingerprint=invalid_fp
+    )
+
+
 def test_blocked_job_with_result_never_resurrects(tmp_path):
     """A blocked job with a stored result stays terminal even on an
     explicit retry: results are immutable and _resume would only

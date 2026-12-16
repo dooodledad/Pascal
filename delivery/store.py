@@ -1168,6 +1168,51 @@ class DeliveryStore:
                                 attempt_id,
                             ),
                         )
+                    # #1904: a settled-but-unattested attempt (money
+                    # accounted, serving attestation refused — live
+                    # #1894/#1895 local-auto shape) poisons the
+                    # resurrected incarnation exactly like an orphaned
+                    # reservation: cached_response and request_response
+                    # fail closed on it before any fresh send, so an
+                    # explicit retrigger could never re-review the head.
+                    # Supersede it the same way — but ONLY on the
+                    # explicit-retry gate above (blocked + explicit
+                    # command), never on webhook redelivery or the
+                    # reconciliation sweep, which must not loop a
+                    # deterministic refusal into repeat billed sends.
+                    if row[2] == "blocked" and (explicit_retry or allow_draft):
+                        settled_rows = conn.execute(
+                            "SELECT attempt_id, details_json FROM spend_attempts "
+                            "WHERE job_id = ? AND state = 'settled'",
+                            (job_id,),
+                        ).fetchall()
+                        for settled_id, settled_json in settled_rows:
+                            sdetails = _loads_spend_details(settled_json)
+                            if sdetails.get("attestation_valid") is True:
+                                continue
+                            if sdetails.get("resurrection_superseded") is True:
+                                continue
+                            superseded_details = dict(sdetails)
+                            sfp = superseded_details.pop(
+                                "request_fingerprint", None
+                            )
+                            if sfp is not None:
+                                superseded_details[
+                                    "superseded_request_fingerprint"
+                                ] = sfp
+                            superseded_details["resurrection_superseded"] = True
+                            conn.execute(
+                                "UPDATE spend_attempts SET details_json = ? "
+                                "WHERE job_id = ? AND attempt_id = ? "
+                                "AND state = 'settled'",
+                                (
+                                    json.dumps(
+                                        superseded_details, sort_keys=True
+                                    ),
+                                    job_id,
+                                    settled_id,
+                                ),
+                            )
             conn.execute(
                 "INSERT INTO webhook_deliveries VALUES (?, ?, ?, ?)",
                 (delivery_id, payload_sha256, job_id, now),
