@@ -3965,6 +3965,83 @@ def test_cached_response_skip_continues_to_older_valid_answer():
     assert budget.cached_response() == "older-answer"
 
 
+def test_recovery_reuse_skips_superseded_settlement(tmp_path, monkeypatch):
+    """Regression #1905: _recover_budgeted_response's reuse tail
+    re-validates settled rows newest-first; a resurrection-
+    superseded settlement (already skipped by cached_response when
+    it returned the older valid answer) must be skipped there too,
+    not fail reuse on its superseded fingerprint. RED on base:
+    SpendAttemptUnsettled "belongs to a different request"."""
+    monkeypatch.chdir(tmp_path)
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = store.enqueue_review(
+        delivery_id="delivery-1",
+        payload_sha256="a" * 64,
+        repo="owner/repo",
+        number=1,
+        head_sha="b" * 40,
+        installation_id=1,
+        prompt_version="v15",
+    )
+    store.set_review_budget(job.job_id, "0.01")
+    budget = ReviewBudget(ledger=store, job_id=job.job_id, max_completion_tokens=100)
+    messages = [{"role": "user", "content": "hi"}]
+    fingerprint = client_mod._budget_request_fingerprint(
+        "model-x", "v15", None, messages, "ProviderX", 100, "max_tokens", 0, "single"
+    )
+    assert store.reserve_attempt(
+        job.job_id, "old-valid", "0.001", request_fingerprint=fingerprint
+    )
+    store.settle_attempt(
+        job.job_id,
+        "old-valid",
+        "0.001",
+        details={
+            "request_fingerprint": fingerprint,
+            "requested_model": "model-x",
+            "requested_provider": "ProviderX",
+            "base_url": "https://openrouter.ai/api/v1",
+            "temperature": 0,
+            "completion_limit_parameter": "max_tokens",
+            "attestation_valid": True,
+            "response_content": "older valid answer",
+            "actual_cost_usd": "0.001",
+        },
+    )
+    assert store.reserve_attempt(
+        job.job_id, "new-superseded", "0.001", request_fingerprint="f" * 64
+    )
+    store.settle_attempt(
+        job.job_id,
+        "new-superseded",
+        "0.001",
+        details={
+            "request_fingerprint": "f" * 64,
+            "requested_model": "model-x",
+            "requested_provider": "ProviderX",
+            "base_url": "https://openrouter.ai/api/v1",
+            "temperature": 999,
+            "completion_limit_parameter": "max_tokens",
+            "attestation_valid": False,
+            "resurrection_superseded": True,
+            "response_content": "superseded answer",
+            "actual_cost_usd": "0.001",
+        },
+    )
+    routes = (
+        Route(
+            provider="openrouter",
+            base_url="https://openrouter.ai/api/v1",
+            api_key="key",
+            models=("model-x",),
+        ),
+    )
+    assert (
+        client_mod._recover_budgeted_response(budget, routes, messages, "v15", None)
+        == "older valid answer"
+    )
+
+
 def test_budgeted_openai_recovery_refuses_journal_with_foreign_model(
     tmp_path, monkeypatch
 ):

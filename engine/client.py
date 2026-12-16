@@ -1496,6 +1496,15 @@ def _recover_budgeted_response(
         if attempt["state"] != "settled":
             continue
         details = attempt["details"]
+        # #1905: a resurrection-superseded settlement (#1838/#1904) is
+        # accounted-but-unusable — cached_response already skipped it
+        # when it returned the older valid content above; skip it here
+        # too instead of failing reuse on its superseded fingerprint.
+        if (
+            isinstance(details, dict)
+            and details.get("resurrection_superseded") is True
+        ):
+            continue
         requested_model = details.get("requested_model")
         requested_provider = details.get("requested_provider")
         base_url = details.get("base_url")

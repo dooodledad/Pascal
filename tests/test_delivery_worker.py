@@ -303,6 +303,94 @@ def test_worker_blocks_unrecoverable_ambiguous_model_send(tmp_path, monkeypatch)
     assert github.create_count == 0
 
 
+def _settle_attempt(store, job_id, attempt_id, amount, details):
+    assert store.reserve_attempt(job_id, attempt_id, amount)
+    assert store.settle_attempt(job_id, attempt_id, amount, details=details)
+
+
+def test_attestation_skips_resurrection_superseded_settlement(tmp_path):
+    """Regression #1905: a resurrection-superseded settlement
+    (#1838/#1904 accounted-but-unusable) beside a fresh valid settle
+    must not poison worker._attestation — resurrected jobs blocked
+    "attestation unavailable" even after a clean fresh send. An
+    unmarked settled-invalid row still poisons validity. RED on
+    base: valid reads False."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    store.set_review_budget(job.job_id, "0.01")
+    _settle_attempt(
+        store,
+        job.job_id,
+        "superseded",
+        "0.0005",
+        {
+            **_valid_attempt_details()["details"],
+            "attestation_valid": False,
+            "resurrection_superseded": True,
+        },
+    )
+    _settle_attempt(
+        store,
+        job.job_id,
+        "fresh",
+        "0.0005",
+        _valid_attempt_details()["details"],
+    )
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    claim = store.claim_next(worker_id="w")
+    assert claim is not None
+    assert worker._attestation(claim)["valid"] is True
+
+
+def test_unsettled_handler_skips_superseded_settlement(tmp_path, monkeypatch):
+    """Regression #1905: the SpendAttemptUnsettled recoverability
+    scan mirrors cached_response — a resurrection-superseded
+    settlement does not force-block a resurrected job whose open
+    reservation carries a recoverable journalled identity. RED on
+    base: status blocked."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    store.set_review_budget(job.job_id, "0.01")
+    github = FakeGitHub()
+    _settle_attempt(
+        store,
+        job.job_id,
+        "superseded",
+        "0.0005",
+        {
+            **_valid_attempt_details()["details"],
+            "attestation_valid": False,
+            "resurrection_superseded": True,
+        },
+    )
+    assert store.reserve_attempt(job.job_id, "amb", "0.001")
+    store.record_attempt_response(
+        job.job_id,
+        "amb",
+        {"generation_id": "g-amb", "response_content": "journalled"},
+    )
+
+    def boom(_pr, _settings, *, budget):
+        raise SpendAttemptUnsettled("request may have been accepted")
+
+    monkeypatch.setattr("delivery.worker.review_pr", boom)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "retry_later"
+
+
 def test_uncertain_review_post_is_reconciled_without_duplicate_post(
     tmp_path, monkeypatch
 ):

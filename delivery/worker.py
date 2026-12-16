@@ -972,10 +972,19 @@ class DeliveryWorker:
                         identity.get("response_content"), str
                     ):
                         recoverable = False
-                elif attempt["state"] == "settled" and not _valid_spend_attempt(
-                    attempt
-                ):
-                    recoverable = False
+                elif attempt["state"] == "settled":
+                    # #1905: a resurrection-superseded settlement is
+                    # accounted-but-unusable (#1838/#1904) — it must not
+                    # poison recoverability for the resurrected
+                    # incarnation, mirroring cached_response's skip. An
+                    # unmarked settled-invalid attempt still blocks.
+                    _details = attempt["details"]
+                    if isinstance(_details, dict) and (
+                        _details.get("resurrection_superseded") is True
+                    ):
+                        pass
+                    elif not _valid_spend_attempt(attempt):
+                        recoverable = False
             if not recoverable:
                 # Status first: the POST is best-effort and not
                 # lease-protected, and a lease_lost return must not
@@ -2002,7 +2011,20 @@ class DeliveryWorker:
 
     def _attestation(self, claim: JobClaim) -> dict:
         attempts = self.store.spend_attempts(claim.job_id)
-        settled = [attempt for attempt in attempts if attempt["state"] == "settled"]
+        # #1905: resurrection-superseded settlements (#1838/#1904) are
+        # accounted money, never serving attestations — exclude them
+        # from the settled set so a fresh valid settle attests the
+        # review (their charge stays in spend_state totals above).
+        # Unmarked settled-invalid rows still poison validity.
+        settled = [
+            attempt
+            for attempt in attempts
+            if attempt["state"] == "settled"
+            and not (
+                isinstance(attempt["details"], dict)
+                and attempt["details"].get("resurrection_superseded") is True
+            )
+        ]
         spend = self.store.spend_state(claim.job_id)
         details_valid = bool(settled) and all(
             _valid_spend_attempt(item) for item in settled
