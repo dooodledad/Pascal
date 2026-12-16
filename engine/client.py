@@ -1053,8 +1053,21 @@ def _call_budgeted_route(
             # Validity includes not-truncated at the journal stage (#1033):
             # a crash between this record_response and the settle-fold
             # below must not leave a journal recovery reads as valid.
+            # The operator-hosted local route requests the placeholder
+            # "auto" and the endpoint itself chooses (and reports) the
+            # concrete served model — LibrePool, Ollama, and vLLM never
+            # echo "auto" back — so for that route any non-empty reported
+            # model attests, recorded verbatim below (#1903, live
+            # #1894/#1895). The local price bound is $0 regardless of
+            # model, so equality would buy no money protection. Priced
+            # direct routes keep strict equality with the priced request.
+            served_matches = actual_model == model or (
+                route.provider == "local"
+                and isinstance(actual_model, str)
+                and bool(actual_model.strip())
+            )
             valid = (
-                actual_model == model
+                served_matches
                 and completion_tokens <= budget.max_completion_tokens
                 and not truncated
             )

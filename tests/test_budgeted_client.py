@@ -2269,6 +2269,89 @@ def test_budget_fallback_skips_expensive_route_before_send(tmp_path, monkeypatch
     assert store.spend_state(job.job_id)["charged_usd"] == "0.0003"
 
 
+def test_budgeted_local_auto_route_attests_concrete_served_model(
+    tmp_path, monkeypatch
+):
+    """Regression #1903 (live #1894/#1895): the local fallback route
+    requests the placeholder model "auto"; a real local endpoint
+    (LibrePool/Ollama/vLLM) reports the concrete model it served.
+    The budgeted attestation must accept that report — equality with
+    "auto" can never hold, so every local-fallback delivery review
+    settled unattested and blocked permanently. RED on base: chat()
+    raises SpendAttemptUnsettled(recoverable=False) after settling
+    attestation_valid=False."""
+    monkeypatch.chdir(tmp_path)
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = store.enqueue_review(
+        delivery_id="delivery-1",
+        payload_sha256="a" * 64,
+        repo="owner/repo",
+        number=1,
+        head_sha="b" * 40,
+        installation_id=1,
+        prompt_version="v15",
+    )
+    store.set_review_budget(job.job_id, "0.50")
+    budget = ReviewBudget(ledger=store, job_id=job.job_id, max_completion_tokens=100)
+    route = Route(
+        provider="local",
+        base_url="http://localhost:3001/v1",
+        api_key="local-key",
+        models=("auto",),
+    )
+    settings = Settings(
+        base_url=route.base_url,
+        api_key="local-key",
+        model="auto",
+        min_confidence=0.5,
+        allow_nits=False,
+        routes=(route,),
+        max_blended_rate=10.0,
+    )
+
+    def respond(request):
+        return httpx2.Response(
+            200,
+            json={
+                "id": "chatcmpl-local-1",
+                "model": "meta/muse-ember-1.1:free",
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "REVIEW-OK"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 5,
+                    "total_tokens": 15,
+                },
+            },
+            request=request,
+        )
+
+    real_client = openai.DefaultHttpxClient
+    monkeypatch.setattr(
+        openai,
+        "DefaultHttpxClient",
+        lambda **kwargs: real_client(
+            transport=httpx2.MockTransport(respond), **kwargs
+        ),
+    )
+
+    assert (
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], settings, "v15", budget=budget
+        )
+        == "REVIEW-OK"
+    )
+    attempts = store.spend_attempts(job.job_id)
+    assert [a["state"] for a in attempts] == ["settled"]
+    assert attempts[0]["details"]["attestation_valid"] is True
+    assert attempts[0]["details"]["model"] == "meta/muse-ember-1.1:free"
+    assert attempts[0]["details"]["requested_model"] == "auto"
+
+
 def test_budgeted_fallback_resolves_own_model_and_slug_per_route(tmp_path, monkeypatch):
     """Regression #46: fallback routes get their OWN resolved target.
 
