@@ -154,7 +154,7 @@ def _parse_versioned(kind: str, text: str, pr: dict, files_override=None) -> lis
     if kind == "v7":
         return parse_findings_v7(text, parse_pr)
     if kind == "v15":
-        summary, findings, extras = parse_review_v15(text, pr)
+        summary, findings, extras = parse_review_v15(text, parse_pr)
         if summary and not pr.get("summary"):
             pr["summary"] = summary
         for key in ("effort", "merge_risk", "intent", "proof"):

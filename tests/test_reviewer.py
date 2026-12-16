@@ -1700,3 +1700,25 @@ def test_group_files_docstring_threshold_1817():
     assert "patch > max_tokens_per_call" not in doc
     assert "max_tokens_per_call - PROMPT_OVERHEAD_TOKENS" in " ".join(doc.split())
     assert "patch + context" in " ".join(doc.split())
+
+
+def test_parse_versioned_v15_fallback_scopes_v8_to_batch(monkeypatch):
+    """Regression #1805: a v15/v16 batch parse whose findings shape is
+    unusable runs the v8 fallback over the batch's own files, never the
+    whole PR source (#944 residual)."""
+    seen = []
+    original = reviewer.parse_findings_v8
+
+    def tracking(text, pr):
+        seen.append(len(pr.get("files") or []))
+        return original(text, pr)
+
+    monkeypatch.setattr(reviewer, "parse_findings_v8", tracking)
+    pr = {
+        "title": "t",
+        "files": [
+            {"path": f"f{i}.py", "patch": "@@ -1 +1 @@\n+x\n"} for i in range(10)
+        ],
+    }
+    reviewer._parse_versioned("v15", "[]", pr, files_override=pr["files"][:1])
+    assert seen == [1]

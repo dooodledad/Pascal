@@ -3358,3 +3358,37 @@ def test_resurrection_settles_orphan_with_corrupt_created_at(tmp_path, corrupt_c
     assert attempts[0]["details"]["resurrection_superseded"] is True
     claim = store.claim_next(worker_id="w")
     assert claim is not None and claim.job_id == first.job_id
+
+
+def test_feedback_memory_drops_no_net_signal_before_limit(tmp_path):
+    """Regression #1823: contested findings (equal 👍/👎) must not fill
+    the LIMIT and crowd clear-signal findings out of the window; the
+    strongest net signal ranks first."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+
+    def record(number, comment_id, sentiment, count, key):
+        store.record_feedback(
+            repo="owner/repo",
+            number=number,
+            comment_id=comment_id,
+            sentiment=sentiment,
+            reaction_count=count,
+            finding_key=key,
+            path="src/a.py",
+            finding_title="Bug",
+        )
+
+    # Twelve contested findings, each with a 2/2 split: no net signal.
+    for i in range(12):
+        record(1, 100 + i, "positive", 2, f"noise-{i}")
+        record(1, 100 + i, "negative", 2, f"noise-{i}")
+    # One clear finding (3/0) and one lean-but-positive (5/4): total
+    # ordering would put the lean one (9 reactions) first; net
+    # ordering keeps the clear signal first.
+    record(2, 500, "positive", 3, "useful")
+    record(3, 600, "positive", 5, "lean")
+    record(3, 600, "negative", 4, "lean")
+
+    memory = store.feedback_memory("owner/repo")
+    assert [m["finding_key"] for m in memory] == ["useful", "lean"]
+    assert memory[0]["positive"] == 3 and memory[0]["negative"] == 0

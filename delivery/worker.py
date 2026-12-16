@@ -1353,7 +1353,13 @@ class DeliveryWorker:
     ) -> None:
         """Best-effort commit status (issue #15): a status failure (missing
         permission, API error, a client without create_status) must never
-        block or alter the review result itself."""
+        block or alter the review result itself.
+
+        Dry-run performs no GitHub POST (the documented contract,
+        #1820): no pending/terminal status is published, so a dry-run
+        review never reveals that Pascal ran."""
+        if self.dry_run:
+            return
         create_status = getattr(self.github, "create_status", None)
         if create_status is None:
             return
@@ -1395,7 +1401,10 @@ class DeliveryWorker:
     def _post_dead_letter_status(self, dead: DeadLetter) -> None:
         """Terminal failure status for a job dead-lettered by a claim
         scan (#359). DeadLetter is not a JobClaim, so post directly via
-        the same best-effort seam as _post_review_status."""
+        the same best-effort seam as _post_review_status. Dry-run
+        publishes nothing (#1820)."""
+        if self.dry_run:
+            return
         create_status = getattr(self.github, "create_status", None)
         if create_status is None:
             return

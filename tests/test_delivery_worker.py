@@ -1443,8 +1443,48 @@ class StatusGitHub(FakeGitHub):
         if self.fail_status:
             raise RuntimeError("statuses permission missing")
 
+    def create_review(
+        self,
+        repo,
+        number,
+        installation_id,
+        *,
+        commit_id,
+        body,
+        comments,
+        event="COMMENT",
+    ) -> int:
+        # Status tests run with dry_run=False and need a deliverable
+        # review: the base FakeGitHub simulates a lost POST response.
+        self.create_count += 1
+        self.reviews.append({"id": 42, "body": body, "commit_id": commit_id})
+        return 42
+
 
 def test_worker_posts_pending_then_success_status(tmp_path, monkeypatch):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    github = StatusGitHub()
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "posted"
+    assert github.statuses == [
+        ("owner/repo", "a" * 40, 3, "pending", "Pascal review in progress"),
+        ("owner/repo", "a" * 40, 3, "success", "Pascal review posted"),
+    ]
+
+
+def test_worker_dry_run_posts_no_status(tmp_path, monkeypatch):
+    """#1820: dry-run performs no GitHub POST — neither the pending
+    status nor a terminal one — so Pascal's run is never revealed."""
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     _job(store)
     github = StatusGitHub()
@@ -1458,10 +1498,7 @@ def test_worker_posts_pending_then_success_status(tmp_path, monkeypatch):
     )
     result = worker.run_once(worker_id="test", now=time.time())
     assert result is not None and result["status"] == "dry_run"
-    assert github.statuses == [
-        ("owner/repo", "a" * 40, 3, "pending", "Pascal review in progress"),
-        ("owner/repo", "a" * 40, 3, "success", "Pascal review complete (dry run)"),
-    ]
+    assert github.statuses == []
 
 
 def test_worker_posts_failure_status_with_reason_when_blocked(tmp_path, monkeypatch):
@@ -1475,6 +1512,7 @@ def test_worker_posts_failure_status_with_reason_when_blocked(tmp_path, monkeypa
         _settings(),
         budget_usd="0.01",
         max_completion_tokens=100,
+        dry_run=False,
     )
     result = worker.run_once(worker_id="test", now=time.time())
     assert result is not None and result["status"] == "blocked"
@@ -1518,6 +1556,7 @@ def test_worker_blocks_deterministic_budget_refusals_before_send(
         _settings(),
         budget_usd="0.01",
         max_completion_tokens=100,
+        dry_run=False,
     )
     result = worker.run_once(worker_id="test", now=time.time())
     assert result is not None and result["status"] == "blocked"
@@ -1555,6 +1594,7 @@ def test_worker_posts_failure_status_for_dead_lettered_poison_job(
         budget_usd="0.01",
         max_completion_tokens=100,
         lease_seconds=1.0,
+        dry_run=False,
     )
     # 5 claims (DEFAULT_MAX_ATTEMPTS) at retry_later, lease-expired between.
     for i in range(5):
@@ -1720,9 +1760,10 @@ def test_worker_status_failure_never_blocks_the_review(tmp_path, monkeypatch):
         _settings(),
         budget_usd="0.01",
         max_completion_tokens=100,
+        dry_run=False,
     )
     result = worker.run_once(worker_id="test", now=time.time())
-    assert result is not None and result["status"] == "dry_run"
+    assert result is not None and result["status"] == "posted"
     assert len(github.statuses) == 2  # both posts attempted, both swallowed
 
 
