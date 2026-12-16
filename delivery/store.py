@@ -1193,22 +1193,18 @@ class DeliveryStore:
                             if sdetails.get("resurrection_superseded") is True:
                                 continue
                             superseded_details = dict(sdetails)
-                            sfp = superseded_details.pop(
-                                "request_fingerprint", None
-                            )
+                            sfp = superseded_details.pop("request_fingerprint", None)
                             if sfp is not None:
-                                superseded_details[
-                                    "superseded_request_fingerprint"
-                                ] = sfp
+                                superseded_details["superseded_request_fingerprint"] = (
+                                    sfp
+                                )
                             superseded_details["resurrection_superseded"] = True
                             conn.execute(
                                 "UPDATE spend_attempts SET details_json = ? "
                                 "WHERE job_id = ? AND attempt_id = ? "
                                 "AND state = 'settled'",
                                 (
-                                    json.dumps(
-                                        superseded_details, sort_keys=True
-                                    ),
+                                    json.dumps(superseded_details, sort_keys=True),
                                     job_id,
                                     settled_id,
                                 ),

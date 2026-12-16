@@ -2269,9 +2269,7 @@ def test_budget_fallback_skips_expensive_route_before_send(tmp_path, monkeypatch
     assert store.spend_state(job.job_id)["charged_usd"] == "0.0003"
 
 
-def test_budgeted_local_auto_route_attests_concrete_served_model(
-    tmp_path, monkeypatch
-):
+def test_budgeted_local_auto_route_attests_concrete_served_model(tmp_path, monkeypatch):
     """Regression #1903 (live #1894/#1895): the local fallback route
     requests the placeholder model "auto"; a real local endpoint
     (LibrePool/Ollama/vLLM) reports the concrete model it served.
@@ -2334,9 +2332,7 @@ def test_budgeted_local_auto_route_attests_concrete_served_model(
     monkeypatch.setattr(
         openai,
         "DefaultHttpxClient",
-        lambda **kwargs: real_client(
-            transport=httpx2.MockTransport(respond), **kwargs
-        ),
+        lambda **kwargs: real_client(transport=httpx2.MockTransport(respond), **kwargs),
     )
 
     assert (
