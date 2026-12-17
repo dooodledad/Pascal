@@ -2533,8 +2533,17 @@ class DeliveryWorker:
                     state="blocked",
                     reason=reason,
                 )
-            except SpendSettlementConflict:
-                pass
+            except SpendSettlementConflict as conflict:
+                # #1803 review: a conflict means the stored result cannot
+                # truthfully be marked blocked; propagate to the existing
+                # retry path instead of finishing the job blocked while
+                # the store says otherwise.
+                logger.warning(
+                    "pagination-bound block conflict for %s: %s",
+                    claim.job_id,
+                    conflict,
+                )
+                raise
             if not self._finish(claim, now=now, state="blocked"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "blocked", "reason": reason}
@@ -3307,15 +3316,18 @@ class DeliveryWorker:
             reason = f"review history exceeds supported size bound: {exc}"
             try:
                 self.store.block_review_result(claim.job_id, marker, reason)
-            except SpendSettlementConflict:
-                # #1803 review: a marker/state conflict here must not
-                # escape into the catch-all retry_later and reintroduce
-                # transient retries for a permanent condition — the job
-                # still finishes blocked with the bound named.
-                logger.debug(
-                    "block_review_result conflict on pagination-bound block for %s",
+            except SpendSettlementConflict as conflict:
+                # #1803 review: a marker/state/reason conflict means the
+                # stored result cannot truthfully be marked blocked.
+                # Propagate to the existing retry path instead of
+                # finishing the job blocked while the store says
+                # otherwise (and log the mismatch).
+                logger.warning(
+                    "pagination-bound block conflict for %s: %s",
                     claim.job_id,
+                    conflict,
                 )
+                raise
             if not self._finish(claim, now=now, state="blocked"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "blocked", "reason": reason}

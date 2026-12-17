@@ -7510,6 +7510,38 @@ def test_worker_blocks_deterministically_on_pagination_bound_in_list_files(
     assert store.claim_next(worker_id="next") is None
 
 
+def test_pagination_bound_list_files_conflict_uses_retry_path(tmp_path, monkeypatch):
+    """#1803 review: a SpendSettlementConflict saving the blocked result
+    from the list_pull_files bound handler must not finish the job blocked
+    without a persisted reason — propagate to the retry path instead."""
+    from delivery.platform import PageBoundExceeded
+    from delivery.store import SpendSettlementConflict
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+
+    class BoundGitHub(FakeGitHub):
+        def list_pull_files(self, repo, number, installation_id, skip_globs=()):
+            raise PageBoundExceeded(
+                "pull request exceeds the supported 3000-file page bound"
+            )
+
+    def conflicting_save(*args, **kwargs):
+        raise SpendSettlementConflict("review result is immutable")
+
+    monkeypatch.setattr(store, "save_review_result", conflicting_save)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, BoundGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "retry_later", result
+
+
 def test_worker_blocks_deterministically_on_pagination_bound_in_list_reviews(
     tmp_path, monkeypatch
 ):
@@ -7549,15 +7581,16 @@ def test_worker_blocks_deterministically_on_pagination_bound_in_list_reviews(
     assert store.claim_next(worker_id="next", now=now + 12) is None
 
 
-def test_pagination_bound_block_survives_store_conflict(tmp_path, monkeypatch):
+def test_pagination_bound_block_conflict_uses_retry_path(tmp_path, monkeypatch):
     """#1803 review: a SpendSettlementConflict from block_review_result in
-    the list_reviews bound handler must not escape as retry_later — the
-    job still finishes blocked with the bound named."""
+    the list_reviews bound handler must not claim a deterministic block
+    while the store says otherwise — propagate to the existing retry
+    path and leave the stored state unchanged."""
     from delivery.platform import PageBoundExceeded
     from delivery.store import SpendSettlementConflict
 
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
-    _job(store)
+    job = _job(store)
     github = FakeGitHub()
     monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
     worker = DeliveryWorker(
@@ -7572,6 +7605,7 @@ def test_pagination_bound_block_survives_store_conflict(tmp_path, monkeypatch):
     now = time.time()
     first = worker.run_once(worker_id="first", now=now)
     assert first is not None and first["status"] == "post_uncertain", first
+    assert store.get_review_result(job.job_id)["state"] == "posting"
 
     def bounded_reviews(repo, number, installation_id):
         raise PageBoundExceeded(
@@ -7584,8 +7618,8 @@ def test_pagination_bound_block_survives_store_conflict(tmp_path, monkeypatch):
     github.list_reviews = bounded_reviews
     monkeypatch.setattr(store, "block_review_result", conflicting_block)
     second = worker.run_once(worker_id="second", now=now + 11)
-    assert second is not None and second["status"] == "blocked", second
-    assert "3000-review page bound" in second.get("reason", "")
+    assert second is not None and second["status"] == "retry_later", second
+    assert store.get_review_result(job.job_id)["state"] == "posting"
 
 
 def test_reconcile_survives_corrupt_mixed_installation_ids(tmp_path, monkeypatch, caplog):

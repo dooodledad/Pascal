@@ -3739,10 +3739,16 @@ class DeliveryStore:
             if row[0] != marker:
                 raise SpendSettlementConflict("review marker does not match")
             if row[1] == "blocked":
-                # Idempotent: a lease-lost worker may re-run the block
-                # path on reclaim; the already-blocked result stays as is.
-                conn.commit()
-                return False
+                # Idempotent only for the same reason: a lease-lost worker
+                # may re-run the same block on reclaim. A different reason
+                # is a real conflict — the caller must not silently keep
+                # the stale cause (#1803 review).
+                if row[2] == reason:
+                    conn.commit()
+                    return False
+                raise SpendSettlementConflict(
+                    "review result is already blocked with a different reason"
+                )
             if row[1] not in {"ready", "posting"}:
                 raise SpendSettlementConflict("review result cannot be blocked")
             conn.execute(
