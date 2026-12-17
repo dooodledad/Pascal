@@ -2280,6 +2280,23 @@ def test_ambiguous_post_can_be_blocked_without_becoming_retryable(tmp_path):
     )
 
 
+def test_block_review_result_on_already_blocked_row_is_idempotent(tmp_path):
+    """#1803 review: a reclaim after lease loss may repeat the block with a
+    different reason; an already-blocked result stays blocked, keeps its
+    first reason, and returns False instead of raising."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    store.save_review_result(
+        job.job_id, "marker-1", {"comments": []}, state="blocked", reason="first"
+    )
+    assert (
+        store.block_review_result(job.job_id, "marker-1", "different reason") is False
+    )
+    stored = store.get_review_result(job.job_id)
+    assert stored["state"] == "blocked"
+    assert stored["reason"] == "first"
+
+
 def test_worker_heartbeat_fresh_and_stale(tmp_path):
     """Regression #568: a dead worker must be detectable — the store
     carries the worker's last-seen timestamp, and liveness flips from

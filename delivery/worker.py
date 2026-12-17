@@ -2516,6 +2516,25 @@ class DeliveryWorker:
             # Block on the first attempt naming the cause instead of
             # burning every attempt as a transient retry_later.
             reason = f"diff exceeds supported size bound: {exc}"
+            try:
+                self.store.save_review_result(
+                    claim.job_id,
+                    f"<!-- pascal:{claim.job_id} -->",
+                    {
+                        "repo": claim.repo,
+                        "number": claim.number,
+                        "head_sha": claim.head_sha,
+                        "prompt_version": claim.prompt_version,
+                        "summary": "",
+                        "comments": [],
+                        "rejected_comments": [],
+                        "outcome": "blocked",
+                    },
+                    state="blocked",
+                    reason=reason,
+                )
+            except SpendSettlementConflict:
+                pass
             if not self._finish(claim, now=now, state="blocked"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "blocked", "reason": reason}

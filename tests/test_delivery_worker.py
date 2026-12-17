@@ -7504,6 +7504,9 @@ def test_worker_blocks_deterministically_on_pagination_bound_in_list_files(
     assert result is not None and result["status"] == "blocked", result
     assert "3000-file page bound" in result.get("reason", ""), result
     assert job.job_id
+    stored = store.get_review_result(job.job_id)
+    assert stored["state"] == "blocked"
+    assert "3000-file page bound" in stored["reason"]
     assert store.claim_next(worker_id="next") is None
 
 
