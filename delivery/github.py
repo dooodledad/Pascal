@@ -18,6 +18,8 @@ import jwt
 from engine.gate import path_skipped
 from engine.git_path import unquote_git_path
 
+from .platform import PageBoundExceeded
+
 GITHUB_API = "https://api.github.com"
 GITHUB_API_VERSION = "2022-11-28"
 _TOKEN_SKEW_S = 60.0
@@ -532,7 +534,7 @@ class GitHubApp:
         # "exactly at the bound"; a partial probe page means >3000 records
         # and must raise instead of overshooting (#1806).
         if fetch(_MAX_PAGES + 1):
-            raise ValueError(
+            raise PageBoundExceeded(
                 "open pull requests exceed the supported 3000-record page bound"
             )
         return pulls
@@ -605,7 +607,7 @@ class GitHubApp:
             # means >3000 files and must raise instead of overshooting
             # (#1806).
             if fetch(_MAX_PAGES + 1):
-                raise ValueError(
+                raise PageBoundExceeded(
                     "pull request exceeds the supported 3000-file page bound"
                 )
         # #1840: a withheld patch (above) is usually just GitHub's
@@ -912,7 +914,7 @@ class GitHubApp:
         # confirms "exactly at the bound"; a partial probe page means
         # >3000 reviews and must raise instead of overshooting (#1806).
         if fetch(_MAX_PAGES + 1):
-            raise ValueError(
+            raise PageBoundExceeded(
                 "pull request exceeds the supported 3000-review page bound"
             )
         return reviews
@@ -1101,7 +1103,7 @@ class GitHubApp:
         # confirms "exactly at the bound"; a partial probe page means
         # >3000 comments and must raise instead of overshooting (#1806).
         if fetch(_MAX_PAGES + 1):
-            raise ValueError(
+            raise PageBoundExceeded(
                 "pull request exceeds the supported 3000-comment page bound"
             )
         return comments

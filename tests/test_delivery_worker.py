@@ -7473,6 +7473,77 @@ def test_reconcile_examined_cap_bounds_heads_per_pass(tmp_path):
     # Exactly cap heads were considered, not all cap+50.
     assert len(examined) == cap
     assert worker._last_reconcile_at is not None
+def test_worker_blocks_deterministically_on_pagination_bound_in_list_files(
+    tmp_path, monkeypatch
+):
+    """Regression #1803: a pagination-bound overflow from
+    list_pull_files is permanent for the head — block on the first
+    attempt naming the cause instead of burning every attempt as a
+    transient retry_later."""
+    from delivery.platform import PageBoundExceeded
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+
+    class BoundGitHub(FakeGitHub):
+        def list_pull_files(self, repo, number, installation_id, skip_globs=()):
+            raise PageBoundExceeded(
+                "pull request exceeds the supported 3000-file page bound"
+            )
+
+    github = BoundGitHub()
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "blocked", result
+    assert "3000-file page bound" in result.get("reason", ""), result
+    assert job.job_id
+    assert store.claim_next(worker_id="next") is None
+
+
+def test_worker_blocks_deterministically_on_pagination_bound_in_list_reviews(
+    tmp_path, monkeypatch
+):
+    """Regression #1803: a review-list bound overflow during the post
+    preflight is permanent — block deterministically with the reason
+    persisted, never retry_later forever."""
+    from delivery.platform import PageBoundExceeded
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    github = FakeGitHub()
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+        lease_seconds=10,
+    )
+    now = time.time()
+    first = worker.run_once(worker_id="first", now=now)
+    assert first is not None and first["status"] == "post_uncertain", first
+    assert store.get_review_result(job.job_id)["state"] == "posting"
+
+    def bounded_reviews(repo, number, installation_id):
+        raise PageBoundExceeded(
+            "pull request exceeds the supported 3000-review page bound"
+        )
+
+    github.list_reviews = bounded_reviews
+    second = worker.run_once(worker_id="second", now=now + 11)
+    assert second is not None and second["status"] == "blocked", second
+    assert "3000-review page bound" in second.get("reason", "")
+    assert store.get_review_result(job.job_id)["state"] == "blocked"
+    assert store.claim_next(worker_id="next", now=now + 12) is None
 
 
 def test_reconcile_survives_corrupt_mixed_installation_ids(

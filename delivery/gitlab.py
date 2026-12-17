@@ -38,6 +38,7 @@ from engine.gate import path_skipped
 from engine.prompt import PROMPT_VERSION
 
 from .github import MAX_CONTENT_BYTES, _NoRedirectHandler, _read_bounded
+from .platform import PageBoundExceeded
 from .store import DeliveryConflict
 from .webhook import MAX_BODY_BYTES
 
@@ -121,7 +122,7 @@ class GitLabClient:
         # >3000 records and must raise instead of overshooting (#1806,
         # #2039).
         if fetch(_MAX_PAGES + 1):
-            raise ValueError("GitLab response exceeds the supported page bound")
+            raise PageBoundExceeded("GitLab response exceeds the supported page bound")
         return results
 
     def _get_mr(self, repo: str, number: int) -> dict:
@@ -211,7 +212,7 @@ class GitLabClient:
         # "exactly at the bound"; a partial probe page means >3000 records
         # and must raise instead of overshooting (#1806).
         if fetch(_MAX_PAGES + 1):
-            raise ValueError("GitLab response exceeds the supported page bound")
+            raise PageBoundExceeded("GitLab response exceeds the supported page bound")
         return [self._mr_to_pr(mr) for mr in mrs]
 
     @staticmethod

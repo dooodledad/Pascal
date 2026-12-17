@@ -21,6 +21,17 @@ from __future__ import annotations
 from typing import Protocol
 
 
+class PageBoundExceeded(ValueError):
+    """A listed collection exceeded the adapter's pagination bound (#1803).
+
+    Permanent for a given PR/head: retrying the same read can never
+    shrink the collection, so the worker blocks on it deterministically
+    instead of burning every attempt as a transient retry_later.
+    Subclasses ValueError so existing adapter callers/tests that catch
+    ValueError keep working.
+    """
+
+
 class DeliveryClient(Protocol):
     """Normalized pull-request operations used by worker/webhook paths."""
 

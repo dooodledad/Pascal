@@ -47,7 +47,7 @@ from engine.budget import (
 )
 from .github import GitHubApp
 from .gitlab import GitLabClient
-from .platform import DeliveryClient
+from .platform import DeliveryClient, PageBoundExceeded
 from .webhook import allowed_installations
 from engine.providers import OverBudgetError, UnpriceableRoute
 from .review_payload import build_inline_comments
@@ -2503,12 +2503,22 @@ class DeliveryWorker:
             claim, pull, repo_config
         )
         self._poll_reaction_feedback(claim)
-        files = self.github.list_pull_files(
-            claim.repo,
-            claim.number,
-            claim.installation_id,
-            skip_globs=repo_config.skip_paths,
-        )
+        try:
+            files = self.github.list_pull_files(
+                claim.repo,
+                claim.number,
+                claim.installation_id,
+                skip_globs=repo_config.skip_paths,
+            )
+        except PageBoundExceeded as exc:
+            # #1803: a pagination-bound overflow is permanent for this
+            # head — the same read can never shrink below the bound.
+            # Block on the first attempt naming the cause instead of
+            # burning every attempt as a transient retry_later.
+            reason = f"diff exceeds supported size bound: {exc}"
+            if not self._finish(claim, now=now, state="blocked"):
+                return {"job_id": claim.job_id, "status": "lease_lost"}
+            return {"job_id": claim.job_id, "status": "blocked", "reason": reason}
         if not isinstance(files, list):
             raise ValueError("invalid pull request file response")
         if repo_config.skip_paths:
@@ -3272,6 +3282,14 @@ class DeliveryWorker:
             remote_reviews = self.github.list_reviews(
                 claim.repo, claim.number, claim.installation_id
             )
+        except PageBoundExceeded as exc:
+            # #1803: a review-list bound overflow is permanent for this
+            # PR — block deterministically instead of retrying forever.
+            reason = f"review history exceeds supported size bound: {exc}"
+            self.store.block_review_result(claim.job_id, marker, reason)
+            if not self._finish(claim, now=now, state="blocked"):
+                return {"job_id": claim.job_id, "status": "lease_lost"}
+            return {"job_id": claim.job_id, "status": "blocked", "reason": reason}
         except Exception as exc:  # noqa: BLE001 — a read-only fetch can retry safely
             logger.warning("review post preflight deferred (%s)", type(exc).__name__)
             return {"job_id": claim.job_id, "status": "retry_later"}
