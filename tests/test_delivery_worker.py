@@ -7549,9 +7549,46 @@ def test_worker_blocks_deterministically_on_pagination_bound_in_list_reviews(
     assert store.claim_next(worker_id="next", now=now + 12) is None
 
 
-def test_reconcile_survives_corrupt_mixed_installation_ids(
-    tmp_path, monkeypatch, caplog
-):
+def test_pagination_bound_block_survives_store_conflict(tmp_path, monkeypatch):
+    """#1803 review: a SpendSettlementConflict from block_review_result in
+    the list_reviews bound handler must not escape as retry_later — the
+    job still finishes blocked with the bound named."""
+    from delivery.platform import PageBoundExceeded
+    from delivery.store import SpendSettlementConflict
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    github = FakeGitHub()
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+        lease_seconds=10,
+    )
+    now = time.time()
+    first = worker.run_once(worker_id="first", now=now)
+    assert first is not None and first["status"] == "post_uncertain", first
+
+    def bounded_reviews(repo, number, installation_id):
+        raise PageBoundExceeded(
+            "pull request exceeds the supported 3000-review page bound"
+        )
+
+    def conflicting_block(*args, **kwargs):
+        raise SpendSettlementConflict("review result cannot be blocked")
+
+    github.list_reviews = bounded_reviews
+    monkeypatch.setattr(store, "block_review_result", conflicting_block)
+    second = worker.run_once(worker_id="second", now=now + 11)
+    assert second is not None and second["status"] == "blocked", second
+    assert "3000-review page bound" in second.get("reason", "")
+
+
+def test_reconcile_survives_corrupt_mixed_installation_ids(tmp_path, monkeypatch, caplog):
     """Regression #2112: sorting the skipped de-listed installation ids
     with one corrupt TEXT installation_id beside a valid integer one
     raised TypeError out of _maybe_reconcile and killed the worker

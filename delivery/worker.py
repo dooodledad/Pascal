@@ -3305,7 +3305,17 @@ class DeliveryWorker:
             # #1803: a review-list bound overflow is permanent for this
             # PR — block deterministically instead of retrying forever.
             reason = f"review history exceeds supported size bound: {exc}"
-            self.store.block_review_result(claim.job_id, marker, reason)
+            try:
+                self.store.block_review_result(claim.job_id, marker, reason)
+            except SpendSettlementConflict:
+                # #1803 review: a marker/state conflict here must not
+                # escape into the catch-all retry_later and reintroduce
+                # transient retries for a permanent condition — the job
+                # still finishes blocked with the bound named.
+                logger.debug(
+                    "block_review_result conflict on pagination-bound block for %s",
+                    claim.job_id,
+                )
             if not self._finish(claim, now=now, state="blocked"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "blocked", "reason": reason}
