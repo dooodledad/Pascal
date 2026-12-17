@@ -7,4 +7,4 @@ ruff==0.17.6
 httpx2>=2.18.1,<3
 # Tests import cryptography directly for JWT test keys (6 sites, 3
 # files); declare it instead of riding PyJWT[crypto]'s transitive (#1657).
-cryptography>=42,<50
+cryptography>=51.0.1,<52
