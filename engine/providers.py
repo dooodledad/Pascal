@@ -875,6 +875,7 @@ def _endpoint_candidates(
             str(p).strip().lower() for p in allowed_providers if str(p or "").strip()
         } or None
     candidates = []
+    fitting_slugs: set[str] = set()
     for e in endpoints or []:
         if not isinstance(e, dict):
             continue
@@ -886,9 +887,15 @@ def _endpoint_candidates(
         rate = blended_rate(e.get("pricing") or {})
         if rate is None:
             continue
-        if est_prompt_tokens is not None and not _capacity_fits(e, est_prompt_tokens):
-            continue
         candidates.append((rate, _endpoint_latency(e), _endpoint_throughput(e), slug))
+        if est_prompt_tokens is None or _capacity_fits(e, est_prompt_tokens):
+            fitting_slugs.add(slug)
+    if est_prompt_tokens is not None:
+        # #1570: worst-rate pricing must see every priced healthy row of
+        # the slug, then drop only slugs with no capacity-fitting row —
+        # early filtering let a cheap too-small row price the slug while
+        # its pin could still serve the dearest row.
+        candidates = [c for c in candidates if c[3] in fitting_slugs]
     return _worst_rate_per_slug(candidates)
 
 

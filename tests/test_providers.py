@@ -314,6 +314,32 @@ def test_capacity_too_small_everywhere_drops_pin():
     assert providers.cheapest_provider_slug(eps, big_prompt) is None
 
 
+def test_capacity_filter_keeps_worst_rate_across_all_rows_1570():
+    """Regression #1570: the capacity filter ran before worst-rate
+    grouping, so a cheap too-small row priced a slug while its pin could
+    still serve the dearest row. Group over every priced healthy row
+    first, then drop slugs with no capacity-fitting row."""
+    eps = [
+        _ep("Dup", "0.00000005", "0.00000005", context_length=200000),
+        _ep("Dup", "0.000005", "0.000005", context_length=4096),
+    ]
+    candidates = providers._endpoint_candidates(eps, est_prompt_tokens=4000)
+    assert [(c[0], c[3]) for c in candidates] == [(5e-06, "Dup")]
+    with pytest.raises(providers.OverBudgetError):
+        providers.cheapest_provider_slug(eps, est_prompt_tokens=4000, max_rate=1e-06)
+    # A fitting cheaper slug now wins instead of the mispriced Dup.
+    eps_with_fit = eps + [_ep("Fit", "0.00000025", "0.00000025", context_length=200000)]
+    assert (
+        providers.cheapest_provider_slug(
+            eps_with_fit, est_prompt_tokens=4000, max_rate=1e-06
+        )
+        == "Fit"
+    )
+    # A slug with no capacity-fitting row at all is still dropped.
+    small = [_ep("Tiny", "0.00000005", "0.00000005", context_length=4096)]
+    assert providers._endpoint_candidates(small, est_prompt_tokens=4000) == []
+
+
 def test_capacity_uses_stricter_of_two_fields():
     ep = _ep(
         "A", "0.00000001", "0.00000001", context_length=200000, max_prompt_tokens=4096
