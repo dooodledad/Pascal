@@ -4291,7 +4291,7 @@ class DeliveryStore:
                     "WHERE cj.repo = j.repo AND cj.number = j.number "
                     "AND cj.head_sha = j.head_sha "
                     "AND cj.prompt_version = j.prompt_version "
-                    "AND cj.pass_mode = j.pass_mode "
+                    "AND cj.pass_mode = 'single' "
                     "ORDER BY (cj.received_at IS NULL) DESC, cj.rowid DESC LIMIT 1"
                     ") "
                     f"WHERE d.delivery_id IN ({placeholders})",
@@ -4310,31 +4310,42 @@ class DeliveryStore:
                     if payload_sha != wanted[delivery_id]:
                         continue  # conflict: let enqueue_review raise/log
                     # A legacy reconcile id carries the head identity
-                    # (repo/number/sha/prompt version) but no pass_mode, so
-                    # evaluate EVERY incarnation for that head across modes.
-                    # A non-resurrectable row must never shadow a live
-                    # blocked/dead-lettered sibling (#2319/#2320 review).
+                    # (repo/number/sha/prompt version) but no pass_mode.
+                    # Mirror enqueue_review for the sweep's incoming
+                    # pass_mode ("single"): the prior delivery job (any
+                    # mode) or the head's CURRENT single-mode incarnation
+                    # must be resurrectable, or the replay is a pure no-op
+                    # (#2319/#2320 review). Considering another pass mode's
+                    # incarnation here would diverge from enqueue_review and
+                    # loop the sweep forever without resurrecting anything.
                     head_key = _parse_reconcile_head_key(delivery_id)
                     if head_key is not None:
                         repo_name, number, head_sha, prompt_version = head_key
-                        head_rows = conn.execute(
-                            "SELECT job_id, state, updated_at FROM review_jobs "
-                            "WHERE repo = ? AND number = ? "
-                            "AND head_sha = ? AND prompt_version = ?",
-                            (repo_name, number, head_sha, prompt_version),
-                        ).fetchall()
-                        if any(
-                            _reconcile_row_resurrectable(
-                                conn, row[0], row[1], row[2], now
-                            )
-                            for row in head_rows
+                        if prior_job_id is not None and _reconcile_row_resurrectable(
+                            conn, prior_job_id, prior_state, prior_updated_at, now
                         ):
                             continue
-                        if head_rows:
-                            noops.add(delivery_id)
+                        current_row = _current_head_job_row(
+                            conn,
+                            repo_name,
+                            number,
+                            head_sha,
+                            prompt_version,
+                            "single",
+                        )
+                        if current_row is not None and _reconcile_row_resurrectable(
+                            conn,
+                            current_row[0],
+                            current_row[2],
+                            current_row[3],
+                            now,
+                        ):
                             continue
-                        # No row yet (pruned delivery row): stay out of the
-                        # no-op set so enqueue_review evaluates/recreates.
+                        if prior_job_id is not None or current_row is not None:
+                            noops.add(delivery_id)
+                        # No prior job and no current incarnation (pruned
+                        # delivery row): stay out of the no-op set so
+                        # enqueue_review still validates/records the head.
                         continue
                     job_id = cur_job_id
                     state = cur_state
