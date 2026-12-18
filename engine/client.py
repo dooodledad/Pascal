@@ -382,10 +382,14 @@ def _call_route(
                         route_index,
                     )
                 except SpendAttemptUnsettled as exc:
+                    # A proof is only ever carried when the reservation
+                    # was released — a definitive gateway refusal, or
+                    # a $0-bound reservation no send can bill (#2287) —
+                    # so proof-bearing + recoverable is provably-not-
+                    # sent whatever the status code (a local-route 502
+                    # included), and the chain falls through.
                     provably_not_sent = (
-                        exc.recoverable
-                        and exc.status_code in _PROVABLY_NOT_SENT_STATUSES
-                        and exc.not_sent_proof is not None
+                        exc.recoverable and exc.not_sent_proof is not None
                     )
                     # #2099: 404 (model_not_found), 400, 401 and 403 are
                     # deterministic per-route refusals — resending the same
@@ -1174,9 +1178,20 @@ def _call_budgeted_route(
         # `reserved` attempt no retry could ever settle or release).
         # A 402 (payment required) deliberately retains: it is a
         # durable refusal, not a transient retry signal.
+        #
+        # A $0-bound reservation (maximum_charge == 0: the local route
+        # or a free endpoint) releases on ANY send failure (#2287):
+        # settlement can only ever account $0, so retaining the
+        # reservation buys no money protection — yet it strands the
+        # job `blocked` (the worker cannot prove the reserved attempt
+        # unbilled) and stops the route chain falling through, all
+        # for a transient 5xx/transport failure on a free endpoint.
+        # Priced routes keep the retain-and-age behaviour above.
         not_sent_proof = None
-        if status in _PROVABLY_NOT_SENT_STATUSES:
+        if status in _PROVABLY_NOT_SENT_STATUSES or maximum_charge == 0:
             not_sent_proof = _safe_provider_error_context(e)
+            if status not in _PROVABLY_NOT_SENT_STATUSES:
+                not_sent_proof = f"{not_sent_proof} zero-bound"
             try:
                 budget.release(attempt_id, proof=not_sent_proof)
             except Exception:  # noqa: BLE001 — release is best-effort here
@@ -1734,7 +1749,13 @@ def chat(
         except SpendAttemptUnsettled as exc:
             # A provably-not-sent refusal releases the reservation;
             # fall back to the next route in the chain instead of halting.
-            if exc.recoverable and exc.status_code in _PROVABLY_NOT_SENT_STATUSES:
+            # A proof is carried only when the reservation was released
+            # (definitive refusal, or a $0-bound release at any status,
+            # #2287), so it counts even outside the status set.
+            if exc.recoverable and (
+                exc.status_code in _PROVABLY_NOT_SENT_STATUSES
+                or exc.not_sent_proof is not None
+            ):
                 logger.warning(
                     "route %s@%s provably-not-sent %s (%s) — trying next route",
                     route.model,
