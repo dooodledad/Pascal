@@ -277,6 +277,12 @@ def ephemeral_workspace(files: dict[str, str]):
     # contract is ValueError before anything is written.
     validated: list[tuple[str, str]] = []
     seen_targets: set[str] = set()
+    # Directory prefixes of already-validated files, keyed to the file
+    # that first claimed each prefix (#2257). This replaces the old
+    # O(N^2) scan over every prior path: a new file only checks its own
+    # prefixes against seen_targets (a file used as its directory) and
+    # itself against seen_dirs (it is a directory of an existing file).
+    seen_dirs: dict[str, str] = {}
     for relative, content in files.items():
         if (
             not isinstance(relative, str)
@@ -285,6 +291,10 @@ def ephemeral_workspace(files: dict[str, str]):
             or any(part in ("", ".", "..") for part in relative.split("/"))
         ):
             raise ValueError(f"unsafe workspace path {_describe(relative)}")
+        if relative in seen_dirs:
+            raise ValueError(
+                f"workspace path {_describe(relative)} collides with file {_describe(seen_dirs[relative])}"
+            )
         parts = relative.split("/")
         for i in range(1, len(parts)):
             prefix = "/".join(parts[:i])
@@ -292,11 +302,7 @@ def ephemeral_workspace(files: dict[str, str]):
                 raise ValueError(
                     f"workspace path {_describe(relative)} collides with file {_describe(prefix)}"
                 )
-        for other in seen_targets:
-            if relative.startswith(other + "/") or other.startswith(relative + "/"):
-                raise ValueError(
-                    f"workspace path {_describe(relative)} collides with file {_describe(other)}"
-                )
+            seen_dirs.setdefault(prefix, relative)
         seen_targets.add(relative)
         validated.append((relative, content))
     with tempfile.TemporaryDirectory(prefix="pascal-exec-") as tmp:

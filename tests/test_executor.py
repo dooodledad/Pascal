@@ -333,6 +333,30 @@ def test_ephemeral_workspace_prefix_collision_raises_valueerror_before_write():
                 pass
 
 
+def test_ephemeral_workspace_collision_check_is_not_quadratic():
+    """Regression #2257: collision validation used to compare every
+    path against every prior path with startswith (O(N^2)). It must
+    use directory-prefix tracking (set membership) instead — no
+    pairwise startswith scan."""
+
+    class CountingStr(str):
+        collision_calls = 0
+
+        def startswith(self, prefix, *args, **kwargs):
+            # The absolute-path guard and pathlib join check "/";
+            # collision comparisons pass a repo path prefix.
+            if prefix != "/":
+                CountingStr.collision_calls += 1
+            return super().startswith(prefix, *args, **kwargs)
+
+    files = {CountingStr(f"pkg{i}/mod{i}.py"): "x = 1\n" for i in range(40)}
+    with ephemeral_workspace(files) as root:
+        assert (root / "pkg39" / "mod39.py").read_text() == "x = 1\n"
+    # Directory-prefix tracking uses set membership; the old pairwise
+    # collision scan made N*(N-1) path-prefix startswith comparisons.
+    assert CountingStr.collision_calls == 0
+
+
 # ── #1284: bad input comes back as an ExecutionResult, never an exception ──
 
 
