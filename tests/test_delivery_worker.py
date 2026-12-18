@@ -1983,11 +1983,13 @@ def test_dead_lettered_head_is_offered_after_the_ramp(tmp_path):
     ) in github.statuses
     # A ramped takeover (one whose head may still be billed) stays out
     # of a plain claim scan for one interval and is offered after it.
+    # The stamp only pins the ramp window: the scan filters ramped rows
+    # in SQL, so no ordering between jobs depends on it.
     with sqlite3.connect(store.path) as conn:
         conn.execute(
             "UPDATE review_jobs SET state = 'queued', lease_until = NULL, "
             "received_at = ? WHERE job_id != ?",
-            (_time.time(), job.job_id),
+            (_time.time() + 60.0, job.job_id),
         )
         conn.commit()
     assert worker.store.claim_next(
@@ -2253,6 +2255,41 @@ def test_worker_blocks_deterministic_budget_refusals_before_send(
     assert store.spend_state(job.job_id)["charged_usd"] == "0"
     # A deterministic refusal stays explicit-retry-only: the blocked row
     # is terminal and no takeover is queued for the head.
+    assert store.claim_next(worker_id="next") is None
+
+
+def test_worker_never_hands_on_a_spend_breach(tmp_path, monkeypatch):
+    """#2101 review: a spend breach is a deterministic refusal — it reads
+    as its own reason so the takeover gate can tell it from a transport
+    block, and a fresh review would only breach again."""
+    from engine.budget import SpendBreachError
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    github = StatusGitHub()
+
+    def breached(_pr, _settings, *, budget):
+        raise SpendBreachError("spend breach committed")
+
+    monkeypatch.setattr("delivery.worker.review_pr", breached)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "blocked"
+    assert result["reason"] == "spend breach"
+    assert (
+        "owner/repo",
+        "a" * 40,
+        3,
+        "failure",
+        "Pascal review blocked: spend breach",
+    ) in github.statuses
     assert store.claim_next(worker_id="next") is None
 
 

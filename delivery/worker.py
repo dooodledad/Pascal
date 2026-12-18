@@ -66,12 +66,19 @@ logger = logging.getLogger(__name__)
 
 
 def _follow_from(
-    claim, *, now_override: float | None = None, first_seen: float | None = None
+    claim,
+    *,
+    now_override: float | None = None,
+    first_seen: float | None = None,
+    ramp: bool = True,
 ) -> dict:
     """The takeover identity of a head (a JobClaim or a DeadLetter).
 
     ``first_seen`` is the instant a takeover is ramp-held from; a
     dead-letter always takes one so its abandoned money can age first.
+    ``ramp=False`` means nothing of the head can still be billed, so its
+    replacement is claimable at once (stamped with
+    :data:`_NO_TAKEOVER_RAMP`).
     """
     pass_mode = getattr(claim, "pass_mode", "single")
     if first_seen is None and now_override is not None:
@@ -84,6 +91,7 @@ def _follow_from(
         "pass_mode": pass_mode,
         "allow_draft": bool(getattr(claim, "allow_draft", False)),
         "first_seen": first_seen,
+        "ramp": ramp,
         # #2101 (Pascal review): the retired incarnation's job id is
         # the per-incarnation nonce that keeps each takeover a distinct
         # delivery — a stable id would make a second takeover of the
@@ -198,6 +206,11 @@ ATTEMPT_HOLD_S = 1200.0
 # The 4000s long-listing limit is the tightest bound GitHub enforces on
 # a delivery, so a retried redelivery can still arrive inside the hold.
 _TAKEOVER_RAMP_S = 1800.0
+# ``received_at`` stamped on a takeover that must not be held back at all
+# (nothing of the head can be billed): an epoch stamp is older than any
+# ramp bound a caller can pass, so the row is claimable at once. It is a
+# real timestamp, never a "missing" sentinel — only NULL means that.
+_NO_TAKEOVER_RAMP = 0.0
 # Work that ended for a reason a fresh review cannot change: a
 # merged/closed PR or a changed head, an unknown pass mode or prompt
 # version, a git host that rejected the whole review (400/401/403/404/
@@ -212,6 +225,7 @@ _NOT_HANDED_ON_REASONS = (
     "unsupported prompt version",
     "GitHub rejected review POST",
     "budget exceeded",
+    "spend breach",
     "unpriceable route",
     "spend attempt unsettled",
 )
@@ -885,9 +899,8 @@ class DeliveryWorker:
             return
         if leftover is None or not leftover["released_attempts"]:
             # Every attempt is accounted for: nothing can be priced
-            # twice, so the head is offered again at once (a ramp origin
-            # of 0 is older than any bound).
-            follow = _follow_from(claim, first_seen=0.0)
+            # twice, so the head is offered again at once.
+            follow = _follow_from(claim, first_seen=now, ramp=False)
         else:
             follow = _follow_from(claim, first_seen=now)
         reason = str(result.get("reason") or result.get("status") or "")
@@ -928,10 +941,10 @@ class DeliveryWorker:
                 pass_mode=follow["pass_mode"],
                 allow_draft=follow["allow_draft"],
                 spawn=True,
-                **(
-                    {"received_at": follow["first_seen"]}
-                    if follow.get("first_seen") is not None
-                    else {}
+                received_at=(
+                    follow["first_seen"]
+                    if follow.get("ramp", True) and follow.get("first_seen") is not None
+                    else _NO_TAKEOVER_RAMP
                 ),
             )
             return {queued.job_id} if queued.created else set()
@@ -1543,7 +1556,7 @@ class DeliveryWorker:
                 RpcBudgetExceeded: "budget exceeded",
                 OverBudgetError: "budget exceeded",
                 UnpriceableRoute: "unpriceable route",
-                SpendBreachError: "budget exceeded",
+                SpendBreachError: "spend breach",
             }.get(type(exc), type(exc).__name__)
             if isinstance(exc, UnpriceableRoute) and self._proved_not_sent(claim):
                 # #2098 review: every send this incarnation attempted was
@@ -2101,7 +2114,11 @@ class DeliveryWorker:
                     installation_id=follow["installation_id"],
                     # The takeover's ramp starts where the dead letter
                     # did: the time the head was first seen failing.
-                    received_at=follow["first_seen"],
+                    received_at=(
+                        follow["first_seen"]
+                        if follow.get("first_seen") is not None
+                        else _NO_TAKEOVER_RAMP
+                    ),
                     prompt_version=PROMPT_VERSION,
                     pass_mode=follow.get("pass_mode") or "single",
                     allow_draft=bool(follow.get("allow_draft")),
