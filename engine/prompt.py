@@ -559,7 +559,16 @@ def _cap_patch_chars(patch: str, char_cap: int) -> str:
             cut = _utf8_prefix(body, remaining)
             kept.append((cut, ""))
             used += _utf8_len(cut) + _utf8_len(sep)
-        cut_term = term or "\n"
+            # The cut line IS kept, so the separator before the marker is
+            # that line's own terminator.
+            cut_term = term or "\n"
+        else:
+            # Nothing of this line is kept, so the last KEPT line is what
+            # the marker follows: reuse ITS terminator (#2256) — the
+            # dropped line's terminator silently rewrites a kept `\r\n`
+            # line to `\n` (and can cost a byte the 1-byte reserve did
+            # not budget for).
+            cut_term = (kept[-1][1] if kept else term) or "\n"
         break
     dropped = len(lines) - len(kept)
     # The cut line counts as partially dropped content: if we cut a
@@ -590,6 +599,12 @@ def _cap_patch_chars(patch: str, char_cap: int) -> str:
             result = _utf8_prefix(result, max(char_cap - marker_bytes, 0))
         return result + marker
     sep = cut_term
+    if _utf8_len(sep) + marker_bytes > char_cap:
+        # Not even the marker plus its separator fits: the marker ALONE
+        # must signal the truncation, cut to the cap (#2256 — the 1-byte
+        # reserve did not budget for a 2-byte CRLF separator, so the
+        # final `result + sep + marker` overflowed char_cap by 1).
+        return _utf8_prefix(marker, char_cap)
     if _utf8_len(result) + _utf8_len(sep) + marker_bytes > char_cap:
         # Marker larger than the estimate (digit-count edge): trim
         # the last kept line's tail so the marker still fits.

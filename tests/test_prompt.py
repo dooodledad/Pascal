@@ -1567,6 +1567,25 @@ def test_cap_line_and_patch_chars_preserve_lf_lines_separators_1931():
     assert capped_one.startswith("a\r\n+")
 
 
+def test_cap_patch_chars_holds_cap_and_terminators_when_result_is_empty_2256():
+    """Regression #2256: `_cap_patch_chars` returned string LONGER than
+    char_cap (30 bytes for cap=29) when `result` was empty, and the
+    marker separator was the DROPPED line's terminator, so a kept `\r\n`
+    line was rewritten to `\n`."""
+    from engine.prompt import _cap_patch_chars, _utf8_len
+
+    # A CRLF separator costs the 1 byte the reserve never budgeted for.
+    out = _cap_patch_chars("\r\n" + "a" * 40 + "\r\n", 29)
+    assert _utf8_len(out) <= 29, _utf8_len(out)
+
+    # Nothing of the overflowing line is kept: the last KEPT line's
+    # terminator is the separator before the marker, not the dropped
+    # line's (which silently rewrote `\r\n` to `\n`).
+    out = _cap_patch_chars("aaa\r\n" + "b" * 40, 34)
+    assert out.startswith("aaa\r\n"), repr(out)
+    assert _utf8_len(out) <= 34, _utf8_len(out)
+
+
 def test_prompt_char_budgets_are_utf8_bytes_not_codepoints_1827():
     """Regression #1827: a non-ASCII diff/context must be bounded by
     UTF-8 bytes, not code points. A 100k CJK-char line used to ship
