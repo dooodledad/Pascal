@@ -601,6 +601,27 @@ def test_set_env_model_strips_bom_and_rewrites_first_line(tmp_path, monkeypatch)
         os.environ.pop("OTHER", None)
 
 
+def test_set_env_model_rewrites_spaced_review_model_line(tmp_path, monkeypatch):
+    """Regression #2207: load_dotenv accepts whitespace around `=`, so
+    _set_env_model must recognise `REVIEW_MODEL = old` and rewrite it
+    in place instead of appending a shadowed duplicate."""
+    from delivery.server import _set_env_model
+    from engine.config import load_dotenv
+
+    monkeypatch.delenv("REVIEW_MODEL", raising=False)
+    try:
+        env_path = tmp_path / ".env"
+        env_path.write_text("OPENROUTER_API_KEY=sk-x\nREVIEW_MODEL = old-model\n")
+        _set_env_model(env_path, "new-model")
+        assert env_path.read_text() == (
+            "OPENROUTER_API_KEY=sk-x\nREVIEW_MODEL=new-model\n"
+        )
+        load_dotenv(env_path)
+        assert os.environ.get("REVIEW_MODEL") == "new-model"
+    finally:
+        os.environ.pop("REVIEW_MODEL", None)
+
+
 def test_set_env_model_preserves_line_terminators_byte_for_byte(tmp_path):
     """#755/#1873: _set_env_model splits only on "\n" like the #1814
     loader, preserving LF/CRLF byte-for-byte. Exotic separators are

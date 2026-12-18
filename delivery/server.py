@@ -257,7 +257,8 @@ def _set_env_model(env_path: str | Path, model: str) -> None:
         stripped = content.strip()
         if stripped.startswith("export "):
             stripped = stripped[len("export ") :].lstrip()
-        if stripped.startswith("REVIEW_MODEL="):
+        key, has_eq, raw_existing = stripped.partition("=")
+        if has_eq and key.strip() == "REVIEW_MODEL":
             # #2047: the existing value must be a plain token before we
             # replace the line. The -<model> guard above protects the
             # new value; without the same check on the old value, an
@@ -266,7 +267,9 @@ def _set_env_model(env_path: str | Path, model: str) -> None:
             # and leave the file untouched rather than corrupt a line we
             # did not author. Exotic separators (e.g. U+2028) never split
             # a line here because the file was split on "\n" only above.
-            existing = stripped[len("REVIEW_MODEL=") :]
+            # Match the key the way load_dotenv reads it (#2207), so
+            # `REVIEW_MODEL = old` is rewritten instead of duplicated.
+            existing = raw_existing.strip()
             if any(
                 ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F or ch in "\"'"
                 for ch in existing
