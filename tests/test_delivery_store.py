@@ -767,7 +767,7 @@ def test_request_fingerprint_shape_is_validated(tmp_path):
     assert store.request_response(job.job_id, "a" * 64) is None
 
 
-def _block_with_orphan(store, job_id, *, aged, journalled=False):
+def _block_with_orphan(store, job_id, *, aged, journalled=False, state="blocked"):
     """Block a job (no result) leaving one fingerprint-only reserved
     spend attempt behind — the live #1818 shape (#1838)."""
     import time
@@ -793,8 +793,8 @@ def _block_with_orphan(store, job_id, *, aged, journalled=False):
             ),
         )
     conn.execute(
-        "UPDATE review_jobs SET state = 'blocked', attempt_count = 5 WHERE job_id = ?",
-        (job_id,),
+        "UPDATE review_jobs SET state = ?, attempt_count = 5 WHERE job_id = ?",
+        (state, job_id),
     )
     conn.commit()
     conn.close()
@@ -858,9 +858,51 @@ def test_resurrection_settles_aged_orphaned_reservation_at_bound(tmp_path):
     )
 
 
-def test_resurrection_leaves_fresh_reservation_untouched(tmp_path):
-    """#1838 bound: a reservation younger than the orphan bound is
-    untouched by resurrection and still refuses a second send."""
+def test_explicit_resurrection_settles_fresh_orphaned_reservation(tmp_path):
+    """#2134: an explicit `@pascal review` on a blocked job whose
+    identity-less reservation is younger than the orphan bound
+    settles that orphan at its bound on resurrection, so the
+    retriggered incarnation can send instead of re-blocking at its
+    first reserve on the prior incarnation's reservation (live
+    Olympus#881/#887 shape: 502s minutes after the reserve, then
+    every explicit retry a silent no-op for an hour)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    first = _enqueue(store)
+    store.set_review_budget(first.job_id, "0.50")
+    fingerprint = "a" * 64
+    assert (
+        store.reserve_attempt(
+            first.job_id, "orphan-1", "0.10", request_fingerprint=fingerprint
+        )
+        is True
+    )
+    _block_with_orphan(store, first.job_id, aged=False)
+    explicit = _explicit_resurrect(store)
+    assert explicit.job_id == first.job_id and explicit.created is False
+    attempts = store.spend_attempts(first.job_id)
+    assert len(attempts) == 1
+    orphan = attempts[0]
+    assert orphan["state"] == "settled"
+    assert orphan["actual_usd"] == "0.10"
+    assert orphan["details"]["resurrection_superseded"] is True
+    assert orphan["details"]["superseded_request_fingerprint"] == fingerprint
+    assert "request_fingerprint" not in orphan["details"]
+    assert store.spend_state(first.job_id)["charged_usd"] == "0.10"
+    claim = store.claim_next(worker_id="w")
+    assert claim is not None and claim.job_id == first.job_id
+    assert (
+        store.reserve_attempt(
+            first.job_id, "attempt-2", "0.10", request_fingerprint=fingerprint
+        )
+        is True
+    )
+
+
+def test_plain_resurrection_leaves_fresh_reservation_untouched(tmp_path):
+    """#1838 bound kept for non-explicit resurrections: a plain
+    redelivery resurrecting a dead-lettered (failed) job leaves a
+    fresh reservation untouched, and it still refuses a second send
+    — only an explicit operator retry settles it early (#2134)."""
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     first = _enqueue(store)
     store.set_review_budget(first.job_id, "0.50")
@@ -870,13 +912,34 @@ def test_resurrection_leaves_fresh_reservation_untouched(tmp_path):
         )
         is True
     )
-    _block_with_orphan(store, first.job_id, aged=False)
-    _explicit_resurrect(store)
+    _block_with_orphan(store, first.job_id, aged=False, state="failed")
+    redelivery = _enqueue(store, delivery_id="delivery-2", digest="b" * 64)
+    assert redelivery.job_id == first.job_id and redelivery.resurrected is True
     assert store.spend_attempts(first.job_id)[0]["state"] == "reserved"
     with pytest.raises(UnresolvedSpendAttempt):
         store.reserve_attempt(
             first.job_id, "attempt-2", "0.10", request_fingerprint="b" * 64
         )
+
+
+def test_explicit_resurrection_leaves_fresh_journalled_reservation(tmp_path):
+    """#2134 gate: an explicit retry settles only identity-less
+    orphans early; a fresh journalled reservation still belongs to
+    crash recovery and is left untouched."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    first = _enqueue(store)
+    store.set_review_budget(first.job_id, "0.50")
+    assert (
+        store.reserve_attempt(
+            first.job_id, "orphan-1", "0.10", request_fingerprint="a" * 64
+        )
+        is True
+    )
+    _block_with_orphan(store, first.job_id, aged=False, journalled=True)
+    _explicit_resurrect(store)
+    attempt = store.spend_attempts(first.job_id)[0]
+    assert attempt["state"] == "reserved"
+    assert attempt["details"]["generation_id"] == "gen-1"
 
 
 def test_resurrection_leaves_journalled_reservation_for_recovery(tmp_path):

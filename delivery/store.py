@@ -2193,8 +2193,27 @@ class DeliveryStore:
                         # aged and settle at the bound rather than raising
                         # TypeError out of enqueue_review and wedging the
                         # head unresurrectable.
-                        if _is_finite(created_at) and (
-                            now - created_at < RESURRECTION_ORPHAN_MIN_AGE_S
+                        # #2134: an explicit operator retry (an
+                        # `@pascal review` command or the #1747 draft
+                        # opt-in) settles a fresh identity-less orphan
+                        # too. The age bound only proves no send is in
+                        # flight; a blocked/failed row has no live
+                        # lease, and settling at the reservation bound
+                        # accounts the money conservatively either way.
+                        # Without this the explicit retrigger the
+                        # operator just asked for re-blocks at its
+                        # first send on the prior incarnation's
+                        # reservation (`cached_response` fails closed)
+                        # until the orphan ages an hour — a silent
+                        # no-op against the #189 explicit-retry
+                        # contract. Non-explicit resurrections
+                        # (webhook redelivery, the sweep) keep the
+                        # age bound: they must not loop a fresh
+                        # refusal into repeat billed sends.
+                        if (
+                            not (explicit_retry or allow_draft)
+                            and _is_finite(created_at)
+                            and now - created_at < RESURRECTION_ORPHAN_MIN_AGE_S
                         ):
                             continue
                         details = _loads_spend_details(details_json)
