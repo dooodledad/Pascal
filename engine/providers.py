@@ -823,7 +823,10 @@ def estimate_prompt_tokens(messages: list[dict]) -> int:
             raise UnpriceableRoute("estimate_prompt_tokens requires chat messages")
         content = m.get("content") or ""
         if isinstance(content, str):
-            chars += len(content)
+            # #1572: count UTF-8 bytes, not codepoints, so non-ASCII
+            # prompts (CJK/emoji) are not badly undercounted against
+            # provider capacity; ASCII lengths are unchanged.
+            chars += len(content.encode("utf-8", "surrogatepass"))
             continue
         try:
             chars += len(json.dumps(content))

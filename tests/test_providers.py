@@ -372,6 +372,26 @@ def test_estimate_prompt_tokens_conservative():
     assert est == 1000  # chars/3
 
 
+def test_estimate_prompt_tokens_counts_non_ascii_utf8_bytes_1572():
+    """Regression #1572: the string branch counted codepoints, so CJK
+    and emoji prompts were badly undercounted against provider
+    capacity. Count UTF-8 bytes; ASCII is unchanged."""
+    assert (
+        providers.estimate_prompt_tokens([{"role": "user", "content": "x" * 3000}])
+        == 1000
+    )
+    # 3000 CJK chars = 9000 UTF-8 bytes -> 3000 tokens.
+    assert (
+        providers.estimate_prompt_tokens([{"role": "user", "content": "中" * 3000}])
+        == 3000
+    )
+    # 3000 emoji = 12000 UTF-8 bytes -> 4000 tokens.
+    assert (
+        providers.estimate_prompt_tokens([{"role": "user", "content": "😀" * 3000}])
+        == 4000
+    )
+
+
 def test_estimate_prompt_tokens_multimodal_content():
     msgs = [{"role": "user", "content": [{"type": "text", "text": "y" * 90}]}]
     assert providers.estimate_prompt_tokens(msgs) > 0
