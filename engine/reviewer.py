@@ -330,7 +330,10 @@ def parse_findings_v8(text: str, pr: dict) -> list[dict]:
     and with no files there is no source to check against, so nothing
     is joined or logged. The old code built the joined source text and
     then ``pass``ed on mismatch despite promising a warning — dead work
-    plus a false docstring.
+    plus a false docstring. The source join is also lazy (#2261): the
+    diagnostic check only runs when DEBUG logging is enabled and a
+    finding actually carries a non-blank evidence_quote, so the default
+    INFO path never concatenates or scans every patch/context.
     """
     start, end = text.find("["), text.rfind("]")
     if start == -1 or end <= start:
@@ -346,24 +349,34 @@ def parse_findings_v8(text: str, pr: dict) -> list[dict]:
     if not isinstance(data, list):
         return []
 
-    source_blobs = []
-    for f in pr.get("files") or []:  # "files": null tolerated (#163)
-        if isinstance(f, dict):
-            patch = f.get("patch")
-            context = f.get("context")
-            if isinstance(patch, str) and patch:
-                source_blobs.append(patch)
-            if isinstance(context, str) and context:
-                source_blobs.append(context)
-    source_text = "\n".join(source_blobs) if source_blobs else None
+    debug_quotes = logger.isEnabledFor(logging.DEBUG)
+    source_text: str | None = None
+    source_built = False
+
+    def _source_text() -> str | None:
+        nonlocal source_text, source_built
+        if not source_built:
+            source_built = True
+            source_blobs = []
+            for f in pr.get("files") or []:  # "files": null tolerated (#163)
+                if isinstance(f, dict):
+                    patch = f.get("patch")
+                    context = f.get("context")
+                    if isinstance(patch, str) and patch:
+                        source_blobs.append(patch)
+                    if isinstance(context, str) and context:
+                        source_blobs.append(context)
+            source_text = "\n".join(source_blobs) if source_blobs else None
+        return source_text
 
     valid = []
     for d in data:
         if not isinstance(d, dict):
             continue
         ev = d.get("evidence_quote")
-        if source_text is not None and isinstance(ev, str) and ev.strip():
-            if ev not in source_text:
+        if debug_quotes and isinstance(ev, str) and ev.strip():
+            source = _source_text()
+            if source is not None and ev not in source:
                 logger.debug(
                     "v8 evidence_quote not found verbatim in source; accepting anyway"
                 )

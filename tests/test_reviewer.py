@@ -1895,6 +1895,33 @@ def test_parse_findings_v8_mismatched_quote_debug_logged_not_joined(caplog):
     assert len(debug) == 1  # only the mismatched quote
 
 
+def test_parse_findings_v8_skips_source_join_when_debug_disabled(monkeypatch):
+    """Regression #2261: under the default INFO level (or when no
+    finding carries an evidence_quote) parse_findings_v8 must not
+    concatenate or scan every patch/context purely for the debug log."""
+    touched = []
+
+    class TrackingFile(dict):
+        def get(self, key, default=None):
+            touched.append(key)
+            return super().get(key, default)
+
+    # DEBUG disabled: files are never read for the diagnostic.
+    monkeypatch.setattr(reviewer.logger, "isEnabledFor", lambda level: False)
+    pr = {"files": [TrackingFile(patch="actual line", context="ctx")]}
+    out = reviewer.parse_findings_v8(
+        '[{"evidence_quote": "missing"}, {"path": "a.py"}]', pr
+    )
+    assert out == [{"evidence_quote": "missing"}, {"path": "a.py"}]
+    assert touched == []
+
+    # DEBUG enabled but no finding carries a quote: still lazy.
+    monkeypatch.setattr(reviewer.logger, "isEnabledFor", lambda level: True)
+    out = reviewer.parse_findings_v8('[{"path": "a.py"}]', pr)
+    assert out == [{"path": "a.py"}]
+    assert touched == []
+
+
 def test_parse_findings_v8_no_files_no_join_crash(caplog):
     """#159 arm: v8 with absent/empty files accepts findings and
     logs nothing (no source to quote-check against). The finding
