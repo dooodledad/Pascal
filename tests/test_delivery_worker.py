@@ -1817,6 +1817,51 @@ def test_unresolved_post_outcome_block_is_not_handed_on_as_a_takeover(
     assert jobs == [("blocked",)], jobs
 
 
+def test_withheld_diff_block_is_not_handed_on_as_a_takeover(tmp_path, monkeypatch):
+    """Regression #2206: a withheld-diff block is permanent for the head,
+    so the blocked incarnation is terminal — the head stays
+    explicit-retry-only instead of being handed on as a takeover that
+    re-blocks identically every tick, queueing unbounded takeover rows
+    and reposting pending/failure statuses forever."""
+    import sqlite3
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    github = OmittedPatchGitHub(
+        files={},
+        pull_files=[
+            {"filename": "src/a.py", "patch": "@@ -1 +1 @@\n-old\n+new"},
+            {"filename": "package-lock.json", "patch": "", "patch_omitted": True},
+        ],
+    )
+
+    def fail_review(pr, settings, *, budget):
+        raise AssertionError("a withheld diff must not be reviewed")
+
+    monkeypatch.setattr("delivery.worker.review_pr", fail_review)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "blocked"
+    assert result["reason"] == "diff too large to review: package-lock.json"
+    # No takeover row was queued for the head, and the next tick finds
+    # nothing to claim: the loop is closed at the hand-on gate.
+    with sqlite3.connect(store.path) as conn:
+        jobs = conn.execute("SELECT state FROM review_jobs").fetchall()
+    assert jobs == [("blocked",)], jobs
+    assert store.claim_next(worker_id="next") is None
+    assert worker.run_once(worker_id="next", now=time.time() + 1) is None
+    with sqlite3.connect(store.path) as conn:
+        jobs = conn.execute("SELECT state FROM review_jobs").fetchall()
+    assert jobs == [("blocked",)], jobs
+
+
 def test_worker_logs_withheld_diff_block_reason(tmp_path, monkeypatch, caplog):
     """Regression #1841: a pre-result block from the early _review paths
     must log its reason (the status POST is best-effort and often fails),
@@ -2466,6 +2511,8 @@ def test_worker_blocks_deterministic_budget_refusals_before_send(
         ("unpriceable route", True),
         ("review marker is ambiguous on GitHub", True),
         ("previous GitHub POST outcome unresolved; not resubmitting", True),
+        ("diff too large to review", True),
+        ("diff too large to review: package-lock.json", True),
         ("spend attempt unsettled", True),
         ("unsupported prompt version", True),
         ("PR head changed or no longer open", True),

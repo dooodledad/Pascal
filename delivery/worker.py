@@ -269,6 +269,11 @@ _NOT_HANDED_ON_REASONS = frozenset(
         # re-bills and resubmits by the back door — the exact duplicate
         # risk the block reason says must not happen.
         "previous GitHub POST outcome unresolved; not resubmitting",
+        # #2206: a withheld-diff block is permanent for the head — the
+        # same takeover re-fetches the same files and re-blocks
+        # identically, queueing unbounded takeover rows and reposting
+        # pending/failure statuses on every tick.
+        "diff too large to review",
         "spend attempt unsettled",
         # #1803: pagination-bound overflows are permanent per head —
         # a fresh review would hit the same bound.
