@@ -956,6 +956,9 @@ class DeliveryWorker:
             )
             return
         reason = str(result.get("reason") or result.get("status") or "")
+        # The reason token, not the raw string: a detail suffix ("...:
+        # <detail>") must classify the same as the bare reason.
+        reason_key = reason.split(":", 1)[0].strip()
         if leftover is None or not leftover["released_attempts"]:
             # Every attempt is accounted for: nothing can be priced
             # twice, so the head is offered again at once.
@@ -969,11 +972,11 @@ class DeliveryWorker:
             follow = _follow_from(
                 claim,
                 first_seen=now,
-                ramp=reason == "attestation unavailable",
+                ramp=reason_key == "attestation unavailable",
             )
         else:
             follow = _follow_from(claim, first_seen=now)
-        self._enqueue_follow_up(follow, reason.split(":")[0] or "blocked")
+        self._enqueue_follow_up(follow, reason_key or "blocked")
 
     def _hand_ended(self, claim: JobClaim, result: dict) -> bool:
         """True when a block is about this head, not its transport.

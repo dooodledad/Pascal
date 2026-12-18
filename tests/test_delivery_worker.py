@@ -1892,6 +1892,9 @@ def test_attestation_unavailable_hand_on_stays_ramped(tmp_path, monkeypatch):
     result = worker.run_once(worker_id="test", now=now)
     assert result is not None and result["status"] == "blocked", result
     assert result["reason"] == "attestation unavailable"
+    # The gate keys on the reason token, so a detail-carrying spelling
+    # of the same block stays ramped too.
+    assert "attestation unavailable" == (result["reason"].split(":", 1)[0].strip())
     # Not head-ended: a transient attestation outage must still recover.
     assert _reason_ended(result["reason"]) is False
     with sqlite3.connect(store.path) as conn:
