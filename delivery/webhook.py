@@ -223,7 +223,7 @@ def handle_webhook(
             "webhook %s event=%s ignored (unsupported event)", delivery_id, event
         )
         return _response(202, "ignored")
-    if not delivery_id.strip() or delivery_id == "unknown":
+    if not delivery_id or not delivery_id.strip() or delivery_id == "unknown":
         # #1565: a whitespace-only id is truthy and would collide on the
         # store's dedupe key, dropping distinct signed deliveries.
         logger.warning("webhook delivery=%s missing x-github-delivery", delivery_id)
