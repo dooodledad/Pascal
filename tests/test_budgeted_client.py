@@ -1133,19 +1133,37 @@ def test_budgeted_chat_reserves_before_send_and_settles_actual_cost(
             budget=budget,
         )
     assert seen["calls"] == 1
-    with pytest.raises(SpendAttemptUnsettled, match="different request"):
+    # #2265: a distinct request sharing this job budget (different
+    # messages, like the verify pass) skips the settled answer that
+    # belongs to another request and reserves a fresh attempt instead of
+    # failing reuse with "different request".
+    assert (
         client_mod.chat(
             [{"role": "user", "content": "different"}], settings, "v5", budget=budget
         )
-    assert seen["calls"] == 1
+        == "[]"
+    )
+    assert seen["calls"] == 2
+    assert len(store.spend_attempts(job.job_id)) == 2
+    # The original request still reuses its own settled answer (not the
+    # newer different-request answer) without another send.
+    assert (
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], settings, "v5", budget=budget
+        )
+        == "[]"
+    )
+    assert seen["calls"] == 2
     changed_limit = ReviewBudget(
         ledger=store, job_id=job.job_id, max_completion_tokens=200
     )
-    with pytest.raises(SpendAttemptUnsettled, match="different request"):
+    assert (
         client_mod.chat(
             [{"role": "user", "content": "hi"}], settings, "v5", budget=changed_limit
         )
-    assert seen["calls"] == 1
+        == "[]"
+    )
+    assert seen["calls"] == 3
 
 
 def test_budgeted_chat_refuses_routes_without_a_pricing_catalog(tmp_path):
@@ -4441,6 +4459,158 @@ def test_recovery_reuse_skips_superseded_settlement(tmp_path, monkeypatch):
     assert (
         client_mod._recover_budgeted_response(budget, routes, messages, "v15", None)
         == "older valid answer"
+    )
+
+
+def test_budgeted_verify_request_in_same_job_reserves_new_attempt(
+    tmp_path, monkeypatch
+):
+    """Regression #2265: the verify pass shares the job budget with the
+    review pass. _recover_budgeted_response must not return the review
+    pass's settled answer for the verify request nor raise "different
+    request" — it must return None so chat() reserves and sends a fresh
+    attempt. Afterwards each distinct request reuses its own settled
+    answer, not the other request's."""
+    monkeypatch.chdir(tmp_path)
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = store.enqueue_review(
+        delivery_id="delivery-verify-2265",
+        payload_sha256="a" * 64,
+        repo="owner/repo",
+        number=1,
+        head_sha="b" * 40,
+        installation_id=1,
+        prompt_version="v16",
+    )
+    store.set_review_budget(job.job_id, "0.10")
+    budget = ReviewBudget(ledger=store, job_id=job.job_id, max_completion_tokens=100)
+    route = Route(
+        provider="openrouter",
+        base_url="https://openrouter.ai/api/v1",
+        api_key="key",
+        models=("model-x",),
+    )
+    routes = (route,)
+    review_messages = [{"role": "user", "content": "review the pr"}]
+    verify_messages = [{"role": "user", "content": "verify the findings"}]
+    review_fingerprint = client_mod._budget_request_fingerprint(
+        "model-x", "v16", None, review_messages, "ProviderX", 100, "max_tokens", 0
+    )
+    assert store.reserve_attempt(
+        job.job_id, "review-settled", "0.001", request_fingerprint=review_fingerprint
+    )
+    store.settle_attempt(
+        job.job_id,
+        "review-settled",
+        "0.001",
+        details={
+            "request_fingerprint": review_fingerprint,
+            "requested_model": "model-x",
+            "requested_provider": "ProviderX",
+            "base_url": route.base_url,
+            "temperature": 0,
+            "completion_limit_parameter": "max_tokens",
+            "attestation_valid": True,
+            "response_content": "review-answer",
+            "actual_cost_usd": "0.001",
+        },
+    )
+
+    # Same request: reuse the settled answer.
+    assert (
+        client_mod._recover_budgeted_response(
+            budget, routes, review_messages, "v16", None
+        )
+        == "review-answer"
+    )
+    # Different request in the same job budget (verify-v1 + messages):
+    # skip reuse rather than raising.
+    assert (
+        client_mod._recover_budgeted_response(
+            budget, routes, verify_messages, "verify-v1", None
+        )
+        is None
+    )
+
+    # chat() for the verify request reserves and sends its own attempt.
+    monkeypatch.setattr(
+        client_mod.providers,
+        "select_target",
+        lambda *a, **kw: ("model-x", "ProviderX", 0.0000015),
+    )
+    monkeypatch.setattr(
+        client_mod.providers, "provider_cost_bounds", lambda *a, **kw: _bound()
+    )
+    monkeypatch.setattr(
+        client_mod.providers,
+        "get_generation_stats",
+        lambda *a, **kw: {
+            "id": "gen-verify",
+            "model": "model-x",
+            "provider_name": "ProviderX",
+            "total_cost": 0.0003,
+            "tokens_prompt": 10,
+            "tokens_completion": 20,
+        },
+    )
+    sent = []
+    fake_openai = types.ModuleType("openai")
+
+    class FakeHTTPClient:
+        def __init__(self, **_kwargs):
+            pass
+
+    class FakeCompletion:
+        def create(self, **kwargs):
+            sent.append(kwargs)
+            return types.SimpleNamespace(
+                id="gen-verify",
+                model="model-x",
+                choices=[
+                    types.SimpleNamespace(
+                        message=types.SimpleNamespace(content="verify-answer")
+                    )
+                ],
+            )
+
+    class FakeOpenAI:
+        def __init__(self, **_kwargs):
+            self.chat = types.SimpleNamespace(completions=FakeCompletion())
+
+        def close(self):
+            pass
+
+    fake_openai.OpenAI = FakeOpenAI
+    fake_openai.DefaultHttpxClient = FakeHTTPClient
+    monkeypatch.setitem(__import__("sys").modules, "openai", fake_openai)
+    settings = Settings(
+        base_url=route.base_url,
+        api_key=route.api_key,
+        model=route.model,
+        min_confidence=0.5,
+        allow_nits=False,
+        routes=routes,
+        max_blended_rate=10.0,
+    )
+
+    assert (
+        client_mod.chat(verify_messages, settings, "verify-v1", budget=budget)
+        == "verify-answer"
+    )
+    assert len(sent) == 1
+    assert len(store.spend_attempts(job.job_id)) == 2
+    # Each request now recovers its own settled answer.
+    assert (
+        client_mod._recover_budgeted_response(
+            budget, routes, verify_messages, "verify-v1", None
+        )
+        == "verify-answer"
+    )
+    assert (
+        client_mod._recover_budgeted_response(
+            budget, routes, review_messages, "v16", None
+        )
+        == "review-answer"
     )
 
 

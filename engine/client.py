@@ -1581,8 +1581,14 @@ def _recover_budgeted_response(
             else:
                 reason = "recovered response lacks a valid serving attestation"
             raise SpendAttemptUnsettled(reason, recoverable=False)
-    content = budget.cached_response()
-    if content is None:
+    # Fail closed on an open reservation/breach or an unattested newest
+    # settlement, then reuse a settled answer only when it belongs to
+    # THIS request (#2265). A job budget covers several distinct
+    # request fingerprints (verify pass after review; per-file/experts
+    # batches), so a settled answer for a different request must be
+    # skipped — not raised as a refusal — letting the caller reserve a
+    # fresh attempt for its own request.
+    if budget.cached_response() is None:
         return None
     for attempt in reversed(budget.ledger.spend_attempts(budget.job_id)):
         if attempt["state"] != "settled":
@@ -1593,6 +1599,8 @@ def _recover_budgeted_response(
         # when it returned the older valid content above; skip it here
         # too instead of failing reuse on its superseded fingerprint.
         if isinstance(details, dict) and details.get("resurrection_superseded") is True:
+            continue
+        if not isinstance(details, dict):
             continue
         requested_model = details.get("requested_model")
         requested_provider = details.get("requested_provider")
@@ -1652,12 +1660,19 @@ def _recover_budgeted_response(
             details.get("temperature") != temperature
             or details.get("request_fingerprint") != expected
         ):
+            # This settled answer belongs to a different request in the
+            # same job budget: keep scanning for one that matches the
+            # current request, and if none does return None so chat()
+            # reserves and sends a fresh attempt (#2265).
+            continue
+        content = details.get("response_content")
+        if details.get("attestation_valid") is not True or not isinstance(content, str):
             raise SpendAttemptUnsettled(
-                "settled response belongs to a different request; refusing reuse",
+                "settled attempt lacks verified serving attestation",
                 recoverable=False,
             )
         return content
-    return content
+    return None
 
 
 def chat(
