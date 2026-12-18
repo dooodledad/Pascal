@@ -2314,7 +2314,7 @@ def test_run_once_duplicate_follow_up_clears_mark_and_claims_ready_2274(
     # dedupes (created is False).
     first = worker._enqueue_follow_up(follow, "leash")
     assert first, "the pre-recorded enqueue must have created the row"
-    worker._follow_up = (follow, "leash")
+    worker._follow_up = [(follow, "leash")]
     result = worker.run_once(worker_id="test", now=now)
     # No early return: the dead-letter replacement is claimed this tick
     # instead of waiting for the next scan (and behind its takeover ramp).
@@ -2358,7 +2358,60 @@ def test_enqueue_follow_up_reports_a_failed_store_call_distinctly(tmp_path):
     worker.store.enqueue_review = boom
     assert worker._enqueue_follow_up(follow, "leash") is None
     # The mark is kept for the next tick.
-    assert worker._follow_up == (follow, "leash")
+    assert worker._follow_up == [(follow, "leash")]
+
+
+def test_failed_follow_up_enqueues_keep_every_pending_head_2329(tmp_path):
+    """Regression #2329: a second failed follow-up mark must not be
+    silently dropped because a previous mark already occupied the
+    single retry slot; both heads are retried and cleared on success."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, StatusGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=True,
+    )
+    first = {
+        "repo": "owner/repo",
+        "number": 17,
+        "head_sha": "a" * 40,
+        "installation_id": 3,
+        "pass_mode": "single",
+        "allow_draft": False,
+        "first_seen": 1.0,
+        "nonce": "first",
+    }
+    second = {**first, "number": 18, "head_sha": "b" * 40, "nonce": "second"}
+
+    real_enqueue = store.enqueue_review
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("synthetic ledger failure")
+
+    store.enqueue_review = boom
+    assert worker._enqueue_follow_up(first, "leash") is None
+    assert worker._enqueue_follow_up(second, "attempt_hold") is None
+    assert [f["nonce"] for f, _ in worker._follow_up] == ["first", "second"]
+
+    store.enqueue_review = real_enqueue
+    ready = worker._retry_follow_ups()
+    assert len(ready) == 2
+    assert worker._follow_up == []
+    with sqlite3.connect(store.path) as conn:
+        ids = conn.execute(
+            "SELECT delivery_id FROM webhook_deliveries "
+            "WHERE delivery_id LIKE 'takeover:%'"
+        ).fetchall()
+    assert sorted(i for (i,) in ids) == sorted(
+        [
+            f"takeover:owner/repo#17:{'a' * 40}:first",
+            f"takeover:owner/repo#18:{'b' * 40}:second",
+        ]
+    )
 
 
 def test_dead_lettered_head_is_offered_after_the_ramp(tmp_path):
@@ -8405,11 +8458,11 @@ def test_pending_follow_up_survives_a_tick_that_claims_a_job(tmp_path):
         "first_seen": 1.0,
         "nonce": lapped.job_id,
     }
-    worker._follow_up = (follow, "leash")
+    worker._follow_up = [(follow, "leash")]
     worker.run_once(worker_id="test")
     # The tick claimed `other`, so the mark was never delivered; it must
     # still be queued for the next tick.
-    assert worker._follow_up == (follow, "leash")
+    assert worker._follow_up == [(follow, "leash")]
 
 
 def test_reconcile_cursor_always_advances_for_any_carried_layout(tmp_path):

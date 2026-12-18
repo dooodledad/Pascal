@@ -761,8 +761,10 @@ class DeliveryWorker:
         self.comment_body = comment_body
         self.retention_days = retention_days
         self._last_retention_at: float | None = None
-        # A takeover the last claimed tick left for this one (#2101).
-        self._follow_up: tuple[dict, str] | None = None
+        # Takeovers a tick left undelivered for a later one (#2101/#2329).
+        # A list (not a single slot) so one failed enqueue cannot strand
+        # another head's mark.
+        self._follow_up: list[tuple[dict, str]] = []
         self._last_reconcile_at: float | None = None
         self._reconcile_cursor: int = 0
         self._reconcile_pair_failures: dict[tuple[str, int], int] = {}
@@ -818,11 +820,10 @@ class DeliveryWorker:
         self._record_heartbeat(worker_id, current)
         self._maybe_prune_retention(current)
         # #2101: a follow-up left by the previous tick means the
-        # incarnation it lapped is gone (see _launch_after_leash). It is
-        # cleared only once it has actually been (re)queued: a tick that
-        # claims a job, or that returns without reclaiming, must leave
-        # the mark in place for the next tick instead of dropping it.
-        follow_up = self._follow_up
+        # incarnation it lapped is gone (see _launch_after_leash). Marks
+        # are cleared only once actually (re)queued: a tick that claims
+        # a job, or that returns without reclaiming, must leave them in
+        # place for the next tick instead of dropping them.
         # #1822: a one-shot `--once` tick is "process one job and exit";
         # the reconciliation sweep's throttle is per-process, so every
         # short-lived process would incur a full repo listing/enqueue
@@ -867,19 +868,7 @@ class DeliveryWorker:
             # billed is held for one ramp; the others are claimed by this
             # very tick (reclaim=True), so the PR is not left waiting.
             ready = self._requeue_dead_letters(dead_lettered)
-            if follow_up is not None:
-                queued = self._enqueue_follow_up(*follow_up)
-                if queued is None:
-                    # The store call failed: keep the mark for the next
-                    # tick, but still claim whatever the dead-letter
-                    # requeue made ready (#2274).
-                    pass
-                else:
-                    # The mark is delivered (or already durably recorded
-                    # as a duplicate): clear it before the recursive
-                    # claim pass so the re-claimed row does not re-enqueue.
-                    self._follow_up = None
-                    ready.update(queued)
+            ready.update(self._retry_follow_ups())
             if ready:
                 # The head is queued again: claim it now, with the ramp
                 # left to the scan that would otherwise be behind it.
@@ -1056,10 +1045,35 @@ class DeliveryWorker:
                 reason,
                 exc,
             )
-            # Keep the mark: the next unclaimed tick retries it.
-            if self._follow_up is None:
-                self._follow_up = (follow, reason)
+            # Keep the mark: the next unclaimed tick retries it. Dedupe
+            # by head/nonce (the follow dict) so a retried failure does
+            # not enqueue the same mark twice, while a different head's
+            # mark is preserved rather than overwritten (#2329).
+            if not any(
+                existing_follow == follow for existing_follow, _ in self._follow_up
+            ):
+                self._follow_up.append((follow, reason))
             return None
+
+    def _retry_follow_ups(self) -> set[str]:
+        """Re-enqueue every pending follow-up; keep only failed marks.
+
+        Returns the job ids newly made ready. A mark the store already
+        durably recorded is delivered and cleared too (#2274); a failed
+        one stays for the next unclaimed tick without blocking the rest.
+        """
+        ready: set[str] = set()
+        for mark in list(self._follow_up):
+            queued = self._enqueue_follow_up(*mark)
+            if queued is None:
+                continue
+            # The mark is delivered (or already durably recorded as a
+            # duplicate): clear it before the recursive claim pass so
+            # the re-claimed row does not re-enqueue.
+            if mark in self._follow_up:
+                self._follow_up.remove(mark)
+            ready.update(queued)
+        return ready
 
     def _record_heartbeat(self, worker_id: str, now: float) -> None:
         """Refresh this worker's liveness row (#568).
