@@ -1727,3 +1727,19 @@ def test_build_payload_files_preserves_non_lf_line_separators_in_source_context(
     assert len(payload) == 1
     assert payload[0]["source_context"] == ctx
     assert len(payload[0]["source_context"].split("\n")) == len(ctx.split("\n"))
+
+
+def test_cap_patch_chars_digit_count_edge_keeps_trailing_content_1931():
+    """Regression #1931 review: the digit-count overflow trim must strip
+    only the terminator sep re-adds, not content CR/LF bytes."""
+    from engine.prompt import _cap_patch_chars
+
+    # CRLF terminator is 2 bytes while reserve counts 1: the result
+    # overflows by one byte and hits the trim path. The kept body's
+    # own trailing CR (a \r\r\n line) must survive.
+    lines = ["a" * 3 + "\r\r\n", "+" + "x" * 200 + "\r\n", "tail\r\n"]
+    patch = "".join(lines)
+    capped = _cap_patch_chars(patch, 60)
+    assert capped.startswith("aaa\r\r\n+")
+    assert len(capped.encode("utf-8")) <= 60
+    assert "... [truncated" in capped

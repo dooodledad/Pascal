@@ -592,9 +592,13 @@ def _cap_patch_chars(patch: str, char_cap: int) -> str:
     if _utf8_len(result) + _utf8_len(sep) + marker_bytes > char_cap:
         # Marker larger than the estimate (digit-count edge): trim
         # the last kept line's tail so the marker still fits.
-        result = _utf8_prefix(
-            result, max(char_cap - _utf8_len(sep) - marker_bytes, 0)
-        ).rstrip("\r\n")
+        result = _utf8_prefix(result, max(char_cap - _utf8_len(sep) - marker_bytes, 0))
+        # Strip exactly the terminator that `sep` re-adds, never
+        # trailing content bytes: a kept body may legitimately end in
+        # `\r` (e.g. a `\r\r\n` line), and rstrip("\r\n") would eat
+        # it (#1931 review).
+        if result.endswith(sep):
+            result = result[: -len(sep)]
     return result + sep + marker
 
 
