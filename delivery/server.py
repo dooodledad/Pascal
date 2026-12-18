@@ -287,16 +287,16 @@ def _set_env_model(env_path: str | Path, model: str) -> None:
             out[-1] += last_terminator
         out.append(f"REVIEW_MODEL={model}{last_terminator}")
     path.parent.mkdir(parents=True, exist_ok=True)
-    # #1632: os.replace below severs hardlinks, so another link name to
-    # the same .env inode would silently keep the old REVIEW_MODEL
-    # while this save reported success. A hardlinked file cannot be
-    # swapped atomically without breaking the link, so overwrite the
-    # inode in place (truncate + write + fsync) to preserve the link.
+    # #1632/#2176: os.replace below severs hardlinks and replaces a
+    # symlinked .env itself, so either link type would silently keep the
+    # old REVIEW_MODEL while this save reported success. A linked file
+    # cannot be swapped atomically without breaking the link, so
+    # overwrite in place (truncate + write + fsync) to preserve it.
     try:
-        hardlinked = path.exists() and path.stat().st_nlink > 1
+        linked = path.is_symlink() or (path.exists() and path.stat().st_nlink > 1)
     except OSError:
-        hardlinked = False
-    if hardlinked:
+        linked = False
+    if linked:
         with open(path, "w", encoding="utf-8", newline="") as fh:
             fh.write("".join(out))
             fh.flush()

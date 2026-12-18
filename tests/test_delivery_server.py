@@ -1483,3 +1483,20 @@ def test_server_sanitizes_control_chars_in_logged_requestline(tmp_path, caplog):
             assert "\r" not in m
     finally:
         server.server_close()
+
+
+def test_set_env_model_preserves_symlinked_env(tmp_path):
+    """Regression #2176: os.replace replaced a symlinked .env with a
+    regular file and left the link target's REVIEW_MODEL stale; the save
+    must write through the link instead."""
+    from delivery.server import _set_env_model
+
+    real = tmp_path / "real.env"
+    real.write_text("REVIEW_MODEL=old-model\n")
+    link = tmp_path / ".env"
+    link.symlink_to(real)
+
+    _set_env_model(link, "new-model")
+
+    assert link.is_symlink()
+    assert real.read_text() == "REVIEW_MODEL=new-model\n"
