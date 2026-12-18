@@ -394,6 +394,10 @@ def test_parse_linked_issue_numbers_container_prefixed_fences_2321():
     assert parse_linked_issue_numbers("> ```\n> Closes #42\n\n> ```\n\nFixes #43") == [
         43
     ]
+    # Up to three spaces of indentation before an unterminated opener
+    # still count (the container-stripping must not lose that allowance).
+    for indent in ("", " ", "  ", "   "):
+        assert parse_linked_issue_numbers(f"{indent}```\nCloses #42") == []
 
 
 def test_parse_linked_issue_numbers_tilde_fence_needs_at_least_opener_run_2290():

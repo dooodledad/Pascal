@@ -397,9 +397,11 @@ def _blank_unterminated_fences(text: str) -> str:
         line_text = text[line_start:line_end]
         content, container = _split_container(line_text)
         content_start = line_start + len(line_text) - len(content)
+        indent = text[content_start : m.start()]
         opener = _fence_opener(line_text)
         valid_opener = (
-            m.start() == content_start
+            len(indent) <= 3
+            and indent.strip(" ") == ""
             and opener is not None
             and opener == (run[0], len(run))
         )
