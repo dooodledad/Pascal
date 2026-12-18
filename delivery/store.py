@@ -4474,6 +4474,13 @@ class DeliveryStore:
                     timestamp = _json_number(created_at)
                     if timestamp is None:
                         continue
+                    # #2356: a corrupt TEXT number row (SQLite CHECK
+                    # 'abc' > 0 is true) must not enter `newest` — the
+                    # sort's tie-breaker compares numbers and raised a
+                    # raw TypeError against the int keys.
+                    number = _json_number(number)
+                    if not isinstance(number, int) or number <= 0:
+                        continue
                     # Finish the full timestamp cohort before picking ties.
                     if cutoff is not None and timestamp < cutoff:
                         window_complete = True
@@ -4497,7 +4504,13 @@ class DeliveryStore:
                 "GROUP BY j.number ORDER BY MAX(r.created_at) DESC, j.number LIMIT ?",
                 (repo, limit),
             ).fetchall()
-        return [row[0] for row in rows]
+        # #2356: the fallback path returns the same list[int] contract —
+        # a corrupt TEXT number row is skipped, not leaked to callers.
+        return [
+            number
+            for (number,) in rows
+            if isinstance(number, int) and not isinstance(number, bool) and number > 0
+        ]
 
     def previous_review_result(
         self, repo: str, number: int, *, exclude_head_sha: str

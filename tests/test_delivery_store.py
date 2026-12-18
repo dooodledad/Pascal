@@ -6236,3 +6236,25 @@ def test_parse_reconcile_head_key_rejects_int64_overflow_number(tmp_path):
     # still queued, so its replay is a pure dedupe no-op (pinned exactly,
     # not just "does not raise").
     assert store.reconcile_noop_delivery_ids([(did, "b" * 64)], now=100000.0) == {did}
+
+
+def test_recent_posted_numbers_skips_corrupt_text_number(tmp_path):
+    """Regression #2356: a corrupt TEXT review_jobs.number (SQLite CHECK
+    'abc' > 0 is true) entered the walk's `newest` dict and crashed the
+    tie-break sort with a raw TypeError, disabling reaction polling."""
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    _seed_posted_numbers(
+        store,
+        [
+            ("owner/repo", 1, 10, "posted"),
+            ("owner/repo", 2, 10, "posted"),  # same timestamp: tie-break sort
+            ("owner/repo", 3, 20, "posted"),
+        ],
+    )
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE review_jobs SET number = 'abc' WHERE job_id = '1'")
+        conn.commit()
+    assert store.recent_posted_numbers("owner/repo", limit=2) == [3, 1]
+    # The fallback (SQL) path keeps the same int-only contract.
+    assert store.recent_posted_numbers("owner/repo", limit=300) == [3, 1]
