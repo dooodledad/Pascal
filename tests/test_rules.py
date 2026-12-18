@@ -954,9 +954,7 @@ def test_fetch_repo_rules_budgets_rule_text_in_utf8_bytes_2094():
             "AGENTS.md": "中" * 5000,
         }
     )
-    _config, rules, _contracts = fetch_repo_rules(
-        github, "owner/repo", BASE_SHA, 3
-    )
+    _config, rules, _contracts = fetch_repo_rules(github, "owner/repo", BASE_SHA, 3)
     assert rules
     assert sum(_utf8_len(r.text) for r in rules) <= MAX_RULES_TOTAL_CHARS
     assert all(r.truncated for r in rules)

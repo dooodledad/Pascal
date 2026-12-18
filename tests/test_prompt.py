@@ -1766,9 +1766,7 @@ def test_prompt_boundary_channels_use_utf8_byte_budgets_2094():
     )
     assert rules
     assert all(_utf8_len(e["text"]) <= MAX_RULE_TEXT_CHARS for e in rules)
-    charged = sum(
-        _utf8_len(e["text"]) + _utf8_len(e["source"]) for e in rules
-    )
+    charged = sum(_utf8_len(e["text"]) + _utf8_len(e["source"]) for e in rules)
     assert charged <= MAX_RULES_TOTAL_CHARS
     assert all(e.get("truncated") for e in rules)
     assert all("中" in e["text"] for e in rules)

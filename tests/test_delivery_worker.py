@@ -8058,12 +8058,7 @@ def test_feedback_memory_and_cross_repo_budget_cjk_in_utf8_bytes_2094(
     )
     entries = worker._feedback_memory(claim)
     assert entries
-    assert (
-        sum(
-            _utf8_len(json.dumps(e, ensure_ascii=False)) for e in entries
-        )
-        <= 2000
-    )
+    assert sum(_utf8_len(json.dumps(e, ensure_ascii=False)) for e in entries) <= 2000
 
     store2 = DeliveryStore(tmp_path / "delivery2.sqlite3")
     _job(store2)
@@ -8071,9 +8066,7 @@ def test_feedback_memory_and_cross_repo_budget_cjk_in_utf8_bytes_2094(
 
     class CjkHitsGitHub(RepoRulesGitHub):
         def search_code(self, repo, query, installation_id):
-            return [
-                {"path": "src/caller.py", "snippet": "中" * 100} for _ in range(3)
-            ]
+            return [{"path": "src/caller.py", "snippet": "中" * 100} for _ in range(3)]
 
     github = CjkHitsGitHub(
         files={".pascal/review.toml": 'linked_repos = ["owner/sibling"]\n'},
@@ -8090,9 +8083,4 @@ def test_feedback_memory_and_cross_repo_budget_cjk_in_utf8_bytes_2094(
     assert result is not None and result["status"] == "dry_run"
     contracts = captured["pr"]["contracts"]
     assert contracts
-    assert (
-        sum(
-            _utf8_len(json.dumps(c, ensure_ascii=False)) for c in contracts
-        )
-        <= 4000
-    )
+    assert sum(_utf8_len(json.dumps(c, ensure_ascii=False)) for c in contracts) <= 4000

@@ -368,9 +368,7 @@ def test_fetch_linked_issues_budgets_body_in_utf8_bytes_2094():
         def get_issue(self, repo, number, installation_id):
             return {"number": number, "title": "t", "body": "中" * 4000}
 
-    fetched = fetch_linked_issues(
-        GitHub(), "owner/repo", [1, 2, 3], 3
-    )
+    fetched = fetch_linked_issues(GitHub(), "owner/repo", [1, 2, 3], 3)
     assert fetched
     assert sum(_utf8_len(f["body"]) for f in fetched) <= MAX_LINKED_TOTAL_CHARS
     assert all(f["body"].encode("utf-8").decode("utf-8") == f["body"] for f in fetched)
@@ -391,9 +389,7 @@ def test_fetch_linked_issues_charges_title_and_overhead_to_budget_2094():
 
     fetched = fetch_linked_issues(GitHub(), "owner/repo", [1, 2, 3], 3)
     assert fetched
-    total = sum(
-        _utf8_len(json.dumps(entry, ensure_ascii=False)) for entry in fetched
-    )
+    total = sum(_utf8_len(json.dumps(entry, ensure_ascii=False)) for entry in fetched)
     assert total <= MAX_LINKED_TOTAL_CHARS
     for entry in fetched:
         assert _utf8_len(entry["title"]) <= MAX_LINKED_TOTAL_CHARS
@@ -411,9 +407,7 @@ def test_fetch_linked_issues_title_only_fits_tiny_budget_2094():
         def get_issue(self, repo, number, installation_id):
             return {"number": number, "title": "A" * 500, "body": "b"}
 
-    fetched = fetch_linked_issues(
-        GitHub(), "owner/repo", [1], 3, total_chars=120
-    )
+    fetched = fetch_linked_issues(GitHub(), "owner/repo", [1], 3, total_chars=120)
     assert len(fetched) == 1
     assert len(fetched[0]["title"]) < 120
     assert _utf8_len(json.dumps(fetched[0], ensure_ascii=False)) <= 120
@@ -438,9 +432,9 @@ def test_fetch_linked_issues_charges_oversized_state_2094():
 
     fetched = fetch_linked_issues(GitHub(), "owner/repo", [1, 2], 3)
     assert fetched
-    total = sum(
-        _utf8_len(json.dumps(entry, ensure_ascii=False)) for entry in fetched
-    )
+    total = sum(_utf8_len(json.dumps(entry, ensure_ascii=False)) for entry in fetched)
     assert total <= MAX_LINKED_TOTAL_CHARS
     for entry in fetched:
-        assert _utf8_len(json.dumps(entry, ensure_ascii=False)) <= MAX_LINKED_TOTAL_CHARS
+        assert (
+            _utf8_len(json.dumps(entry, ensure_ascii=False)) <= MAX_LINKED_TOTAL_CHARS
+        )

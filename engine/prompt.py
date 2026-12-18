@@ -797,9 +797,7 @@ def _rules_payload(rules: list | None) -> list[dict]:
         # budget, not just text — source/severity/paths are part of the
         # serialized payload too (100x500 paths per rule x many rules
         # could otherwise reach megabytes under a 24k text-only budget).
-        non_text = _utf8_len(entry["source"]) + _utf8_len(
-            entry.get("severity", "")
-        )
+        non_text = _utf8_len(entry["source"]) + _utf8_len(entry.get("severity", ""))
         non_text += sum(_utf8_len(p) for p in entry.get("paths", ()))
         if non_text >= remaining:
             continue
