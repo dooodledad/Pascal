@@ -109,6 +109,13 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     if args.format == "csv":
+        # #1578: an ASCII stdout (PYTHONIOENCODING=ascii / LC_ALL=C)
+        # crashed with UnicodeEncodeError mid-CSV on a non-ASCII repo
+        # name. Escape unencodable characters like the JSON arm does.
+        try:
+            sys.stdout.reconfigure(errors="backslashreplace")
+        except (AttributeError, ValueError):
+            pass
         writer = csv.DictWriter(
             sys.stdout,
             fieldnames=[

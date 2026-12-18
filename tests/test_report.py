@@ -340,6 +340,52 @@ def test_report_cli_since_days_filter(tmp_path, capsys):
     assert payload["total_jobs"] == 2
 
 
+def test_report_csv_handles_non_ascii_repo_under_ascii_stdout_1578(monkeypatch):
+    """Regression #1578: under an ASCII stdout the CSV arm crashed with
+    UnicodeEncodeError mid-output on a non-ASCII repo name while the
+    JSON arm escaped it. The CSV arm must escape unencodable chars."""
+    import io
+
+    metrics = {
+        "repos": [
+            {
+                "repo": "café/repo",
+                "jobs": 1,
+                "completed": 1,
+                "posted_reviews": 1,
+                "findings_total": 0,
+                "findings_by_severity": {
+                    "blocker": 0,
+                    "major": 0,
+                    "minor": 0,
+                    "nit": 0,
+                    "unknown": 0,
+                },
+                "cost_usd": 0.0,
+            }
+        ]
+    }
+
+    class FakeStore:
+        def __init__(self, *a, **k):
+            pass
+
+        def review_metrics(self, since=None):
+            return metrics
+
+    monkeypatch.setattr(report_mod, "DeliveryStore", FakeStore)
+    buf = io.BytesIO()
+    out = io.TextIOWrapper(buf, encoding="ascii", errors="strict", write_through=True)
+    monkeypatch.setattr(report_mod.sys, "stdout", out)
+    try:
+        assert report_mod.main(["--db", "ignored.sqlite3", "--format", "csv"]) == 0
+        out.flush()
+    finally:
+        out.detach()
+    text = buf.getvalue().decode("ascii")
+    assert "caf\\xe9/repo" in text
+
+
 def test_reads_the_ledger_named_in_dotenv(tmp_path, monkeypatch, capsys):
     """The worker reads .env, so a ledger named there must be the one reported on."""
     monkeypatch.chdir(tmp_path)
