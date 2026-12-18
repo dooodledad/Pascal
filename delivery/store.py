@@ -1177,8 +1177,7 @@ class DeliveryStore:
                 # the row it replaces), so a duplicate index is a plain
                 # superset of it and always goes.
                 _has_partial_head = any(
-                    row[1] == "idx_review_jobs_head"
-                    and _index_cols(row[1]) == _five
+                    row[1] == "idx_review_jobs_head" and _index_cols(row[1]) == _five
                     for row in conn.execute("PRAGMA index_list(review_jobs)")
                 )
                 needs_converge = _has_uq_dup and (
