@@ -1824,3 +1824,21 @@ def test_bounded_repr_shared_helper_contract():
         "<unrepresentable value>"
     )
     assert bounded_repr(_DeepRepr()) == "<_DeepRepr>"
+
+
+def test_python_entrypoint_var_documented_as_process_env_only_1581():
+    """Regression #1581: the entrypoint reads PYTHON (used to launch
+    both server and worker) but it was missing from both .env.example
+    and the README configuration table."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    readme = (root / "README.md").read_text()
+    env = (root / ".env.example").read_text()
+    row = next(line for line in readme.splitlines() if line.startswith("| `PYTHON` |"))
+    assert "process-env only" in row
+    assert "docker run -e PYTHON" in row
+    env_block = env.split("# --- Container entrypoint (Docker only) ---", 1)[1]
+    assert "PYTHON" in env_block
+    assert "Process-env only" in env_block
+    assert "docker run -e PYTHON" in env_block
