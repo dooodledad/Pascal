@@ -287,7 +287,11 @@ def _parse_reconcile_head_key(delivery_id: str):
     ):
         return None
     number = int(number_part)
-    if number <= 0:
+    if not 0 < number <= _SQLITE_INT64_MAX:
+        # #2355: a 20-digit #N (stored via an attacker-supplied
+        # X-GitHub-Delivery header carrying the reconcile: prefix) must
+        # degrade to None like every other malformed shape — binding it
+        # into a SQLite query raises a raw OverflowError.
         return None
     parts = repo.split("/")
     if (

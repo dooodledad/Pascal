@@ -6210,3 +6210,29 @@ def test_has_other_prompt_version_jobs_validates_arguments(tmp_path):
         with pytest.raises(ValueError):
             store.has_other_prompt_version_jobs(*args)
     assert store.has_other_prompt_version_jobs("o/r", 1, head, "v15") is False
+
+
+def test_parse_reconcile_head_key_rejects_int64_overflow_number(tmp_path):
+    """Regression #2355: a stored reconcile: id with a 20-digit #N passed
+    the parser and was bound into a SQLite query, raising a raw
+    OverflowError out of reconcile_noop_delivery_ids."""
+    from delivery.store import _parse_reconcile_head_key
+
+    sha = "a" * 40
+    did = f"reconcile:o/r#{'9' * 20}:{sha}:v16"
+    assert _parse_reconcile_head_key(did) is None
+    store = DeliveryStore(tmp_path / "s.sqlite3")
+    store.enqueue_review(
+        delivery_id=did,
+        payload_sha256="b" * 64,
+        repo="o/r",
+        number=1,
+        head_sha=sha,
+        installation_id=1,
+        prompt_version="v16",
+        pass_mode="single",
+    )
+    # Must not raise; the pre-check answers for the head it can resolve.
+    assert isinstance(
+        store.reconcile_noop_delivery_ids([(did, "b" * 64)], now=100000.0), set
+    )
