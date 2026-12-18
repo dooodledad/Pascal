@@ -5729,6 +5729,32 @@ def test_recent_jobs_coerces_invalid_utf8_text_columns(tmp_path, column):
     json.dumps(rows, allow_nan=False)
 
 
+def test_recent_jobs_rejects_overflowing_result_json_float_1544(tmp_path):
+    """Regression #1544: a legacy result_json containing the valid JSON
+    number 1e999 parsed to inf and emitted bare Infinity, which JSON.parse
+    rejects — poisoning the whole history payload. The overflowing float
+    literal now makes the result read as corrupt (None) instead."""
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    job = _enqueue(store)
+    store.save_review_result(job.job_id, "marker-1", {"comments": []})
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "UPDATE review_results SET result_json = ? WHERE job_id = ?",
+            (
+                '{"comments":[{"path":"a.py","line":1e999,"body":"x","score":1}]}',
+                job.job_id,
+            ),
+        )
+        conn.commit()
+
+    rows = store.recent_jobs(limit=1)
+    assert len(rows) == 1
+    assert rows[0]["comments"] == []
+    json.dumps(rows, allow_nan=False)
+    assert store.get_review_result(job.job_id)["result"] is None
+
+
 @pytest.mark.parametrize("expr", ["?", "CAST(x'fffe' AS TEXT)"])
 def test_recent_jobs_survives_blob_or_bad_utf8_result_json(tmp_path, expr):
     """Regression #1643: BLOB / invalid-UTF-8 result_json must not crash

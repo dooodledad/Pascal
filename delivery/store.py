@@ -216,20 +216,35 @@ def _loads_spend_details(raw) -> dict:
     return parsed if isinstance(parsed, dict) else {}
 
 
+def _finite_json_float(text: str) -> float:
+    """Parse a JSON float token, rejecting values that overflow to inf (#1544).
+
+    ``1e999`` is valid JSON syntax but Python's float() overflows it to
+    infinity; serializing that back emits bare ``Infinity``, which the
+    dashboard's ``JSON.parse`` rejects. Raising ValueError makes the
+    tolerant result_json reader treat the row as corrupt instead.
+    """
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float {text!r}")
+    return value
+
+
 def _loads_result_json(raw):
     """Tolerant parse of persisted review_results.result_json (#1246).
 
     Rows this process wrote are always well-formed (allow_nan=False
     dumps), but legacy/hand-seeded/migrated rows need not be: invalid
-    syntax, deep nesting (RecursionError), and >4300-digit ints
-    (plain ValueError) all read as None — a non-dict sentinel. The
+    syntax, deep nesting (RecursionError), >4300-digit ints
+    (plain ValueError), and exponent-overflow floats like 1e999 (#1544)
+    all read as None — a non-dict sentinel. The
     aggregate readers (review_metrics/finding_clusters/recent_jobs)
     already skip non-dict payloads; the comment readers return
     []/None; and get_review_result surfaces the sentinel into
     _resume's #1076 guard, which terminal-blocks the corrupt row
     instead of burning every attempt re-reading it. Never raises."""
     try:
-        return json.loads(raw)
+        return json.loads(raw, parse_float=_finite_json_float)
     except (TypeError, ValueError, RecursionError):
         return None
 
