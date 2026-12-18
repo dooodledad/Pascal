@@ -6,6 +6,7 @@ import sqlite3
 import sys
 import threading
 import time
+from contextlib import closing
 from email.message import Message
 from typing import cast
 from urllib.error import HTTPError, URLError
@@ -7539,7 +7540,15 @@ def test_pagination_bound_list_files_conflict_uses_retry_path(tmp_path, monkeypa
         dry_run=False,
     )
     result = worker.run_once(worker_id="test", now=time.time())
-    assert result is not None and result["status"] == "retry_later", result
+    assert result is not None and result["status"] == "failed", result
+    assert "3000-file page bound" in result.get("reason", ""), result
+    assert "review result is immutable" in result.get("reason", ""), result
+    with closing(store._connect()) as conn:
+        state = conn.execute(
+            "SELECT state FROM review_jobs WHERE job_id = ?", (result["job_id"],)
+        ).fetchone()[0]
+    assert state == "failed"
+    assert store.claim_next(worker_id="next") is None
 
 
 def test_worker_blocks_deterministically_on_pagination_bound_in_list_reviews(
@@ -7618,8 +7627,16 @@ def test_pagination_bound_block_conflict_uses_retry_path(tmp_path, monkeypatch):
     github.list_reviews = bounded_reviews
     monkeypatch.setattr(store, "block_review_result", conflicting_block)
     second = worker.run_once(worker_id="second", now=now + 11)
-    assert second is not None and second["status"] == "retry_later", second
+    assert second is not None and second["status"] == "failed", second
+    assert "3000-review page bound" in second.get("reason", ""), second
+    assert "review result cannot be blocked" in second.get("reason", ""), second
     assert store.get_review_result(job.job_id)["state"] == "posting"
+    with closing(store._connect()) as conn:
+        state = conn.execute(
+            "SELECT state FROM review_jobs WHERE job_id = ?", (job.job_id,)
+        ).fetchone()[0]
+    assert state == "failed"
+    assert store.claim_next(worker_id="next", now=now + 12) is None
 
 
 def test_reconcile_survives_corrupt_mixed_installation_ids(tmp_path, monkeypatch, caplog):

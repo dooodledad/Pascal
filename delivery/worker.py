@@ -251,6 +251,7 @@ _NOT_HANDED_ON_REASONS = frozenset(
         "spend attempt unsettled",
     }
 )
+)
 
 
 _MAX_POLL_SECONDS = 3600.0
@@ -2284,6 +2285,10 @@ class DeliveryWorker:
             reason = result.get("reason")
             detail = f": {reason}" if isinstance(reason, str) and reason else ""
             self._post_review_status(claim, "failure", f"Pascal review blocked{detail}")
+        elif status == "failed":
+            reason = result.get("reason")
+            detail = f": {reason}" if isinstance(reason, str) and reason else ""
+            self._post_review_status(claim, "failure", f"Pascal review failed{detail}")
         elif status == "skipped":
             self._post_review_status(
                 claim, "success", "Pascal review skipped by repo config"
@@ -2535,15 +2540,25 @@ class DeliveryWorker:
                 )
             except SpendSettlementConflict as conflict:
                 # #1803 review: a conflict means the stored result cannot
-                # truthfully be marked blocked; propagate to the existing
-                # retry path instead of finishing the job blocked while
-                # the store says otherwise.
+                # truthfully be marked blocked. The condition is permanent
+                # (the page bound never shrinks), so falling through to
+                # the generic retry path would burn every attempt and
+                # dead-letter with no cause. Finish the job failed with
+                # the conflict + bound in the reason; the stored result
+                # stays untouched so the store and job never disagree.
                 logger.warning(
                     "pagination-bound block conflict for %s: %s",
                     claim.job_id,
                     conflict,
                 )
-                raise
+                failure = f"{reason} (block conflict: {conflict})"
+                if not self._finish(claim, now=now, state="failed"):
+                    return {"job_id": claim.job_id, "status": "lease_lost"}
+                return {
+                    "job_id": claim.job_id,
+                    "status": "failed",
+                    "reason": failure,
+                }
             if not self._finish(claim, now=now, state="blocked"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "blocked", "reason": reason}
@@ -3318,16 +3333,24 @@ class DeliveryWorker:
                 self.store.block_review_result(claim.job_id, marker, reason)
             except SpendSettlementConflict as conflict:
                 # #1803 review: a marker/state/reason conflict means the
-                # stored result cannot truthfully be marked blocked.
-                # Propagate to the existing retry path instead of
-                # finishing the job blocked while the store says
-                # otherwise (and log the mismatch).
+                # stored result cannot truthfully be marked blocked. The
+                # review-list bound is permanent for this PR, so do not
+                # fall through to retry_later (burning every attempt);
+                # finish the job failed naming the bound and conflict
+                # while leaving the stored result untouched.
                 logger.warning(
                     "pagination-bound block conflict for %s: %s",
                     claim.job_id,
                     conflict,
                 )
-                raise
+                failure = f"{reason} (block conflict: {conflict})"
+                if not self._finish(claim, now=now, state="failed"):
+                    return {"job_id": claim.job_id, "status": "lease_lost"}
+                return {
+                    "job_id": claim.job_id,
+                    "status": "failed",
+                    "reason": failure,
+                }
             if not self._finish(claim, now=now, state="blocked"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "blocked", "reason": reason}

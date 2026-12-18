@@ -3722,7 +3722,12 @@ class DeliveryStore:
             conn.close()
 
     def block_review_result(self, job_id: str, marker: str, reason: str) -> bool:
-        """Permanently prevent a second POST after an unresolved outcome."""
+        """Permanently prevent a second POST after an unresolved outcome.
+
+        ``reason`` must be byte-stable across attempts: a reclaim repeating
+        the block is idempotent only when it passes the exact same string;
+        any difference is a conflict (see #1803 review).
+        """
         if not isinstance(reason, str) or not reason.strip() or len(reason) > 2000:
             raise ValueError("blocking reason is required")
         if not isinstance(job_id, str):
