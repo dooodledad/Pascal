@@ -2114,9 +2114,10 @@ def test_to_comment_finding_field_alias_line_number():
     assert c2 is not None and c2.line == 0
 
 
-def test_to_comment_keeps_suggestion_only_and_reasoning_only_findings():
-    """#1605 review: the blank-title/body drop must not discard a finding
-    that still carries a usable suggestion or reasoning."""
+def test_to_comment_keeps_suggestion_only_and_drops_reasoning_only_findings():
+    """#1605 review + #2180: keep a suggestion-only finding, but a
+    reasoning-only finding posts only the bare header because the emitter
+    never renders reasoning, so drop it at the producer."""
     c = reviewer.to_comment(
         {"path": "a.py", "line": 10, "confidence": 0.9, "suggestion": "return None"}
     )
@@ -2124,7 +2125,7 @@ def test_to_comment_keeps_suggestion_only_and_reasoning_only_findings():
     c2 = reviewer.to_comment(
         {"path": "a.py", "line": 10, "confidence": 0.9, "reasoning": "why"}
     )
-    assert c2 is not None and c2.reasoning == "why"
+    assert c2 is None
     # Truly contentless still drops.
     assert (
         reviewer.to_comment(

@@ -348,3 +348,18 @@ def test_bool_float_and_unhashable_lines_never_reach_the_adapter():
         "dict-line",
     ]
     assert all(r["reason"] == "line_not_added" for r in rejected)
+
+
+def test_reasoning_only_finding_never_posts_bare_header():
+    """Regression #2180: to_comment -> build_inline_comments must not post
+    a contentless `**[minor/correctness] **` body for a reasoning-only
+    finding."""
+    from engine.reviewer import to_comment
+
+    comment = to_comment(
+        {"path": "src/a.py", "line": 1, "confidence": 0.9, "reasoning": "why"}
+    )
+    files = [{"filename": "src/a.py", "patch": "@@ -0,0 +1 @@\n+added"}]
+    assert comment is None
+    valid, _rejected = build_inline_comments([comment] if comment else [], files)
+    assert valid == []
