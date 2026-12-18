@@ -2620,6 +2620,28 @@ def test_worker_heartbeat_upserts_latest_and_validates(tmp_path):
         store.record_worker_heartbeat("worker-1", now=float("nan"))
 
 
+def test_renew_command_claim_rejects_non_finite_now_1546(tmp_path):
+    """Regression #1546: renew_command_claim accepted NaN/inf now — NaN
+    bound as NULL (nulling claimed_at, allowing duplicate execution) and
+    inf permanently lost the claim. Non-finite now must raise ValueError
+    like renew_lease."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    command_id = store.record_command(
+        repo="owner/repo",
+        number=17,
+        installation_id=3,
+        command="review",
+        actor="alice",
+        source_comment_id=42,
+    )
+    assert store.claim_command(command_id, "tok1", now=1000.0) is True
+    for bad in (float("nan"), float("inf"), float("-inf"), HUGE_INT):
+        with pytest.raises(ValueError):
+            store.renew_command_claim(command_id, "tok1", now=bad)
+    # Control: the claim is still intact and a finite renewal succeeds.
+    assert store.renew_command_claim(command_id, "tok1", now=1060.0) is True
+
+
 def test_delivery_store_expands_tilde_in_path(tmp_path, monkeypatch):
     """Regression #583: a ~/ ledger path was treated as a literal
     ./~/ directory in the cwd — server/worker from different cwds

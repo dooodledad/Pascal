@@ -4107,6 +4107,10 @@ class DeliveryStore:
         if not isinstance(command_id, str):
             return False
         current = time.time() if now is None else _to_float(now)
+        if not _is_finite(current):
+            # #1546: NaN binds as NULL (duplicate execution) and inf
+            # permanently loses the command; refuse like renew_lease.
+            raise ValueError("command renewal time must be finite")
         with closing(self._connect()) as conn:
             cursor = conn.execute(
                 "UPDATE pascal_commands SET claimed_at = ? "
