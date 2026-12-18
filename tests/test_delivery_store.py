@@ -6164,3 +6164,29 @@ def test_save_posted_review_result_rejects_int64_overflow(tmp_path):
         )
         is True
     )
+
+
+def test_parse_reconcile_head_key_rejects_non_ascii_digits(tmp_path):
+    """Regression #2347: the parser's contract is None for a malformed
+    id, but `str.isdigit()` accepted characters `int()` rejects ('²'
+    raised a raw ValueError) and Unicode decimal digits it silently
+    converted (resolving a different PR number)."""
+    from delivery.store import _parse_reconcile_head_key
+
+    sha = "a" * 40
+    assert (
+        _parse_reconcile_head_key(f"reconcile:owner/repo#\u00b2:{sha}:v16") is None
+    ), "superscript digits must not raise or resolve"
+    assert (
+        _parse_reconcile_head_key(f"reconcile:owner/repo#\u0661\u0662\u0663:{sha}:v16")
+        is None
+    ), "non-ASCII decimal digits must not resolve a different PR number"
+    assert _parse_reconcile_head_key(f"reconcile:owner/repo#123:{sha}:v16") == (
+        "owner/repo",
+        123,
+        sha,
+        "v16",
+    )
+    # Digest ids and foreign shapes still stay out.
+    assert _parse_reconcile_head_key("delivery-1") is None
+    assert _parse_reconcile_head_key("reconcile:owner/repo#17:notasha:v16") is None
