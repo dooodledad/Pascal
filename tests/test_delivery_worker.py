@@ -7540,7 +7540,7 @@ def test_pagination_bound_list_files_conflict_uses_retry_path(tmp_path, monkeypa
         dry_run=False,
     )
     result = worker.run_once(worker_id="test", now=time.time())
-    assert result is not None and result["status"] == "failed", result
+    assert result is not None and result["status"] == "bound_conflict", result
     assert "3000-file page bound" in result.get("reason", ""), result
     assert "review result is immutable" in result.get("reason", ""), result
     with closing(store._connect()) as conn:
@@ -7627,7 +7627,7 @@ def test_pagination_bound_block_conflict_uses_retry_path(tmp_path, monkeypatch):
     github.list_reviews = bounded_reviews
     monkeypatch.setattr(store, "block_review_result", conflicting_block)
     second = worker.run_once(worker_id="second", now=now + 11)
-    assert second is not None and second["status"] == "failed", second
+    assert second is not None and second["status"] == "bound_conflict", second
     assert "3000-review page bound" in second.get("reason", ""), second
     assert "review result cannot be blocked" in second.get("reason", ""), second
     assert store.get_review_result(job.job_id)["state"] == "posting"

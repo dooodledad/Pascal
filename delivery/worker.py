@@ -251,7 +251,11 @@ _NOT_HANDED_ON_REASONS = frozenset(
         "spend attempt unsettled",
     }
 )
-)
+# Worker-level terminal result for the permanent pagination-bound
+# store-conflict path (#1803). The job row is finished `failed`; this
+# distinct status (not `blocked`, so the #2101 hand-on never picks it
+# up) lets _post_result_status post exactly one bound reason.
+_BOUND_CONFLICT_STATUS = "bound_conflict"
 
 
 _MAX_POLL_SECONDS = 3600.0
@@ -2285,10 +2289,12 @@ class DeliveryWorker:
             reason = result.get("reason")
             detail = f": {reason}" if isinstance(reason, str) and reason else ""
             self._post_review_status(claim, "failure", f"Pascal review blocked{detail}")
-        elif status == "failed":
+        elif status == _BOUND_CONFLICT_STATUS:
             reason = result.get("reason")
             detail = f": {reason}" if isinstance(reason, str) and reason else ""
-            self._post_review_status(claim, "failure", f"Pascal review failed{detail}")
+            self._post_review_status(
+                claim, "failure", f"Pascal review blocked{detail}"
+            )
         elif status == "skipped":
             self._post_review_status(
                 claim, "success", "Pascal review skipped by repo config"
@@ -2556,7 +2562,7 @@ class DeliveryWorker:
                     return {"job_id": claim.job_id, "status": "lease_lost"}
                 return {
                     "job_id": claim.job_id,
-                    "status": "failed",
+                    "status": _BOUND_CONFLICT_STATUS,
                     "reason": failure,
                 }
             if not self._finish(claim, now=now, state="blocked"):
@@ -3348,7 +3354,7 @@ class DeliveryWorker:
                     return {"job_id": claim.job_id, "status": "lease_lost"}
                 return {
                     "job_id": claim.job_id,
-                    "status": "failed",
+                    "status": _BOUND_CONFLICT_STATUS,
                     "reason": failure,
                 }
             if not self._finish(claim, now=now, state="blocked"):
