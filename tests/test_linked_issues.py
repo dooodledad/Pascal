@@ -332,6 +332,20 @@ def test_parse_linked_issue_numbers_ignores_code_spans_fences_and_indented_block
     ) == [3]
 
 
+def test_parse_linked_issue_numbers_tab_indented_run_is_not_a_fence_2293():
+    """Regression #2293: a tab is 4-column indentation (CommonMark
+    §2.2), so a tab-prefixed run is an indented code line, not a fence
+    opener — accepting it blanked a real `Closes #1` between it and the
+    next run and left `Closes #2` (inside the unterminated fence) as
+    prose."""
+    assert parse_linked_issue_numbers("\t```\nCloses #1\n```\nCloses #2") == [1]
+    # A space-indented run IS still a fence opener (<=3 spaces).
+    assert parse_linked_issue_numbers(" ```\nCloses #1\n ```\nCloses #2") == [2]
+    # A tab-indented run is not a CLOSER either: it is indented code
+    # INSIDE the open fence, so the fence runs to EOF and swallows both.
+    assert parse_linked_issue_numbers("```\nCloses #1\n\t```\nCloses #2") == []
+
+
 def test_parse_linked_issue_numbers_linear_on_pathological_fence_runs():
     """Regression #1792/#1824: the fence passes must stay linear.
 

@@ -106,11 +106,16 @@ def _line_end(starts: list[int], index: int, length: int) -> int:
 def _fence_opener(line: str) -> tuple[str, int] | None:
     """(char, run length) when `line` opens a fence, else None.
 
-    At most three leading spaces/tabs, then >=3 backticks whose info
-    string holds no backtick, or >=3 tildes with any info string.
+    At most three leading SPACES, then >=3 backticks whose info string
+    holds no backtick, or >=3 tildes with any info string.
+
+    A tab is not fence indentation: it expands to the next multiple of
+    4 columns (CommonMark §2.2), so a tab-indented run is a 4-column
+    indented code line, and a fence opener accepted there blanked a
+    real closing reference (#2293).
     """
     i = 0
-    while i < 3 and i < len(line) and line[i] in " \t":
+    while i < 3 and i < len(line) and line[i] == " ":
         i += 1
     if i >= len(line) or line[i] not in "`~":
         return None
@@ -222,7 +227,10 @@ def _blank_fenced_blocks(text: str) -> str:
     """
     length = len(text)
     starts = _line_starts(text)
-    closers = _CloserIndex(text, starts, indent=" \t")
+    # Space-only indent (#2293): a tab-indented run is 4-column
+    # indented code, never a closing fence (CommonMark §4.5), matching
+    # `_blank_unterminated_fences`'s ` {0,3}` opener regex.
+    closers = _CloserIndex(text, starts, indent=" ")
     pieces: list[str] = []
     previous = 0
     index = 0
