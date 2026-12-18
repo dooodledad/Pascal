@@ -198,10 +198,22 @@ ATTEMPT_HOLD_S = 1200.0
 # The 4000s long-listing limit is the tightest bound GitHub enforces on
 # a delivery, so a retried redelivery can still arrive inside the hold.
 _TAKEOVER_RAMP_S = 1800.0
-# Outcomes of _run_claimed that already have a next pass on the same
-# job, so handing the head on would duplicate the work (#2101).
-_NO_TAKEOVER_STATUSES = frozenset(
-    {"post_uncertain", "retry_later", "blocked", "skipped", "posting"}
+# Work that ended for a reason a fresh review cannot change: a
+# merged/closed PR or a changed head, an unknown pass mode or prompt
+# version, a git host that rejected the whole review (400/401/403/404/
+# 422), and the deterministic pre-send refusals (budget, unpriceable
+# route, spend breach). Offering such a head again only repeats the
+# refusal, so it stays explicit-retry-only (#2101). A route refusal
+# that was *provably not sent* is reported with its own reason below and
+# is handed on: that is the #2098 transient chain.
+_NOT_HANDED_ON_REASONS = (
+    "PR head changed",
+    "unknown pass mode",
+    "unsupported prompt version",
+    "GitHub rejected review POST",
+    "budget exceeded",
+    "unpriceable route",
+    "spend attempt unsettled",
 )
 
 
@@ -827,15 +839,16 @@ class DeliveryWorker:
         return result
 
     def _launch_after_leash(self, claim: JobClaim, now: float, result: dict) -> None:
-        """Hand a head on after an incarnation that may have leaked (#2101).
+        """Hand a head on after an incarnation ended with nothing ahead.
 
-        A lease holder that vanished mid-send leaves a ``reserved`` row
-        nobody can vouch for. Normally it is aged into a scope where a
-        webhook redelivery prices it as an orphan (:data:`RESURRECTION_
-        ORPHAN_MIN_AGE_S`). But ``failed`` waits for the next event and
-        nothing ever arrives for a head nobody is looking at, so the PR
-        would keep a ``blocked`` status and an open reservation until
-        the PR is pushed to again.
+        A blocked incarnation has no next event: the head is superseded
+        (a newer push never comes back) and its delivery already
+        arrived, so only an aged sweep could ever retry it — and a
+        ``reserved`` row left by a lease holder that vanished mid-send
+        keeps the head out of the sweep's reach
+        (:data:`RESURRECTION_ORPHAN_MIN_AGE_S`) until it is priced as
+        an orphan. Without this, the PR keeps ``Pascal review blocked``
+        until it is pushed to again.
 
         The reclaimed head gets a takeover job (``spawn``): ``received_at``
         puts its delivery row outside the per-head unique tuple, while
@@ -850,10 +863,13 @@ class DeliveryWorker:
         """
         if self.dry_run or not claim.attempt:
             return
-        if result.get("status") in _NO_TAKEOVER_STATUSES:
-            # These get another pass on the same job: the claim scan's
-            # lease recovery (post_uncertain -> posting), the retry_later
-            # backoff, and the attempt hold's own re-queue.
+        # Only a block ends an incarnation; anything else (post_uncertain
+        # and posting get the claim scan's lease recovery, retry_later
+        # its backoff, skipped its result) already has a next pass on the
+        # same job, so handing the head on would duplicate the work.
+        if result.get("status") != "blocked":
+            return
+        if self._hand_ended(claim, result):
             return
         try:
             leftover = self.store.head_leftover(
@@ -869,12 +885,27 @@ class DeliveryWorker:
             return
         if leftover is None or not leftover["released_attempts"]:
             # Every attempt is accounted for: nothing can be priced
-            # twice, so the head can be offered again at once.
-            follow = _follow_from(claim)
+            # twice, so the head is offered again at once (a ramp origin
+            # of 0 is older than any bound).
+            follow = _follow_from(claim, first_seen=0.0)
         else:
             follow = _follow_from(claim, first_seen=now)
-        reason = (result.get("reason") or result.get("status") or "").split(":")[0]
-        self._enqueue_follow_up(follow, reason)
+        reason = str(result.get("reason") or result.get("status") or "")
+        self._enqueue_follow_up(follow, reason.split(":")[0] or "blocked")
+
+    def _hand_ended(self, claim: JobClaim, result: dict) -> bool:
+        """True when a block is about this head, not its transport.
+
+        A merged or closed PR, a changed head, an unknown pass mode or
+        prompt version, and a git host that rejected the whole review
+        (400/401/403/404/422) end the work for reasons a retry meets
+        again, so they stay explicit-retry-only (#2101). Every other
+        block is transport- or config-shaped and gets the head handed
+        on: the takeover is ramped when the last attempt may still be
+        billable, so a head whose refusal was deterministic is retried
+        once, not in a loop.
+        """
+        return str(result.get("reason") or "").startswith(_NOT_HANDED_ON_REASONS)
 
     def _enqueue_follow_up(self, follow: dict, reason: str) -> set[str]:
         """Queue one head as a takeover job.

@@ -1985,9 +1985,9 @@ def test_dead_lettered_head_is_offered_after_the_ramp(tmp_path):
     # of a plain claim scan for one interval and is offered after it.
     with sqlite3.connect(store.path) as conn:
         conn.execute(
-            "UPDATE review_jobs SET state = 'queued', lease_until = NULL "
-            "WHERE job_id != ?",
-            (job.job_id,),
+            "UPDATE review_jobs SET state = 'queued', lease_until = NULL, "
+            "received_at = ? WHERE job_id != ?",
+            (_time.time(), job.job_id),
         )
         conn.commit()
     assert worker.store.claim_next(
@@ -2251,7 +2251,85 @@ def test_worker_blocks_deterministic_budget_refusals_before_send(
         ),
     ]
     assert store.spend_state(job.job_id)["charged_usd"] == "0"
+    # A deterministic refusal stays explicit-retry-only: the blocked row
+    # is terminal and no takeover is queued for the head.
     assert store.claim_next(worker_id="next") is None
+
+
+def test_worker_hands_a_provably_not_sent_block_on_to_a_takeover(
+    tmp_path, monkeypatch
+):
+    """#2101: a head whose only attempts were refused before dispatch
+    (a 429 chain) is blocked and would never hear from GitHub again, so
+    it is offered again as a takeover — and claimed at once, because
+    nothing of it can be billed."""
+    import sqlite3
+
+    from engine.providers import UnpriceableRoute
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    github = StatusGitHub()
+
+    def refused(_pr, _settings, *, budget):
+        assert store.reserve_attempt(budget.job_id, "refused-1", "0.001")
+        assert store.release_attempt(
+            budget.job_id,
+            "refused-1",
+            proof="RateLimitError status=429",
+        )
+        raise UnpriceableRoute("route refused before dispatch")
+
+    monkeypatch.setattr("delivery.worker.review_pr", refused)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "blocked"
+    with sqlite3.connect(store.path) as conn:
+        takeover = conn.execute(
+            "SELECT j.job_id, j.state, j.attempt_count, "
+            "COALESCE(j.received_at, j.created_at) "
+            "FROM review_jobs j JOIN webhook_deliveries d ON d.job_id = j.job_id "
+            "WHERE d.delivery_id LIKE 'takeover:%'"
+        ).fetchall()
+    assert len(takeover) == 1 and takeover[0][1:3] == ("queued", 0)
+    assert takeover[0][0] != job.job_id
+    # The head has a released attempt, so its takeover is ramped (the
+    # reservation can still be priced as an orphan while it ages) ...
+    with sqlite3.connect(store.path) as conn:
+        ramp_origin = conn.execute(
+            "SELECT received_at FROM review_jobs WHERE job_id = ?",
+            (takeover[0][0],),
+        ).fetchone()[0]
+    assert ramp_origin is not None
+    assert (
+        store.claim_next(
+            worker_id="next",
+            now=time.time(),
+            takeover_not_before=ramp_origin - 1,
+        )
+        is None
+    )
+    # ... and once that interval is over the takeover is what runs.
+    with sqlite3.connect(store.path) as conn:
+        conn.execute(
+            "UPDATE review_jobs SET received_at = received_at - 1800 "
+            "WHERE job_id = ?",
+            (takeover[0][0],),
+        )
+        conn.commit()
+    claimed = store.claim_next(
+        worker_id="next",
+        now=time.time(),
+        takeover_not_before=ramp_origin - 1,
+    )
+    assert claimed is not None and claimed.job_id == takeover[0][0]
 
 
 def test_worker_posts_failure_status_for_dead_lettered_poison_job(
