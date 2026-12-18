@@ -376,6 +376,26 @@ def test_parse_linked_issue_numbers_inline_span_honours_backslash_escapes_2323()
     assert parse_linked_issue_numbers("\\\\`Closes #42` Fixes #43") == [43]
 
 
+def test_parse_linked_issue_numbers_container_prefixed_fences_2321():
+    """Regression #2321: a fenced block inside a list item or blockquote
+    is still a fence. Its content must not leak (phantom issue fetch),
+    and its closing fence line must not be misread as an unterminated
+    opener that blanks every real reference after it."""
+    from engine.linked_issues import parse_linked_issue_numbers
+
+    assert parse_linked_issue_numbers("- ```\n  Closes #42\n  ```\n\nFixes #43") == [43]
+    assert parse_linked_issue_numbers("* ```\n  Closes #42\n  ```\n\nFixes #43") == [43]
+    assert parse_linked_issue_numbers("1. ```\n   Closes #42\n   ```\n\nFixes #43") == [
+        43
+    ]
+    assert parse_linked_issue_numbers("- ~~~\n  Closes #42\n  ~~~\n\nFixes #43") == [43]
+    assert parse_linked_issue_numbers("- ```\nCloses #42\n```\n\nFixes #43") == [43]
+    assert parse_linked_issue_numbers("- ```\n  Closes #42\n  ```\n- Fixes #43") == [43]
+    assert parse_linked_issue_numbers("> ```\n> Closes #42\n\n> ```\n\nFixes #43") == [
+        43
+    ]
+
+
 def test_parse_linked_issue_numbers_tilde_fence_needs_at_least_opener_run_2290():
     """Regression #2290: a closing fence is at least as long as its
     opener for tildes too (CommonMark §4.5), so a 4-tilde line inside a

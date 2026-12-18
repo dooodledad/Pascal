@@ -152,6 +152,37 @@ def _blank_inline_spans(text: str) -> str:
 
 
 _FENCE_RUN_RE = re.compile(r"`{3,}|~{3,}")
+# Container prefixes (#2321): blockquote markers and list markers before
+# a fence line. A fence opened inside a container ("- ```", "> ```",
+# "1. ```") is still a fence; the scanners strip these prefixes before
+# testing for a fence opener/closer.
+_BLOCKQUOTE_PREFIX_RE = re.compile(r" {0,3}> ?")
+_LIST_MARKER_RE = re.compile(r" {0,3}(?:[-+*]|\d{1,9}[.)])(?:[ \t]+|$)")
+
+
+def _split_container(line: str) -> tuple[str, tuple[int, int]]:
+    """Strip blockquote/list container prefixes from a fence line.
+
+    Returns (remaining content, (quote_depth, list_depth)). Both prefixes
+    may nest (`> - ````); the depth pair identifies the container so a
+    closer is only matched for a compatible container (#2321).
+    """
+    quotes = 0
+    lists = 0
+    changed = True
+    while changed:
+        changed = False
+        match = _BLOCKQUOTE_PREFIX_RE.match(line)
+        if match is not None:
+            quotes += 1
+            line = line[match.end() :]
+            changed = True
+        match = _LIST_MARKER_RE.match(line)
+        if match is not None:
+            lists += 1
+            line = line[match.end() :]
+            changed = True
+    return line, (quotes, lists)
 
 
 def _line_starts(text: str) -> list[int]:
@@ -182,6 +213,7 @@ def _fence_opener(line: str) -> tuple[str, int] | None:
     indented code line, and a fence opener accepted there blanked a
     real closing reference (#2293).
     """
+    line, _ = _split_container(line)
     i = 0
     while i < 3 and i < len(line) and line[i] == " ":
         i += 1
@@ -209,6 +241,7 @@ def _fence_closer(line: str, indent: str) -> tuple[str, int] | None:
     """
     if line.endswith("\r"):
         line = line[:-1]
+    line, _ = _split_container(line)
     i = 0
     while i < 3 and i < len(line) and line[i] in indent:
         i += 1
@@ -238,8 +271,8 @@ class _CloserIndex:
 
     def __init__(self, text: str, starts: list[int], indent: str) -> None:
         length = len(text)
-        entries: dict[str, list[tuple[int, int]]] = {"`": [], "~": []}
-        longest = {"`": 0, "~": 0}
+        entries: dict[tuple[str, tuple[int, int]], list[tuple[int, int]]] = {}
+        longest: dict[tuple[str, tuple[int, int]], int] = {}
         for index, start in enumerate(starts):
             if start >= length:
                 continue
@@ -247,26 +280,47 @@ class _CloserIndex:
             found = _fence_closer(line, indent)
             if found is not None:
                 char, run = found
-                entries[char].append((index, run))
-                longest[char] = max(longest[char], run)
-        self._lines: dict[str, list[list[int]]] = {}
-        for char in "`~":
-            by_run: list[list[int]] = [[] for _ in range(longest[char] + 1)]
-            for index, run in entries[char]:
+                _, container = _split_container(line)
+                key = (char, container)
+                entries.setdefault(key, []).append((index, run))
+                longest[key] = max(longest.get(key, 0), run)
+        self._lines: dict[tuple[str, tuple[int, int]], list[list[int]]] = {}
+        for key, found_entries in entries.items():
+            by_run: list[list[int]] = [[] for _ in range(longest[key] + 1)]
+            for index, run in found_entries:
                 for minimum in range(3, run + 1):
                     by_run[minimum].append(index)
-            self._lines[char] = by_run
+            self._lines[key] = by_run
 
-    def next_after(self, index: int, char: str, run: int) -> int | None:
-        """Line index of the first closer after `index` with run >= `run`."""
-        by_run = self._lines[char]
-        if run < 3 or run >= len(by_run):
-            return None
-        lines = by_run[run]
-        position = bisect_right(lines, index)
-        if position >= len(lines):
-            return None
-        return lines[position]
+    def next_after(
+        self,
+        index: int,
+        char: str,
+        run: int,
+        container: tuple[int, int] = (0, 0),
+    ) -> int | None:
+        """Line index of the first compatible closer after `index`.
+
+        The closer must use the same fence char with run >= `run` and have
+        a container no deeper than the opener's (#2321): a list-item or
+        blockquote fence may close at a shallower container (a column-0
+        closer ends the list item), but a top-level fence is not closed
+        by a quoted or listed line.
+        """
+        quotes, lists = container
+        best: int | None = None
+        for q in range(quotes + 1):
+            for list_depth in range(lists + 1):
+                by_run = self._lines.get((char, (q, list_depth)))
+                if by_run is None or run < 3 or run >= len(by_run):
+                    continue
+                lines = by_run[run]
+                position = bisect_right(lines, index)
+                if position < len(lines):
+                    candidate = lines[position]
+                    if best is None or candidate < best:
+                        best = candidate
+        return best
 
 
 def _blank_fenced_blocks(text: str) -> str:
@@ -288,14 +342,16 @@ def _blank_fenced_blocks(text: str) -> str:
     index = 0
     while index + 1 < len(starts):
         start = starts[index]
-        opener = _fence_opener(text[start : _line_end(starts, index, length)])
+        line_text = text[start : _line_end(starts, index, length)]
+        opener = _fence_opener(line_text)
         if opener is not None:
             # A closing fence is a run of the opener's own char at
             # least as long as its opener — for tildes too (CommonMark
             # §4.5). Backing a tilde opener off to a shorter later run
             # (the old `longest_after` path) closed a 5-run fence on a
             # 4-tilde content line and leaked refs after it (#2290).
-            closer = closers.next_after(index, opener[0], opener[1])
+            _, container = _split_container(line_text)
+            closer = closers.next_after(index, opener[0], opener[1], container)
             if closer is not None:
                 pieces.append(text[previous:start])
                 pieces.append(" ")
@@ -336,17 +392,23 @@ def _blank_unterminated_fences(text: str) -> str:
             break
         run = m.group(0)
         line_index = bisect_right(starts, m.start()) - 1
+        line_start = starts[line_index]
         line_end = _line_end(starts, line_index, length)
-        prefix = text[starts[line_index] : m.start()]
-        info = text[m.end() : line_end]
-        valid_opener = re.fullmatch(r" {0,3}", prefix) is not None and not (
-            run[0] == "`" and "`" in info
+        line_text = text[line_start:line_end]
+        content, container = _split_container(line_text)
+        content_start = line_start + len(line_text) - len(content)
+        opener = _fence_opener(line_text)
+        valid_opener = (
+            m.start() == content_start
+            and opener is not None
+            and opener == (run[0], len(run))
         )
-        # For a valid opener only a line-anchored closing fence counts
-        # (same run, <=3 spaces, nothing else but spaces/CR on the
-        # line). Any other run is content.
+        # For a valid opener only a container-compatible closing fence
+        # counts (same run, <=3 spaces, nothing else but spaces/CR on
+        # the line — after stripping the opener's container prefix). Any
+        # other run is content.
         if valid_opener:
-            closing = closers.next_after(line_index, run[0], len(run))
+            closing = closers.next_after(line_index, run[0], len(run), container)
             if closing is not None:
                 pos = _line_end(starts, closing, length)
                 continue
