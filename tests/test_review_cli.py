@@ -540,6 +540,38 @@ def test_main_no_findings_message(monkeypatch, capsys):
     assert capsys.readouterr().out.strip() == "No findings."
 
 
+def test_apply_suggestions_skips_non_numeric_confidence_and_unhashable_path(tmp_path):
+    """Regression #2269: the last two boundary fields — the set membership
+    hashes `path` and the sort negates `confidence`, so a str confidence,
+    a None, or a list path raised a raw TypeError out of --fix."""
+    root = tmp_path
+    (root / "a.py").write_text("x = 1\ny = 2\n")
+    string_confidence = _comment(path="a.py", confidence="high", suggestion="x = 9")
+    none_confidence = _comment(path="a.py", confidence=None, suggestion="x = 9")
+    list_path = Comment(
+        path=["a.py"],
+        line=2,
+        severity="major",
+        category="correctness",
+        title="t",
+        body="b",
+        confidence=0.9,
+        suggestion="y = 9",
+    )
+    applied = cli.apply_suggestions(
+        [string_confidence, none_confidence, list_path],
+        root,
+        allowed_paths={"a.py"},
+    )
+    assert applied == []
+    assert (root / "a.py").read_text() == "x = 1\ny = 2\n"
+    # Control: a valid suggestion still applies.
+    good = _comment(path="a.py", confidence=0.9, suggestion="y = 9")
+    applied_good = cli.apply_suggestions([good], root, allowed_paths={"a.py"})
+    assert [a["path"] for a in applied_good] == ["a.py"]
+    assert [a["line"] for a in applied_good] == [2]
+
+
 def test_apply_suggestions_replaces_lines_bottom_up_and_skips_unsafe():
     import tempfile
     from pathlib import Path as _P

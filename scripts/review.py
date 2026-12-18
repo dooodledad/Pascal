@@ -476,6 +476,15 @@ def apply_suggestions(
                 and "\r" not in c.suggestion
                 and isinstance(c.line, int)
                 and not isinstance(c.line, bool)
+                # #2269: the two remaining boundary fields — the set
+                # membership hashes `path` (a list/dict raises raw
+                # TypeError) and the sort key negates `confidence` (a
+                # str/None raises, a NaN silently mis-orders), so both
+                # are shape-guarded here where #2051 started.
+                and isinstance(c.path, str)
+                and isinstance(c.confidence, (int, float))
+                and not isinstance(c.confidence, bool)
+                and math.isfinite(c.confidence)
                 and c.path in allowed_paths
             )
         ),
