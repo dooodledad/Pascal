@@ -659,6 +659,12 @@ class GitHubApp:
         for f in result["files"]:
             if not isinstance(f, dict):
                 raise ValueError("GitHub returned an invalid compare record")
+            filename = f.get("filename")
+            if not isinstance(filename, str) or not filename:
+                # #1576: a missing/non-string filename was sanitized to
+                # "" and silently dropped downstream, shrinking the
+                # incremental review scope.
+                raise ValueError("GitHub returned an invalid compare record")
             patch = f.get("patch")
             projected = self._project_file(f, patch)
             if not isinstance(patch, str) or not patch.strip():

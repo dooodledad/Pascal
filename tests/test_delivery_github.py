@@ -1602,6 +1602,43 @@ def test_compare_pull_files_refuses_patchless_counted_files(tmp_path, monkeypatc
     ]
 
 
+def test_compare_pull_files_refuses_missing_or_nonstring_filename_1576(
+    tmp_path, monkeypatch
+):
+    """Regression #1576: compare_pull_files sanitized a non-string or
+    missing filename to \"\", which downstream dropped from the
+    incremental review scope with no signal. Refuse the invalid record."""
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    sha = "a" * 40
+    for record in (
+        {"filename": 123, "patch": "@@ -1 +1 @@\n-x\n+y", "additions": 1},
+        {"patch": "@@ -1 +1 @@\n-x\n+y", "additions": 1},
+        {"filename": "", "patch": "@@ -1 +1 @@\n-x\n+y", "additions": 1},
+        {"filename": None, "patch": "@@ -1 +1 @@\n-x\n+y", "additions": 1},
+    ):
+        monkeypatch.setattr(
+            app,
+            "_api_json",
+            lambda *a, _r=record, **k: {"files": [_r]},
+        )
+        with pytest.raises(ValueError, match="invalid compare record"):
+            app.compare_pull_files("owner/repo", 17, 3, "b" * 40, sha)
+    # Control: a valid record still maps.
+    monkeypatch.setattr(
+        app,
+        "_api_json",
+        lambda *a, **k: {
+            "files": [
+                {"filename": "a.py", "patch": "@@ -1 +1 @@\n-x\n+y", "additions": 1}
+            ]
+        },
+    )
+    assert app.compare_pull_files("owner/repo", 17, 3, "b" * 40, sha) == [
+        {"filename": "a.py", "patch": "@@ -1 +1 @@\n-x\n+y"}
+    ]
+
+
 def test_compare_pull_files_fills_withheld_patch_from_diff_endpoint(
     tmp_path, monkeypatch
 ):
