@@ -232,16 +232,17 @@ def is_well_formed(comment: object) -> bool:
     )
 
 
-def passes_gate(
-    comment: Comment,
+def _validate_thresholds(
     min_confidence: float,
-    allow_nits: bool,
-    category_thresholds: dict[str, float] | None = None,
-) -> bool:
-    # Validate operator-supplied thresholds at the gate boundary (#1927),
-    # mirroring apply_gate's max_comments and filter_expert_agreement's
-    # min_experts guards. A non-number previously crashed raw TypeError,
-    # and NaN made every comparison False (silent fail-open).
+    category_thresholds: dict[str, float] | None,
+) -> None:
+    """Validate operator-supplied thresholds at the gate boundary (#1927).
+
+    Mirrors apply_gate's max_comments and filter_expert_agreement's
+    min_experts guards. A non-number previously crashed raw TypeError,
+    and NaN made every comparison False (silent fail-open). Shared by
+    passes_gate and apply_gate, which validates once up front (#2259)
+    instead of per comment."""
     if not is_finite_number(min_confidence):
         raise ValueError("min_confidence must be a finite number")
     if category_thresholds is not None:
@@ -249,6 +250,14 @@ def passes_gate(
             raise ValueError("category_thresholds must be a dict or None")
         if not all(is_finite_number(value) for value in category_thresholds.values()):
             raise ValueError("category_thresholds values must be finite numbers")
+
+
+def _passes_gate_validated(
+    comment: Comment,
+    min_confidence: float,
+    allow_nits: bool,
+    category_thresholds: dict[str, float] | None,
+) -> bool:
     if not is_well_formed(comment) or comment.confidence < min_confidence:
         return False
     # Per-category confidence thresholds (e.g., style/formatting can
@@ -265,6 +274,18 @@ def passes_gate(
     if comment.category in NIT_CATEGORIES and comment.confidence < 0.9:
         return False
     return True
+
+
+def passes_gate(
+    comment: Comment,
+    min_confidence: float,
+    allow_nits: bool,
+    category_thresholds: dict[str, float] | None = None,
+) -> bool:
+    _validate_thresholds(min_confidence, category_thresholds)
+    return _passes_gate_validated(
+        comment, min_confidence, allow_nits, category_thresholds
+    )
 
 
 def _normalized_title(title: str) -> str:
@@ -339,15 +360,23 @@ def apply_gate(
         or max_comments <= 0
     ):
         raise ValueError("max_comments must be a positive integer or None")
+    # Validate once up front (#2259): the same thresholds must raise on
+    # empty input too, not only when at least one comment reaches
+    # passes_gate, and each comment must not re-validate every value.
+    _validate_thresholds(min_confidence, category_thresholds)
     gated = dedupe(
         [
             c
             for c in comments
-            if passes_gate(c, min_confidence, allow_nits, category_thresholds)
+            if _passes_gate_validated(
+                c, min_confidence, allow_nits, category_thresholds
+            )
         ]
     )
+    # dedupe() already returns findings in Comment.sort_key() order, so
+    # the cap is a prefix slice — no redundant re-sort (#2259).
     if max_comments is not None and len(gated) > max_comments:
-        gated = sorted(gated, key=lambda c: c.sort_key())[:max_comments]
+        gated = gated[:max_comments]
     return gated
 
 

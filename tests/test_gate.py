@@ -732,6 +732,53 @@ def test_passes_gate_validates_min_confidence_and_category_thresholds():
     assert passes_gate(good, 0.7, True, {"bug": 1.0}) is False
 
 
+def test_apply_gate_validates_thresholds_even_with_empty_comments():
+    """Regression #2259: apply_gate([], ...) silently returned []
+    for NaN min_confidence / invalid category_thresholds although the
+    same call with one comment raised ValueError."""
+    for bad in (float("nan"), float("inf"), "0.7", None, True, 10**400):
+        with pytest.raises(ValueError, match="min_confidence"):
+            apply_gate([], bad, True)
+    for bad in ("invalid", ["bug"], {"bug": "high"}, {"bug": float("nan")}):
+        with pytest.raises(ValueError, match="category_thresholds"):
+            apply_gate([], 0.7, True, bad)
+    assert apply_gate([], 0.7, True, {"bug": 0.5}) == []
+
+
+def test_apply_gate_validates_thresholds_once_and_does_not_resort(monkeypatch):
+    """Regression #2259: apply_gate re-validated every threshold value
+    per comment and re-sorted dedupe()'s already-sorted output."""
+    import engine.gate as gate_mod
+
+    comments = [_comment(line=i, confidence=0.8, title=f"t{i}") for i in range(20)]
+    real_finite = gate_mod.is_finite_number
+    finite_calls = []
+
+    def counting_finite(value):
+        finite_calls.append(value)
+        return real_finite(value)
+
+    monkeypatch.setattr(gate_mod, "is_finite_number", counting_finite)
+    sort_calls = []
+    real_sort_key = Comment.sort_key
+
+    def counting_sort_key(self):
+        sort_calls.append(self)
+        return real_sort_key(self)
+
+    monkeypatch.setattr(Comment, "sort_key", counting_sort_key)
+    out = apply_gate(comments, 0.5, True, {"style": 0.4, "bug": 0.3}, max_comments=5)
+    assert len(out) == 5
+    # Each threshold value is validated exactly once up front — not
+    # per comment (is_well_formed's per-comment confidence check is a
+    # different call and does not carry these sentinel values).
+    assert finite_calls.count(0.5) == 1
+    assert finite_calls.count(0.4) == 1
+    assert finite_calls.count(0.3) == 1
+    # dedupe sorts each comment once; the cap must not re-sort.
+    assert len(sort_calls) == len(comments)
+
+
 def test_filter_expert_agreement_drops_malformed_comments():
     assert filter_expert_agreement([_comment(line=None, expert_origin="x")]) == []
 
