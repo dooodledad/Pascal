@@ -731,6 +731,19 @@ def _context_allocation_with_texts(files: list[dict], total_chars: int):
     return line_caps, caps, texts
 
 
+def _json_entry_bytes(entry: dict) -> int:
+    """UTF-8 bytes `entry` occupies as one element of the indent=2 list.
+
+    The prompt serializer is `json.dumps(payload, ensure_ascii=True,
+    indent=2)`. Rendering the entry inside a one-element list measures
+    its real in-list bytes — keys, quotes, escaping and the nested
+    indentation the list dump adds (a standalone entry dump is 2 spaces
+    shallower on every line, which under-counted #2294 by 20+ bytes per
+    entry). The list framing "[" + newline ... newline + "]" is 4 bytes.
+    """
+    return _utf8_len(json.dumps([entry], ensure_ascii=True, indent=2)) - 4
+
+
 def _rules_payload(rules: list | None) -> list[dict]:
     """Repo rules (issue #14) as untrusted prompt data; [] when absent.
 
@@ -761,9 +774,13 @@ def _rules_payload(rules: list | None) -> list[dict]:
     if not isinstance(rules, (list, tuple)):
         return []
     payload = []
-    remaining = MAX_RULES_TOTAL_CHARS
+    # #2294: running total of the SERIALIZED payload in bytes. An
+    # indent=2 list is "[" + newline + elements joined by ",\n" +
+    # newline + "]": 2 bytes of closing framing at the low end, and each
+    # appended element pays `_json_entry_bytes` + its 2-byte separator.
+    total = 2
     for rule in rules:
-        if remaining <= 0:
+        if total >= MAX_RULES_TOTAL_CHARS:
             break
         if not isinstance(rule, dict):
             # Materialize a Rule / as_payload() object, then re-validate
@@ -808,24 +825,43 @@ def _rules_payload(rules: list | None) -> list[dict]:
         severity = rule.get("severity")
         if isinstance(severity, str) and severity:
             entry["severity"] = _utf8_prefix(severity, MAX_RULE_SEVERITY_CHARS)
-        # #2107: charge the WHOLE surviving entry against the total
-        # budget, not just text — source/severity/paths are part of the
-        # serialized payload too (100x500 paths per rule x many rules
-        # could otherwise reach megabytes under a 24k text-only budget).
-        non_text = _utf8_len(entry["source"]) + _utf8_len(entry.get("severity", ""))
-        non_text += sum(_utf8_len(p) for p in entry.get("paths", ()))
-        if non_text >= remaining:
-            continue
-        text_room = min(MAX_RULE_TEXT_CHARS, remaining - non_text)
-        if text_room <= 0:
-            continue
-        kept = _utf8_prefix(entry["text"], text_room)
+        # #2107/#2294: the budget is on the SERIALIZED payload, so charge
+        # the exact
+        # bytes the entry adds to the indent=2 list — keys, quotes,
+        # separators, indentation and escaping — not just its field
+        # values (53 rules x 100 paths serialized to ~62KB under the old
+        # 24k field-only budget).
+        # "[\n" + "\n]" framing, plus each element's ",\n" separator.
+        room = MAX_RULES_TOTAL_CHARS - total - 2
+        if room <= 0:
+            break
+        entry["text"] = ""
+        # The `truncated` flag is part of the serialized entry, so it
+        # must be decided BEFORE the cost is measured — adding it after
+        # the fit under-counted every truncated entry by ~24 bytes
+        # (#2294 review-proof).
+        if (
+            _utf8_len(text) > MAX_RULE_TEXT_CHARS
+            or rule.get("truncated") is True
+            or _json_entry_bytes({**entry, "text": text}) > room
+        ):
+            entry["truncated"] = True
+        lo, hi = 0, min(_utf8_len(text), MAX_RULE_TEXT_CHARS)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            entry["text"] = _utf8_prefix(text, mid)
+            if _json_entry_bytes(entry) <= room:
+                lo = mid
+            else:
+                hi = mid - 1
+        kept = _utf8_prefix(text, lo)
+        entry["text"] = kept
         if not kept:
             continue
-        remaining -= _utf8_len(kept) + non_text
-        entry["text"] = kept
-        if _utf8_len(kept) < _utf8_len(text) or rule.get("truncated") is True:
-            entry["truncated"] = True
+        cost = _json_entry_bytes(entry)
+        if cost > room:
+            continue
+        total += cost + 2
         payload.append(entry)
     return payload
 

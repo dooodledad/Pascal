@@ -15,6 +15,7 @@ from engine.prompt import (
     SYSTEM_V15,
     _compute_caps,
     _truncate,
+    _utf8_len,
     build_messages,
     build_messages_v15,
     build_messages_v16,
@@ -1236,13 +1237,35 @@ def test_rules_payload_reports_truncation_like_contracts():
     per_entry = MAX_RULE_TEXT_CHARS - 1000
     many = [{"source": f"r{i}.md", "text": "y" * per_entry} for i in range(4)]
     total = _rules_payload(many)
-    # #2107: the total budget charges the whole entry (text + source).
-    charged = sum(len(e["text"]) + len(e["source"]) for e in total)
-    assert charged == MAX_RULES_TOTAL_CHARS
-    assert [e.get("truncated") for e in total] == [None, None, None, True]
-    assert len(total[-1]["text"]) == MAX_RULES_TOTAL_CHARS - 3 * per_entry - 4 * len(
-        "r0.md"
+    # #2294: the invariant is on the SERIALIZED payload (indent=2,
+    # ensure_ascii=True), so keys, quotes, separators and indentation
+    # count too — the old field-byte sum is no longer the contract.
+    assert _utf8_len(json.dumps(total, ensure_ascii=True, indent=2)) <= (
+        MAX_RULES_TOTAL_CHARS
     )
+    assert [e.get("truncated") for e in total] == [None, None, None, True]
+    # The last entry takes whatever room the serialized budget leaves.
+    assert total[-1]["text"], "the budget must still admit a partial rule"
+
+
+def test_rules_payload_total_budget_bounds_the_serialized_payload_2294():
+    """Regression #2294: the total budget charged only raw field bytes, so
+    53 rules x 100 paths serialized to ~62KB under the 24k cap. The
+    invariant is now the actual indent=2 payload the prompt ships."""
+    import json
+
+    from engine.prompt import MAX_RULES_TOTAL_CHARS, _rules_payload
+
+    rules = [{"source": "r.md", "text": "x", "paths": ["a"] * 100} for _ in range(53)]
+    payload = _rules_payload(rules)
+    assert payload
+    assert _utf8_len(json.dumps(payload, ensure_ascii=True, indent=2)) <= (
+        MAX_RULES_TOTAL_CHARS
+    )
+    # A single small rule is untouched (no truncation flag).
+    assert _rules_payload([{"source": "a.md", "text": "short"}]) == [
+        {"source": "a.md", "text": "short"}
+    ]
 
 
 def test_rules_payload_caps_source_and_severity_per_entry():
