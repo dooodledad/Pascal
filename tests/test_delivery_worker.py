@@ -1892,9 +1892,6 @@ def test_attestation_unavailable_hand_on_stays_ramped(tmp_path, monkeypatch):
     result = worker.run_once(worker_id="test", now=now)
     assert result is not None and result["status"] == "blocked", result
     assert result["reason"] == "attestation unavailable"
-    # The gate keys on the reason token, so a detail-carrying spelling
-    # of the same block stays ramped too.
-    assert "attestation unavailable" == (result["reason"].split(":", 1)[0].strip())
     # Not head-ended: a transient attestation outage must still recover.
     assert _reason_ended(result["reason"]) is False
     with sqlite3.connect(store.path) as conn:
@@ -1913,6 +1910,93 @@ def test_attestation_unavailable_hand_on_stays_ramped(tmp_path, monkeypatch):
         takeover_not_before=now,
     )
     assert claim is not None, "the head was stranded instead of ramped"
+
+
+def test_launch_after_leash_ramps_detail_carrying_attestation_reason(tmp_path):
+    """#2209 review: the ramp gate keys on the reason TOKEN (before the
+    first ``:``), so a detail-carrying spelling of the attestation block
+    is still ramped — the raw-string variant silently re-enables the
+    claim-next-tick unbounded re-billing."""
+    import sqlite3
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    store.set_review_budget(job.job_id, "0.01")
+    _settle_attempt(
+        store, job.job_id, "attest-attempt", "0.001", _valid_attempt_details()
+    )
+    with sqlite3.connect(store.path) as conn:
+        conn.execute(
+            "UPDATE review_jobs SET state = 'processing', attempt_count = 1, "
+            "lease_owner = 'gone', lease_token = 'gone', lease_until = ? "
+            "WHERE job_id = ?",
+            (time.time() - 10, job.job_id),
+        )
+        conn.commit()
+    claim = store.claim_next(worker_id="test", now=time.time())
+    assert claim is not None and claim.attempt == 2
+
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+        takeover_ramp_s=1800.0,
+    )
+    # A settled attempt leaves everything accounted, which is the raw
+    # string equality bug's path (ramp=False, received_at = epoch).
+    worker._launch_after_leash(
+        claim,
+        time.time(),
+        {
+            "status": "blocked",
+            "reason": "attestation unavailable: no generation identity",
+        },
+    )
+    with sqlite3.connect(store.path) as conn:
+        received = conn.execute(
+            "SELECT received_at FROM review_jobs WHERE job_id != ? ORDER BY job_id",
+            (claim.job_id,),
+        ).fetchall()
+    assert len(received) == 1, received
+    assert received[0][0] > 0.0, "detail-suffixed attestation block was left unramped"
+
+    # Control: every other accounted reason keeps the unramped hand-on.
+    store2 = DeliveryStore(tmp_path / "delivery2.sqlite3")
+    job2 = _job(store2)
+    store2.set_review_budget(job2.job_id, "0.01")
+    _settle_attempt(
+        store2, job2.job_id, "attest-attempt", "0.001", _valid_attempt_details()
+    )
+    with sqlite3.connect(store2.path) as conn:
+        conn.execute(
+            "UPDATE review_jobs SET state = 'processing', attempt_count = 1, "
+            "lease_owner = 'gone', lease_token = 'gone', lease_until = ? "
+            "WHERE job_id = ?",
+            (time.time() - 10, job2.job_id),
+        )
+        conn.commit()
+    claim2 = store2.claim_next(worker_id="test", now=time.time())
+    assert claim2 is not None
+    worker2 = DeliveryWorker(
+        store2,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+    )
+    worker2._launch_after_leash(
+        claim2, time.time(), {"status": "blocked", "reason": "transport hiccup"}
+    )
+    with sqlite3.connect(store2.path) as conn:
+        ramped = conn.execute(
+            "SELECT received_at FROM review_jobs WHERE job_id != ? ORDER BY job_id",
+            (claim2.job_id,),
+        ).fetchall()
+    assert ramped == [(0.0,)], ramped
 
 
 def test_worker_logs_withheld_diff_block_reason(tmp_path, monkeypatch, caplog):
