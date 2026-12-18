@@ -909,6 +909,28 @@ def test_drain_tail_keeps_only_bounded_tail():
     assert set(tail[:1997]) == {"a"}
 
 
+def test_run_check_command_closes_pipes_on_normal_path():
+    """Regression #2214: the success path closes both check pipes instead
+    of leaving them to GC with two ResourceWarnings."""
+    import gc
+    import sys
+    import warnings
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", ResourceWarning)
+        rc, out = cli._run_check_command(
+            f"{shlex.quote(sys.executable)} -c \"print('hi')\""
+        )
+        gc.collect()
+    assert (rc, out) == (0, "hi\n")
+    unclosed = [
+        w
+        for w in caught
+        if issubclass(w.category, ResourceWarning) and "unclosed file" in str(w.message)
+    ]
+    assert unclosed == [], [str(w.message) for w in unclosed]
+
+
 def test_run_check_command_timeout_kills_and_returns_124(monkeypatch):
     """Timeout path: sleep past a tiny timeout -> 124, prompt return.
 

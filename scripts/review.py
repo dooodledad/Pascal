@@ -31,6 +31,7 @@ worker (local model included — see README "Local Model Setup").
 from __future__ import annotations
 
 import argparse
+import contextlib
 import errno
 import json
 import math
@@ -850,6 +851,15 @@ def _run_check_command(command: str) -> tuple[int, str]:
     _kill_group(proc)
     for reader in readers:
         reader.join(timeout=5)
+    # Close the parent-side pipes once the readers have reached EOF
+    # (#2214): the success path otherwise leaves both TextIOWrapper
+    # objects to GC, emitting two ResourceWarnings per check. A reader
+    # still alive means a setsid escapee holds the pipe; leave that
+    # path to the #1469/#314 handling rather than blocking in close().
+    if not any(reader.is_alive() for reader in readers):
+        for stream in (proc.stdout, proc.stderr):
+            with contextlib.suppress(OSError, ValueError):
+                stream.close()
     out_tail = tails.get("out", "")
     err_tail = tails.get("err", "")
     # #1620: split the combined budget between streams instead of
