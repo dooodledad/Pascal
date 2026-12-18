@@ -926,6 +926,14 @@ def test_pre_review_lgtm_fails_closed_without_usable_app_slug(tmp_path, monkeypa
         return []
 
     monkeypatch.setattr("delivery.worker.review_pr", billed_review)
+    list_reviews_calls = []
+    real_list_reviews = github.list_reviews
+
+    def counting_list_reviews(*args, **kwargs):
+        list_reviews_calls.append(1)
+        return real_list_reviews(*args, **kwargs)
+
+    github.list_reviews = counting_list_reviews
     worker = DeliveryWorker(
         store,
         cast(GitHubApp, github),
@@ -935,8 +943,13 @@ def test_pre_review_lgtm_fails_closed_without_usable_app_slug(tmp_path, monkeypa
         dry_run=False,
         lease_seconds=10,
     )
+    # A malformed slug resolves no bot login, so the pre-review scan has
+    # nothing to match and must be SKIPPED (no list_reviews read) — not
+    # merely fail to match a bogus `bad slug![bot]` login (#2332 review).
+    assert worker.bot_login is None
     worker.run_once(worker_id="test", now=time.time())
 
+    assert list_reviews_calls == [], "the malformed-slug scan must be skipped"
     assert model_calls == [1]
 
 
