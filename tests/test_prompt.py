@@ -1534,6 +1534,39 @@ def test_cap_line_chars_never_exceeds_max_1826():
     )
 
 
+def test_cap_line_and_patch_chars_preserve_lf_lines_separators_1931():
+    """Regression #1931: once any line is capped, splitlines() rewrote
+    every short line's embedded separators (U+2028/FF) and CRLF endings.
+    Only LF ends a line; short lines stay byte-identical and CRLF stays
+    CRLF on the capped line too."""
+    from engine.prompt import _cap_line_chars, _cap_patch_chars
+
+    u2028 = "short\u2028line\n" + "+" + "x" * (2 * 2500)
+    out = _cap_line_chars(u2028)
+    assert out.startswith("short\u2028line\n+"), repr(out[:40])
+    assert "short\nline" not in out
+
+    crlf = "short line\r\n+" + "x" * 5000 + "\r\n"
+    out = _cap_line_chars(crlf)
+    assert out.startswith("short line\r\n+"), repr(out[:40])
+    assert out.endswith("\r\n"), repr(out[-10:])
+
+    patch = "short\u2028line\n+" + "x" * 5000
+    capped = _cap_patch_chars(patch, 100)
+    assert capped.startswith("short\u2028line\n+"), repr(capped[:40])
+    assert "\u2028" in capped
+
+    patch_crlf = "short line\r\n+" + "x" * 5000 + "\r\n"
+    capped = _cap_patch_chars(patch_crlf, 100)
+    assert capped.startswith("short line\r\n+"), repr(capped[:40])
+    assert not capped.startswith("short line\n")
+    # Short lines keep their CRLF byte-identically (fast path and after
+    # another line is capped).
+    assert _cap_patch_chars("a\r\nb", 100) == "a\r\nb"
+    capped_one = _cap_patch_chars("a\r\n+" + "x" * 5000, 100)
+    assert capped_one.startswith("a\r\n+")
+
+
 def test_prompt_char_budgets_are_utf8_bytes_not_codepoints_1827():
     """Regression #1827: a non-ASCII diff/context must be bounded by
     UTF-8 bytes, not code points. A 100k CJK-char line used to ship

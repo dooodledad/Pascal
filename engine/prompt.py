@@ -461,6 +461,33 @@ def _utf8_prefix(text: str, max_bytes: int) -> str:
     return encoded[:max_bytes].decode("utf-8", "ignore")
 
 
+def _split_lf_lines(text: str) -> list[tuple[str, str]]:
+    """Split on LF only, returning (body, terminator) pairs (#1931).
+
+    str.splitlines() treats FF/VT/NEL/U+2028/U+2029 as line breaks and
+    discards CRLF endings, so rebuilding through it rewrote short
+    lines' embedded separators and terminators. Only ``\\n`` ends a
+    line here; a trailing ``\\r`` before it is the CR in a CRLF
+    terminator (stripped from the measured body, preserved on join).
+    The last line has terminator "" when the text does not end in LF.
+    """
+    lines: list[tuple[str, str]] = []
+    start = 0
+    n = len(text)
+    while start < n:
+        idx = text.find("\n", start)
+        if idx == -1:
+            lines.append((text[start:], ""))
+            break
+        segment = text[start:idx]
+        if segment.endswith("\r"):
+            lines.append((segment[:-1], "\r\n"))
+        else:
+            lines.append((segment, "\n"))
+        start = idx + 1
+    return lines
+
+
 def _cap_line_chars(text: str) -> str:
     """Truncate over-long lines to MAX_LINE_CHARS UTF-8 bytes (#151/#1827).
 
@@ -468,21 +495,22 @@ def _cap_line_chars(text: str) -> str:
     is signalled with a trailing ellipsis instead of a line marker
     (it displaced no lines). Normal lines pass through untouched,
     so ordinary payloads stay byte-identical. The byte cap includes
-    the ellipsis and never splits a code point.
+    the ellipsis and never splits a code point. Lines are split on
+    LF only and their original terminators/embedded separators are
+    preserved (#1931).
     """
-    lines = text.splitlines()
-    if not any(_utf8_len(line) > MAX_LINE_CHARS for line in lines):
+    lines = _split_lf_lines(text)
+    if not any(_utf8_len(body) > MAX_LINE_CHARS for body, _ in lines):
         return text  # fast path: ordinary text byte-identical
     ellipsis = "…"
     head_budget = MAX_LINE_CHARS - _utf8_len(ellipsis)
     out = []
-    for line in lines:
-        if _utf8_len(line) <= MAX_LINE_CHARS:
-            out.append(line)
+    for body, term in lines:
+        if _utf8_len(body) <= MAX_LINE_CHARS:
+            out.append(body + term)
         else:
-            out.append(_utf8_prefix(line, head_budget) + ellipsis)
-    result = "\n".join(out)
-    return result + "\n" if text.endswith("\n") else result
+            out.append(_utf8_prefix(body, head_budget) + ellipsis + term)
+    return "".join(out)
 
 
 def _cap_patch_chars(patch: str, char_cap: int) -> str:
@@ -498,10 +526,12 @@ def _cap_patch_chars(patch: str, char_cap: int) -> str:
     line-count invariant (total <= MAX_TOTAL_LINES, #658) holds
     because the marker replaces the dropped/cut content rather
     than adding lines beyond what _truncate may have emitted.
+    Lines are split on LF only; CRLF terminators and embedded
+    separators on untouched lines are preserved (#1931).
     """
     if _utf8_len(patch) <= char_cap:
         return patch
-    lines = patch.splitlines()
+    lines = _split_lf_lines(patch)
     if not lines:
         return ""
     dropped_marker = "... [truncated %d more lines]"
@@ -509,23 +539,26 @@ def _cap_patch_chars(patch: str, char_cap: int) -> str:
     # it by a byte); estimate with the full line count so the
     # reservation is always sufficient, then recompute exactly.
     reserve = 1 + _utf8_len(dropped_marker % len(lines))
-    kept: list[str] = []
+    kept: list[tuple[str, str]] = []
     used = 0
-    for line in lines:
-        line_bytes = _utf8_len(line)
-        need = line_bytes + (1 if kept else 0)
+    cut_term = "\n"
+    for body, term in lines:
+        line_bytes = _utf8_len(body)
+        sep = kept[-1][1] if kept else ""
+        need = line_bytes + _utf8_len(sep)
         if used + need <= char_cap - reserve:
-            kept.append(line)
+            kept.append((body, term))
             used += need
             continue
         # First line that does not fit with the marker reserved:
         # cut it to the remaining (reserved) budget when anything
         # is left, then stop — later lines are dropped.
-        remaining = char_cap - reserve - used - (1 if kept else 0)
+        remaining = char_cap - reserve - used - _utf8_len(sep)
         if remaining > 0:
-            cut = _utf8_prefix(line, remaining)
-            kept.append(cut)
-            used += _utf8_len(cut) + (1 if kept[:-1] else 0)
+            cut = _utf8_prefix(body, remaining)
+            kept.append((cut, ""))
+            used += _utf8_len(cut) + _utf8_len(sep)
+        cut_term = term or "\n"
         break
     dropped = len(lines) - len(kept)
     # The cut line counts as partially dropped content: if we cut a
@@ -537,12 +570,14 @@ def _cap_patch_chars(patch: str, char_cap: int) -> str:
     if not kept:
         # Single line longer than the whole cap: head + marker.
         head_len = max(char_cap - reserve, 0)
-        head = _utf8_prefix(lines[0], head_len)
+        head = _utf8_prefix(lines[0][0], head_len)
         marker = dropped_marker % max(len(lines) - 1, 1)
         return _utf8_prefix(
             head + marker, char_cap
         )  # tiny cap: head is "" — no leading blank line (#1755 Pascal)
-    result = "\n".join(kept)
+    result = "".join(
+        (kept[i - 1][1] if i else "") + body for i, (body, _term) in enumerate(kept)
+    )
     marker = dropped_marker % max(dropped, 1)
     marker_bytes = _utf8_len(marker)
     if dropped == 0:
@@ -553,11 +588,14 @@ def _cap_patch_chars(patch: str, char_cap: int) -> str:
         if room < 0:
             result = _utf8_prefix(result, max(char_cap - marker_bytes, 0))
         return result + marker
-    if _utf8_len(result) + 1 + marker_bytes > char_cap:
+    sep = cut_term
+    if _utf8_len(result) + _utf8_len(sep) + marker_bytes > char_cap:
         # Marker larger than the estimate (digit-count edge): trim
         # the last kept line's tail so the marker still fits.
-        result = _utf8_prefix(result, max(char_cap - 1 - marker_bytes, 0)).rstrip("\n")
-    return result + "\n" + marker
+        result = _utf8_prefix(
+            result, max(char_cap - _utf8_len(sep) - marker_bytes, 0)
+        ).rstrip("\r\n")
+    return result + sep + marker
 
 
 def _char_caps(files: list[dict], total_chars: int) -> list[int]:
