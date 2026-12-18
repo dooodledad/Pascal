@@ -128,6 +128,11 @@ def _takeover_delivery_id(follow: dict) -> str:
 # extends a claim beyond max(4 * lease_seconds, this) total (#67 review).
 _MAX_TOTAL_LEASE_S = 3600.0
 _DEFAULT_LEASE_S = 1800.0
+# #1219: seconds to wait before retrying a failed attempt, by attempt
+# number. The long lease is right for a worker that died, but a live
+# worker that knows an attempt failed should not leave the job
+# unclaimable for the full lease.
+_RETRY_DELAYS_S = (60.0, 300.0, 900.0, 1800.0)
 # #977: sane magnitude ceilings for the spend/token guardrails.
 # 1e308-ish budget: far above any plausible per-review cap, far below
 # Decimal overflow magnitudes like 1e999 that silently never bind.
@@ -1589,11 +1594,32 @@ class DeliveryWorker:
             if not self._finish(claim, now=current, state="blocked"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "blocked", "reason": reason}
-        except Exception as exc:  # noqa: BLE001 — leave lease to expire for safe recovery
+        except Exception as exc:  # noqa: BLE001 — retry after a short backoff
             logger.warning(
                 "review job %s deferred (%s)", claim.job_id, type(exc).__name__
             )
+            self._shorten_lease(claim, current)
             return {"job_id": claim.job_id, "status": "retry_later"}
+
+    def _shorten_lease(self, claim: JobClaim, now: float) -> None:
+        """Retry a failed attempt on the backoff schedule (#1219).
+
+        The renewal thread still holds the full lease; shortening it
+        makes the deferred job claimable after 1/5/15 minutes instead
+        of the whole lease. A renewal failure is logged and the full
+        lease still applies (the claim scan recovers it eventually).
+        """
+        step = min(claim.attempt, len(_RETRY_DELAYS_S)) - 1
+        delay = min(_RETRY_DELAYS_S[step], self.lease_seconds)
+        try:
+            self.store.renew_lease(
+                claim.job_id,
+                claim.lease_token,
+                now=now,
+                lease_seconds=delay,
+            )
+        except Exception as exc:  # noqa: BLE001 — the full lease still applies
+            logger.warning("retry scheduling failed (%s)", type(exc).__name__)
 
     def _drain_commands(self, *, limit: int = 5) -> None:
         """Execute queued @pascal commands (issue #17), oldest first.
