@@ -4328,19 +4328,21 @@ class DeliveryStore:
                         head_key = _parse_reconcile_head_key(delivery_id)
                         if head_key is not None:
                             repo_name, number, head_sha, prompt_version = head_key
-                            current_row = _current_head_job_row(
-                                conn,
-                                repo_name,
-                                number,
-                                head_sha,
-                                prompt_version,
-                                "single",
-                            )
+                            # The legacy id carries no pass_mode, so match
+                            # the head's current incarnation across modes.
+                            current_row = conn.execute(
+                                "SELECT job_id, state, updated_at FROM review_jobs "
+                                "WHERE repo = ? AND number = ? "
+                                "AND head_sha = ? AND prompt_version = ? "
+                                "ORDER BY (received_at IS NULL) DESC, "
+                                "rowid DESC LIMIT 1",
+                                (repo_name, number, head_sha, prompt_version),
+                            ).fetchone()
                             if current_row is not None:
                                 job_id, state, updated_at = (
                                     current_row[0],
+                                    current_row[1],
                                     current_row[2],
-                                    current_row[3],
                                 )
                     if job_id is None or state is None:
                         continue

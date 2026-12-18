@@ -1093,6 +1093,35 @@ def test_reconcile_precheck_finds_current_blocked_row_without_prior_job(tmp_path
     assert replay.resurrected is True and replay.job_id == first.job_id
 
 
+def test_reconcile_precheck_legacy_id_matches_any_pass_mode(tmp_path):
+    """Review #2320: the legacy reconcile id carries no pass_mode, so a
+    dangling delivery must not suppress resurrection of a live blocked
+    incarnation queued in experts mode."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    first = _enqueue(store, pass_mode="experts")
+    store.set_review_budget(first.job_id, "0.50")
+    assert (
+        store.reserve_attempt(
+            first.job_id, "orphan-1", "0.10", request_fingerprint="a" * 64
+        )
+        is True
+    )
+    _block_with_orphan(store, first.job_id, aged=True)
+    rid = f"reconcile:owner/repo#17:{'a' * 40}:v5"
+    conn = sqlite3.connect(store.path)
+    conn.execute("PRAGMA foreign_keys=OFF")
+    conn.execute(
+        "INSERT INTO webhook_deliveries "
+        "(delivery_id, payload_sha256, job_id, received_at) VALUES (?, ?, ?, ?)",
+        (rid, "d" * 64, "pruned-job-id", time.time()),
+    )
+    conn.commit()
+    conn.close()
+    assert rid not in store.reconcile_noop_delivery_ids(
+        [(rid, "d" * 64)], now=time.time()
+    )
+
+
 def _block_with_not_sent(store, job_id, *, aged, sends=3):
     """Block a job (no result) leaving only provably-not-sent attempts
     behind — the live #2098/#2101 rate-limited chain shape, where every
