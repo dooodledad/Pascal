@@ -5746,11 +5746,18 @@ def test_recent_jobs_rejects_overflowing_result_json_float_1544(tmp_path):
                 job.job_id,
             ),
         )
+        # The issue's other repro path: a REAL infinity stored in a
+        # numeric column (created_at) must also stay out of the payload.
+        conn.execute(
+            "UPDATE review_jobs SET created_at = 9e999 WHERE job_id = ?",
+            (job.job_id,),
+        )
         conn.commit()
 
     rows = store.recent_jobs(limit=1)
     assert len(rows) == 1
     assert rows[0]["comments"] == []
+    assert rows[0]["created_at"] is None
     json.dumps(rows, allow_nan=False)
     assert store.get_review_result(job.job_id)["result"] is None
 
