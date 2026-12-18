@@ -2655,7 +2655,11 @@ class DeliveryWorker:
         omitted = [
             file_path_key(f) or "<unknown path>"
             for f in files
-            if f.get("patch_omitted") is True
+            # #2284: the client protocol is duck-typed, so a misbehaving
+            # adapter can return a non-dict row; `f.get` would raise
+            # AttributeError on every tick and burn the job to
+            # dead-letter instead of reviewing the PR.
+            if isinstance(f, dict) and f.get("patch_omitted") is True
         ]
         if omitted:
             reason = f"diff too large to review: {omitted[0]}"

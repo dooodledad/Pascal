@@ -7840,6 +7840,47 @@ def test_reconcile_examined_cap_bounds_heads_per_pass(tmp_path):
     assert worker._last_reconcile_at is not None
 
 
+def test_non_dict_pull_file_does_not_burn_the_job_to_dead_letter(tmp_path, monkeypatch):
+    """Regression #2284: a non-dict row from list_pull_files raised raw
+    AttributeError in the patch_omitted scan, so every tick retried and
+    burned the job to dead-letter despite a reviewable PR."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+
+    class OddsGitHub(FakeGitHub):
+        def list_pull_files(self, repo, number, installation_id, skip_globs=()):
+            return [123, {"filename": "src/a.py", "patch": "@@ -1 +1 @@\n-old\n+new"}]
+
+        def create_review(
+            self,
+            repo,
+            number,
+            installation_id,
+            *,
+            commit_id,
+            body,
+            comments,
+            event="COMMENT",
+        ) -> int:
+            self.create_count += 1
+            self.reviews.append({"id": 43, "body": body, "commit_id": commit_id})
+            return 43
+
+    github = OddsGitHub()
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "posted", result
+    assert store.get_review_result(job.job_id)["state"] == "posted"
+
+
 def test_worker_blocks_deterministically_on_pagination_bound_in_list_files(
     tmp_path, monkeypatch
 ):
