@@ -287,25 +287,34 @@ def _set_env_model(env_path: str | Path, model: str) -> None:
             out[-1] += last_terminator
         out.append(f"REVIEW_MODEL={model}{last_terminator}")
     path.parent.mkdir(parents=True, exist_ok=True)
-    # #1632/#2176: os.replace below severs hardlinks and replaces a
-    # symlinked .env itself, so either link type would silently keep the
-    # old REVIEW_MODEL while this save reported success. A linked file
-    # cannot be swapped atomically without breaking the link, so
-    # overwrite in place (truncate + write + fsync) to preserve it.
+    # #1632: os.replace below severs hardlinks, so another link name to
+    # the same .env inode would silently keep the old REVIEW_MODEL
+    # while this save reported success. A hardlinked file cannot be
+    # swapped atomically without breaking the link, so overwrite the
+    # inode in place (truncate + write + fsync) to preserve the link.
     try:
-        linked = path.is_symlink() or (path.exists() and path.stat().st_nlink > 1)
+        hardlinked = path.exists() and path.stat().st_nlink > 1
     except OSError:
-        linked = False
-    if linked:
+        hardlinked = False
+    if hardlinked:
         with open(path, "w", encoding="utf-8", newline="") as fh:
             fh.write("".join(out))
             fh.flush()
             os.fsync(fh.fileno())
         return
+    # #2176: a symlinked .env must stay a symlink, and the linked target
+    # is what the worker reads — resolve it and atomically replace THAT
+    # file instead of renaming over the symlink and leaving the target
+    # stale.
+    try:
+        symlinked = path.is_symlink()
+    except OSError:
+        symlinked = False
+    target = path.resolve() if symlinked else path
     # mkstemp creates 0600; preserve the existing file's mode so other
     # principals that read .env (e.g. the worker) keep working (#76 review).
-    existing_mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else None
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".env.", suffix=".tmp")
+    existing_mode = stat.S_IMODE(target.stat().st_mode) if target.exists() else None
+    fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=".env.", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
             fh.write("".join(out))
@@ -313,11 +322,11 @@ def _set_env_model(env_path: str | Path, model: str) -> None:
             os.fsync(fh.fileno())
         if existing_mode is not None:
             os.chmod(tmp, existing_mode)
-        os.replace(tmp, path)
+        os.replace(tmp, target)
         # fsync the parent directory so the rename itself is durable
         # (#754), mirroring engine/cache.py's flush+fsync-before-replace.
         try:
-            dir_fd = os.open(path.parent, os.O_RDONLY)
+            dir_fd = os.open(target.parent, os.O_RDONLY)
         except OSError:
             pass
         else:
