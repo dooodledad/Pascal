@@ -1805,3 +1805,31 @@ def test_prompt_boundary_channels_use_utf8_byte_budgets_2094():
     assert memory
     assert _utf8_len(memory[0]["path"]) <= 500
     assert _utf8_len(memory[0]["finding_title"]) <= 300
+
+
+def test_checklist_and_expert_system_prompts_scope_update_diff():
+    """Regression #2216: checklist/expert builders carry update_diff, so
+    their system prompts must say what it is for (v15/v16 already did)."""
+    import engine.prompt as prompt_module
+
+    files = [{"filename": "a.py", "patch": "@@ -1 +1 @@\n+new"}]
+    update = [{"filename": "a.py", "patch": "@@ -1 +1 @@\n+newer"}]
+    messages = prompt_module.build_messages_checklist(
+        "t", "b", files, update_diff=update
+    )
+    assert "update_diff" in messages[0]["content"]
+    messages = prompt_module.build_messages_expert(
+        "t", "b", files, "correctness", update_diff=update
+    )
+    assert "update_diff" in messages[0]["content"]
+    # No follow-up diff: the system prompt must not claim one exists.
+    assert (
+        "update_diff"
+        not in prompt_module.build_messages_checklist("t", "b", files)[0]["content"]
+    )
+    assert (
+        "update_diff"
+        not in prompt_module.build_messages_expert("t", "b", files, "correctness")[0][
+            "content"
+        ]
+    )

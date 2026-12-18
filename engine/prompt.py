@@ -1624,6 +1624,17 @@ _FOLLOWUP_SUMMARY_INSTRUCTION = (
     "full PR diff."
 )
 
+# Checklist/expert prompts have no summary/intent envelope field, so the
+# follow-up scope is phrased neutrally: focus on update_diff, findings
+# still anchor to the full PR diff (#2216).
+_FOLLOWUP_SCOPE_INSTRUCTION = (
+    "\n\nThis is a follow-up review: the payload also includes an "
+    "update_diff entry with only the changes since the previously "
+    "reviewed head. Focus your review on update_diff; findings still "
+    "anchor to the full PR diff."
+)
+
+
 # v16's envelope has no summary field — its intent field carries the
 # PR-shape description (#810), so the follow-up scope names intent.
 _FOLLOWUP_INTENT_INSTRUCTION = (
@@ -1965,6 +1976,7 @@ def build_messages_checklist(
         memory=memory,
         contracts=contracts,
         update_diff=update_diff,
+        followup_instruction=_FOLLOWUP_SCOPE_INSTRUCTION if update_diff else "",
     )
 
 
@@ -2056,6 +2068,7 @@ def build_messages_expert(
         memory=memory,
         contracts=contracts,
         update_diff=update_diff,
+        followup_instruction=_FOLLOWUP_SCOPE_INSTRUCTION if update_diff else "",
     )
 
 
