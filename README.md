@@ -108,11 +108,11 @@ To have a fully working end-to-end review system, create and configure a GitHub 
    - **Pull requests**: Read & write
    - **Contents**: Read
    - **Commit statuses**: Read & write (posts the `pascal/review` pending/success/failure status on each PR head; without it, status feedback is skipped and reviews still post)
-   - **Issues**: Read & write (for `@pascal review` / `@pascal explain` replies)
+   - **Issues**: Read & write (for `@pascal` / `@pascal-review` review / explain replies)
    - **Metadata**: Read (auto-granted)
 6. **Subscribe to events** (Repository events):
    - **Pull request** ✓
-   - **Issue comment** ✓ + **Pull request review comment** ✓ (for `@pascal review` / `@pascal explain <n>` commands; bot comments are ignored so Pascal never triggers itself)
+   - **Issue comment** ✓ + **Pull request review comment** ✓ (for `@pascal` / `@pascal-review` review / explain `<n>` commands; bot comments are ignored so Pascal never triggers itself)
 7. **Where can this GitHub App be installed?**: Any account (or specific org)
 8. Click **Create GitHub App**
 
@@ -158,6 +158,8 @@ python -m delivery.server
 | `pull_request` | opened, reopened, synchronize, ready_for_review | Queues a review |
 | `issue_comment` | created, edited | `@pascal review` / `@pascal explain <n>` commands |
 | `pull_request_review_comment` | created, edited | `@pascal review` / `@pascal explain <n>` commands |
+
+Comment commands also answer the deployment's bot-login alias — `@<slug> review` / `@<slug> explain <n>`, default `@pascal-review` (`PASCAL_APP_SLUG`) — as well as the plain `@pascal` mention.
 
 ### Production Deployment Checklist
 - [ ] GitHub App created with correct permissions
@@ -305,6 +307,7 @@ Pascal uses a **route chain** — each entry in `engine/config.py:ROUTES` define
 | `GITHUB_APP_PRIVATE_KEY_PATH` | — | Path to the GitHub App private key (worker) |
 | `GITHUB_WEBHOOK_SECRET` | — | Webhook signing secret (server refuses to start without it) |
 | `PASCAL_ALLOWED_INSTALLATIONS` | — | Comma-separated installation ids the server will act for. Unset = all (pre-existing behavior); set = default-deny, so a public App installed by another account cannot queue reviews on this deployment |
+| `PASCAL_APP_SLUG` | pascal-review | GitHub App slug of this deployment's bot (its login is `<slug>[bot]`). Lets `@<slug> review` comments queue commands; unset = the deployed default `pascal-review`, set-but-malformed fails closed to the plain `@pascal` mention only |
 | `PASCAL_PLATFORM` | github | Delivery platform: `github` \| `gitlab` (must match on server and worker) |
 | `GITLAB_TOKEN` | — | GitLab API token (required when `PASCAL_PLATFORM=gitlab`) |
 | `GITLAB_API_URL` | https://gitlab.com/api/v4 | GitLab API base URL |
