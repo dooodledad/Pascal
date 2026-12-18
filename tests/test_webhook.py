@@ -335,6 +335,21 @@ def test_review_comment_explain_command_carries_argument(tmp_path):
     assert pending[0]["argument"] == "2"
 
 
+def test_webhook_non_scalar_action_is_ignored_not_500(tmp_path):
+    """Regression #2267: the payload is untrusted JSON, so `action` can be
+    a list/dict — set membership hashes it and raises a raw TypeError out
+    of the handler (do_POST catches that as a 500). It must answer the
+    handler's documented 202 ignored instead."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    payload = _payload(action=["opened"])
+    headers, raw = _request(payload)
+    assert handle_webhook(headers, raw, SECRET, store) == (202, {"status": "ignored"})
+
+    dict_payload = _payload(action={"action": "opened"})
+    headers, raw = _request(dict_payload, delivery="d-dict")
+    assert handle_webhook(headers, raw, SECRET, store) == (202, {"status": "ignored"})
+
+
 def test_comment_commands_ignore_bots_non_prs_and_non_create_actions(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     cases = [

@@ -262,7 +262,16 @@ def handle_webhook(
     pr = payload.get("pull_request")
     installation = payload.get("installation")
     repository = payload.get("repository")
-    if action not in SUPPORTED_ACTIONS or not isinstance(pr, dict):
+    # #2267: the payload is untrusted JSON, so `action` can be a
+    # list/dict — set membership hashes it and raises a raw TypeError
+    # out of the handler (do_POST catches it as a 500, not this
+    # handler's documented 202 ignored). Only a hashable string is an
+    # action at all.
+    if (
+        not isinstance(action, str)
+        or action not in SUPPORTED_ACTIONS
+        or not isinstance(pr, dict)
+    ):
         logger.info("webhook %s action=%r ignored", delivery_id, action)
         return _response(202, "ignored")
     if pr.get("draft") is True:

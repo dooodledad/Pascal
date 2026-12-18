@@ -744,6 +744,28 @@ def test_gitlab_webhook_ignores_truthy_non_boolean_draft(tmp_path, draft_signal)
     assert store.claim_next(worker_id="w") is None
 
 
+def test_gitlab_webhook_non_scalar_action_is_ignored_not_500(tmp_path):
+    """Regression #2267: the payload is untrusted JSON, so
+    object_attributes.action can be a list/dict — the _GITLAB_ACTIONS
+    lookup hashes it and raises a raw TypeError out of the handler
+    (do_POST catches that as a 500). It must answer 202 ignored."""
+    store = DeliveryStore(tmp_path / "s.sqlite3")
+    payload = _mr_payload(action=["open"])
+    headers = {"X-Gitlab-Token": "secret", "X-Gitlab-Event-UUID": "evt-1"}
+    assert handle_gitlab_webhook(
+        headers, json.dumps(payload).encode(), "secret", store
+    ) == (202, {"status": "ignored"})
+
+    dict_payload = _mr_payload(action={"action": "open"})
+    dict_payload["object_attributes"].update(
+        diff_refs={"head_sha": "c" * 40, "base_sha": "b" * 40}
+    )
+    assert handle_gitlab_webhook(
+        headers, json.dumps(dict_payload).encode(), "secret", store
+    ) == (202, {"status": "ignored"})
+    assert store.claim_next(worker_id="w") is None
+
+
 def test_gitlab_webhook_update_same_head_dedups_new_head_enqueues(tmp_path):
     """Metadata-only updates (same head) dedup in the store; pushes queue."""
     store = DeliveryStore(tmp_path / "s.sqlite3")

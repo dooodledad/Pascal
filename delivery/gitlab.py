@@ -809,7 +809,14 @@ def handle_gitlab_webhook(headers, body: bytes, secret: str, store) -> tuple[int
     if payload.get("object_kind") != "merge_request":
         return 202, {"status": "ignored"}
     attrs = payload.get("object_attributes")
-    if not isinstance(attrs, dict) or _GITLAB_ACTIONS.get(attrs.get("action")) is None:
+    # #2267: the payload is untrusted JSON, so `action` can be a
+    # list/dict — dict lookup hashes it and raises a raw TypeError out of
+    # the handler (do_POST catches it as a 500, not this handler's
+    # documented 202 ignored). Only a hashable string is an action.
+    action = attrs.get("action") if isinstance(attrs, dict) else None
+    if not isinstance(attrs, dict) or not isinstance(action, str):
+        return 202, {"status": "ignored"}
+    if _GITLAB_ACTIONS.get(action) is None:
         return 202, {"status": "ignored"}
     # #1630: any truthy draft signal ignores the MR — a draft must not
     # spend a billed review. Real GitLab sends booleans, but older or
