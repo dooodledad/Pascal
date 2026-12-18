@@ -1529,6 +1529,20 @@ def test_delivery_after_takeover_adopts_spawned_row(tmp_path):
     assert takeover.created is True and takeover.job_id != first.job_id
     again = _enqueue(store, delivery_id="delivery-2", digest="b" * 64)
     assert again.job_id == takeover.job_id and again.created is False
+    # Tie-break (review round 2): even when the takeover row's
+    # created_at ties or steps BACKWARD behind the retired row's
+    # (same-tick spawn, clock adjustment #493), adoption must still
+    # pick the live incarnation — rowid insertion order, not the
+    # wall clock, defines "latest".
+    conn = sqlite3.connect(store.path)
+    conn.execute(
+        "UPDATE review_jobs SET created_at = created_at - 100000 WHERE job_id = ?",
+        (takeover.job_id,),
+    )
+    conn.commit()
+    conn.close()
+    adopted = _enqueue(store, delivery_id="delivery-3", digest="e" * 64)
+    assert adopted.job_id == takeover.job_id and adopted.created is False
     conn = sqlite3.connect(store.path)
     count = conn.execute(
         "SELECT count(*) FROM review_jobs WHERE repo = 'owner/repo' AND number = 17"

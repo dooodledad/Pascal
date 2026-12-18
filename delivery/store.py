@@ -1992,8 +1992,13 @@ class DeliveryStore:
             # back to the LATEST row for the head — the spawned
             # incarnation — instead of inserting a third. (The #2194
             # spawn arm below depends on this for second-generation
-            # spawns.) Corrupt (TEXT/BLOB) created_at rows sort last
-            # (#2040), never ahead of a well-formed twin.
+            # spawns.) "Latest" is rowid DESC, not created_at DESC:
+            # rowid is insertion order under any clock, while
+            # created_at can tie (same-tick spawn) or step backwards
+            # (clock adjustment, #493) and resurrect the retired twin
+            # ahead of its replacement. Retired stamps and ramp
+            # origins are both ordinary timestamps, so no predicate
+            # on received_at alone can tell them apart.
             row = (
                 None
                 if spawn
@@ -2001,9 +2006,7 @@ class DeliveryStore:
                     "SELECT job_id, allow_draft, state, updated_at FROM review_jobs "
                     "WHERE repo = ? AND number = ? "
                     "AND head_sha = ? AND prompt_version = ? AND pass_mode = ? "
-                    "ORDER BY (received_at IS NULL) DESC, "
-                    "(typeof(created_at) IN ('integer', 'real')) DESC, "
-                    "created_at DESC LIMIT 1",
+                    "ORDER BY (received_at IS NULL) DESC, rowid DESC LIMIT 1",
                     (repo, number, head_sha, prompt_version, pass_mode),
                 ).fetchone()
             )
