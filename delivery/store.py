@@ -4309,6 +4309,33 @@ class DeliveryStore:
                 ) in rows:
                     if payload_sha != wanted[delivery_id]:
                         continue  # conflict: let enqueue_review raise/log
+                    # A legacy reconcile id carries the head identity
+                    # (repo/number/sha/prompt version) but no pass_mode, so
+                    # evaluate EVERY incarnation for that head across modes.
+                    # A non-resurrectable row must never shadow a live
+                    # blocked/dead-lettered sibling (#2319/#2320 review).
+                    head_key = _parse_reconcile_head_key(delivery_id)
+                    if head_key is not None:
+                        repo_name, number, head_sha, prompt_version = head_key
+                        head_rows = conn.execute(
+                            "SELECT job_id, state, updated_at FROM review_jobs "
+                            "WHERE repo = ? AND number = ? "
+                            "AND head_sha = ? AND prompt_version = ?",
+                            (repo_name, number, head_sha, prompt_version),
+                        ).fetchall()
+                        if any(
+                            _reconcile_row_resurrectable(
+                                conn, row[0], row[1], row[2], now
+                            )
+                            for row in head_rows
+                        ):
+                            continue
+                        if head_rows:
+                            noops.add(delivery_id)
+                            continue
+                        # No row yet (pruned delivery row): stay out of the
+                        # no-op set so enqueue_review evaluates/recreates.
+                        continue
                     job_id = cur_job_id
                     state = cur_state
                     updated_at = cur_updated_at
@@ -4319,31 +4346,6 @@ class DeliveryStore:
                         job_id = prior_job_id
                         state = prior_state
                         updated_at = prior_updated_at
-                    elif job_id is None:
-                        # The delivery row points at a pruned/missing job.
-                        # Resolve the head from the deterministic legacy
-                        # reconcile id so a live blocked incarnation is
-                        # still found; digest/unknown ids stay out of the
-                        # no-op set and go through enqueue_review.
-                        head_key = _parse_reconcile_head_key(delivery_id)
-                        if head_key is not None:
-                            repo_name, number, head_sha, prompt_version = head_key
-                            # The legacy id carries no pass_mode, so match
-                            # the head's current incarnation across modes.
-                            current_row = conn.execute(
-                                "SELECT job_id, state, updated_at FROM review_jobs "
-                                "WHERE repo = ? AND number = ? "
-                                "AND head_sha = ? AND prompt_version = ? "
-                                "ORDER BY (received_at IS NULL) DESC, "
-                                "rowid DESC LIMIT 1",
-                                (repo_name, number, head_sha, prompt_version),
-                            ).fetchone()
-                            if current_row is not None:
-                                job_id, state, updated_at = (
-                                    current_row[0],
-                                    current_row[1],
-                                    current_row[2],
-                                )
                     if job_id is None or state is None:
                         continue
                     has_result = (

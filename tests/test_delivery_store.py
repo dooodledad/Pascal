@@ -1122,6 +1122,37 @@ def test_reconcile_precheck_legacy_id_matches_any_pass_mode(tmp_path):
     )
 
 
+def test_reconcile_precheck_legacy_id_checks_all_incarnations(tmp_path):
+    """Review #2320: a completed single-mode row must not shadow a live
+    aged-blocked experts-mode incarnation for the same head."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    rid = f"reconcile:owner/repo#17:{'a' * 40}:v5"
+    first = store.enqueue_review(
+        delivery_id=rid,
+        payload_sha256="d" * 64,
+        repo="owner/repo",
+        number=17,
+        head_sha="a" * 40,
+        installation_id=3,
+        prompt_version="v5",
+    )
+    _complete_posted(store, first, {"comments": [{"path": "x.py", "body": "b"}]})
+    experts = _enqueue(
+        store, delivery_id="delivery-2", digest="b" * 64, pass_mode="experts"
+    )
+    store.set_review_budget(experts.job_id, "0.50")
+    assert (
+        store.reserve_attempt(
+            experts.job_id, "orphan-1", "0.10", request_fingerprint="a" * 64
+        )
+        is True
+    )
+    _block_with_orphan(store, experts.job_id, aged=True)
+    assert rid not in store.reconcile_noop_delivery_ids(
+        [(rid, "d" * 64)], now=time.time()
+    )
+
+
 def _block_with_not_sent(store, job_id, *, aged, sends=3):
     """Block a job (no result) leaving only provably-not-sent attempts
     behind — the live #2098/#2101 rate-limited chain shape, where every
