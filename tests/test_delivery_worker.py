@@ -1618,6 +1618,27 @@ def test_transient_error_is_retried_after_a_minute_not_a_full_lease(
     assert second is not None and second["status"] == "dry_run"
 
 
+def test_retry_backoff_clamps_a_stale_now_to_the_wall_clock(tmp_path):
+    """Regression #1219 review: a `now` behind the wall clock must not set
+    lease_until in the past and skip the backoff into a tight loop."""
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    claim = store.claim_next(worker_id="test", lease_seconds=1800)
+
+    worker._shorten_lease(claim, now=time.time() - 3600)
+
+    assert store.claim_next(worker_id="next", now=time.time() + 30) is None
+    assert store.claim_next(worker_id="next", now=time.time() + 61) is not None
+
+
 def test_worker_applies_repo_config_and_rules_from_base_sha(tmp_path, monkeypatch):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     _job(store)

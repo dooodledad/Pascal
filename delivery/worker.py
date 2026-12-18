@@ -1615,7 +1615,7 @@ class DeliveryWorker:
             self.store.renew_lease(
                 claim.job_id,
                 claim.lease_token,
-                now=now,
+                now=max(now, time.time()),
                 lease_seconds=delay,
             )
         except Exception as exc:  # noqa: BLE001 — the full lease still applies
