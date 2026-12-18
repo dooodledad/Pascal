@@ -377,6 +377,43 @@ def test_local_server_handles_unexpected_exception_with_500(tmp_path, monkeypatc
         thread.join(timeout=2)
 
 
+def test_api_get_store_error_returns_500_handler_error(tmp_path, monkeypatch):
+    """Regression #2268: a store failure inside /api/status or /api/history
+    used to escape do_GET and close the connection with NO HTTP response.
+    It must answer 500 handler_error like do_POST's guard, keeping the 401
+    and 400 paths unchanged."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("simulated ledger failure")
+
+    server, thread = _serve(
+        store, SECRET, settings=_dashboard_settings(), env_path=tmp_path / ".env"
+    )
+    try:
+        monkeypatch.setattr(store, "recent_jobs", boom)
+        response, body = _get(server, "/api/history", SECRET)
+        assert response.status == 500, response.status
+        assert json.loads(body) == {"status": "handler_error"}
+
+        monkeypatch.setattr(store, "job_state_counts", boom)
+        response, body = _get(server, "/api/status", SECRET)
+        assert response.status == 500, response.status
+        assert json.loads(body) == {"status": "handler_error"}
+
+        # Unchanged neighbours: auth still 401s before the guard runs, and
+        # a non-numeric limit is still a 400.
+        response, body = _get(server, "/api/history")
+        assert response.status == 401, response.status
+        response, body = _get(server, "/api/history?limit=nope", SECRET)
+        assert response.status == 400, response.status
+        assert json.loads(body) == {"status": "invalid_limit"}
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
 def test_local_server_rejects_oversized_declared_body_without_reading_it(tmp_path):
     server, thread = _serve(DeliveryStore(tmp_path / "delivery.sqlite3"), SECRET)
     try:

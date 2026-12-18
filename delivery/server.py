@@ -15,7 +15,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import ParseResult, parse_qs, urlparse
 
 from engine.config import Settings, configure_logging, load_dotenv, log_file
 
@@ -755,23 +755,34 @@ def create_server(
             elif parsed.path in ("/api/status", "/api/history"):
                 if not self._authorized():
                     self._send(401, {"status": "unauthorized"})
-                elif parsed.path == "/api/status":
-                    self._send(200, _dashboard_status(store, settings))
-                else:
-                    params = parse_qs(parsed.query)
-                    try:
-                        limit = int(params.get("limit", ["20"])[0])
-                    except ValueError:
-                        self._send(400, {"status": "invalid_limit"})
-                        return
-                    limit = max(1, min(limit, 100))
-                    # Cap comments at parse time (#945): comments_count
-                    # is the full total from the store, the list itself
-                    # is capped to the 10 the dashboard serves (#141).
-                    jobs = store.recent_jobs(limit=limit, comments_limit=10)
-                    self._send(200, {"jobs": jobs})
+                    return
+                try:
+                    self._handle_api_get(parsed)
+                except Exception:
+                    # #2268: mirror do_POST's guard — never let one store
+                    # failure (locked/corrupt ledger, a malformed row)
+                    # drop the connection with no HTTP response at all.
+                    logger.exception("%s handler raised", parsed.path)
+                    self._send(500, {"status": "handler_error"})
             else:
                 self._send(404, {"status": "not_found"})
+
+        def _handle_api_get(self, parsed: ParseResult) -> None:
+            if parsed.path == "/api/status":
+                self._send(200, _dashboard_status(store, settings))
+                return
+            params = parse_qs(parsed.query)
+            try:
+                limit = int(params.get("limit", ["20"])[0])
+            except ValueError:
+                self._send(400, {"status": "invalid_limit"})
+                return
+            limit = max(1, min(limit, 100))
+            # Cap comments at parse time (#945): comments_count
+            # is the full total from the store, the list itself
+            # is capped to the 10 the dashboard serves (#141).
+            jobs = store.recent_jobs(limit=limit, comments_limit=10)
+            self._send(200, {"jobs": jobs})
 
         def _handle_backup_model(self) -> None:
             if not self._authorized():
