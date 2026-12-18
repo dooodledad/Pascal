@@ -1862,6 +1862,56 @@ def test_withheld_diff_block_is_not_handed_on_as_a_takeover(tmp_path, monkeypatc
     assert jobs == [("blocked",)], jobs
 
 
+def test_attestation_unavailable_hand_on_stays_ramped(tmp_path, monkeypatch):
+    """Regression #2209: a post-send attestation block is handed on as a
+    takeover, but a settled attempt made the unramped (claim-next-tick)
+    path, re-billing a full review every tick. It stays ramped: the head
+    self-heals at a bounded rate when the (often transient) provider
+    condition clears, and is not stranded."""
+    import sqlite3
+
+    from delivery.worker import _reason_ended
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+        takeover_ramp_s=60.0,
+    )
+    monkeypatch.setattr("delivery.worker.review_pr", lambda _pr, _s, *, budget: [])
+    monkeypatch.setattr(
+        worker, "_attestation", lambda claim: {"valid": False, "reason": "unprovable"}
+    )
+    now = time.time()
+    result = worker.run_once(worker_id="test", now=now)
+    assert result is not None and result["status"] == "blocked", result
+    assert result["reason"] == "attestation unavailable"
+    # Not head-ended: a transient attestation outage must still recover.
+    assert _reason_ended(result["reason"]) is False
+    with sqlite3.connect(store.path) as conn:
+        jobs = conn.execute("SELECT state FROM review_jobs").fetchall()
+    assert sorted(state for (state,) in jobs) == ["blocked", "queued"], jobs
+    # The takeover is held for the ramp (the scan's takeover_not_before
+    # is what enforces it), not claimable at once.
+    ready = now - worker.takeover_ramp_s
+    assert (
+        store.claim_next(worker_id="next", now=now + 1, takeover_not_before=ready)
+        is None
+    )
+    claim = store.claim_next(
+        worker_id="next",
+        now=now + worker.takeover_ramp_s + 1,
+        takeover_not_before=now,
+    )
+    assert claim is not None, "the head was stranded instead of ramped"
+
+
 def test_worker_logs_withheld_diff_block_reason(tmp_path, monkeypatch, caplog):
     """Regression #1841: a pre-result block from the early _review paths
     must log its reason (the status POST is best-effort and often fails),

@@ -955,13 +955,24 @@ class DeliveryWorker:
                 "leftover check for %s#%s failed (%s)", claim.repo, claim.number, exc
             )
             return
+        reason = str(result.get("reason") or result.get("status") or "")
         if leftover is None or not leftover["released_attempts"]:
             # Every attempt is accounted for: nothing can be priced
             # twice, so the head is offered again at once.
-            follow = _follow_from(claim, first_seen=now, ramp=False)
+            # #2209: a block reached AFTER a billed send whose attestation
+            # cannot be proven can be caused by a TRANSIENT provider
+            # condition (the live trigger was a 502 flap), so that hand-on
+            # stays ramped — an unramped takeover is claimable on the very
+            # next tick and re-bills a full review per tick forever, while
+            # a ramped one self-heals at a bounded rate once it clears.
+            # This is the one accounted reason that can be transient.
+            follow = _follow_from(
+                claim,
+                first_seen=now,
+                ramp=reason == "attestation unavailable",
+            )
         else:
             follow = _follow_from(claim, first_seen=now)
-        reason = str(result.get("reason") or result.get("status") or "")
         self._enqueue_follow_up(follow, reason.split(":")[0] or "blocked")
 
     def _hand_ended(self, claim: JobClaim, result: dict) -> bool:
