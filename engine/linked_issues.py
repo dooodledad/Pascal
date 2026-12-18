@@ -342,6 +342,24 @@ def _strip_code_constructs(text: str) -> str:
     return text
 
 
+def _fit_json_field(entry: dict, field: str, text: str, budget: int) -> int:
+    """Set entry[field] to the longest UTF-8 byte-prefix of text whose
+    serialized entry stays within budget; return the serialized byte
+    length (#2094).  Monotonic in the byte cap, so binary search instead
+    of a shrink loop that can stall or overshoot on multi-byte text.
+    """
+    lo, hi = 0, _utf8_len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        entry[field] = _utf8_prefix(text, mid)
+        if _utf8_len(json.dumps(entry, ensure_ascii=False)) <= budget:
+            lo = mid
+        else:
+            hi = mid - 1
+    entry[field] = _utf8_prefix(text, lo)
+    return _utf8_len(json.dumps(entry, ensure_ascii=False))
+
+
 def parse_linked_issue_numbers(text: str) -> list[int]:
     """Issue numbers referenced by Closes/Fixes/Refs-style keywords.
 
@@ -483,30 +501,12 @@ def fetch_linked_issues(
             # the budget through an oversized state string. GitHub
             # states are short enums, so a small fixed byte cap is safe.
             entry["state"] = _utf8_prefix(state, min(_MAX_STATE_BYTES, budget))
-        title = _utf8_prefix(title, budget)
-        entry["title"] = title
-        shell = _utf8_len(json.dumps(entry, ensure_ascii=False))
-        while shell > budget and title:
-            trimmed = _utf8_prefix(title, max(0, _utf8_len(title) - (shell - budget)))
-            # Guarantee progress for multi-byte tails: _utf8_prefix can only
-            # shrink by a whole code point, so a 1-2 byte excess could
-            # otherwise return the same string if the cap lands mid-character.
-            title = trimmed if trimmed != title else title[:-1]
-            entry["title"] = title
-            shell = _utf8_len(json.dumps(entry, ensure_ascii=False))
-        if shell > budget:
-            # Not even an empty-body entry fits in what remains.
+        # Not even an empty-title/body entry fits in what remains.
+        if _utf8_len(json.dumps(entry, ensure_ascii=False)) > budget:
             break
-        body = _utf8_prefix(body, min(per_issue_chars, budget - shell))
-        entry["body"] = body
-        size = _utf8_len(json.dumps(entry, ensure_ascii=False))
-        while size > budget and body:
-            trimmed = _utf8_prefix(body, max(0, _utf8_len(body) - (size - budget)))
-            body = trimmed if trimmed != body else body[:-1]
-            entry["body"] = body
-            size = _utf8_len(json.dumps(entry, ensure_ascii=False))
-        if size > budget:
-            break
+        shell = _fit_json_field(entry, "title", title, budget)
+        body = _utf8_prefix(body, min(per_issue_chars, max(budget - shell, 0)))
+        size = _fit_json_field(entry, "body", body, budget)
         budget -= size
         fetched.append(entry)
     return fetched

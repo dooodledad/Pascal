@@ -460,5 +460,7 @@ def test_fetch_linked_issues_multibyte_shrink_terminates_2094():
         fetched = fetch_linked_issues(
             GitHub(), "owner/repo", [1], 3, total_chars=total_chars
         )
+        if total_chars >= 80:
+            assert fetched and fetched[0]["title"]
         for entry in fetched:
             assert _utf8_len(json.dumps(entry, ensure_ascii=False)) <= total_chars
