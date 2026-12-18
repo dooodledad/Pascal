@@ -4291,7 +4291,8 @@ class DeliveryStore:
                     "WHERE cj.repo = j.repo AND cj.number = j.number "
                     "AND cj.head_sha = j.head_sha "
                     "AND cj.prompt_version = j.prompt_version "
-                    "AND cj.pass_mode = j.pass_mode "
+                    "AND cj.pass_mode = CASE WHEN d.delivery_id "
+                    "LIKE 'reconcile:%' THEN 'single' ELSE j.pass_mode END "
                     "ORDER BY (cj.received_at IS NULL) DESC, cj.rowid DESC LIMIT 1"
                     ") "
                     f"WHERE d.delivery_id IN ({placeholders})",

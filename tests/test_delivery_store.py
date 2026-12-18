@@ -1155,6 +1155,28 @@ def test_reconcile_precheck_legacy_id_mirrors_single_pass_mode(tmp_path):
     assert replay.duplicate_delivery is True and replay.job_id == first.job_id
 
 
+def test_reconcile_precheck_digest_id_uses_sweep_pass_mode(tmp_path):
+    """Review #2320: a digest reconcile id replays as pass_mode="single",
+    so a completed experts-mode prior job must not hide the head's live
+    aged-blocked single-mode incarnation."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    rid = "reconcile:" + "a" * 64
+    experts = _enqueue(store, delivery_id=rid, digest="d" * 64, pass_mode="experts")
+    _complete_posted(store, experts, {"comments": [{"path": "x.py", "body": "b"}]})
+    single = _enqueue(store, delivery_id="delivery-2", digest="b" * 64)
+    store.set_review_budget(single.job_id, "0.50")
+    assert (
+        store.reserve_attempt(
+            single.job_id, "orphan-1", "0.10", request_fingerprint="a" * 64
+        )
+        is True
+    )
+    _block_with_orphan(store, single.job_id, aged=True)
+    assert rid not in store.reconcile_noop_delivery_ids(
+        [(rid, "d" * 64)], now=time.time()
+    )
+
+
 def test_reconcile_precheck_legacy_id_prior_other_pass_mode_resurrectable(tmp_path):
     """Review #2320: when the delivery's prior job is itself resurrectable
     (even in another pass mode), the replay is not a pure no-op and the
