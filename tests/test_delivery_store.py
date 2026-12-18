@@ -6253,8 +6253,13 @@ def test_recent_posted_numbers_skips_corrupt_text_number(tmp_path):
         ],
     )
     with sqlite3.connect(path) as conn:
+        # _seed_posted_numbers keys job_id by enumerate index, so '1' is
+        # the SECOND tuple: ("owner/repo", 2, 10, "posted"). Corrupting it
+        # leaves numbers {1: ts 10, 3: ts 20}; without the guard the tie
+        # at ts 10 compared 'abc' with 1 in the sort key.
         conn.execute("UPDATE review_jobs SET number = 'abc' WHERE job_id = '1'")
         conn.commit()
     assert store.recent_posted_numbers("owner/repo", limit=2) == [3, 1]
-    # The fallback (SQL) path keeps the same int-only contract.
+    # The fallback (SQL) path (limit >= walk_limit) filters the corrupt
+    # number IN the query and returns the same int-only contract.
     assert store.recent_posted_numbers("owner/repo", limit=300) == [3, 1]

@@ -4501,16 +4501,14 @@ class DeliveryStore:
                 "WHERE j.repo = ? AND r.state = 'posted' "
                 "AND typeof(r.created_at) IN ('integer', 'real') "
                 "AND r.created_at > -9e999 AND r.created_at < 9e999 "
+                # #2356: corrupt TEXT numbers are excluded IN the query,
+                # so the LIMIT counts valid rows only (filtering after
+                # the LIMIT silently shrank the result set).
+                "AND typeof(j.number) = 'integer' AND j.number > 0 "
                 "GROUP BY j.number ORDER BY MAX(r.created_at) DESC, j.number LIMIT ?",
                 (repo, limit),
             ).fetchall()
-        # #2356: the fallback path returns the same list[int] contract —
-        # a corrupt TEXT number row is skipped, not leaked to callers.
-        return [
-            number
-            for (number,) in rows
-            if isinstance(number, int) and not isinstance(number, bool) and number > 0
-        ]
+        return [row[0] for row in rows]
 
     def previous_review_result(
         self, repo: str, number: int, *, exclude_head_sha: str
