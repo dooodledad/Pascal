@@ -382,6 +382,27 @@ def test_parse_linked_issue_numbers_midline_run_is_literal_prose_2291():
     assert parse_linked_issue_numbers("```\nCloses #42") == []
 
 
+def test_parse_linked_issue_numbers_tab_stop_indented_code_2322():
+    """Regression #2322: 1-3 spaces then a tab reach column 4 (tab
+    stops, CommonMark §2.2), so those lines are indented code too — the
+    regex matched only 4 spaces or a column-0 tab and leaked their refs."""
+    for indent in (" ", "  ", "   "):
+        assert parse_linked_issue_numbers(
+            f"Example:\n\n{indent}\tCloses #42\n\nFixes #43"
+        ) == [43], indent
+    assert parse_linked_issue_numbers(
+        "Example:\n\n    first code\n  \tCloses #42\n\nFixes #43"
+    ) == [43]
+    # Controls: a column-0 tab and 4 spaces still blank; a 1-3-space
+    # pure-space prose continuation is NOT indented code.
+    assert parse_linked_issue_numbers("Example:\n\n\tCloses #42\n\nFixes #43") == [43]
+    assert parse_linked_issue_numbers("Example:\n\n    Closes #42\n\nFixes #43") == [43]
+    assert parse_linked_issue_numbers("Example:\n\n   Closes #42\n\nFixes #43") == [
+        42,
+        43,
+    ]
+
+
 def test_parse_linked_issue_numbers_linear_on_pathological_fence_runs():
     """Regression #1792/#1824: the fence passes must stay linear.
 

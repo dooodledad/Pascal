@@ -71,8 +71,15 @@ _NUMBER_LIST_RE = re.compile(r"(?:[ \t]*#(\d+)[ \t]*(?:,|\band\b)?)+", re.IGNORE
 # lines BETWEEN indented lines so a later indented paragraph
 # ('Example:\n\n    Closes #42\n\n    Fixes #43') is part of the
 # same block, not leaked prose (#1039 review).
+# An indented-code line starts at column 4: four spaces, a tab at
+# column 0, or 1-3 spaces then a tab (the tab advances to the next
+# multiple of 4, CommonMark §2.2 — the #2293 tab-stop rule applied to
+# this arm too, #2322).
+_INDENTED_LINE = r"(?: {4}| {0,3}\t)"
 _INDENTED_BLOCK_RE = re.compile(
-    r"(?:\A|\r?\n[ \t]*\r?\n)(?:(?:    |\t)[^\n]*\n?|[ \t]*\r?\n(?=(?:    |\t)))+"
+    r"(?:\A|\r?\n[ \t]*\r?\n)"
+    r"(?:(?:" + _INDENTED_LINE + r")[^\n]*\n?"
+    r"|[ \t]*\r?\n(?=" + _INDENTED_LINE + r"))+"
 )
 # Inline code span: a backtick run closed by the SAME-length MAXIMAL
 # run, possibly across lines — ``Closes #123`` (double-backtick) and
