@@ -5586,7 +5586,11 @@ def test_budgeted_chat_keeps_a_not_sent_429_over_a_later_unpriceable_route(
     and the last route is unpriceable (the crowllm/ernie shape). chat()
     used to raise the LAST route's UnpriceableRoute, which the worker
     maps to a permanent `blocked` job — the live chain that stranded
-    13 open PRs instead of retrying the clearing rate limit."""
+    13 open PRs instead of retrying the clearing rate limit.
+
+    Re-checked for #2264 (chat() now owns budgeted route fallback): the
+    earlier 429 still outranks the later UnpriceableRoute and is the
+    error that propagates."""
     routes = (
         Route(
             provider="local",

@@ -1760,7 +1760,10 @@ def chat(
             # A proof is carried only when the reservation was released
             # (definitive refusal, an upstream 5xx, or a $0-bound release
             # at any status, #2287), so it counts even outside the status
-            # set.
+            # set. This status-agnostic gate is also the single fall-back
+            # owner for budgeted calls now (#2264): proof-bearing 5xx,
+            # 402 and local-provider failures still fall through to the
+            # next route instead of aborting the review.
             if exc.recoverable and exc.not_sent_proof is not None:
                 logger.warning(
                     "route %s@%s provably-not-sent %s (%s) — trying next route",
