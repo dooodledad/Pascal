@@ -305,3 +305,22 @@ def test_reads_the_ledger_named_in_dotenv(tmp_path, monkeypatch, capsys):
 
     assert draft_mod.main([]) == 1
     assert "dotenv-ledger.sqlite3" in capsys.readouterr().err
+
+
+def test_draft_rules_survive_lone_surrogates(tmp_path):
+    """Regression #2188: a lone surrogate in the stored path/title must
+    not crash _slug's digest encode or the UTF-8 draft write."""
+    cluster = {
+        "repo": "owner/repo",
+        "path": "a\ud800.py",
+        "title": "bad \ud800 title",
+        "severity": "minor",
+        "occurrences": 3,
+        "reviews": 2,
+        "last_line": 1,
+    }
+    target = tmp_path / draft_rules._slug(cluster)
+    target.write_text(draft_rule_text(cluster), encoding="utf-8")
+    text = target.read_text(encoding="utf-8")
+    assert "\ud800" not in text
+    assert "bad" in text and "a" in text
