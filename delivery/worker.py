@@ -2327,7 +2327,7 @@ class DeliveryWorker:
             return {
                 "job_id": claim.job_id,
                 "status": "blocked",
-                "reason": f"unknown pass mode {resolved_mode!r}",
+                "reason": f"unknown pass mode: {resolved_mode!r}",
             }
         if claim.prompt_version != PROMPT_VERSION:
             if not self._finish(claim, now=now, state="blocked"):

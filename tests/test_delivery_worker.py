@@ -2314,6 +2314,9 @@ def test_worker_blocks_deterministic_budget_refusals_before_send(
         ("spend attempt unsettled", True),
         ("unsupported prompt version", True),
         ("PR head changed or no longer open", True),
+        ("PR head changed before review submission", True),
+        ("unknown pass mode", True),
+        ("unknown pass mode: 'bogus'", True),
         ("GitHub rejected review POST (HTTP 422)", True),
         # Transport/config blocks: the head is handed on.
         ("attempt timed out", False),
@@ -3679,6 +3682,10 @@ def test_worker_blocks_unknown_claimed_pass_mode(tmp_path, monkeypatch):
     )
     result = worker.run_once(worker_id="test", now=time.time())
     assert result is not None and result["status"] == "blocked"
+    # #2215: the written reason must classify as a deterministic refusal.
+    from delivery.worker import _reason_ended
+
+    assert _reason_ended(result["reason"]) is True
 
 
 def _seed_ready_result(store, *, comments, rejected):
