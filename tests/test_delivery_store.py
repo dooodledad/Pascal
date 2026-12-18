@@ -1057,6 +1057,13 @@ def test_reconcile_replay_follows_explicit_spawn_to_current_blocked_row(tmp_path
     replay = _reconcile_enqueue(store)
     assert replay.job_id == spawned.job_id and replay.created is False
     assert replay.duplicate_delivery is False and replay.resurrected is True
+    # #2357: the delivery row must re-point at the resurrected current
+    # incarnation, not stay on the retired completion.
+    with sqlite3.connect(store.path) as conn:
+        linked = conn.execute(
+            "SELECT job_id FROM webhook_deliveries WHERE delivery_id = ?", (rid,)
+        ).fetchone()[0]
+    assert linked == spawned.job_id
     claim = store.claim_next(worker_id="w")
     assert claim is not None and claim.job_id == spawned.job_id
 

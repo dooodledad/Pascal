@@ -2389,11 +2389,15 @@ class DeliveryStore:
                     "VALUES (?, ?, ?, ?)",
                     (delivery_id, payload_sha256, job_id, now),
                 )
-            elif created:
-                # #2031 review: the prior delivery pointed at a job
-                # this lookup did not match and a fresh job was
-                # created; re-point the delivery row so the new job
-                # stays linked and future replays track it.
+            elif created or resurrect:
+                # #2031 review / #2357: the prior delivery pointed at a
+                # job this lookup did not match (a fresh job was created)
+                # or at a retired incarnation whose CURRENT row was
+                # resurrected (#2319); re-point the delivery row so it
+                # tracks the live incarnation instead of the retired one
+                # — otherwise an exact replay reports the stale job id
+                # and prune_retention sees a terminal pointer while the
+                # current incarnation is still queued/processing.
                 conn.execute(
                     "UPDATE webhook_deliveries SET job_id = ? WHERE delivery_id = ?",
                     (job_id, delivery_id),
