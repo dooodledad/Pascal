@@ -259,6 +259,11 @@ _NOT_HANDED_ON_REASONS = frozenset(
         "budget exceeded",
         "spend breach",
         "unpriceable route",
+        # #2222: _deliver's terminal ambiguous-marker guard. A takeover is
+        # a fresh job with a fresh per-job marker, so handing this on
+        # re-bills and posts the very duplicate the guard refuses to
+        # repeat — the head stays explicit-retry-only.
+        "review marker is ambiguous on GitHub",
         "spend attempt unsettled",
         # #1803: pagination-bound overflows are permanent per head —
         # a fresh review would hit the same bound.

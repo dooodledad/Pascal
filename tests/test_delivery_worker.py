@@ -1712,6 +1712,56 @@ def test_worker_blocks_at_once_on_withheld_diff(tmp_path, monkeypatch):
     assert captured == {}
 
 
+def test_ambiguous_marker_block_is_not_handed_on_as_a_takeover(tmp_path, monkeypatch):
+    """Regression #2222: _deliver's ambiguous-marker guard blocks because
+    two remote reviews end with the job's marker and neither id can be
+    trusted. That block is terminal — a takeover is a fresh job with a
+    fresh per-job marker, so handing the head on would re-bill and POST
+    the very duplicate this guard refuses to repeat."""
+    import sqlite3
+
+    from delivery.worker import _reason_ended
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    marker = f"<!-- pascal:{job.job_id} -->"
+
+    class AmbiguousMarkerGitHub(FakeGitHub):
+        def list_reviews(self, repo, number, installation_id):
+            return [
+                {"id": 101, "body": f"Pascal at your service 🐶\n\n{marker}"},
+                {"id": 102, "body": f"Pascal at your service 🐶\n\n{marker}"},
+            ]
+
+        def create_review(self, *args, **kwargs):
+            raise AssertionError("an ambiguous marker must never be POSTed")
+
+    github = AmbiguousMarkerGitHub()
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "blocked"
+    assert result["reason"] == "review marker is ambiguous on GitHub"
+    assert _reason_ended(result["reason"]) is True
+    assert github.create_count == 0
+    # No takeover row was queued for the head; the next tick finds nothing.
+    with sqlite3.connect(store.path) as conn:
+        jobs = conn.execute("SELECT state FROM review_jobs").fetchall()
+    assert jobs == [("blocked",)], jobs
+    assert store.claim_next(worker_id="next") is None
+    assert worker.run_once(worker_id="next", now=time.time() + 1) is None
+    with sqlite3.connect(store.path) as conn:
+        jobs = conn.execute("SELECT state FROM review_jobs").fetchall()
+    assert jobs == [("blocked",)], jobs
+
+
 def test_worker_logs_withheld_diff_block_reason(tmp_path, monkeypatch, caplog):
     """Regression #1841: a pre-result block from the early _review paths
     must log its reason (the status POST is best-effort and often fails),
@@ -2359,6 +2409,7 @@ def test_worker_blocks_deterministic_budget_refusals_before_send(
         ("budget exceeded: cap 0.50", True),
         ("spend breach", True),
         ("unpriceable route", True),
+        ("review marker is ambiguous on GitHub", True),
         ("spend attempt unsettled", True),
         ("unsupported prompt version", True),
         ("PR head changed or no longer open", True),
