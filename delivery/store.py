@@ -278,6 +278,11 @@ def _parse_reconcile_head_key(delivery_id: str):
         not _SHA_RE.fullmatch(head_sha)
         or not prompt_version
         or len(prompt_version) > 64
+        # ASCII digits only (#2347): `str.isdigit()` accepts '²' (which
+        # int() then rejects with a raw ValueError) and Unicode decimal
+        # digits (which int() silently converts, resolving a DIFFERENT
+        # PR number than the delivery row names).
+        or not number_part.isascii()
         or not number_part.isdigit()
     ):
         return None
