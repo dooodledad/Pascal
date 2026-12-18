@@ -831,11 +831,14 @@ class DeliveryWorker:
             if ready:
                 # The head is queued again: claim it now, with the ramp
                 # left to the scan that would otherwise be behind it.
+                # #2175: keep one-shot semantics and sample a fresh
+                # claim timestamp instead of reusing the tick start
+                # (which may predate the drain/reconcile work).
                 return self.run_once(
                     worker_id=worker_id,
-                    now=current,
                     reclaim=False,
                     ready_now=frozenset(ready),
+                    once=once,
                 )
             return None
         stop_renewal = threading.Event()

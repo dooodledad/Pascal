@@ -2052,6 +2052,53 @@ def test_dead_lettered_head_is_offered_after_the_ramp(tmp_path):
     assert claim is not None and claim.job_id == takeover[0][0]
 
 
+def test_run_once_dead_letter_reclaim_keeps_once_and_fresh_claim_time(
+    tmp_path, monkeypatch
+):
+    """Regression #2175: the dead-letter reclaim recursion must keep
+    one-shot semantics (no reconcile sweep) and let the recursive claim
+    sample a fresh timestamp rather than reusing the tick start."""
+    import sqlite3
+    import time as _time
+
+    t0 = _time.time() - 60
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    with sqlite3.connect(store.path) as conn:
+        conn.execute(
+            "UPDATE review_jobs SET state = 'processing', attempt_count = 5, "
+            "lease_owner = 'gone', lease_token = 'gone', lease_until = ? "
+            "WHERE job_id = ?",
+            (t0 - 10, job.job_id),
+        )
+        conn.commit()
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, StatusGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+        lease_seconds=10,
+    )
+    reconcile_calls = []
+    monkeypatch.setattr(
+        worker, "_maybe_reconcile", lambda now: reconcile_calls.append(now)
+    )
+    claimed = []
+    monkeypatch.setattr(
+        worker,
+        "_run_claimed",
+        lambda claim, now: claimed.append(claim) or {"status": "dry_run"},
+    )
+    result = worker.run_once(worker_id="test", now=t0, once=True)
+    assert result is not None
+    assert reconcile_calls == []
+    assert len(claimed) == 1
+    # The recursive claim was born with a fresh lease, not the tick start.
+    assert claimed[0].lease_until > t0 + 10 + 30
+
+
 def test_dead_letter_with_ambiguous_reservation_is_left_to_the_sweep(
     tmp_path,
 ):
