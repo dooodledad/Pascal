@@ -1958,6 +1958,7 @@ class DeliveryWorker:
             daemon=True,
         )
         gate.start()
+
         # The review runs a side thread so the hold answers for a send
         # that never returns: a bound must cover a session that hangs
         # without any Python-level progress, and a thread cannot be

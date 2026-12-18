@@ -1992,11 +1992,14 @@ def test_dead_lettered_head_is_offered_after_the_ramp(tmp_path):
             (_time.time() + 60.0, job.job_id),
         )
         conn.commit()
-    assert worker.store.claim_next(
-        worker_id="t",
-        now=_time.time(),
-        takeover_not_before=_time.time() - worker.takeover_ramp_s,
-    ) is None
+    assert (
+        worker.store.claim_next(
+            worker_id="t",
+            now=_time.time(),
+            takeover_not_before=_time.time() - worker.takeover_ramp_s,
+        )
+        is None
+    )
     later = _time.time() + 2 * worker.takeover_ramp_s
     claim = worker.store.claim_next(
         worker_id="t",
