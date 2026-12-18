@@ -1746,14 +1746,20 @@ class DeliveryWorker:
         # that job (and only that job) at the same head. A malformed
         # draft value (non-bool) was rejected above as unreviewable.
         is_draft = pull.get("draft") is True
-        # Same-head re-review dedups inside enqueue_review (one job per
-        # repo/number/head/version) — a command on an already-reviewed
-        # (complete/posted) head is therefore a no-op, matching webhook
-        # idempotency. explicit_retry (#189) is the one exception: a
-        # command resurrects a dead-lettered (failed) or blocked-
-        # without-result job at this head with a fresh attempt budget,
-        # so an explicit retrigger is never a silent no-op (live
-        # #1778/#1818). A job with a stored result is never resurrected.
+        # Same-head re-review normally dedups inside enqueue_review
+        # (one job per repo/number/head/version), matching webhook
+        # idempotency. explicit_retry (#189) is the exception: a command
+        # resurrects a dead-lettered (failed) or blocked-without-result
+        # job at this head with a fresh attempt budget, so an explicit
+        # retrigger is never a silent no-op (live #1778/#1818). Since
+        # #2194 it also spawns a fresh incarnation when the head's
+        # completed job posted findings — the commenter asked for a
+        # re-evaluation, and deduping onto the finished row silently
+        # ate the request (live librepool#519). A stored result is
+        # still never resurrected in place (results immutable, #1798):
+        # the old row retires out of the unique key untouched and the
+        # new incarnation reviews under its own job id/budget. A clean
+        # posted head stays deduped (#1794 marker collision).
         self.store.enqueue_review(
             delivery_id=f"command:{command['command_id']}",
             payload_sha256=hashlib.sha256(

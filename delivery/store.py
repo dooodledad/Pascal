@@ -234,6 +234,30 @@ def _loads_result_json(raw):
         return None
 
 
+def _posted_result_has_comments(conn, job_id: str) -> bool:
+    """True when the job's stored result is posted AND carries findings.
+
+    The spawn gate for an explicit same-head re-review (#2194): only a
+    posted, finding-bearing result spawns a fresh incarnation. A clean
+    posted head (empty comments, head-stable LGTM marker) dedupes — a
+    spawned job would collide with that marker at its pre-review
+    check and burn a paid review to be discarded at delivery (#1794).
+    Corrupt/missing/non-dict payloads read as no findings (fail closed
+    to the dedupe), reusing the tolerant result parser (#1246).
+    """
+    row = conn.execute(
+        "SELECT state, result_json FROM review_results WHERE job_id = ?",
+        (job_id,),
+    ).fetchone()
+    if row is None or row[0] != "posted":
+        return False
+    result = _loads_result_json(row[1])
+    if not isinstance(result, dict):
+        return False
+    comments = result.get("comments")
+    return isinstance(comments, list) and len(comments) > 0
+
+
 def _dumps_json(obj) -> str:
     """Canonical JSON for persisted rows (#856).
 
@@ -1833,7 +1857,9 @@ class DeliveryStore:
         ``explicit_retry`` (an explicit ``@pascal review`` command, never
         a webhook or the reconcile sweep) additionally resurrects a
         ``blocked`` job that has no stored result — see the dedupe
-        branch (#189).
+        branch (#189) — and, for a ``complete`` job whose posted result
+        carries findings, spawns a fresh incarnation for the head
+        instead of deduping onto the finished row (#2194).
 
         ``spawn`` (the worker re-queueing a head whose only leftover is a
         provably-not-sent reservation, #2098/#2101 review) starts a new
@@ -1955,13 +1981,21 @@ class DeliveryStore:
             # A spawn is a fresh job even when the same head is already
             # queued (a replay deduped above; a racing delivery just
             # makes a twin the current-head filter resolves).
+            # #2225: the lookup must take the row still inside the
+            # head's unique key (received_at IS NULL), not an arbitrary
+            # retired twin a takeover/explicit spawn left behind —
+            # fetchone() without the filter resurrects/dedupes onto the
+            # superseded row while its replacement also runs, billing
+            # one head twice. (The #2194 spawn arm below depends on
+            # this for second-generation spawns.)
             row = (
                 None
                 if spawn
                 else conn.execute(
                     "SELECT job_id, allow_draft, state, updated_at FROM review_jobs "
                     "WHERE repo = ? AND number = ? "
-                    "AND head_sha = ? AND prompt_version = ? AND pass_mode = ?",
+                    "AND head_sha = ? AND prompt_version = ? AND pass_mode = ? "
+                    "AND received_at IS NULL",
                     (repo, number, head_sha, prompt_version, pass_mode),
                 ).fetchone()
             )
@@ -2035,6 +2069,52 @@ class DeliveryStore:
                     ).fetchone()
                     is not None
                 )
+                # #2194: an explicit @pascal review on an already-reviewed
+                # head must not silently dedupe onto the completed job —
+                # the commenter asked for a fresh evaluation. When the
+                # posted result carries findings, retire the finished row
+                # out of the head's unique key (the spawn stamp below, so
+                # its result/spend ledger stay immutable for audit) and
+                # insert a fresh queued incarnation with its own budget.
+                # A clean posted head (no comments) stays deduped: its
+                # head-stable LGTM marker would make the spawned job's
+                # pre-review check collide with the prior job's marker
+                # and burn a paid review only to discard it at delivery
+                # (#1794) — and there are no findings to re-evaluate.
+                # Webhook/sweep deliveries never take this arm
+                # (explicit_retry is command-only), so redeliveries
+                # cannot loop paid reviews.
+                if (
+                    explicit_retry
+                    and row[2] == "complete"
+                    and _posted_result_has_comments(conn, job_id)
+                ):
+                    conn.execute(
+                        "UPDATE review_jobs SET received_at = ? WHERE job_id = ?",
+                        (now, job_id),
+                    )
+                    job_id = uuid.uuid4().hex
+                    conn.execute(
+                        "INSERT INTO review_jobs "
+                        "(job_id, repo, number, head_sha, installation_id, prompt_version, pass_mode, "
+                        "allow_draft, state, created_at, updated_at, received_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            job_id,
+                            repo,
+                            number,
+                            head_sha,
+                            installation_id,
+                            prompt_version,
+                            pass_mode,
+                            1 if allow_draft else 0,
+                            "queued",
+                            row_clock,
+                            row_clock,
+                            None,
+                        ),
+                    )
+                    created = True
                 resurrect = not has_result and (
                     row[2] == "failed"
                     or (
