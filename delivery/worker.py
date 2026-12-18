@@ -65,6 +65,20 @@ from .store import (
 logger = logging.getLogger(__name__)
 
 
+def _reason_ended(reason) -> bool:
+    """True when a block reason means "a fresh review changes nothing".
+
+    The token is everything before the first ``:`` (a detail-carrying
+    variant of a known reason still classifies as itself), and the one
+    reason that always carries detail in parentheses — a review POST the
+    git host rejected, with its HTTP status — is recognised by prefix.
+    """
+    text = str(reason or "").strip()
+    if text.startswith("GitHub rejected review POST"):
+        return True
+    return text.split(":", 1)[0].strip() in _NOT_HANDED_ON_REASONS
+
+
 def _follow_from(
     claim,
     *,
@@ -920,15 +934,13 @@ class DeliveryWorker:
         config-shaped and gets the head handed on, ramped while the last
         attempt may still be billable.
 
-        The match is exact on the reason token the worker itself writes
-        (no prefix: a transport block whose message merely starts with
-        one of these words must still be handed on).
+        The match is exact on the reason token the worker writes —
+        everything before the first ``:``, which may carry detail — so
+        neither a detail-carrying variant of a known token nor a
+        transport message that merely starts with one of these words is
+        misclassified.
         """
-        reason = str(result.get("reason") or "").strip()
-        if reason.startswith("GitHub rejected review POST"):
-            # It carries the HTTP status: the only reason with detail.
-            return True
-        return reason in _NOT_HANDED_ON_REASONS
+        return _reason_ended(result.get("reason"))
 
     def _enqueue_follow_up(self, follow: dict, reason: str) -> set[str]:
         """Queue one head as a takeover job.

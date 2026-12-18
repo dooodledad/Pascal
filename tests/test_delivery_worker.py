@@ -2258,6 +2258,36 @@ def test_worker_blocks_deterministic_budget_refusals_before_send(
     assert store.claim_next(worker_id="next") is None
 
 
+@pytest.mark.parametrize(
+    ("reason", "ended"),
+    [
+        # Deterministic refusals: a fresh review cannot change them.
+        ("budget exceeded", True),
+        ("budget exceeded: cap 0.50", True),
+        ("spend breach", True),
+        ("unpriceable route", True),
+        ("spend attempt unsettled", True),
+        ("unsupported prompt version", True),
+        ("PR head changed or no longer open", True),
+        ("GitHub rejected review POST (HTTP 422)", True),
+        # Transport/config blocks: the head is handed on.
+        ("attempt timed out", False),
+        ("route refused every send before it was dispatched", False),
+        ("budget exceeded the provider's own limit", False),
+        ("", False),
+        (None, False),
+    ],
+)
+def test_block_reason_classification(reason, ended):
+    """#2101 review: classify by the reason token, never by a bare
+    prefix, so detail-carrying reasons keep their meaning and a
+    transport message that merely starts with a deterministic phrase is
+    still handed on."""
+    from delivery.worker import _reason_ended
+
+    assert _reason_ended(reason) is ended
+
+
 def test_worker_never_hands_on_a_spend_breach(tmp_path, monkeypatch):
     """#2101 review: a spend breach is a deterministic refusal — it reads
     as its own reason so the takeover gate can tell it from a transport
