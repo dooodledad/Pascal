@@ -5124,6 +5124,61 @@ def test_budgeted_chat_falls_through_on_proof_bearing_5xx(tmp_path, monkeypatch)
     assert store.spend_state(job.job_id)["reserved_usd"] == "0"
 
 
+def test_budgeted_chat_zero_route_attempts_still_attempts_and_falls_through(
+    tmp_path, monkeypatch
+):
+    """Review finding on #2264: a degenerate zero _route_attempts cap
+    must not skip the route and raise RuntimeError; it clamps to one
+    attempt so the route runs and a provably-not-sent failure still
+    falls through to the next route."""
+    routes = (
+        Route(
+            provider="openrouter",
+            base_url="https://openrouter.ai/api/v1",
+            api_key="key",
+            models=("bad-model",),
+        ),
+        Route(
+            provider="openrouter",
+            base_url="https://openrouter.ai/api/v1",
+            api_key="key",
+            models=("good-model",),
+        ),
+    )
+    store, job, budget, settings, calls = _budgeted_unpriceable_fixture(
+        tmp_path, monkeypatch, routes
+    )
+    monkeypatch.setattr(client_mod, "_route_attempts", lambda route, settings: 0)
+    monkeypatch.setattr(client_mod.time, "sleep", lambda s: None)
+    monkeypatch.setattr(
+        client_mod.providers,
+        "select_target",
+        lambda base_url, models, *a, **kw: (models[0], "Provider", 0.000001),
+    )
+
+    def fake_budgeted_route(
+        route, messages, settings_, model, slug, prompt_version, budget_, route_index
+    ):
+        calls.append((route_index, model, slug))
+        if route_index == 0:
+            raise _not_sent_429()
+        return "good-answer"
+
+    monkeypatch.setattr(client_mod, "_call_budgeted_route", fake_budgeted_route)
+
+    assert (
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], settings, "v5", budget=budget
+        )
+        == "good-answer"
+    )
+    assert calls == [
+        (0, "bad-model", "Provider"),
+        (1, "good-model", "Provider"),
+    ]
+    assert store.spend_state(job.job_id)["reserved_usd"] == "0"
+
+
 def test_budgeted_openai_recovers_journaled_usage_with_per_file_pass_mode(
     tmp_path, monkeypatch
 ):

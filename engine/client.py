@@ -363,7 +363,10 @@ def _call_route(
         # route and preserves not_sent_err precedence (#2098).
         route_model, route_slug, route_rate = _resolve_target(route, messages, budget)
         providers.check_rate(route_rate, settings.max_blended_rate / 1_000_000)
-        attempts = _route_attempts(route, settings)
+        # A zero cap is degenerate, not "give up without sending": clamp
+        # to one attempt so the route still runs and its result (or
+        # provably-not-sent failure) reaches chat()'s fallback (#2264).
+        attempts = max(1, _route_attempts(route, settings))
         for retry in range(attempts):
             try:
                 return _call_budgeted_route(
