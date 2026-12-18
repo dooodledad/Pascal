@@ -1667,10 +1667,11 @@ def _recover_budgeted_response(
             continue
         content = details.get("response_content")
         if details.get("attestation_valid") is not True or not isinstance(content, str):
-            raise SpendAttemptUnsettled(
-                "settled attempt lacks verified serving attestation",
-                recoverable=False,
-            )
+            # Older settlements may predate the attestation/content
+            # fields; they cannot be reused, but must not turn a
+            # different (valid, attested) settlement into a hard
+            # failure — keep scanning / let a fresh attempt be reserved.
+            continue
         return content
     return None
 

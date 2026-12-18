@@ -4614,6 +4614,85 @@ def test_budgeted_verify_request_in_same_job_reserves_new_attempt(
     )
 
 
+def test_budgeted_recovery_skips_unattested_matching_settlement(tmp_path, monkeypatch):
+    """Review finding on #2265: an older matching settlement whose
+    details predate attestation_valid/response_content must be skipped
+    (return None so a fresh attempt is reserved), not raise while a
+    newer valid settlement for another request exists."""
+    monkeypatch.chdir(tmp_path)
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = store.enqueue_review(
+        delivery_id="delivery-unattested-2265",
+        payload_sha256="a" * 64,
+        repo="owner/repo",
+        number=1,
+        head_sha="b" * 40,
+        installation_id=1,
+        prompt_version="v16",
+    )
+    store.set_review_budget(job.job_id, "0.10")
+    budget = ReviewBudget(ledger=store, job_id=job.job_id, max_completion_tokens=100)
+    route = Route(
+        provider="openrouter",
+        base_url="https://openrouter.ai/api/v1",
+        api_key="key",
+        models=("model-x",),
+    )
+    routes = (route,)
+    review_messages = [{"role": "user", "content": "review the pr"}]
+    verify_messages = [{"role": "user", "content": "verify the findings"}]
+    review_fingerprint = client_mod._budget_request_fingerprint(
+        "model-x", "v16", None, review_messages, "ProviderX", 100, "max_tokens", 0
+    )
+    verify_fingerprint = client_mod._budget_request_fingerprint(
+        "model-x", "verify-v1", None, verify_messages, "ProviderX", 100, "max_tokens", 0
+    )
+    base_details = {
+        "requested_model": "model-x",
+        "requested_provider": "ProviderX",
+        "base_url": route.base_url,
+        "temperature": 0,
+        "completion_limit_parameter": "max_tokens",
+    }
+    assert store.reserve_attempt(
+        job.job_id, "review-old", "0.001", request_fingerprint=review_fingerprint
+    )
+    store.settle_attempt(
+        job.job_id,
+        "review-old",
+        "0.001",
+        details={"request_fingerprint": review_fingerprint, **base_details},
+    )
+    assert store.reserve_attempt(
+        job.job_id, "verify-new", "0.001", request_fingerprint=verify_fingerprint
+    )
+    store.settle_attempt(
+        job.job_id,
+        "verify-new",
+        "0.001",
+        details={
+            "request_fingerprint": verify_fingerprint,
+            **base_details,
+            "attestation_valid": True,
+            "response_content": "verify-answer",
+            "actual_cost_usd": "0.001",
+        },
+    )
+
+    assert (
+        client_mod._recover_budgeted_response(
+            budget, routes, verify_messages, "verify-v1", None
+        )
+        == "verify-answer"
+    )
+    assert (
+        client_mod._recover_budgeted_response(
+            budget, routes, review_messages, "v16", None
+        )
+        is None
+    )
+
+
 def test_budgeted_openai_recovery_refuses_journal_with_foreign_model(
     tmp_path, monkeypatch
 ):
