@@ -15,6 +15,7 @@ only, per the issue's scope.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import time
@@ -390,8 +391,9 @@ def fetch_linked_issues(
 
     Per-issue failures (404, forbidden, client without get_issue,
     malformed payload, number mismatch) skip that issue only; the
-    remaining context is still returned. Total body text across all
-    issues never exceeds ``total_chars``.
+    remaining context is still returned. Total serialized payload bytes
+    across all issues (titles, bodies, and JSON overhead) never exceed
+    ``total_chars``.
     """
     # A bytes/bytearray container iterates as ints (49, 50, ...), so
     # every byte value would become a "requested" issue number and
@@ -468,11 +470,32 @@ def fetch_linked_issues(
             continue
         title = issue.get("title") if isinstance(issue.get("title"), str) else ""
         body = issue.get("body") if isinstance(issue.get("body"), str) else ""
-        body = _utf8_prefix(body, min(per_issue_chars, budget))
-        budget -= _utf8_len(body)
-        entry = {"number": number, "title": title, "body": body}
         state = issue.get("state")
+        # Charge the title and JSON overhead against the total budget
+        # too (#2094 review): an uncapped title could otherwise ship
+        # arbitrary bytes beside the budgeted body.
+        entry: dict = {"number": number, "title": "", "body": ""}
         if isinstance(state, str) and state:
             entry["state"] = state
+        title = _utf8_prefix(title, budget)
+        entry["title"] = title
+        shell = _utf8_len(json.dumps(entry, ensure_ascii=False))
+        while shell > budget and title:
+            title = _utf8_prefix(title, max(0, _utf8_len(title) - (shell - budget)))
+            entry["title"] = title
+            shell = _utf8_len(json.dumps(entry, ensure_ascii=False))
+        if shell > budget:
+            # Not even an empty-body entry fits in what remains.
+            break
+        body = _utf8_prefix(body, min(per_issue_chars, budget - shell))
+        entry["body"] = body
+        size = _utf8_len(json.dumps(entry, ensure_ascii=False))
+        while size > budget and body:
+            body = _utf8_prefix(body, max(0, _utf8_len(body) - (size - budget)))
+            entry["body"] = body
+            size = _utf8_len(json.dumps(entry, ensure_ascii=False))
+        if size > budget:
+            break
+        budget -= size
         fetched.append(entry)
     return fetched

@@ -375,3 +375,46 @@ def test_fetch_linked_issues_budgets_body_in_utf8_bytes_2094():
     assert sum(_utf8_len(f["body"]) for f in fetched) <= MAX_LINKED_TOTAL_CHARS
     assert all(f["body"].encode("utf-8").decode("utf-8") == f["body"] for f in fetched)
     assert _utf8_len(fetched[0]["body"]) <= MAX_ISSUE_BODY_CHARS
+
+
+def test_fetch_linked_issues_charges_title_and_overhead_to_budget_2094():
+    """Regression #2094 review: linked-issue titles and JSON overhead
+    count against the total byte budget, so a huge title cannot ship
+    arbitrary bytes beside the budgeted body."""
+    import json
+
+    from engine.linked_issues import _utf8_len
+
+    class GitHub:
+        def get_issue(self, repo, number, installation_id):
+            return {"number": number, "title": "题" * 5000, "body": "中" * 5000}
+
+    fetched = fetch_linked_issues(GitHub(), "owner/repo", [1, 2, 3], 3)
+    assert fetched
+    total = sum(
+        _utf8_len(json.dumps(entry, ensure_ascii=False)) for entry in fetched
+    )
+    assert total <= MAX_LINKED_TOTAL_CHARS
+    for entry in fetched:
+        assert _utf8_len(entry["title"]) <= MAX_LINKED_TOTAL_CHARS
+        assert _utf8_len(entry["body"]) <= MAX_ISSUE_BODY_CHARS
+
+
+def test_fetch_linked_issues_title_only_fits_tiny_budget_2094():
+    """A title larger than the whole budget is truncated or skipped,
+    never emitted whole."""
+    import json
+
+    from engine.linked_issues import _utf8_len
+
+    class GitHub:
+        def get_issue(self, repo, number, installation_id):
+            return {"number": number, "title": "A" * 500, "body": "b"}
+
+    fetched = fetch_linked_issues(
+        GitHub(), "owner/repo", [1], 3, total_chars=120
+    )
+    assert len(fetched) == 1
+    assert len(fetched[0]["title"]) < 120
+    assert _utf8_len(json.dumps(fetched[0], ensure_ascii=False)) <= 120
+    assert fetch_linked_issues(GitHub(), "owner/repo", [1], 3, total_chars=10) == []
