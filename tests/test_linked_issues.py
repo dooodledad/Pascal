@@ -418,3 +418,29 @@ def test_fetch_linked_issues_title_only_fits_tiny_budget_2094():
     assert len(fetched[0]["title"]) < 120
     assert _utf8_len(json.dumps(fetched[0], ensure_ascii=False)) <= 120
     assert fetch_linked_issues(GitHub(), "owner/repo", [1], 3, total_chars=10) == []
+
+
+def test_fetch_linked_issues_charges_oversized_state_2094():
+    """Regression #2094 review: an oversized state string is capped and
+    charged against the total byte budget too."""
+    import json
+
+    from engine.linked_issues import _utf8_len
+
+    class GitHub:
+        def get_issue(self, repo, number, installation_id):
+            return {
+                "number": number,
+                "title": "t",
+                "body": "b",
+                "state": "开" * 5000,
+            }
+
+    fetched = fetch_linked_issues(GitHub(), "owner/repo", [1, 2], 3)
+    assert fetched
+    total = sum(
+        _utf8_len(json.dumps(entry, ensure_ascii=False)) for entry in fetched
+    )
+    assert total <= MAX_LINKED_TOTAL_CHARS
+    for entry in fetched:
+        assert _utf8_len(json.dumps(entry, ensure_ascii=False)) <= MAX_LINKED_TOTAL_CHARS

@@ -31,6 +31,8 @@ logger = logging.getLogger(__name__)
 MAX_LINKED_ISSUES = 5
 MAX_ISSUE_BODY_CHARS = 4000
 MAX_LINKED_TOTAL_CHARS = 8000
+# Byte cap for the free-form API `state` field (#2094 review).
+_MAX_STATE_BYTES = 64
 # Overall deadline for the linked-issue fetch burst (#584): the client
 # timeout applies per call, so without a bound a hung endpoint cost up
 # to MAX_LINKED_ISSUES sequential timeouts on the review's critical
@@ -392,8 +394,8 @@ def fetch_linked_issues(
     Per-issue failures (404, forbidden, client without get_issue,
     malformed payload, number mismatch) skip that issue only; the
     remaining context is still returned. Total serialized payload bytes
-    across all issues (titles, bodies, and JSON overhead) never exceed
-    ``total_chars``.
+    across all issues (titles, bodies, state, and JSON overhead) never
+    exceed ``total_chars``.
     """
     # A bytes/bytearray container iterates as ints (49, 50, ...), so
     # every byte value would become a "requested" issue number and
@@ -476,7 +478,11 @@ def fetch_linked_issues(
         # arbitrary bytes beside the budgeted body.
         entry: dict = {"number": number, "title": "", "body": ""}
         if isinstance(state, str) and state:
-            entry["state"] = state
+            # Cap the free-form API `state` too (#2094 review): every
+            # field is bounded so the serialized payload cannot exceed
+            # the budget through an oversized state string. GitHub
+            # states are short enums, so a small fixed byte cap is safe.
+            entry["state"] = _utf8_prefix(state, min(_MAX_STATE_BYTES, budget))
         title = _utf8_prefix(title, budget)
         entry["title"] = title
         shell = _utf8_len(json.dumps(entry, ensure_ascii=False))
