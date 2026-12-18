@@ -7643,6 +7643,72 @@ def test_pagination_bound_block_conflict_uses_retry_path(tmp_path, monkeypatch):
     assert store.claim_next(worker_id="next", now=now + 12) is None
 
 
+def test_pagination_bound_missing_result_row_is_terminal(tmp_path, monkeypatch):
+    """#1803 review: block_review_result raises KeyError when no result row
+    exists; the list_reviews bound handler must catch it too instead of
+    escaping to retry_later."""
+    from delivery.platform import PageBoundExceeded
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    github = FakeGitHub()
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+        lease_seconds=10,
+    )
+    now = time.time()
+    first = worker.run_once(worker_id="first", now=now)
+    assert first is not None and first["status"] == "post_uncertain", first
+
+    def bounded_reviews(repo, number, installation_id):
+        raise PageBoundExceeded("pull request exceeds the supported page bound")
+
+    def missing_block(*args, **kwargs):
+        raise KeyError("review result does not exist")
+
+    github.list_reviews = bounded_reviews
+    monkeypatch.setattr(store, "block_review_result", missing_block)
+    second = worker.run_once(worker_id="second", now=now + 11)
+    assert second is not None and second["status"] == "bound_conflict", second
+    assert "page bound" in second.get("reason", ""), second
+    assert store.claim_next(worker_id="next", now=now + 12) is None
+
+
+def test_pagination_bound_reason_is_capped_at_store_limit(tmp_path, monkeypatch):
+    """#1803 review: a long adapter message must not push the persisted
+    reason past the store's 2000-char limit (which raises ValueError and
+    falls back to retry_later instead of blocking)."""
+    from delivery.platform import PageBoundExceeded
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+
+    class BoundGitHub(FakeGitHub):
+        def list_pull_files(self, repo, number, installation_id, skip_globs=()):
+            raise PageBoundExceeded("x" * 5000)
+
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, BoundGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "blocked", result
+    assert len(result.get("reason", "")) <= 2000
+    stored = store.get_review_result(job.job_id)
+    assert stored["state"] == "blocked"
+    assert len(stored["reason"]) <= 2000
+
+
 def test_reconcile_survives_corrupt_mixed_installation_ids(
     tmp_path, monkeypatch, caplog
 ):

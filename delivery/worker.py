@@ -2528,7 +2528,7 @@ class DeliveryWorker:
             # head — the same read can never shrink below the bound.
             # Block on the first attempt naming the cause instead of
             # burning every attempt as a transient retry_later.
-            reason = f"diff exceeds supported size bound: {exc}"
+            reason = f"diff exceeds supported size bound: {exc}"[:2000]
             marker = f"<!-- pascal:{claim.job_id} -->"
             try:
                 try:
@@ -3355,10 +3355,10 @@ class DeliveryWorker:
         except PageBoundExceeded as exc:
             # #1803: a review-list bound overflow is permanent for this
             # PR — block deterministically instead of retrying forever.
-            reason = f"review history exceeds supported size bound: {exc}"
+            reason = f"review history exceeds supported size bound: {exc}"[:2000]
             try:
                 self.store.block_review_result(claim.job_id, marker, reason)
-            except SpendSettlementConflict as conflict:
+            except (SpendSettlementConflict, KeyError) as conflict:
                 # #1803 review: a marker/state/reason conflict means the
                 # stored result cannot truthfully be marked blocked. The
                 # review-list bound is permanent for this PR, so do not
