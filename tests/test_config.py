@@ -1838,6 +1838,28 @@ def test_bounded_repr_shared_helper_contract():
     assert bounded_repr(_DeepRepr()) == "<_DeepRepr>"
 
 
+def test_term_grace_docs_state_process_env_and_3600_range_1579():
+    """Regression #1579: TERM_GRACE_S is read only by the shell
+    entrypoint (never .env), and values above 3600 or 5+ digit strings
+    fall back to 10. The .env.example flow implied a .env value works
+    and the docs omitted the range cap."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    readme = (root / "README.md").read_text()
+    env = (root / ".env.example").read_text()
+    row = next(
+        line for line in readme.splitlines() if line.startswith("| `TERM_GRACE_S` |")
+    )
+    assert "process-env only" in row
+    assert "docker run -e TERM_GRACE_S" in row
+    assert "0–3600" in row
+    env_block = env.split("# --- Container entrypoint (Docker only) ---", 1)[1]
+    assert "Process-env only" in env_block
+    assert "docker run -e TERM_GRACE_S" in env_block
+    assert "3600" in env_block
+
+
 def test_python_entrypoint_var_documented_as_process_env_only_1581():
     """Regression #1581: the entrypoint reads PYTHON (used to launch
     both server and worker) but it was missing from both .env.example
