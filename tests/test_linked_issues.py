@@ -1,5 +1,6 @@
 """TDD for engine.linked_issues: Closes/Fixes/Refs #N context (issue #19)."""
 
+import json
 import time
 
 from engine.linked_issues import (
@@ -438,3 +439,26 @@ def test_fetch_linked_issues_charges_oversized_state_2094():
         assert (
             _utf8_len(json.dumps(entry, ensure_ascii=False)) <= MAX_LINKED_TOTAL_CHARS
         )
+
+
+def test_fetch_linked_issues_multibyte_shrink_terminates_2094():
+    """Regression #2094 review: shrinking a multi-byte title/body against
+    the byte budget must terminate for every budget residue, including
+    excesses smaller than a code point."""
+    from engine.linked_issues import _utf8_len
+
+    class GitHub:
+        def get_issue(self, repo, number, installation_id):
+            return {
+                "number": number,
+                "title": "中" * 100,
+                "body": "文" * 1000,
+                "state": "开",
+            }
+
+    for total_chars in range(60, 140):
+        fetched = fetch_linked_issues(
+            GitHub(), "owner/repo", [1], 3, total_chars=total_chars
+        )
+        for entry in fetched:
+            assert _utf8_len(json.dumps(entry, ensure_ascii=False)) <= total_chars

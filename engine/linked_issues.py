@@ -487,7 +487,11 @@ def fetch_linked_issues(
         entry["title"] = title
         shell = _utf8_len(json.dumps(entry, ensure_ascii=False))
         while shell > budget and title:
-            title = _utf8_prefix(title, max(0, _utf8_len(title) - (shell - budget)))
+            trimmed = _utf8_prefix(title, max(0, _utf8_len(title) - (shell - budget)))
+            # Guarantee progress for multi-byte tails: _utf8_prefix can only
+            # shrink by a whole code point, so a 1-2 byte excess could
+            # otherwise return the same string if the cap lands mid-character.
+            title = trimmed if trimmed != title else title[:-1]
             entry["title"] = title
             shell = _utf8_len(json.dumps(entry, ensure_ascii=False))
         if shell > budget:
@@ -497,7 +501,8 @@ def fetch_linked_issues(
         entry["body"] = body
         size = _utf8_len(json.dumps(entry, ensure_ascii=False))
         while size > budget and body:
-            body = _utf8_prefix(body, max(0, _utf8_len(body) - (size - budget)))
+            trimmed = _utf8_prefix(body, max(0, _utf8_len(body) - (size - budget)))
+            body = trimmed if trimmed != body else body[:-1]
             entry["body"] = body
             size = _utf8_len(json.dumps(entry, ensure_ascii=False))
         if size > budget:
