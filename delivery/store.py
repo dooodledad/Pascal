@@ -1981,13 +1981,19 @@ class DeliveryStore:
             # A spawn is a fresh job even when the same head is already
             # queued (a replay deduped above; a racing delivery just
             # makes a twin the current-head filter resolves).
-            # #2225: the lookup must take the row still inside the
-            # head's unique key (received_at IS NULL), not an arbitrary
-            # retired twin a takeover/explicit spawn left behind —
-            # fetchone() without the filter resurrects/dedupes onto the
+            # #2225: the lookup must take the head's CURRENT row, not an
+            # arbitrary retired twin a takeover/explicit spawn left
+            # behind — plain fetchone() resurrects/dedupes onto the
             # superseded row while its replacement also runs, billing
-            # one head twice. (The #2194 spawn arm below depends on
-            # this for second-generation spawns.)
+            # one head twice. Current = the unique-key holder
+            # (received_at IS NULL) when one exists; after a takeover
+            # spawn there is none (the spawn branch stamps the old row
+            # and the takeover row carries its ramp origin), so fall
+            # back to the LATEST row for the head — the spawned
+            # incarnation — instead of inserting a third. (The #2194
+            # spawn arm below depends on this for second-generation
+            # spawns.) Corrupt (TEXT/BLOB) created_at rows sort last
+            # (#2040), never ahead of a well-formed twin.
             row = (
                 None
                 if spawn
@@ -1995,7 +2001,9 @@ class DeliveryStore:
                     "SELECT job_id, allow_draft, state, updated_at FROM review_jobs "
                     "WHERE repo = ? AND number = ? "
                     "AND head_sha = ? AND prompt_version = ? AND pass_mode = ? "
-                    "AND received_at IS NULL",
+                    "ORDER BY (received_at IS NULL) DESC, "
+                    "(typeof(created_at) IN ('integer', 'real')) DESC, "
+                    "created_at DESC LIMIT 1",
                     (repo, number, head_sha, prompt_version, pass_mode),
                 ).fetchone()
             )
@@ -2115,29 +2123,33 @@ class DeliveryStore:
                         ),
                     )
                     created = True
-                resurrect = not has_result and (
-                    row[2] == "failed"
-                    or (
-                        row[2] == "blocked"
-                        and (
-                            explicit_retry
-                            or allow_draft
-                            # #2031/#2101: a transient failure blocks the
-                            # job with no result and no deterministic
-                            # answer (one 502 after the send, a chain of
-                            # rate-limited sends that released every
-                            # reservation, a no-route send). The sweep
-                            # and a redelivery of the SAME head may
-                            # resurrect that aged shape so the head does
-                            # not stay unreviewable until the next push
-                            # or a manual command; deterministic
-                            # refusals still need an explicit command.
-                            or (
-                                (
-                                    delivery_id.startswith("reconcile:")
-                                    or same_head_delivery
+                resurrect = (
+                    not created
+                    and not has_result
+                    and (
+                        row[2] == "failed"
+                        or (
+                            row[2] == "blocked"
+                            and (
+                                explicit_retry
+                                or allow_draft
+                                # #2031/#2101: a transient failure blocks the
+                                # job with no result and no deterministic
+                                # answer (one 502 after the send, a chain of
+                                # rate-limited sends that released every
+                                # reservation, a no-route send). The sweep
+                                # and a redelivery of the SAME head may
+                                # resurrect that aged shape so the head does
+                                # not stay unreviewable until the next push
+                                # or a manual command; deterministic
+                                # refusals still need an explicit command.
+                                or (
+                                    (
+                                        delivery_id.startswith("reconcile:")
+                                        or same_head_delivery
+                                    )
+                                    and _aged_transient_block(conn, job_id, now, row[3])
                                 )
-                                and _aged_transient_block(conn, job_id, now, row[3])
                             )
                         )
                     )

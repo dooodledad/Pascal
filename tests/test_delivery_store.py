@@ -1504,6 +1504,39 @@ def test_explicit_retry_spawns_only_once_per_completion(tmp_path):
     assert claim is not None and claim.job_id == second.job_id
 
 
+def test_delivery_after_takeover_adopts_spawned_row(tmp_path):
+    """#2225: after a takeover spawn (no received_at-IS-NULL holder —
+    the spawn stamps the old row and the takeover row carries its
+    ramp origin), a redelivery must adopt the spawned incarnation,
+    not insert a third row for the head that would double-bill."""
+    import hashlib as _hashlib
+    import time as _time
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    first = _enqueue(store)
+    takeover_delivery = "takeover:nonce-1"
+    takeover = store.enqueue_review(
+        delivery_id=takeover_delivery,
+        payload_sha256=_hashlib.sha256(takeover_delivery.encode()).hexdigest(),
+        repo="owner/repo",
+        number=17,
+        head_sha="a" * 40,
+        installation_id=3,
+        prompt_version="v5",
+        spawn=True,
+        received_at=_time.time(),
+    )
+    assert takeover.created is True and takeover.job_id != first.job_id
+    again = _enqueue(store, delivery_id="delivery-2", digest="b" * 64)
+    assert again.job_id == takeover.job_id and again.created is False
+    conn = sqlite3.connect(store.path)
+    count = conn.execute(
+        "SELECT count(*) FROM review_jobs WHERE repo = 'owner/repo' AND number = 17"
+    ).fetchone()[0]
+    conn.close()
+    assert count == 2
+
+
 def test_enqueue_rejects_non_bool_explicit_retry(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     with pytest.raises(ValueError):
