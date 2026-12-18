@@ -7844,6 +7844,8 @@ def test_non_dict_pull_file_does_not_burn_the_job_to_dead_letter(tmp_path, monke
     """Regression #2284: a non-dict row from list_pull_files raised raw
     AttributeError in the patch_omitted scan, so every tick retried and
     burned the job to dead-letter despite a reviewable PR."""
+    from engine import prompt as prompt_mod
+
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     job = _job(store)
 
@@ -7879,6 +7881,14 @@ def test_non_dict_pull_file_does_not_burn_the_job_to_dead_letter(tmp_path, monke
     result = worker.run_once(worker_id="test", now=time.time())
     assert result is not None and result["status"] == "posted", result
     assert store.get_review_result(job.job_id)["state"] == "posted"
+
+    # The skipped row must not resurrect downstream: the prompt payload
+    # builder drops non-dict entries itself (#1287), so this scan skipping
+    # them is the whole contract — no other `files` consumer assumes dict.
+    payload = prompt_mod.build_payload_files(
+        [123, {"filename": "src/a.py", "patch": "@@ -1 +1 @@\n-old\n+new"}]
+    )
+    assert [entry["path"] for entry in payload] == ["src/a.py"]
 
 
 def test_worker_blocks_deterministically_on_pagination_bound_in_list_files(
