@@ -276,6 +276,7 @@ Pascal uses a **route chain** — each entry in `engine/config.py:ROUTES` define
 | `REVIEW_BASE_URL` | — | Explicit route override (experiment hatch) |
 | `REVIEW_API_KEY` | — | Key for explicit route |
 | `REVIEW_MIN_CONFIDENCE` | 0.7 | Gate threshold (0–1) |
+| `REVIEW_CATEGORY_THRESHOLDS` | — | Per-category confidence thresholds as JSON, e.g. `{"style": 0.3, "correctness": 0.5}`; unset uses the global `REVIEW_MIN_CONFIDENCE` for every category. Keys ignore case and outer whitespace; duplicate spellings take the higher threshold |
 | `REVIEW_ALLOW_NITS` | false | Allow nit-picking comments |
 | `REVIEW_REPO_CONTEXT` | false | Fetch surrounding source of changed files (contents API, head SHA) as prompt context |
 | `OPENROUTER_API_KEY` | — | Key for the OpenRouter route (primary in the chain) |
