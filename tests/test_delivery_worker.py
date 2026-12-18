@@ -7476,6 +7476,8 @@ def test_reconcile_examined_cap_bounds_heads_per_pass(tmp_path):
     # Exactly cap heads were considered, not all cap+50.
     assert len(examined) == cap
     assert worker._last_reconcile_at is not None
+
+
 def test_worker_blocks_deterministically_on_pagination_bound_in_list_files(
     tmp_path, monkeypatch
 ):
@@ -7641,7 +7643,9 @@ def test_pagination_bound_block_conflict_uses_retry_path(tmp_path, monkeypatch):
     assert store.claim_next(worker_id="next", now=now + 12) is None
 
 
-def test_reconcile_survives_corrupt_mixed_installation_ids(tmp_path, monkeypatch, caplog):
+def test_reconcile_survives_corrupt_mixed_installation_ids(
+    tmp_path, monkeypatch, caplog
+):
     """Regression #2112: sorting the skipped de-listed installation ids
     with one corrupt TEXT installation_id beside a valid integer one
     raised TypeError out of _maybe_reconcile and killed the worker

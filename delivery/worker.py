@@ -2296,9 +2296,7 @@ class DeliveryWorker:
         elif status == _BOUND_CONFLICT_STATUS:
             reason = result.get("reason")
             detail = f": {reason}" if isinstance(reason, str) and reason else ""
-            self._post_review_status(
-                claim, "failure", f"Pascal review blocked{detail}"
-            )
+            self._post_review_status(claim, "failure", f"Pascal review blocked{detail}")
         elif status == "skipped":
             self._post_review_status(
                 claim, "success", "Pascal review skipped by repo config"
