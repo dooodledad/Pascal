@@ -6232,7 +6232,7 @@ def test_parse_reconcile_head_key_rejects_int64_overflow_number(tmp_path):
         prompt_version="v16",
         pass_mode="single",
     )
-    # Must not raise; the pre-check answers for the head it can resolve.
-    assert isinstance(
-        store.reconcile_noop_delivery_ids([(did, "b" * 64)], now=100000.0), set
-    )
+    # The malformed id degrades to the row lookup: the delivery's job is
+    # still queued, so its replay is a pure dedupe no-op (pinned exactly,
+    # not just "does not raise").
+    assert store.reconcile_noop_delivery_ids([(did, "b" * 64)], now=100000.0) == {did}
