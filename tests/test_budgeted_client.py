@@ -5066,6 +5066,64 @@ def test_budgeted_chat_tries_each_route_once_when_all_prove_not_sent(
     assert store.spend_state(job.job_id)["reserved_usd"] == "0"
 
 
+def test_budgeted_chat_falls_through_on_proof_bearing_5xx(tmp_path, monkeypatch):
+    """Review finding on #2264: chat()'s fall-through gate is status-
+    agnostic for proof-bearing recoverable failures, so a 5xx on a
+    non-final route still tries the next route under the new owner."""
+    routes = (
+        Route(
+            provider="openrouter",
+            base_url="https://openrouter.ai/api/v1",
+            api_key="key",
+            models=("bad-model",),
+        ),
+        Route(
+            provider="openrouter",
+            base_url="https://openrouter.ai/api/v1",
+            api_key="key",
+            models=("good-model",),
+        ),
+    )
+    store, job, budget, settings, calls = _budgeted_unpriceable_fixture(
+        tmp_path, monkeypatch, routes
+    )
+    monkeypatch.setattr(client_mod, "MAX_ATTEMPTS", 1)
+    monkeypatch.setattr(client_mod, "_route_attempts", lambda route, settings: 1)
+    monkeypatch.setattr(client_mod.time, "sleep", lambda s: None)
+    monkeypatch.setattr(
+        client_mod.providers,
+        "select_target",
+        lambda base_url, models, *a, **kw: (models[0], "Provider", 0.000001),
+    )
+
+    def fake_budgeted_route(
+        route, messages, settings_, model, slug, prompt_version, budget_, route_index
+    ):
+        calls.append((route_index, model, slug))
+        if route_index == 0:
+            raise SpendAttemptUnsettled(
+                "not sent",
+                recoverable=True,
+                status_code=503,
+                not_sent_proof="InternalServerError status=503",
+            )
+        return "fallback-answer"
+
+    monkeypatch.setattr(client_mod, "_call_budgeted_route", fake_budgeted_route)
+
+    assert (
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], settings, "v5", budget=budget
+        )
+        == "fallback-answer"
+    )
+    assert calls == [
+        (0, "bad-model", "Provider"),
+        (1, "good-model", "Provider"),
+    ]
+    assert store.spend_state(job.job_id)["reserved_usd"] == "0"
+
+
 def test_budgeted_openai_recovers_journaled_usage_with_per_file_pass_mode(
     tmp_path, monkeypatch
 ):
