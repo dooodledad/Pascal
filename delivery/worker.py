@@ -48,7 +48,7 @@ from engine.budget import (
 from .github import GitHubApp
 from .gitlab import GitLabClient
 from .platform import DeliveryClient, PageBoundExceeded
-from .webhook import allowed_installations
+from .webhook import _configured_app_slug, _valid_app_slug, allowed_installations
 from engine.providers import OverBudgetError, UnpriceableRoute
 from .review_payload import build_inline_comments
 from .store import (
@@ -694,6 +694,7 @@ class DeliveryWorker:
         retention_days: float | None = None,
         attempt_hold_s: float | None = None,
         takeover_ramp_s: float | None = None,
+        app_slug: str | None = None,
     ):
         budget = self._validate_budget(budget_usd)
         if (
@@ -760,6 +761,12 @@ class DeliveryWorker:
         self.review_body = review_body
         self.comment_body = comment_body
         self.retention_days = retention_days
+        # #2332: the bot login our own reviews carry, resolved with the
+        # same PASCAL_APP_SLUG / deployed-default logic as webhook intake.
+        # None when no usable slug is configured: pre-review dedupe then
+        # fails closed (normal review runs) rather than trusting a marker.
+        slug = _configured_app_slug() if app_slug is None else _valid_app_slug(app_slug)
+        self.bot_login = f"{slug}[bot]" if slug else None
         self._last_retention_at: float | None = None
         # Takeovers a tick left undelivered for a later one (#2101/#2329).
         # A list (not a single slot) so one failed enqueue cannot strand
@@ -2460,7 +2467,16 @@ class DeliveryWorker:
         # primary repro) — gating it on delivery provenance missed that
         # case, so the single cheap read is kept unconditional (#1794
         # review).
-        if not self.dry_run:
+        # #2332: only Pascal's own bot review may authorize the fast path
+        # — require the deployed bot login and APPROVED state. Fail closed
+        # (skip the scan, run the normal review) when no usable slug is
+        # configured, and on GitLab until its adapter surfaces note
+        # authors and the bot identity.
+        if (
+            not self.dry_run
+            and self.bot_login is not None
+            and not isinstance(self.github, GitLabClient)
+        ):
             lgtm_marker = (
                 f"<!-- pascal:lgtm:{claim.repo}#{claim.number}:{claim.head_sha} -->"
             )
@@ -2530,6 +2546,9 @@ class DeliveryWorker:
                     if isinstance(review, dict)
                     and isinstance(review.get("body"), str)
                     and review["body"].rstrip().endswith(lgtm_marker)
+                    and review.get("state") == "APPROVED"
+                    and isinstance(review.get("user"), dict)
+                    and review["user"].get("login") == self.bot_login
                 ]
                 if len(matches) == 1:
                     review_id = matches[0].get("id")
