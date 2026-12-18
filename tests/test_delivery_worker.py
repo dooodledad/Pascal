@@ -1762,6 +1762,61 @@ def test_ambiguous_marker_block_is_not_handed_on_as_a_takeover(tmp_path, monkeyp
     assert jobs == [("blocked",)], jobs
 
 
+def test_unresolved_post_outcome_block_is_not_handed_on_as_a_takeover(
+    tmp_path, monkeypatch
+):
+    """Regression #2223: a reclaim that finds a result stuck in `posting`
+    with no matching remote review blocks (never resubmits) because the
+    original POST's outcome is unknown. That block is terminal — a takeover
+    is a fresh job whose _deliver starts from `ready`, so handing the head
+    on re-bills and resubmits by the back door."""
+    import sqlite3
+
+    from delivery.worker import _reason_ended
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+
+    class LostPostGitHub(FakeGitHub):
+        def create_review(self, *args, **kwargs):
+            self.create_count += 1
+            raise TimeoutError("response lost after GitHub accepted review")
+
+    github = LostPostGitHub()
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+        lease_seconds=10,
+    )
+    now = time.time()
+    first = worker.run_once(worker_id="first", now=now)
+    assert first is not None and first["status"] == "post_uncertain", first
+    assert github.create_count == 1
+    # The lease expires (a worker that died mid-POST): the reclaim blocks
+    # rather than resubmitting.
+    second = worker.run_once(worker_id="second", now=now + 11)
+    assert second is not None and second["status"] == "blocked", second
+    assert (
+        second["reason"] == "previous GitHub POST outcome unresolved; not resubmitting"
+    )
+    assert _reason_ended(second["reason"]) is True
+    with sqlite3.connect(store.path) as conn:
+        jobs = conn.execute("SELECT state FROM review_jobs").fetchall()
+    assert jobs == [("blocked",)], jobs
+    assert store.claim_next(worker_id="next", now=now + 12) is None
+    third = worker.run_once(worker_id="next", now=now + 13)
+    assert third is None
+    assert github.create_count == 1
+    with sqlite3.connect(store.path) as conn:
+        jobs = conn.execute("SELECT state FROM review_jobs").fetchall()
+    assert jobs == [("blocked",)], jobs
+
+
 def test_worker_logs_withheld_diff_block_reason(tmp_path, monkeypatch, caplog):
     """Regression #1841: a pre-result block from the early _review paths
     must log its reason (the status POST is best-effort and often fails),
@@ -2410,6 +2465,7 @@ def test_worker_blocks_deterministic_budget_refusals_before_send(
         ("spend breach", True),
         ("unpriceable route", True),
         ("review marker is ambiguous on GitHub", True),
+        ("previous GitHub POST outcome unresolved; not resubmitting", True),
         ("spend attempt unsettled", True),
         ("unsupported prompt version", True),
         ("PR head changed or no longer open", True),

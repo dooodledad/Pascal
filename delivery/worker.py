@@ -264,6 +264,11 @@ _NOT_HANDED_ON_REASONS = frozenset(
         # re-bills and posts the very duplicate the guard refuses to
         # repeat — the head stays explicit-retry-only.
         "review marker is ambiguous on GitHub",
+        # #2223: _deliver's unresolved-POST-outcome guard. A takeover is a
+        # fresh job whose _deliver starts from `ready`, so handing this on
+        # re-bills and resubmits by the back door — the exact duplicate
+        # risk the block reason says must not happen.
+        "previous GitHub POST outcome unresolved; not resubmitting",
         "spend attempt unsettled",
         # #1803: pagination-bound overflows are permanent per head —
         # a fresh review would hit the same bound.
