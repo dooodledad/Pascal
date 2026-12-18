@@ -2673,6 +2673,43 @@ def test_corrupt_text_lease_until_fails_closed_across_lease_sites_1569(tmp_path)
     assert store.finish(job.job_id, claim.lease_token, now=1010.0) is False
 
 
+@pytest.mark.parametrize("bad", ["abc", sqlite3.Binary(b"x"), 2.5])
+def test_claim_next_dead_letters_non_int_attempt_count_1568(tmp_path, bad):
+    """Regression #1568: a corrupt non-int attempt_count crashed the
+    claim loop with raw TypeError (or leaked a float attempt), starving
+    every job behind it. It must take the dead-letter branch so the next
+    job is claimable and JobClaim.attempt stays an int."""
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    corrupt = _enqueue(store, delivery_id="d-corrupt")
+    good = _enqueue(
+        store,
+        delivery_id="d-good",
+        digest="b" * 64,
+        number=18,
+        head_sha="b" * 40,
+    )
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "UPDATE review_jobs SET attempt_count = ?, created_at = 1 WHERE job_id = ?",
+            (bad, corrupt.job_id),
+        )
+        conn.execute(
+            "UPDATE review_jobs SET created_at = 2 WHERE job_id = ?",
+            (good.job_id,),
+        )
+        conn.commit()
+
+    claimed = store.claim_next(worker_id="w", now=1000.0)
+    assert claimed is not None and claimed.job_id == good.job_id
+    assert type(claimed.attempt) is int and claimed.attempt == 1
+    with sqlite3.connect(path) as conn:
+        state = conn.execute(
+            "SELECT state FROM review_jobs WHERE job_id = ?", (corrupt.job_id,)
+        ).fetchone()[0]
+    assert state in {"failed", "blocked", "complete"}
+
+
 def test_delivery_store_expands_tilde_in_path(tmp_path, monkeypatch):
     """Regression #583: a ~/ ledger path was treated as a literal
     ./~/ directory in the cwd — server/worker from different cwds

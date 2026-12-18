@@ -2681,13 +2681,22 @@ class DeliveryStore:
                 if row is None:
                     conn.commit()
                     return None
-                if row[7] >= max_attempts:
+                attempt_count = row[7]
+                if (
+                    isinstance(attempt_count, bool)
+                    or not isinstance(attempt_count, int)
+                    or attempt_count >= max_attempts
+                ):
                     # #347: consult the stored result before stamping the
                     # job 'failed'. posted/dry_run results already have
                     # their outcome; posting (POST committed, outcome
                     # unknown) and ready (never delivered, now never
                     # resumable) are blocked so no second POST can ever
                     # be attempted against them.
+                    # #1568: a corrupt non-int attempt_count (TEXT/BLOB/
+                    # REAL) routes through this dead-letter branch instead
+                    # of crashing the claim loop with TypeError and
+                    # starving every job behind it.
                     result_row = conn.execute(
                         "SELECT state FROM review_results WHERE job_id = ?",
                         (row[0],),
@@ -2734,7 +2743,7 @@ class DeliveryStore:
                         )
                     continue
                 token = uuid.uuid4().hex
-                attempt = row[7] + 1
+                attempt = attempt_count + 1
                 until = current + lease_seconds
                 conn.execute(
                     "UPDATE review_jobs SET state = 'processing', updated_at = ?, "
