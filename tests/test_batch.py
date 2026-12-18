@@ -478,12 +478,13 @@ def test_unresolved_claim_never_resubmits(tmp_path, monkeypatch):
     assert p.read_text()  # claim untouched
 
 
-def test_definitive_rejection_clears_claim_for_one_retry(tmp_path, monkeypatch):
+@pytest.mark.parametrize("status", [400, 404, 422, 429])
+def test_definitive_rejection_clears_claim_for_one_retry(tmp_path, monkeypatch, status):
     monkeypatch.chdir(tmp_path)
     fake = _install(
         monkeypatch,
         [
-            (400, {"error": {"message": "no :batch endpoint"}}),
+            (status, {"error": {"message": "no :batch endpoint"}}),
             _submitted("b-2"),
             _completed(KEY, "second-try"),
         ],

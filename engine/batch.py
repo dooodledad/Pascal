@@ -450,8 +450,11 @@ def call(
             status, body = _http("POST", base_url, api_key, "/batches", payload)
         except Exception as e:  # noqa: BLE001 — ambiguous fate: claim kept
             raise BatchError(f"batch submit failed ambiguously: {e}") from e
-        if status in (400, 404, 422):
+        if status in (400, 404, 422, 429):
             # Definitive synchronous rejection — nothing was persisted.
+            # 429 belongs here too (#2219): the rate limiter refused the
+            # submit before any batch existed, so keeping the null-id claim
+            # would poison the key forever for no uncertainty to protect.
             _clear(custom_id)
             raise BatchError(
                 f"batch submit rejected (HTTP {status}): {json.dumps(body)[:200]}"
