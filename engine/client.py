@@ -352,115 +352,62 @@ def _call_route(
             except Exception as e:  # noqa: BLE001 — ledger housekeeping never blocks
                 logger.warning("batch reconcile failed (%s) — continuing", e)
 
-        last_transient: SpendAttemptUnsettled | None = None
-        # #2098: a route that proved NOT SENT (429/404 refusal, nothing
-        # billed) is the chain's transient failure. A later route's
-        # deterministic refusal (an unpriceable fallback) must never
-        # mask it: raising UnpriceableRoute out of the chain makes the
-        # worker block the job permanently for a rate limit that clears,
-        # instead of retrying it.
-        not_sent_failure: SpendAttemptUnsettled | None = None
-        # Start at the caller's route: chat() iterates routes itself and
-        # calls us once per route, so re-walking earlier routes would
-        # re-attempt (and re-reserve against) targets already failed.
-        for route_index, route in enumerate(routes[route_index:], start=route_index):
-            # Re-resolve THIS route's model/slug: the enclosing call's
-            # model/slug belong to the first route and must never be
-            # sent to a fallback route's base_url (#46).
+        # chat() owns cross-route fallback iteration for budgeted calls
+        # (#2264): this helper executes only the single route it was
+        # given. Iterating the remaining chain here as well re-attempted
+        # every fallback route once per outer chat() iteration
+        # (R*(R+1)/2 sends when all routes fail provably-not-sent) and
+        # misattributed the last route's failure to an earlier one.
+        # UnpriceableRoute and provably-not-sent SpendAttemptUnsettled
+        # propagate to chat(), which skips/falls through to the next
+        # route and preserves not_sent_err precedence (#2098).
+        route_model, route_slug, route_rate = _resolve_target(route, messages, budget)
+        providers.check_rate(route_rate, settings.max_blended_rate / 1_000_000)
+        attempts = _route_attempts(route, settings)
+        for retry in range(attempts):
             try:
-                route_model, route_slug, route_rate = _resolve_target(
-                    route, messages, budget
+                return _call_budgeted_route(
+                    route,
+                    messages,
+                    settings,
+                    route_model,
+                    route_slug,
+                    prompt_version,
+                    budget,
+                    route_index,
                 )
-                providers.check_rate(route_rate, settings.max_blended_rate / 1_000_000)
-            except providers.UnpriceableRoute:
-                if route_index < len(routes) - 1:
-                    logger.warning(
-                        "route %s@%s unpriceable — trying next route",
-                        route.model,
-                        route.provider,
-                    )
-                    continue
-                if not_sent_failure is not None:
-                    raise not_sent_failure
-                raise
-            attempts = _route_attempts(route, settings)
-            for retry in range(attempts):
-                try:
-                    return _call_budgeted_route(
-                        route,
-                        messages,
-                        settings,
-                        route_model,
-                        route_slug,
-                        prompt_version,
-                        budget,
-                        route_index,
-                    )
-                except SpendAttemptUnsettled as exc:
-                    # A proof is only ever carried when the reservation
-                    # was released — a definitive gateway refusal, an
-                    # upstream 5xx server error, or a $0-bound
-                    # reservation no send can bill (#2287) — so
-                    # proof-bearing + recoverable is provably-not-sent
-                    # whatever the status code.
-                    provably_not_sent = (
-                        exc.recoverable and exc.not_sent_proof is not None
-                    )
-                    # #2099: 404 (model_not_found), 400, 401, 402 and 403
-                    # are deterministic per-route refusals — resending the
-                    # same request cannot change the answer. A local route
-                    # retries every other released failure up to its
-                    # configurable cap (#2070/#2287); any provider retries
-                    # a 429 rate limit and an upstream 5xx server error
-                    # (most likely unbilled) up to the route cap.
-                    deterministic_not_sent = (
-                        provably_not_sent
-                        and exc.status_code in _DETERMINISTIC_REFUSAL_STATUSES
-                    )
-                    retryable = (
-                        provably_not_sent
-                        and not deterministic_not_sent
-                        and (
-                            route.provider == "local"
-                            or exc.status_code == 429
-                            or _is_server_error_status(exc.status_code)
-                        )
-                    )
-                    if not retryable or retry == attempts - 1:
-                        # Non-recoverable error, a deterministic refusal, or
-                        # max retries reached: try the next route when the
-                        # failure proved nothing was sent.
-                        if provably_not_sent and route_index < len(routes) - 1:
-                            logger.warning(
-                                "route %s@%s provably-not-sent %s (%s) — trying next route",
-                                route.model,
-                                route.provider,
-                                exc.status_code,
-                                exc.not_sent_proof,
-                            )
-                            not_sent_failure = exc
-                            break  # break retry loop, continue to next route
-                        raise
-                    last_transient = exc
-                    time.sleep(min(2**retry, 30) + random.random())
-            else:
-                # All retries exhausted for this route, try next route
-                if route_index < len(routes) - 1:
-                    logger.warning(
-                        "route %s@%s exhausted retries — trying next route",
-                        route.model,
-                        route.provider,
-                    )
-                    continue
-                # Last route exhausted
-                raise (
-                    last_transient
-                    if last_transient
-                    else RuntimeError("all routes exhausted retries")
+            except SpendAttemptUnsettled as exc:
+                # A proof is only ever carried when the reservation
+                # was released — a definitive gateway refusal, an
+                # upstream 5xx server error, or a $0-bound
+                # reservation no send can bill (#2287) — so
+                # proof-bearing + recoverable is provably-not-sent
+                # whatever the status code.
+                provably_not_sent = exc.recoverable and exc.not_sent_proof is not None
+                # #2099: 404 (model_not_found), 400, 401, 402 and 403
+                # are deterministic per-route refusals — resending the
+                # same request cannot change the answer. A local route
+                # retries every other released failure up to its
+                # configurable cap (#2070/#2287); any provider retries
+                # a 429 rate limit and an upstream 5xx server error
+                # (most likely unbilled) up to the route cap.
+                deterministic_not_sent = (
+                    provably_not_sent
+                    and exc.status_code in _DETERMINISTIC_REFUSAL_STATUSES
                 )
-        if not_sent_failure is not None:
-            raise not_sent_failure
-        raise last_transient if last_transient else RuntimeError("no routes configured")
+                retryable = (
+                    provably_not_sent
+                    and not deterministic_not_sent
+                    and (
+                        route.provider == "local"
+                        or exc.status_code == 429
+                        or _is_server_error_status(exc.status_code)
+                    )
+                )
+                if not retryable or retry == attempts - 1:
+                    raise
+                time.sleep(min(2**retry, 30) + random.random())
+        raise RuntimeError("no route attempts")
 
     client = None
     try:

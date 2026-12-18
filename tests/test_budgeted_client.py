@@ -4935,13 +4935,12 @@ def _budgeted_unpriceable_fixture(tmp_path, monkeypatch, routes):
     return store, job, budget, settings, calls
 
 
-def test_budgeted_call_route_skips_unpriceable_route_and_tries_next(
-    tmp_path, monkeypatch
-):
-    """Regression #1980: in _call_route's budgeted loop, when re-resolution
-    of the current route raises UnpriceableRoute (unpriceable catalog row)
-    and another route remains, skip it and try the next route instead of
-    aborting the review."""
+def test_budgeted_chat_skips_unpriceable_route_and_tries_next(tmp_path, monkeypatch):
+    """Regression #1980: when re-resolution of a route raises
+    UnpriceableRoute (unpriceable catalog row) and another route
+    remains, chat() skips it and tries the next route instead of
+    aborting the review. (chat() owns budgeted route fallback; see
+    #2264.)"""
     routes = (
         Route(
             provider="openrouter",
@@ -4967,18 +4966,8 @@ def test_budgeted_call_route_skips_unpriceable_route_and_tries_next(
 
     monkeypatch.setattr(client_mod.providers, "select_target", select)
 
-    result = client_mod._call_route(
-        routes[0],
-        [{"role": "user", "content": "hi"}],
-        settings,
-        "unpriceable-model",
-        None,
-        None,
-        "v5",
-        list(routes),
-        budget,
-        0,
-        None,
+    result = client_mod.chat(
+        [{"role": "user", "content": "hi"}], settings, "v5", budget=budget
     )
 
     assert result == "second-route-answer"
@@ -5016,6 +5005,64 @@ def test_budgeted_call_route_unpriceable_last_route_propagates(tmp_path, monkeyp
         )
 
     assert calls == []
+    assert store.spend_state(job.job_id)["reserved_usd"] == "0"
+
+
+def test_budgeted_chat_tries_each_route_once_when_all_prove_not_sent(
+    tmp_path, monkeypatch
+):
+    """Regression #2264: chat() and _call_route() both walked the route
+    chain on provably-not-sent failures, so with R routes all failing
+    provably-not-sent, route i was attempted i+1 times — R*(R+1)/2
+    sends and reserve/release cycles instead of R. Only chat() owns
+    fallback; _call_route() must execute the single route it is given."""
+    routes = tuple(
+        Route(
+            provider="local" if i == 0 else "openrouter",
+            base_url=(
+                "http://localhost:3001/v1" if i == 0 else "https://openrouter.ai/api/v1"
+            ),
+            api_key="key",
+            models=(f"model-{i}",),
+        )
+        for i in range(4)
+    )
+    store, job, budget, settings, calls = _budgeted_unpriceable_fixture(
+        tmp_path, monkeypatch, routes
+    )
+    monkeypatch.setattr(client_mod, "MAX_ATTEMPTS", 1)
+    monkeypatch.setattr(client_mod, "_route_attempts", lambda route, settings: 1)
+    monkeypatch.setattr(client_mod.time, "sleep", lambda s: None)
+    monkeypatch.setattr(
+        client_mod.providers, "direct_cost_bounds", lambda *a, **kw: _bound()
+    )
+    monkeypatch.setattr(
+        client_mod.providers,
+        "select_target",
+        lambda base_url, models, *a, **kw: (models[0], f"P-{models[0]}", 0.000001),
+    )
+
+    def rate_limited_route(
+        route, messages, settings_, model, slug, prompt_version, budget_, route_index
+    ):
+        calls.append((route_index, model, slug))
+        raise _not_sent_429()
+
+    monkeypatch.setattr(client_mod, "_call_budgeted_route", rate_limited_route)
+
+    with pytest.raises(SpendAttemptUnsettled) as exc_info:
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], settings, "v5", budget=budget
+        )
+
+    assert exc_info.value.status_code == 429
+    # Each route attempted exactly once, in order — not R*(R+1)/2.
+    assert calls == [
+        (0, "model-0", "local"),
+        (1, "model-1", "P-model-1"),
+        (2, "model-2", "P-model-2"),
+        (3, "model-3", "P-model-3"),
+    ]
     assert store.spend_state(job.job_id)["reserved_usd"] == "0"
 
 
