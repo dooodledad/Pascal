@@ -2776,6 +2776,7 @@ class DeliveryStore:
             cursor = conn.execute(
                 "UPDATE review_jobs SET updated_at = ?, lease_until = ? "
                 "WHERE job_id = ? AND state = 'processing' AND lease_token = ? "
+                "AND typeof(lease_until) IN ('integer', 'real') "
                 "AND lease_until > ?",
                 (current, current + lease_seconds, job_id, lease_token, current),
             )
@@ -2802,7 +2803,9 @@ class DeliveryStore:
             cursor = conn.execute(
                 "UPDATE review_jobs SET state = ?, updated_at = ?, lease_owner = NULL, "
                 "lease_token = NULL, lease_until = NULL WHERE job_id = ? "
-                "AND state = 'processing' AND lease_token = ? AND lease_until > ?",
+                "AND state = 'processing' AND lease_token = ? "
+                "AND typeof(lease_until) IN ('integer', 'real') "
+                "AND lease_until > ?",
                 (state, current, job_id, lease_token, current),
             )
             conn.commit()
@@ -3810,6 +3813,7 @@ class DeliveryStore:
                 or job[0] != "processing"
                 or job[1] != lease_token
                 or job[2] is None
+                or not _is_finite(job[2])
                 or job[2] <= current
             ):
                 conn.commit()
