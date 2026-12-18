@@ -1860,6 +1860,72 @@ def test_budgeted_zero_bound_local_502_releases_the_reservation(tmp_path, monkey
     assert attempts[-1]["details"]["not_sent_proof"] == (exc_info.value.not_sent_proof)
 
 
+def test_budgeted_zero_bound_failed_release_carries_no_proof(tmp_path, monkeypatch):
+    """#2287 review: if the best-effort release fails the attempt is still
+    reserved, so the failure must NOT carry not_sent_proof — a proof with
+    a reserved attempt makes the chain fall through as provably-not-sent
+    while the worker still sees a reserved attempt and forces
+    recoverable=False (the blocked head this fix removes)."""
+    monkeypatch.chdir(tmp_path)
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = store.enqueue_review(
+        delivery_id="delivery-zero-bound-release-failure",
+        payload_sha256="e" * 64,
+        repo="owner/repo",
+        number=1,
+        head_sha="f" * 40,
+        installation_id=1,
+        prompt_version="v15",
+    )
+    store.set_review_budget(job.job_id, "0.50")
+    budget = ReviewBudget(ledger=store, job_id=job.job_id, max_completion_tokens=100)
+    route = Route(
+        provider="local",
+        base_url="http://localhost:3001/v1",
+        api_key="local-key",
+        models=("auto",),
+    )
+    settings = Settings(
+        base_url=route.base_url,
+        api_key="local-key",
+        model="auto",
+        min_confidence=0.5,
+        allow_nits=False,
+        routes=(route,),
+        max_blended_rate=10.0,
+    )
+
+    def respond_502(request):
+        return httpx2.Response(
+            502, request=request, json={"error": {"message": "synthetic bad gateway"}}
+        )
+
+    real_client = openai.DefaultHttpxClient
+    monkeypatch.setattr(
+        openai,
+        "DefaultHttpxClient",
+        lambda **kwargs: real_client(
+            transport=httpx2.MockTransport(respond_502), **kwargs
+        ),
+    )
+
+    # The release fails: only the provably-not-sent branch calls it.
+    def failing_release(self, *args, **kwargs):
+        raise OSError("ledger locked")
+
+    monkeypatch.setattr(ReviewBudget, "release", failing_release)
+
+    with pytest.raises(SpendAttemptUnsettled, match=r"status=502\b") as exc_info:
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], settings, "v15", budget=budget
+        )
+    assert exc_info.value.not_sent_proof is None
+    assert "reservation retained" in str(exc_info.value)
+    # The attempt is still reserved: nothing fell through as sent-proof.
+    attempts = store.spend_attempts(job.job_id)
+    assert attempts[-1]["state"] == "reserved"
+
+
 def test_budgeted_zero_bound_502_falls_through_to_the_next_route(tmp_path, monkeypatch):
     """#2287 chain leg: a proof-bearing $0-bound 502 from the local
     route is a released reservation, so the budgeted loop falls

@@ -1198,6 +1198,14 @@ def _call_budgeted_route(
                 logger.warning(
                     "release of provably-not-sent attempt %s failed", attempt_id
                 )
+                # The release FAILED, so the attempt is still reserved:
+                # carrying the proof would make the route chain treat the
+                # send as provably-not-sent while the worker's
+                # SpendAttemptUnsettled loop still sees a reserved attempt
+                # with no journalled response and forces recoverable=False
+                # (#2287 review) — the blocked head this fix removes.
+                # A proof may only ever mean "the reservation is released".
+                not_sent_proof = None
             recoverable = True
         else:
             recoverable = status != 402
