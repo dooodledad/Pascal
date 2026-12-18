@@ -4599,6 +4599,30 @@ def test_main_whitespace_gitlab_token_exits_cleanly_without_creating_ledger(
     assert not db_path.exists()
 
 
+@pytest.mark.parametrize(
+    ("env_name", "bad_value", "expected"),
+    [
+        ("REVIEW_DRY_RUN", "maybe", "REVIEW_DRY_RUN"),
+        ("REVIEW_RETENTION_DAYS", "abc", "REVIEW_RETENTION_DAYS"),
+    ],
+)
+def test_main_bad_safety_switch_exits_without_creating_ledger(
+    monkeypatch, tmp_path, env_name, bad_value, expected
+):
+    """Regression #2186 (#1623 residual): a malformed REVIEW_DRY_RUN /
+    REVIEW_RETENTION_DAYS must abort cleanly before the ledger is
+    created/migrated, not leave a stray delivery.sqlite3 behind."""
+    db_path = tmp_path / "delivery.sqlite3"
+    _main_env(
+        monkeypatch,
+        tmp_path,
+        **{env_name: bad_value, "REVIEW_DELIVERY_DB": str(db_path)},
+    )
+    with pytest.raises(SystemExit, match=expected):
+        worker_module.main()
+    assert not db_path.exists()
+
+
 def test_main_loads_dotenv_before_resolving_log_file(monkeypatch, tmp_path):
     """REVIEW_DELIVERY_DB may be defined only in .env: resolving
     log_file() before load_dotenv() anchored worker.log beside the

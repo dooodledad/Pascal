@@ -3734,12 +3734,16 @@ def main(argv=None) -> int:
             app = GitHubApp(app_id=app_id, private_key_path=key_path)
     except (ValueError, TypeError, OSError) as exc:
         raise SystemExit(str(exc)) from exc
-    store = DeliveryStore(os.environ.get("REVIEW_DELIVERY_DB", "data/delivery.sqlite3"))
-    # Live posting is the default; set REVIEW_DRY_RUN=true to run in
-    # dry-run mode (fetch + review + store, but never post to GitHub).
-    # Parsed fail-closed (#350): unrecognised values abort startup.
+    # #2186: parse the fail-closed safety switches before the ledger is
+    # constructed (#1623 residual): a typo'd REVIEW_DRY_RUN /
+    # REVIEW_RETENTION_DAYS must abort cleanly without leaving a stray
+    # created/migrated delivery.sqlite3 behind. Live posting is the
+    # default; set REVIEW_DRY_RUN=true to run in dry-run mode (fetch +
+    # review + store, but never post to GitHub). Parsed fail-closed
+    # (#350): unrecognised values abort startup.
     dry_run = _parse_dry_run_env()
     retention_days = _parse_retention_days_env()
+    store = DeliveryStore(os.environ.get("REVIEW_DELIVERY_DB", "data/delivery.sqlite3"))
     review_body = os.environ.get(
         "REVIEW_REVIEW_BODY", "Pascal approves this change 🐶\n\n"
     )
