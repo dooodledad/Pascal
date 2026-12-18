@@ -496,6 +496,20 @@ def test_valid_signature_with_malformed_json_is_bad_request(tmp_path):
     assert body["status"] == "invalid_json"
 
 
+def test_whitespace_delivery_id_is_rejected_1565(tmp_path):
+    """Regression #1565: a whitespace-only X-GitHub-Delivery id passed the
+    missing-id check and collided on the store dedupe key, dropping distinct
+    signed deliveries with 409 delivery_conflict. It must be 400
+    missing_delivery_id instead."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    headers, raw = _request(_payload(), delivery="   ")
+    assert handle_webhook(headers, raw, SECRET, store) == (
+        400,
+        {"status": "missing_delivery_id"},
+    )
+    assert store.claim_next(worker_id="test") is None
+
+
 def test_reused_delivery_id_with_different_signed_payload_conflicts(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     headers, raw = _request(_payload())
