@@ -959,3 +959,22 @@ def test_fetch_repo_rules_budgets_rule_text_in_utf8_bytes_2094():
     assert sum(_utf8_len(r.text) for r in rules) <= MAX_RULES_TOTAL_CHARS
     assert all(r.truncated for r in rules)
     assert all(r.text.encode("utf-8").decode("utf-8") == r.text for r in rules)
+
+
+def test_parse_repo_config_deeply_nested_toml_yields_defaults():
+    """Regression #2246: a syntactically valid but deeply nested
+    review.toml raised a raw RecursionError out of tomllib.loads (a
+    RuntimeError, not a TOMLDecodeError) and dead-lettered every review
+    of the repo; the best-effort contract must yield defaults."""
+    from engine.rules import RepoConfig, fetch_repo_config, parse_repo_config
+
+    nested_array = "x = " + "[" * 5000 + "]" * 5000
+    nested_table = "x = " + "{a=" * 2000 + "1" + "}" * 2000
+    for text in (nested_array, nested_table):
+        assert parse_repo_config(text) == RepoConfig()
+
+    class FakeGitHub:
+        def get_file_contents(self, repo, path, ref, installation_id):
+            return nested_array
+
+    assert fetch_repo_config(FakeGitHub(), "o/r", "a" * 40, 1) == RepoConfig()
