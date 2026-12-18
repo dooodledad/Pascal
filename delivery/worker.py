@@ -2546,7 +2546,7 @@ class DeliveryWorker:
                         state="blocked",
                         reason=reason,
                     )
-                except SpendSettlementConflict as save_conflict:
+                except (SpendSettlementConflict, KeyError) as save_conflict:
                     # A reclaim after lease loss (or a concurrent writer)
                     # may already have stored a result row (ready/posting/
                     # blocked): block that row through the idempotent path
@@ -2557,10 +2557,13 @@ class DeliveryWorker:
                         self.store.block_review_result(claim.job_id, marker, reason)
                     except KeyError:
                         # No row exists for this job (e.g. the marker
-                        # belongs to another job): the original conflict
-                        # is the real cause.
+                        # belongs to another job, or a KeyError from the
+                        # save itself): the original failure is the real
+                        # cause and the outer handler must finish the job
+                        # terminally, not escape as a transient retry
+                        # (#1803 review).
                         raise save_conflict
-            except SpendSettlementConflict as conflict:
+            except (SpendSettlementConflict, KeyError) as conflict:
                 # #1803 review: a conflict means the stored result cannot
                 # truthfully be marked blocked. The condition is permanent
                 # (the page bound never shrinks), so falling through to
