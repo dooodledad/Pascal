@@ -4410,7 +4410,17 @@ class DeliveryStore:
         version. A head with a job at the current prompt_version is
         NOT skipped, so enqueue_review's normal dedupe/resurrection
         (e.g. #2031 aged-unsettled blocked jobs) still runs.
+
+        Arguments are validated like every other reader (#2340): a bool
+        or huge-int number, a non-SHA head or a non-str prompt_version
+        used to bind silently (SQLite maps True to PR #1) or raise a raw
+        OverflowError instead of the store's ValueError contract.
         """
+        self._validate_command(repo, number)
+        if not isinstance(head_sha, str) or not _SHA_RE.fullmatch(head_sha):
+            raise ValueError("head_sha must be a full SHA")
+        if not isinstance(prompt_version, str) or not prompt_version:
+            raise ValueError("prompt_version must be a non-empty string")
         with closing(self._connect()) as conn:
             versions = {
                 row[0]

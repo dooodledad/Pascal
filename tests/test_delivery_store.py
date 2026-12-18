@@ -6190,3 +6190,23 @@ def test_parse_reconcile_head_key_rejects_non_ascii_digits(tmp_path):
     # Digest ids and foreign shapes still stay out.
     assert _parse_reconcile_head_key("delivery-1") is None
     assert _parse_reconcile_head_key("reconcile:owner/repo#17:notasha:v16") is None
+
+
+def test_has_other_prompt_version_jobs_validates_arguments(tmp_path):
+    """Regression #2340: the remaining validation-free reader bound a
+    bool number to PR #1 and raised a raw SQLite OverflowError on a
+    huge-int number instead of the store's ValueError contract."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    head = "a" * 40
+    for args in (
+        ("o/r", True, head, "v15"),  # bool is never a PR number
+        ("o/r", 2**63, head, "v16"),  # huge int: ValueError, not OverflowError
+        ("o/r", 0, head, "v16"),
+        ("o/r", 1, None, "v16"),
+        ("o/r", 1, "not-a-sha", "v16"),
+        ("o/r", 1, head, None),
+        ("o/r", 1, head, ""),
+    ):
+        with pytest.raises(ValueError):
+            store.has_other_prompt_version_jobs(*args)
+    assert store.has_other_prompt_version_jobs("o/r", 1, head, "v15") is False
