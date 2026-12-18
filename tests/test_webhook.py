@@ -5,6 +5,7 @@ import json
 from delivery.store import DeliveryStore
 from delivery.webhook import (
     ALLOWED_INSTALLATIONS_ENV,
+    APP_SLUG_ENV,
     MAX_BODY_BYTES,
     allowed_installations,
     handle_webhook,
@@ -177,11 +178,13 @@ def test_parse_pascal_command_argument_stays_on_command_line():
         assert parse_pascal_command(text) == expected, text
 
 
-def test_parse_pascal_command_accepts_app_slug_mention():
+def test_parse_pascal_command_accepts_app_slug_mention(monkeypatch):
     """Regression #397: the deployed bot login is ``<app_slug>[bot]``,
     so users nudge it by that name — those mentions must queue a
-    command instead of being silently ignored. The alias comes from
-    the payload's ``installation.app_slug``, never a hard-coded slug."""
+    command instead of being silently ignored. An explicit slug
+    argument wins; with none, the alias resolves from operator
+    config (#2242: real payloads carry no ``installation.app_slug``)."""
+    monkeypatch.delenv(APP_SLUG_ENV, raising=False)
     slug = "pascal-review"
     cases = [
         ("@Pascal-Review review this PR", ("review", "this")),
@@ -200,18 +203,32 @@ def test_parse_pascal_command_accepts_app_slug_mention():
     ]
     for text, expected in cases:
         assert parse_pascal_command(text, app_slug=slug) == expected, text
-    # Without a payload slug the bot-login form stays a no-op.
+    # Without a payload slug the deployed default login (#2242:
+    # pascal-review, the login pascal-lgtm.yml posts as) still aliases.
+    assert parse_pascal_command("@pascal-review review") == ("review", None)
+    assert parse_pascal_command("@pascal-reviewer review") is None
+    # A configured slug replaces the default entirely.
+    monkeypatch.setenv(APP_SLUG_ENV, "custom-bot")
+    assert parse_pascal_command("@custom-bot[bot] explain 2") == ("explain", "2")
     assert parse_pascal_command("@pascal-review review") is None
+    assert parse_pascal_command("@pascal review") == ("review", None)
+    # A set-but-malformed configured slug fails closed to plain only.
+    monkeypatch.setenv(APP_SLUG_ENV, "bad slug!")
+    assert parse_pascal_command("@pascal-review review") is None
+    assert parse_pascal_command("@pascal review") == ("review", None)
+    monkeypatch.delenv(APP_SLUG_ENV, raising=False)
     # The previous deployment's login works under its own slug.
     assert parse_pascal_command(
         "@pascal-reviewer[bot] review", app_slug="pascal-reviewer"
     ) == ("review", None)
 
 
-def test_parse_pascal_command_rejects_malformed_app_slug():
+def test_parse_pascal_command_rejects_malformed_app_slug(monkeypatch):
     """The payload slug is validated before it reaches the regex: a
     hostile or malformed slug widens nothing, and the plain mention
-    keeps working."""
+    keeps working. (``None`` is not malformed — it means "no payload
+    slug" and resolves through config, #2242.)"""
+    monkeypatch.delenv(APP_SLUG_ENV, raising=False)
     for slug in [
         "pascal-review|pascal",
         "pascal.*",
@@ -223,7 +240,6 @@ def test_parse_pascal_command_rejects_malformed_app_slug():
         "",
         "\u00e9",
         123,
-        None,
         ["pascal-review"],
     ]:
         assert parse_pascal_command("@pascal-review review", app_slug=slug) is None, (
@@ -237,15 +253,21 @@ def test_parse_pascal_command_rejects_malformed_app_slug():
     assert parse_pascal_command(
         "@pascal-review review", app_slug=" PASCAL-REVIEW "
     ) == ("review", None)
+    # No payload slug at all resolves through config (env unset here,
+    # so the deployed default applies, #2242).
+    assert parse_pascal_command("@pascal-review review", app_slug=None) == (
+        "review",
+        None,
+    )
     # Non-string comment bodies are untrusted noise, never a crash.
     assert parse_pascal_command(None) is None
     assert parse_pascal_command(b"@pascal review") is None
 
 
-def test_bot_login_mention_queues_command_through_webhook(tmp_path):
+def test_bot_login_mention_queues_command_through_webhook(tmp_path, monkeypatch):
     """End to end (#397): an ``@pascal-review review`` comment queues
-    a command when the payload carries the matching app_slug, and
-    is ignored when it does not."""
+    a command when the payload carries the matching app_slug."""
+    monkeypatch.delenv(APP_SLUG_ENV, raising=False)
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     payload = _comment_payload(body="@Pascal-Review review this PR")
     payload["installation"]["app_slug"] = "pascal-review"
@@ -258,10 +280,45 @@ def test_bot_login_mention_queues_command_through_webhook(tmp_path):
     assert len(pending) == 1
     assert pending[0]["command"] == "review"
 
-    payload = _comment_payload(body="@Pascal-Review review this PR")
-    headers, raw = _request(payload, delivery="d-noslug", event="issue_comment")
+
+def test_bot_login_mention_queues_on_real_payload_shape(tmp_path, monkeypatch):
+    """Regression #2242: real issue_comment payloads carry
+    ``installation`` as ``{"id", "node_id"}`` only — no ``app_slug``.
+    The bot-login mention must still queue (deployed default), which
+    the #397 payload-synthetic test above could not catch."""
+    monkeypatch.delenv(APP_SLUG_ENV, raising=False)
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    payload = _comment_payload(body="@pascal-review review")
+    payload["installation"] = {"id": 3, "node_id": "MDIzOkludGVncmF0aW9uMQ=="}
+    headers, raw = _request(payload, event="issue_comment")
+    assert handle_webhook(headers, raw, SECRET, store) == (
+        202,
+        {"status": "command_queued"},
+    )
+    pending = store.pending_commands()
+    assert len(pending) == 1
+    assert pending[0]["command"] == "review"
+
+    # The [bot] login form queues too, on the same payload shape.
+    payload = _comment_payload(body="@pascal-review[bot] review")
+    payload["installation"] = {"id": 3, "node_id": "MDIzOkludGVncmF0aW9uMQ=="}
+    payload["comment"]["id"] = 556
+    headers, raw = _request(payload, delivery="d-botform", event="issue_comment")
+    assert handle_webhook(headers, raw, SECRET, store) == (
+        202,
+        {"status": "command_queued"},
+    )
+    assert len(store.pending_commands()) == 2
+
+    # A malformed configured slug fails closed: bot-login mention
+    # ignored, plain mention unaffected.
+    monkeypatch.setenv(APP_SLUG_ENV, "bad slug!")
+    payload = _comment_payload(body="@pascal-review review")
+    payload["installation"] = {"id": 3, "node_id": "MDIzOkludGVncmF0aW9uMQ=="}
+    payload["comment"]["id"] = 557
+    headers, raw = _request(payload, delivery="d-badenv", event="issue_comment")
     assert handle_webhook(headers, raw, SECRET, store) == (202, {"status": "ignored"})
-    assert len(store.pending_commands()) == 1
+    assert len(store.pending_commands()) == 2
 
 
 def test_review_comment_explain_command_carries_argument(tmp_path):

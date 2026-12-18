@@ -18,6 +18,12 @@ from .store import DeliveryConflict, DeliveryStore
 logger = logging.getLogger(__name__)
 
 ALLOWED_INSTALLATIONS_ENV = "PASCAL_ALLOWED_INSTALLATIONS"
+APP_SLUG_ENV = "PASCAL_APP_SLUG"
+# The deployed bot login is hard-coded in this repo's own merge gate
+# (.github/workflows/pascal-lgtm.yml posts as ``pascal-review[bot]``),
+# so it is the default alias when neither the payload nor the operator
+# config names a slug. Other deployments set PASCAL_APP_SLUG.
+_DEFAULT_APP_SLUG = "pascal-review"
 
 MAX_BODY_BYTES = 1_048_576
 SUPPORTED_ACTIONS = {"opened", "reopened", "synchronize", "ready_for_review"}
@@ -30,11 +36,47 @@ TRUSTED_COMMAND_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 # Valid GitHub App slug shape (lowercase alnum + hyphens, <=64 chars).
 # The deployed bot login is ``<app_slug>[bot]``, so users naturally
 # nudge it by that name ("@pascal-review review") — a silent no-op
-# until the payload's ``installation.app_slug`` is accepted as an
-# alias mention (#397). The slug is validated before it ever reaches
-# a regex: anything else (whitespace, metacharacters, lookalikes)
-# is just not an alias, never a pattern-string injection.
+# until the bot-login form is accepted as an alias mention (#397).
+# The slug is validated before it ever reaches a regex: anything else
+# (whitespace, metacharacters, lookalikes) is just not an alias, never
+# a pattern-string injection.
+#
+# #2242: the alias slug cannot come from ``installation.app_slug`` —
+# real issue_comment/pull_request webhooks carry ``installation`` as
+# ``{"id", "node_id"}`` only (``app_slug`` appears solely on
+# installation events), so the #397 payload read never fired in
+# production and every ``@pascal-review review`` comment was dropped
+# at intake. Resolution order is now: a valid payload slug, else
+# PASCAL_APP_SLUG, else the deployed default. A set-but-malformed
+# env slug fails closed to the plain mention, mirroring
+# ALLOWED_INSTALLATIONS_ENV above.
 _APP_SLUG_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
+
+
+def _valid_app_slug(value: object) -> str:
+    """The normalized slug, or "" when absent/unusable."""
+    slug = value.strip().lower() if isinstance(value, str) else ""
+    return slug if _APP_SLUG_RE.fullmatch(slug) else ""
+
+
+def _configured_app_slug() -> str:
+    """Alias slug from operator config, falling back to the default.
+
+    Unset env -> the deployed default. Set-but-malformed env -> ""
+    (plain mention only), so a typo narrows the alias instead of
+    silently widening it to a slug nobody chose.
+    """
+    raw = os.environ.get(APP_SLUG_ENV, "")
+    if not raw.strip():
+        return _DEFAULT_APP_SLUG
+    slug = _valid_app_slug(raw)
+    if not slug:
+        logger.warning(
+            "%s: ignoring malformed slug %r (expected lowercase alnum/hyphens)",
+            APP_SLUG_ENV,
+            raw[:50],
+        )
+    return slug
 
 
 def _command_re(app_slug: object = None) -> re.Pattern[str]:
@@ -43,9 +85,16 @@ def _command_re(app_slug: object = None) -> re.Pattern[str]:
     ``@<app_slug>`` and the bot-login form ``@<app_slug>[bot]`` work
     alongside ``@pascal``; ``[bot]`` is accepted after either mention
     because that bracketed form is how GitHub renders this bot.
+
+    An explicit ``app_slug`` argument is authoritative (malformed
+    means plain mention only); ``None`` — the normal real-payload
+    case, whose installation object has no slug (#2242) — resolves
+    through operator config via :func:`_configured_app_slug`.
     """
-    slug = app_slug.strip().lower() if isinstance(app_slug, str) else ""
-    if _APP_SLUG_RE.fullmatch(slug) is None:
+    slug = _valid_app_slug(app_slug)
+    if not slug and app_slug is None:
+        slug = _configured_app_slug()
+    if not slug:
         slug = "pascal"  # unusable slug: plain mention only
     alternatives = "pascal" if slug == "pascal" else rf"(?:pascal|{re.escape(slug)})"
     mention = rf"{alternatives}(?:\[bot\])?"
@@ -111,8 +160,10 @@ def parse_pascal_command(
 ) -> tuple[str, str | None] | None:
     """Extract an `@pascal review|explain [arg]` command from a comment.
 
-    ``app_slug`` (the webhook payload's ``installation.app_slug``)
-    additionally accepts the bot's own login as the mention (#397).
+    ``app_slug`` optionally names the bot's own login as an alias
+    mention (#397); when it is ``None`` the slug resolves from
+    ``PASCAL_APP_SLUG`` / the deployed default, because real webhook
+    payloads carry no ``installation.app_slug`` (#2242).
 
     Comment bodies are untrusted input — this only recognizes the
     mention; the worker re-validates everything against current PR
@@ -340,9 +391,12 @@ def _handle_comment_event(
     text = comment.get("body")
     if not isinstance(text, str):
         return _response(202, "ignored")
-    # #397: accept the bot's own login (``installation.app_slug``)
-    # as the mention, so nudging `@pascal-review review` queues a
-    # command instead of being silently ignored.
+    # #397/#2242: accept the bot's own login as the mention, so nudging
+    # `@pascal-review review` queues a command instead of being silently
+    # ignored. Real payloads carry no ``installation.app_slug`` (only
+    # id/node_id), so that read is a fallback for installation-shaped
+    # payloads; the env/default resolution in parse_pascal_command is
+    # what actually fires in production.
     _inst = payload.get("installation")
     app_slug = _inst.get("app_slug") if isinstance(_inst, dict) else None
     parsed = parse_pascal_command(text, app_slug=app_slug)
