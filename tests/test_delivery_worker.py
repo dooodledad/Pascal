@@ -2266,6 +2266,101 @@ def test_attempt_hold_blocks_the_incarnation_and_offers_the_head(tmp_path, monke
     assert attempt == "reserved"
 
 
+def test_run_once_duplicate_follow_up_clears_mark_and_claims_ready_2274(
+    tmp_path,
+):
+    """Regression #2274: a duplicate delivery id made
+    `_enqueue_follow_up` return an empty set, `run_once` early-returned
+    before the recursive claim pass, so the follow-up mark was never
+    cleared (its single retry slot stayed occupied forever) and the
+    dead-letter takeover enqueued on the same tick was left stranded."""
+    import sqlite3
+    import time as _time
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    with sqlite3.connect(store.path) as conn:
+        conn.execute(
+            "UPDATE review_jobs SET state = 'processing', attempt_count = 5, "
+            "lease_owner = 'gone', lease_token = 'gone', lease_until = ? "
+            "WHERE job_id = ?",
+            (_time.time() - 10, job.job_id),
+        )
+        conn.commit()
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, StatusGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+    )
+    now = _time.time()
+    follow = {
+        "repo": "owner/repo",
+        "number": 17,
+        # A different head (its own delivery id), so this takeover row
+        # does not collide with the dead-letter replacement's row.
+        "head_sha": "b" * 40,
+        "installation_id": 3,
+        "pass_mode": "single",
+        "allow_draft": False,
+        # Inside its ramp, so the OUTER scan cannot claim it: the
+        # dead-letter branch (claim is None) is what runs the mark.
+        "first_seen": now - 0.5 * worker.takeover_ramp_s,
+        "nonce": "synthetic-nonce",
+    }
+    # The takeover is already durably recorded, so the mark's enqueue
+    # dedupes (created is False).
+    first = worker._enqueue_follow_up(follow, "leash")
+    assert first, "the pre-recorded enqueue must have created the row"
+    worker._follow_up = (follow, "leash")
+    result = worker.run_once(worker_id="test", now=now)
+    # No early return: the dead-letter replacement is claimed this tick
+    # instead of waiting for the next scan (and behind its takeover ramp).
+    assert result is not None
+    with sqlite3.connect(store.path) as conn:
+        claims = conn.execute(
+            "SELECT attempt_count FROM review_jobs WHERE job_id != ?",
+            (job.job_id,),
+        ).fetchall()
+    assert any(attempt_count >= 1 for (attempt_count,) in claims), claims
+
+
+def test_enqueue_follow_up_reports_a_failed_store_call_distinctly(tmp_path):
+    """#2274: a duplicated enqueue returns an empty set (delivered), a
+    failed one returns None so run_once can keep the mark — the old
+    single empty-set return conflated the two."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, StatusGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=True,
+    )
+    follow = {
+        "repo": "owner/repo",
+        "number": 17,
+        "head_sha": "b" * 40,
+        "installation_id": 3,
+        "pass_mode": "single",
+        "allow_draft": False,
+        "first_seen": 1.0,
+        "nonce": "nonce",
+    }
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("synthetic ledger failure")
+
+    worker.store.enqueue_review = boom
+    assert worker._enqueue_follow_up(follow, "leash") is None
+    # The mark is kept for the next tick.
+    assert worker._follow_up == (follow, "leash")
+
+
 def test_dead_lettered_head_is_offered_after_the_ramp(tmp_path):
     """#2101: an exhausted job leaves `failed`, which only a new event
     resurrects — nothing arrives for a superseded head, so the head is

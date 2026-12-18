@@ -857,12 +857,17 @@ class DeliveryWorker:
             ready = self._requeue_dead_letters(dead_lettered)
             if follow_up is not None:
                 queued = self._enqueue_follow_up(*follow_up)
-                if not queued:
-                    return None
-                # The mark is delivered: clear it before the recursive
-                # claim pass so the re-claimed row does not re-enqueue.
-                self._follow_up = None
-                ready.update(queued)
+                if queued is None:
+                    # The store call failed: keep the mark for the next
+                    # tick, but still claim whatever the dead-letter
+                    # requeue made ready (#2274).
+                    pass
+                else:
+                    # The mark is delivered (or already durably recorded
+                    # as a duplicate): clear it before the recursive
+                    # claim pass so the re-claimed row does not re-enqueue.
+                    self._follow_up = None
+                    ready.update(queued)
             if ready:
                 # The head is queued again: claim it now, with the ramp
                 # left to the scan that would otherwise be behind it.
@@ -997,13 +1002,18 @@ class DeliveryWorker:
         """
         return _reason_ended(result.get("reason"))
 
-    def _enqueue_follow_up(self, follow: dict, reason: str) -> set[str]:
+    def _enqueue_follow_up(self, follow: dict, reason: str) -> set[str] | None:
         """Queue one head as a takeover job.
 
         The delivery id carries the retired incarnation's nonce, so a
         second takeover of the same head is a new delivery while a
         retried mark of this one still dedupes; ``received_at`` makes it
         a spawn, so it never collides with the row it replaces.
+
+        Returns the queued job id, an EMPTY set when the delivery id was
+        already recorded (a duplicate — the takeover is durably queued,
+        so the mark is satisfied), or None when the store call failed
+        (the mark must be kept for the next tick) (#2274).
         """
         delivery_id = _takeover_delivery_id(follow)
         try:
@@ -1037,7 +1047,7 @@ class DeliveryWorker:
             # Keep the mark: the next unclaimed tick retries it.
             if self._follow_up is None:
                 self._follow_up = (follow, reason)
-            return set()
+            return None
 
     def _record_heartbeat(self, worker_id: str, now: float) -> None:
         """Refresh this worker's liveness row (#568).
