@@ -1443,6 +1443,9 @@ def test_kilo_model_pin_selects_kilo_without_a_key(tmp_path, monkeypatch):
         "example.com/v1",
         "http://exa mple.com/v1",
         "ws://example.com/v1",
+        "http://:8080/v1",
+        "http://user@/v1",
+        "https://:443/api",
     ],
 )
 def test_review_base_url_garbage_is_refused_at_startup(tmp_path, monkeypatch, bad_url):

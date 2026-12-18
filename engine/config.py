@@ -262,9 +262,13 @@ def _validate_base_url(value: str, env_name: str) -> str:
     the SDK does not.
     """
     parts = urlsplit(value)
+    # ``netloc`` alone is truthy for a host-less URL like ``http://:8080``,
+    # so require ``hostname`` too (#2212).  Malformed brackets already fail
+    # in urlsplit itself (Invalid IPv6 URL).
     if (
         parts.scheme not in ("http", "https")
         or not parts.netloc
+        or not parts.hostname
         or any(c.isspace() for c in value)
     ):
         raise ValueError(
