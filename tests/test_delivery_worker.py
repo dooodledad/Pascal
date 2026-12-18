@@ -7911,3 +7911,42 @@ def test_reconcile_survives_has_other_prompt_version_jobs_failure(
     finally:
         conn.close()
     assert rows == [(100,)]
+
+
+def test_pagination_bound_list_files_blocks_existing_result_row(tmp_path, monkeypatch):
+    """#1803 review: on reclaim with an existing stored result, the
+    list_pull_files bound handler blocks that row via the idempotent
+    block path instead of always conflicting into bound_conflict."""
+    from delivery.platform import PageBoundExceeded
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    marker = f"<!-- pascal:{job.job_id} -->"
+
+    class BoundGitHub(FakeGitHub):
+        def list_pull_files(self, repo, number, installation_id, skip_globs=()):
+            # Simulate a concurrent writer storing a result row while
+            # this attempt is in flight: the bound handler must block
+            # the existing row rather than conflicting into bound_conflict.
+            store.save_review_result(
+                job.job_id, marker, {"comments": [], "outcome": "ready"}, state="ready"
+            )
+            raise PageBoundExceeded(
+                "pull request exceeds the supported 3000-file page bound"
+            )
+
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, BoundGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "blocked", result
+    assert "3000-file page bound" in result.get("reason", ""), result
+    stored = store.get_review_result(job.job_id)
+    assert stored["state"] == "blocked"
+    assert "3000-file page bound" in stored["reason"]
+    assert store.claim_next(worker_id="next") is None

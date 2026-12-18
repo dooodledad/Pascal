@@ -5833,3 +5833,31 @@ def test_claim_next_survives_corrupt_repo_column(tmp_path):
     assert claim is not None
     assert isinstance(claim.repo, str) and "\ufffd" in claim.repo
     assert isinstance(claim.job_id, str)
+
+
+def test_save_review_result_idempotency_includes_reason(tmp_path):
+    """#1803 review: repeating the SAME blocked save (same reason) stays
+    idempotent; a differing or missing reason is a conflict."""
+    from delivery.store import SpendSettlementConflict
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    result = {"comments": []}
+    assert (
+        store.save_review_result(
+            job.job_id, "marker-1", result, state="blocked", reason="bound"
+        )
+        is True
+    )
+    assert (
+        store.save_review_result(
+            job.job_id, "marker-1", result, state="blocked", reason="bound"
+        )
+        is False
+    )
+    with pytest.raises(SpendSettlementConflict):
+        store.save_review_result(
+            job.job_id, "marker-1", result, state="blocked", reason="other"
+        )
+    with pytest.raises(SpendSettlementConflict):
+        store.save_review_result(job.job_id, "marker-1", result, state="blocked")

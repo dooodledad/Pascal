@@ -2527,23 +2527,33 @@ class DeliveryWorker:
             # Block on the first attempt naming the cause instead of
             # burning every attempt as a transient retry_later.
             reason = f"diff exceeds supported size bound: {exc}"
+            marker = f"<!-- pascal:{claim.job_id} -->"
             try:
-                self.store.save_review_result(
-                    claim.job_id,
-                    f"<!-- pascal:{claim.job_id} -->",
-                    {
-                        "repo": claim.repo,
-                        "number": claim.number,
-                        "head_sha": claim.head_sha,
-                        "prompt_version": claim.prompt_version,
-                        "summary": "",
-                        "comments": [],
-                        "rejected_comments": [],
-                        "outcome": "blocked",
-                    },
-                    state="blocked",
-                    reason=reason,
-                )
+                # A reclaim after lease loss may already have a stored
+                # result row (ready/posting/blocked): block it through
+                # the idempotent path instead of saving a fresh blocked
+                # row, which would always conflict (#1803 review).
+                try:
+                    self.store.get_review_result(claim.job_id)
+                except KeyError:
+                    self.store.save_review_result(
+                        claim.job_id,
+                        marker,
+                        {
+                            "repo": claim.repo,
+                            "number": claim.number,
+                            "head_sha": claim.head_sha,
+                            "prompt_version": claim.prompt_version,
+                            "summary": "",
+                            "comments": [],
+                            "rejected_comments": [],
+                            "outcome": "blocked",
+                        },
+                        state="blocked",
+                        reason=reason,
+                    )
+                else:
+                    self.store.block_review_result(claim.job_id, marker, reason)
             except SpendSettlementConflict as conflict:
                 # #1803 review: a conflict means the stored result cannot
                 # truthfully be marked blocked. The condition is permanent
