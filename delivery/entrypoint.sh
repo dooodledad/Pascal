@@ -116,8 +116,21 @@ _reap() {
     wait "$1" 2>/dev/null || true
 }
 
+# Probe the address the server actually binds (#2187): a configured bind
+# host other than the IPv4 loopback (::1, a specific interface IP) refuses
+# 127.0.0.1, so a hardcoded loopback probe fails a healthy server and the
+# reaper kills it. --noproxy "*" bypasses any http_proxy for this one
+# local probe (#701/#531), whatever the derived host.
+case "${GITHUB_WEBHOOK_HOST:-0.0.0.0}" in
+    ''|0.0.0.0|127.0.0.1|localhost) _PROBE_HOST="127.0.0.1" ;;
+    ::1) _PROBE_HOST="[::1]" ;;
+    ::) _PROBE_HOST="[::1]" ;;
+    *:*) _PROBE_HOST="[${GITHUB_WEBHOOK_HOST}]" ;;
+    *) _PROBE_HOST="${GITHUB_WEBHOOK_HOST}" ;;
+esac
+
 i=0
-while ! curl -fsS --noproxy "127.0.0.1" http://127.0.0.1:${GITHUB_WEBHOOK_PORT:-8765}/healthz >/dev/null 2>&1; do
+while ! curl -fsS --noproxy "*" "http://${_PROBE_HOST}:${GITHUB_WEBHOOK_PORT:-8765}/healthz" >/dev/null 2>&1; do
     if _server_exited; then
         SERVER_RC=0
         wait "$SERVER_PID" || SERVER_RC=$?

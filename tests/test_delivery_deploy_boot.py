@@ -191,9 +191,15 @@ def test_both_loopback_curls_bypass_proxy():
     deployment routes the health probe to the proxy and fails
     against a healthy server."""
     dockerfile = (REPO_ROOT / "Dockerfile").read_text()
-    assert 'curl -fsS --noproxy "127.0.0.1" http://127.0.0.1:' in dockerfile
+    assert (
+        'curl -fsS --noproxy "*" "http://$probe:${GITHUB_WEBHOOK_PORT:-8765}/healthz"'
+        in dockerfile
+    )
     entrypoint = (REPO_ROOT / "delivery/entrypoint.sh").read_text()
-    assert 'curl -fsS --noproxy "127.0.0.1" http://127.0.0.1:' in entrypoint
+    assert (
+        'curl -fsS --noproxy "*" "http://${_PROBE_HOST}:${GITHUB_WEBHOOK_PORT:-8765}/healthz"'
+        in entrypoint
+    )
 
 
 def test_healthz_ok(tmp_path):

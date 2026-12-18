@@ -748,3 +748,46 @@ def test_entrypoint_huge_term_grace_falls_back_to_default(tmp_path, grace):
         except (ProcessLookupError, PermissionError):
             pass
         proc.wait(timeout=5)
+
+
+def test_entrypoint_probes_ipv6_loopback_bind(_boot_env):
+    """Regression #2187: with GITHUB_WEBHOOK_HOST=::1 the server binds
+    IPv6-only, so the hardcoded 127.0.0.1 readiness probe refused a healthy
+    server and the entrypoint reaped it. The probe must follow the bind."""
+    import http.client
+
+    env, port = _boot_env
+    env["GITHUB_WEBHOOK_HOST"] = "::1"
+
+    def _wait_healthz_v6(port: int, timeout_s: float = 30.0) -> bool:
+        deadline = time.time() + timeout_s
+        while time.time() < deadline:
+            try:
+                conn = http.client.HTTPConnection("::1", port, timeout=2)
+                conn.request("GET", "/healthz")
+                ok = conn.getresponse().status == 200
+                conn.close()
+                if ok:
+                    return True
+            except OSError:
+                pass
+            time.sleep(0.5)
+        return False
+
+    proc = subprocess.Popen(
+        ["sh", str(ENTRYPOINT)],
+        cwd=REPO_ROOT,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert _wait_healthz_v6(port), "::1-bound server never answered /healthz"
+        assert _wait_until(lambda: len(_child_pids(proc.pid)) >= 2), (
+            "entrypoint reaped a healthy ::1-bound server instead of starting the worker"
+        )
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)

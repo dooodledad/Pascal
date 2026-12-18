@@ -36,7 +36,7 @@ USER pascal
 EXPOSE 8765
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
-    CMD curl -fsS --noproxy "127.0.0.1" http://127.0.0.1:${GITHUB_WEBHOOK_PORT:-8765}/healthz || exit 1
+    CMD probe=127.0.0.1; case "${GITHUB_WEBHOOK_HOST:-0.0.0.0}" in ''|0.0.0.0|127.0.0.1|localhost) probe=127.0.0.1 ;; ::|::1) probe='[::1]' ;; *:*) probe='['"${GITHUB_WEBHOOK_HOST}"']' ;; *) probe="${GITHUB_WEBHOOK_HOST}" ;; esac; curl -fsS --noproxy "*" "http://$probe:${GITHUB_WEBHOOK_PORT:-8765}/healthz" || exit 1
 
 STOPSIGNAL SIGTERM
 
