@@ -4358,6 +4358,11 @@ class DeliveryStore:
                         state = prior_state
                         updated_at = prior_updated_at
                     if job_id is None or state is None:
+                        # Missing/pruned prior job (including a digest
+                        # reconcile id whose head identity cannot be read):
+                        # stay OUT of the no-op set so the caller still
+                        # calls enqueue_review, which has the head arguments
+                        # and can resurrect a live single-mode incarnation.
                         continue
                     has_result = (
                         conn.execute(
