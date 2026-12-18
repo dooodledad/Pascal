@@ -1743,3 +1743,66 @@ def test_cap_patch_chars_digit_count_edge_keeps_trailing_content_1931():
     assert capped.startswith("aaa\r\r\n+")
     assert len(capped.encode("utf-8")) <= 60
     assert "... [truncated" in capped
+
+def test_prompt_boundary_channels_use_utf8_byte_budgets_2094():
+    """Regression #2094: rules, contracts, linked issues and memory must
+    be budgeted in UTF-8 bytes like the diff/context channels (#1827).
+    CJK text costs 3 bytes per code point, so a code-point cap shipped
+    ~3x the documented budget."""
+    from engine.prompt import (
+        MAX_CONTRACTS_TOTAL_CHARS,
+        MAX_RULES_TOTAL_CHARS,
+        MAX_RULE_TEXT_CHARS,
+        _contracts_payload,
+        _linked_issues_payload,
+        _memory_payload,
+        _rules_payload,
+        _utf8_len,
+    )
+
+    # Rules: per-entry and total budgets hold in bytes.
+    rules = _rules_payload(
+        [{"source": f"r{i}.md", "text": "中" * 8000} for i in range(4)]
+    )
+    assert rules
+    assert all(_utf8_len(e["text"]) <= MAX_RULE_TEXT_CHARS for e in rules)
+    charged = sum(
+        _utf8_len(e["text"]) + _utf8_len(e["source"]) for e in rules
+    )
+    assert charged <= MAX_RULES_TOTAL_CHARS
+    assert all(e.get("truncated") for e in rules)
+    assert all("中" in e["text"] for e in rules)
+
+    # Contracts: per-entry and total budgets hold in bytes.
+    contracts = _contracts_payload(
+        [{"source": f"c{i}.yaml", "text": "中" * 8000} for i in range(3)]
+    )
+    assert contracts
+    assert sum(_utf8_len(c["text"]) for c in contracts) <= MAX_CONTRACTS_TOTAL_CHARS
+    assert all(c.get("truncated") for c in contracts)
+
+    # Linked issues: title/body slices are byte-capped and valid UTF-8.
+    linked = _linked_issues_payload(
+        [{"number": i + 1, "title": "中" * 200, "body": "中" * 4000} for i in range(5)]
+    )
+    for issue in linked:
+        assert _utf8_len(issue["title"]) <= 200
+        assert _utf8_len(issue["body"]) <= 4000
+        assert issue["title"].encode("utf-8").decode("utf-8") == issue["title"]
+        assert issue["body"].encode("utf-8").decode("utf-8") == issue["body"]
+
+    # Memory: path/title slices are byte-capped.
+    memory = _memory_payload(
+        [
+            {
+                "path": "中" * 500,
+                "finding_title": "中" * 300,
+                "signal": "confirmed-useful",
+                "positive": 1,
+                "negative": 0,
+            }
+        ]
+    )
+    assert memory
+    assert _utf8_len(memory[0]["path"]) <= 500
+    assert _utf8_len(memory[0]["finding_title"]) <= 300

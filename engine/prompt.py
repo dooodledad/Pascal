@@ -390,9 +390,10 @@ MIN_FILE_LINES = 15  # every changed file keeps at least this much review surfac
 # per-file, and total caps sit alongside the line caps in
 # build_payload_files; MAX_TOTAL_PATCH_CHARS keeps the whole diff
 # near the ~10k-token intent of MAX_TOTAL_LINES for typical lines
-# while bounding pathological ones. Every budget is measured in
-# UTF-8 bytes, not code points (#1827): non-ASCII text costs 2-4
-# bytes per code point, so a code-point cap let CJK diffs ship ~3x
+# while bounding pathological ones. Every budget — diff, context,
+# rules, contracts, linked issues, and feedback memory — is measured
+# in UTF-8 bytes, not code points (#1827/#2094): non-ASCII text costs
+# 2-4 bytes per code point, so a code-point cap let CJK text ship ~3x
 # the intended byte/token budget. Slicing stays code-point safe.
 MAX_LINE_CHARS = 2000
 MAX_PATCH_CHARS = 60_000
@@ -777,13 +778,13 @@ def _rules_payload(rules: list | None) -> list[dict]:
         if not text:
             continue
         entry = {
-            "source": source[:MAX_RULE_SOURCE_CHARS],
+            "source": _utf8_prefix(source, MAX_RULE_SOURCE_CHARS),
             "text": text,
         }
         raw_paths = rule.get("paths")
         if isinstance(raw_paths, (list, tuple)):
             paths = [
-                p[:MAX_RULE_PATH_CHARS]
+                _utf8_prefix(p, MAX_RULE_PATH_CHARS)
                 for p in raw_paths[:MAX_RULE_PATHS]
                 if isinstance(p, str) and p
             ]
@@ -791,24 +792,26 @@ def _rules_payload(rules: list | None) -> list[dict]:
                 entry["paths"] = paths
         severity = rule.get("severity")
         if isinstance(severity, str) and severity:
-            entry["severity"] = severity[:MAX_RULE_SEVERITY_CHARS]
+            entry["severity"] = _utf8_prefix(severity, MAX_RULE_SEVERITY_CHARS)
         # #2107: charge the WHOLE surviving entry against the total
         # budget, not just text — source/severity/paths are part of the
         # serialized payload too (100x500 paths per rule x many rules
         # could otherwise reach megabytes under a 24k text-only budget).
-        non_text = len(entry["source"]) + len(entry.get("severity", ""))
-        non_text += sum(len(p) for p in entry.get("paths", ()))
+        non_text = _utf8_len(entry["source"]) + _utf8_len(
+            entry.get("severity", "")
+        )
+        non_text += sum(_utf8_len(p) for p in entry.get("paths", ()))
         if non_text >= remaining:
             continue
         text_room = min(MAX_RULE_TEXT_CHARS, remaining - non_text)
         if text_room <= 0:
             continue
-        kept = entry["text"][:text_room]
+        kept = _utf8_prefix(entry["text"], text_room)
         if not kept:
             continue
-        remaining -= len(kept) + non_text
+        remaining -= _utf8_len(kept) + non_text
         entry["text"] = kept
-        if len(kept) < len(text) or rule.get("truncated") is True:
+        if _utf8_len(kept) < _utf8_len(text) or rule.get("truncated") is True:
             entry["truncated"] = True
         payload.append(entry)
     return payload
@@ -847,12 +850,12 @@ def _linked_issues_payload(linked_issues: list | None) -> list[dict]:
             continue
         entry = {
             "number": number,
-            "title": title[:200],
-            "body": body[:4000],
+            "title": _utf8_prefix(title, 200),
+            "body": _utf8_prefix(body, 4000),
         }
         state = issue.get("state")
         if isinstance(state, str) and state:
-            entry["state"] = state[:20]
+            entry["state"] = _utf8_prefix(state, 20)
         payload.append(entry)
     return payload
 
@@ -899,8 +902,8 @@ def _memory_payload(memory: list | None) -> list[dict]:
             continue
         payload.append(
             {
-                "path": path[:500],
-                "finding_title": finding_title[:300],
+                "path": _utf8_prefix(path, 500),
+                "finding_title": _utf8_prefix(finding_title, 300),
                 "signal": signal,
                 "positive": positive,
                 "negative": negative,
@@ -980,15 +983,15 @@ def _contracts_payload(contracts: list | None) -> list[dict]:
             or not text
         ):
             continue
-        kept = text[: min(MAX_CONTRACT_ENTRY_CHARS, remaining)]
+        kept = _utf8_prefix(text, min(MAX_CONTRACT_ENTRY_CHARS, remaining))
         if not kept:
             continue
-        remaining -= len(kept)
+        remaining -= _utf8_len(kept)
         contract: dict[str, str | bool] = {
-            "source": source[:MAX_CONTRACT_SOURCE_CHARS],
+            "source": _utf8_prefix(source, MAX_CONTRACT_SOURCE_CHARS),
             "text": kept,
         }
-        if len(kept) < len(text) or entry.get("truncated") is True:
+        if _utf8_len(kept) < _utf8_len(text) or entry.get("truncated") is True:
             contract["truncated"] = True
         payload.append(contract)
     return payload

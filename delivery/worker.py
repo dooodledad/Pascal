@@ -29,7 +29,7 @@ from engine.config import (
     load_dotenv,
     log_file,
 )
-from engine.prompt import PROMPT_VERSION
+from engine.prompt import PROMPT_VERSION, _utf8_len
 from engine.reviewer import review_pr
 from engine.linked_issues import fetch_linked_issues, parse_linked_issue_numbers
 from engine.rules import (
@@ -1940,7 +1940,9 @@ class DeliveryWorker:
             }
             # Charge the serialized entry (#582): path+title+40
             # undercharged JSON keys/quotes/signal/counts by ~50%.
-            cost = len(json.dumps(entry))
+            # #2094: measure UTF-8 bytes of the non-ASCII-escaped
+            # serialization, so CJK text costs its real bytes.
+            cost = _utf8_len(json.dumps(entry, ensure_ascii=False))
             if cost > budget:
                 continue
             budget -= cost
@@ -2838,7 +2840,8 @@ class DeliveryWorker:
                     entry = {"source": f"{linked_repo}:{path}", "text": text}
                     # Charge the serialized entry (#582): the source
                     # field and JSON overhead previously rode free.
-                    cost = len(json.dumps(entry))
+                    # #2094: cost in UTF-8 bytes without ASCII escapes.
+                    cost = _utf8_len(json.dumps(entry, ensure_ascii=False))
                     if cost > budget:
                         continue
                     budget -= cost

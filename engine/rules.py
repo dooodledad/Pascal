@@ -31,6 +31,7 @@ import re
 import tomllib
 from dataclasses import dataclass, field, replace
 
+from .prompt import _utf8_len, _utf8_prefix
 from .safe_repr import bounded_repr
 
 logger = logging.getLogger(__name__)
@@ -673,10 +674,12 @@ def fetch_repo_rules(
         nonlocal budget
         if budget <= 0 or not text:
             return
-        rule = parse_rule_file(source, text[:budget], truncated=len(text) > budget)
+        rule = parse_rule_file(
+            source, _utf8_prefix(text, budget), truncated=_utf8_len(text) > budget
+        )
         if not rule.text:
             return
-        budget -= len(rule.text)
+        budget -= _utf8_len(rule.text)
         rules.append(rule)
 
     try:
@@ -704,10 +707,10 @@ def fetch_repo_rules(
         text = fetch(contract_path)
         if not text:
             continue
-        kept = text[:contract_budget]
-        contract_budget -= len(kept)
+        kept = _utf8_prefix(text, contract_budget)
+        contract_budget -= _utf8_len(kept)
         contract: dict[str, str | bool] = {"source": contract_path, "text": kept}
-        if len(kept) < len(text):
+        if _utf8_len(kept) < _utf8_len(text):
             contract["truncated"] = True
         contracts.append(contract)
     return config, rules, contracts

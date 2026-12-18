@@ -23,6 +23,8 @@ from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from concurrent.futures import as_completed
 
+from .prompt import _utf8_len, _utf8_prefix
+
 logger = logging.getLogger(__name__)
 
 MAX_LINKED_ISSUES = 5
@@ -466,8 +468,8 @@ def fetch_linked_issues(
             continue
         title = issue.get("title") if isinstance(issue.get("title"), str) else ""
         body = issue.get("body") if isinstance(issue.get("body"), str) else ""
-        body = body[: min(per_issue_chars, budget)]
-        budget -= len(body)
+        body = _utf8_prefix(body, min(per_issue_chars, budget))
+        budget -= _utf8_len(body)
         entry = {"number": number, "title": title, "body": body}
         state = issue.get("state")
         if isinstance(state, str) and state:

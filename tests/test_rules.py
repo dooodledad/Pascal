@@ -90,7 +90,7 @@ def test_fetch_repo_rules_fetches_contracts_capped(tmp_path):
 
 
 def test_contract_context_preserves_truncation_from_base_file_fetch():
-    from engine.prompt import build_messages_v16
+    from engine.prompt import _utf8_prefix, build_messages_v16
     from engine.rules import MAX_CONTRACT_CHARS
 
     github = FakeRulesGitHub(
@@ -100,12 +100,18 @@ def test_contract_context_preserves_truncation_from_base_file_fetch():
         }
     )
     _, _, contracts = fetch_repo_rules(github, "owner/repo", BASE_SHA, 3)
+    # #2094: the contract budget is UTF-8 bytes — CJK text costs 6 bytes
+    # per "内容" pair, so 8000 bytes keeps 1333 pairs, not 4000.
+    expected = _utf8_prefix("内容" * MAX_CONTRACT_CHARS, MAX_CONTRACT_CHARS)
+    assert contracts == [
+        {"source": "docs/contract.md", "text": expected, "truncated": True}
+    ]
     user_message = build_messages_v16("t", "", [], contracts=contracts)[1]["content"]
     payload = json.loads(user_message.split("\n", 1)[1])
     assert payload["contract_context"] == [
         {
             "source": "docs/contract.md",
-            "text": "内容" * (MAX_CONTRACT_CHARS // 2),
+            "text": expected,
             "truncated": True,
         }
     ]
@@ -935,3 +941,23 @@ def test_parse_repo_config_rejects_oversized_dotted_key_toml_fast():
     elapsed = time.monotonic() - t0
     assert cfg == RepoConfig()
     assert elapsed < 0.1
+
+
+def test_fetch_repo_rules_budgets_rule_text_in_utf8_bytes_2094():
+    """Regression #2094: fetch-side rule and auto-file budgets count
+    UTF-8 bytes; CJK rule text is capped at 8000 bytes, not 8000 chars."""
+    from engine.prompt import _utf8_len
+
+    github = FakeRulesGitHub(
+        files={
+            ".pascal/rules/cjk.md": "中" * 5000,
+            "AGENTS.md": "中" * 5000,
+        }
+    )
+    _config, rules, _contracts = fetch_repo_rules(
+        github, "owner/repo", BASE_SHA, 3
+    )
+    assert rules
+    assert sum(_utf8_len(r.text) for r in rules) <= MAX_RULES_TOTAL_CHARS
+    assert all(r.truncated for r in rules)
+    assert all(r.text.encode("utf-8").decode("utf-8") == r.text for r in rules)

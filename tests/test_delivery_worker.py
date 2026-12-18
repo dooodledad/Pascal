@@ -8022,3 +8022,77 @@ def test_pagination_bound_list_files_blocks_existing_result_row(tmp_path, monkey
     assert stored["state"] == "blocked"
     assert "3000-file page bound" in stored["reason"]
     assert store.claim_next(worker_id="next") is None
+
+
+def test_feedback_memory_and_cross_repo_budget_cjk_in_utf8_bytes_2094(
+    tmp_path, monkeypatch
+):
+    """Regression #2094: the feedback-memory and cross-repo budgets charge
+    the UTF-8 byte length of the non-ASCII-escaped serialized entry, so
+    CJK path/snippet text cannot ship 3x the documented budget."""
+    from engine.prompt import _utf8_len
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    claim = store.claim_next(worker_id="w")
+    assert claim is not None
+
+    class StubStore:
+        def feedback_memory(self, repo):
+            return [
+                {
+                    "path": "中" * 100,
+                    "finding_title": "中" * 50,
+                    "positive": 10,
+                    "negative": 0,
+                }
+                for _ in range(100)
+            ]
+
+    worker = DeliveryWorker(
+        cast(DeliveryStore, StubStore()),
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    entries = worker._feedback_memory(claim)
+    assert entries
+    assert (
+        sum(
+            _utf8_len(json.dumps(e, ensure_ascii=False)) for e in entries
+        )
+        <= 2000
+    )
+
+    store2 = DeliveryStore(tmp_path / "delivery2.sqlite3")
+    _job(store2)
+    defs = "\n".join(f"+def sym{i}():" for i in range(10))
+
+    class CjkHitsGitHub(RepoRulesGitHub):
+        def search_code(self, repo, query, installation_id):
+            return [
+                {"path": "src/caller.py", "snippet": "中" * 100} for _ in range(3)
+            ]
+
+    github = CjkHitsGitHub(
+        files={".pascal/review.toml": 'linked_repos = ["owner/sibling"]\n'},
+        pull_files=[
+            {
+                "filename": "src/a.py",
+                "patch": f"@@ -1 +1,10 @@\n{defs}\n",
+            }
+        ],
+    )
+    captured = {}
+    w2 = _repo_rules_worker(store2, github, monkeypatch, captured)
+    result = w2.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "dry_run"
+    contracts = captured["pr"]["contracts"]
+    assert contracts
+    assert (
+        sum(
+            _utf8_len(json.dumps(c, ensure_ascii=False)) for c in contracts
+        )
+        <= 4000
+    )
