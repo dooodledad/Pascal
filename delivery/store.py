@@ -4291,7 +4291,7 @@ class DeliveryStore:
                     "WHERE cj.repo = j.repo AND cj.number = j.number "
                     "AND cj.head_sha = j.head_sha "
                     "AND cj.prompt_version = j.prompt_version "
-                    "AND cj.pass_mode = 'single' "
+                    "AND cj.pass_mode = j.pass_mode "
                     "ORDER BY (cj.received_at IS NULL) DESC, cj.rowid DESC LIMIT 1"
                     ") "
                     f"WHERE d.delivery_id IN ({placeholders})",
@@ -4310,14 +4310,13 @@ class DeliveryStore:
                     if payload_sha != wanted[delivery_id]:
                         continue  # conflict: let enqueue_review raise/log
                     # A legacy reconcile id carries the head identity
-                    # (repo/number/sha/prompt version) but no pass_mode.
-                    # Mirror enqueue_review for the sweep's incoming
-                    # pass_mode ("single"): the prior delivery job (any
-                    # mode) or the head's CURRENT single-mode incarnation
-                    # must be resurrectable, or the replay is a pure no-op
-                    # (#2319/#2320 review). Considering another pass mode's
-                    # incarnation here would diverge from enqueue_review and
-                    # loop the sweep forever without resurrecting anything.
+                    # (repo/number/sha/prompt version) but no pass_mode;
+                    # the sweep enqueues it as "single". The prior delivery
+                    # job (any mode) or the head's CURRENT single-mode
+                    # incarnation must be resurrectable, or the replay is
+                    # a pure no-op (#2319/#2320 review). Considering another
+                    # pass mode's incarnation here would diverge from
+                    # enqueue_review and loop the sweep without resurrecting.
                     head_key = _parse_reconcile_head_key(delivery_id)
                     if head_key is not None:
                         repo_name, number, head_sha, prompt_version = head_key
