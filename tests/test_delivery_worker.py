@@ -6524,6 +6524,29 @@ def test_lease_seconds_rejects_a_bool_text_or_non_positive(tmp_path, bad):
         )
 
 
+@pytest.mark.parametrize(
+    ("knob", "message"),
+    [
+        ("attempt_hold_s", "attempt_hold_s must be a finite positive number"),
+        ("takeover_ramp_s", "takeover_ramp_s must be a finite non-negative number"),
+    ],
+)
+def test_attempt_hold_and_takeover_ramp_reject_huge_int(tmp_path, knob, message):
+    """Regression #2330: math.isfinite(10**400) raises OverflowError;
+    the ctor must reject the huge int with its documented ValueError."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+
+    with pytest.raises(ValueError, match=message):
+        DeliveryWorker(
+            store,
+            cast(GitHubApp, FakeGitHub()),
+            _settings(),
+            budget_usd="0.01",
+            max_completion_tokens=100,
+            **{knob: 10**400},
+        )
+
+
 def test_finite_or_none_sanitizes_only_non_finite_floats():
     """Regression #1701: no test covered _finite_or_none's #873
     sanitization — mutating it to return the value verbatim kept the

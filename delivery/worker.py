@@ -323,6 +323,18 @@ def _retention_days_seconds_finite(retention_days: int | float) -> bool:
         return False
 
 
+def _isfinite_number(value: int | float) -> bool:
+    """True iff `value` converts to a finite float (#477 pattern).
+
+    ``math.isfinite`` raises OverflowError on a huge int (e.g. 10**400);
+    constructor validation must report a ValueError for that input, not
+    let the raw OverflowError escape."""
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 _SUMMARY_MAX_CHARS = 1500
 # Per-field caps for the structured walkthrough fields (#659): intent
 # stays a short plain-language problem statement; proof may carry
@@ -723,7 +735,7 @@ class DeliveryWorker:
         if attempt_hold_s is not None and (
             isinstance(attempt_hold_s, bool)
             or not isinstance(attempt_hold_s, (int, float))
-            or not math.isfinite(attempt_hold_s)
+            or not _isfinite_number(attempt_hold_s)
             or attempt_hold_s <= 0
         ):
             raise ValueError("attempt_hold_s must be a finite positive number")
@@ -737,7 +749,7 @@ class DeliveryWorker:
         if takeover_ramp_s is not None and (
             isinstance(takeover_ramp_s, bool)
             or not isinstance(takeover_ramp_s, (int, float))
-            or not math.isfinite(takeover_ramp_s)
+            or not _isfinite_number(takeover_ramp_s)
             or takeover_ramp_s < 0
         ):
             raise ValueError("takeover_ramp_s must be a finite non-negative number")
