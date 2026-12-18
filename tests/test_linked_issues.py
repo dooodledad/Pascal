@@ -281,7 +281,10 @@ def test_parse_linked_issue_numbers_ignores_code_spans_fences_and_indented_block
     assert parse_linked_issue_numbers("Closes #5 and `Fixes #7` inline") == [5]
     assert parse_linked_issue_numbers("Closes #5 [`Fixes #5`]") == [5]
     # Pathological input degrades gracefully, never raises.
-    assert parse_linked_issue_numbers("Closes #3 and ```\nFixes #9") == [3]
+    # #2291: a mid-line run is not a fence and, unmatched, is literal
+    # prose (not a span that blanks the rest of its paragraph), so the
+    # next line's `Fixes #9` is still a real reference.
+    assert parse_linked_issue_numbers("Closes #3 and ```\nFixes #9") == [3, 9]
     assert parse_linked_issue_numbers("Closes #3 ` stray Fixes #9") == [3, 9]
     # Review regressions (#1039): double-backtick and multiline spans,
     # indented blocks with internal blank lines / at start-of-text,
@@ -364,6 +367,19 @@ def test_parse_linked_issue_numbers_tilde_fence_needs_at_least_opener_run_2290()
     assert parse_linked_issue_numbers("~~~~~\nCloses #42\n~~~~\nCloses #43\n") == []
     # A run at least as long as the opener closes normally.
     assert parse_linked_issue_numbers("~~~~~\nCloses #42\n~~~~~\nCloses #43\n") == [43]
+
+
+def test_parse_linked_issue_numbers_midline_run_is_literal_prose_2291():
+    """Regression #2291: a mid-line run that is not a fence opener is
+    literal prose — tildes never form an inline span, and an unmatched
+    backtick run is literal too — so a real `Closes #N` after it in the
+    same paragraph is still a closing reference."""
+    assert parse_linked_issue_numbers("See ~~~ approx, Closes #42") == [42]
+    assert parse_linked_issue_numbers("Use ``` fences here, Closes #42") == [42]
+    # An indented-block / bad-info-string run stays literal as well.
+    assert parse_linked_issue_numbers("Text ~~~x\n\nCloses #5") == [5]
+    # A genuine unterminated fence still swallows its tail.
+    assert parse_linked_issue_numbers("```\nCloses #42") == []
 
 
 def test_parse_linked_issue_numbers_linear_on_pathological_fence_runs():

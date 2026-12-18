@@ -19,7 +19,7 @@ import json
 import logging
 import re
 import time
-from bisect import bisect_left, bisect_right
+from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from concurrent.futures import as_completed
@@ -251,20 +251,21 @@ def _blank_unterminated_fences(text: str) -> str:
     A valid fence opener (line-anchored, <=3 spaces indent, and for
     backtick fences an info string without backticks) with no closing
     fence runs to end-of-text in Markdown, so everything from it is
-    blanked. Any other unterminated run (mid-line, >3-space indent,
-    backticks in the info string) is not a fence: only its own
-    paragraph is blanked, so a stray run can never swallow a real
-    reference in a later paragraph. Closed inline ``` spans and
-    closed fences are skipped (other passes strip them).
+    blanked. Any other run (mid-line, >3-space indent, backticks in the
+    info string) is not a fence and stays literal prose: tildes never
+    form an inline span at all, and the inline-span pass already keeps
+    a backtick span inside one paragraph on a same-length maximal run —
+    so blanking its paragraph tail only dropped real references after
+    a stray run (#2291). Closed fences are skipped (the fence pass
+    strips them).
 
-    Line starts, blank lines and closing fences are indexed once, so a
-    body of repeated ``` runs costs one scan instead of a scan to
-    end-of-text per run (#1824).
+    Line starts and closing fences are indexed once, so a body of
+    repeated ``` runs costs one scan instead of a scan to end-of-text
+    per run (#1824).
     """
     length = len(text)
     starts = _line_starts(text)
     closers = _CloserIndex(text, starts, indent=" ")
-    blanks = [match.start() for match in _BLANK_LINE_RE.finditer(text)]
     deletions: list[tuple[int, int]] = []
     pos = 0
     while True:
@@ -281,11 +282,7 @@ def _blank_unterminated_fences(text: str) -> str:
         )
         # For a valid opener only a line-anchored closing fence counts
         # (same run, <=3 spaces, nothing else but spaces/CR on the
-        # line); any same-run occurrence closes a non-opener inline
-        # span. Search to EOF for valid openers (fences may contain
-        # blank lines); non-openers stop at the paragraph end.
-        blank_at = bisect_left(blanks, m.end())
-        limit = blanks[blank_at] if blank_at < len(blanks) else length
+        # line). Any other run is content.
         if valid_opener:
             closing = closers.next_after(line_index, run[0], len(run))
             if closing is not None:
@@ -293,12 +290,7 @@ def _blank_unterminated_fences(text: str) -> str:
                 continue
             deletions.append((m.start(), length))
             break
-        closing_run = text.find(run, m.end(), limit)
-        if closing_run != -1:
-            pos = closing_run + len(run)
-            continue
-        deletions.append((m.start(), limit))
-        pos = limit
+        pos = m.end()
     if not deletions:
         return text
     pieces = []
