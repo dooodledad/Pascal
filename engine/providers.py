@@ -217,12 +217,15 @@ def _bounded_cache_put(cache: dict, key, value, max_entries: int) -> None:
 # negative window so a downed /model endpoint is not retried (30s
 # timeout + WARNING) on every crash-recovery entry, without pinning
 # the failure for the whole positive TTL (#2054).
-_canonical_slug_cache: dict[tuple[str, str], tuple[float, str | None]] = {}
+_canonical_slug_cache: dict[tuple[str, str, str], tuple[float, str | None]] = {}
 _NEGATIVE_SLUG_TTL_S = 45.0
-# Single-flight per (base_url, model), same pattern as
-# _ENDPOINT_FLIGHTS (#606): concurrent cold-miss callers share one
-# /model fetch instead of stampeding (#2054/#642).
-_SLUG_FLIGHTS: dict[tuple[str, str], threading.Event] = {}
+# Single-flight per (base_url, model, api_key), same pattern as
+# _ENDPOINT_FLIGHTS (#606/#1652): concurrent cold-miss callers share one
+# /model fetch instead of stampeding (#2054/#642). The credential is
+# part of the key too: a 401/403 or timeout caches None for the
+# negative window, so a failed credential must not poison a second
+# route carrying the same base+model with a good key (#2202).
+_SLUG_FLIGHTS: dict[tuple[str, str, str], threading.Event] = {}
 
 
 def canonical_model_slug(base_url: str, model: str, api_key: str) -> str | None:
@@ -236,7 +239,11 @@ def canonical_model_slug(base_url: str, model: str, api_key: str) -> str | None:
         return None
     if not isinstance(model, str) or not model.strip():
         return None
-    key = (base_url, model)
+    # The api_key is part of the key (#2202, mirroring #1652's catalog
+    # cache): a failed lookup caches None for the negative window, so a
+    # bad/rotated credential must not poison a good key for the same
+    # base+model.
+    key = (base_url, model, api_key)
     while True:
         cached = _bounded_cache_get(_canonical_slug_cache, key)
         if cached is not None:

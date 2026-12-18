@@ -2148,7 +2148,7 @@ def test_canonical_model_slug_negative_cache_short_ttl(monkeypatch):
     providers._canonical_slug_cache.clear()
     base = "https://openrouter.ai/api/v1"
     model = "meta/muse-ember-1.1:free"
-    key = (base, model)
+    key = (base, model, "k")
     calls = {"n": 0}
 
     def failing_open(*a, **kw):
@@ -2187,6 +2187,39 @@ def test_canonical_model_slug_negative_cache_short_ttl(monkeypatch):
         == "meta/muse-ember-1.1-20261201"
     )
     assert successes["n"] == 1
+
+
+def test_canonical_slug_cache_key_includes_api_key(monkeypatch):
+    """Regression #2202: a 401 is cached as None for the negative window,
+    so keying the slug cache on (base_url, model) alone let a bad/rotated
+    credential poison a good key for the same base+model. The api_key is
+    part of the key, mirroring #1652's catalog cache."""
+    providers._canonical_slug_cache.clear()
+    base = "https://openrouter.ai/api/v1"
+    model = "vendor/model:free"
+    payload = json.dumps({"data": {"canonical_slug": "vendor/model-20261201"}}).encode()
+    calls = []
+
+    def fake_open(request, timeout=None):
+        auth = request.get_header("Authorization")
+        calls.append(auth)
+        if auth == "Bearer bad-key":
+            raise OSError("401 Unauthorized")
+        return _FakeResp(payload)
+
+    _patch_catalog_open(monkeypatch, fake_open)
+    assert providers.canonical_model_slug(base, model, "bad-key") is None
+    assert (
+        providers.canonical_model_slug(base, model, "good-key")
+        == "vendor/model-20261201"
+    )
+    assert calls == ["Bearer bad-key", "Bearer good-key"]
+    # A repeat with the good key is served warm, not refetched.
+    assert (
+        providers.canonical_model_slug(base, model, "good-key")
+        == "vendor/model-20261201"
+    )
+    assert len(calls) == 2
 
 
 def test_canonical_model_slug_single_flights_concurrent_lookups(monkeypatch):
