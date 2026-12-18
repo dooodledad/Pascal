@@ -1744,6 +1744,7 @@ def test_cap_patch_chars_digit_count_edge_keeps_trailing_content_1931():
     assert len(capped.encode("utf-8")) <= 60
     assert "... [truncated" in capped
 
+
 def test_prompt_boundary_channels_use_utf8_byte_budgets_2094():
     """Regression #2094: rules, contracts, linked issues and memory must
     be budgeted in UTF-8 bytes like the diff/context channels (#1827).
