@@ -187,18 +187,6 @@ class _CloserIndex:
                 char, run = found
                 entries[char].append((index, run))
                 longest[char] = max(longest[char], run)
-        self._longest_after: dict[str, list[int]] = {}
-        for char in "`~":
-            # Longest closing run at or after each line. A tilde opener
-            # may back off to a shorter run than it typed, and the old
-            # regex backtracked from the longest run downwards — so it
-            # settled on the longest run that still had a closer.
-            suffix = [0] * (len(starts) + 1)
-            for index, run in reversed(entries[char]):
-                suffix[index] = run
-            for index in range(len(starts) - 1, -1, -1):
-                suffix[index] = max(suffix[index], suffix[index + 1])
-            self._longest_after[char] = suffix
         self._lines: dict[str, list[list[int]]] = {}
         for char in "`~":
             by_run: list[list[int]] = [[] for _ in range(longest[char] + 1)]
@@ -206,10 +194,6 @@ class _CloserIndex:
                 for minimum in range(3, run + 1):
                     by_run[minimum].append(index)
             self._lines[char] = by_run
-
-    def longest_after(self, index: int, char: str) -> int:
-        """Longest closing run at or after line `index`."""
-        return self._longest_after[char][index]
 
     def next_after(self, index: int, char: str, run: int) -> int | None:
         """Line index of the first closer after `index` with run >= `run`."""
@@ -244,15 +228,12 @@ def _blank_fenced_blocks(text: str) -> str:
         start = starts[index]
         opener = _fence_opener(text[start : _line_end(starts, index, length)])
         if opener is not None:
-            # A backtick fence closes only on a run at least as long as
-            # its opener (a shorter run would leave backticks in the
-            # info string). A tilde opener may back off to a shorter run
-            # than it typed, up to the longest closing run that follows.
-            if opener[0] == "`":
-                need = opener[1]
-            else:
-                need = min(opener[1], closers.longest_after(index + 1, "~"))
-            closer = closers.next_after(index, opener[0], need)
+            # A closing fence is a run of the opener's own char at
+            # least as long as its opener — for tildes too (CommonMark
+            # §4.5). Backing a tilde opener off to a shorter later run
+            # (the old `longest_after` path) closed a 5-run fence on a
+            # 4-tilde content line and leaked refs after it (#2290).
+            closer = closers.next_after(index, opener[0], opener[1])
             if closer is not None:
                 pieces.append(text[previous:start])
                 pieces.append(" ")

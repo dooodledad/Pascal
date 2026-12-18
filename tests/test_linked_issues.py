@@ -356,6 +356,16 @@ def test_parse_linked_issue_numbers_require_same_length_maximal_span_2292():
     assert parse_linked_issue_numbers("Closes #1 `Closes #99` Closes #2") == [1, 2]
 
 
+def test_parse_linked_issue_numbers_tilde_fence_needs_at_least_opener_run_2290():
+    """Regression #2290: a closing fence is at least as long as its
+    opener for tildes too (CommonMark §4.5), so a 4-tilde line inside a
+    5-tilde fence is content — backing the closer off closed it early and
+    leaked `Closes #43` from inside the block."""
+    assert parse_linked_issue_numbers("~~~~~\nCloses #42\n~~~~\nCloses #43\n") == []
+    # A run at least as long as the opener closes normally.
+    assert parse_linked_issue_numbers("~~~~~\nCloses #42\n~~~~~\nCloses #43\n") == [43]
+
+
 def test_parse_linked_issue_numbers_linear_on_pathological_fence_runs():
     """Regression #1792/#1824: the fence passes must stay linear.
 
