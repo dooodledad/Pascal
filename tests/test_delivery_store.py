@@ -1061,6 +1061,38 @@ def test_reconcile_replay_follows_explicit_spawn_to_current_blocked_row(tmp_path
     assert claim is not None and claim.job_id == spawned.job_id
 
 
+def test_reconcile_precheck_finds_current_blocked_row_without_prior_job(tmp_path):
+    """Review #2320: the no-op pre-check must not suppress a live blocked
+    incarnation just because the delivery row's prior job row vanished.
+    The legacy reconcile id carries the head identity, so the current-row
+    lookup still runs and the replay resurrects the blocked job."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    first = _enqueue(store)
+    store.set_review_budget(first.job_id, "0.50")
+    assert (
+        store.reserve_attempt(
+            first.job_id, "orphan-1", "0.10", request_fingerprint="a" * 64
+        )
+        is True
+    )
+    _block_with_orphan(store, first.job_id, aged=True)
+    rid = f"reconcile:owner/repo#17:{'a' * 40}:v5"
+    conn = sqlite3.connect(store.path)
+    conn.execute("PRAGMA foreign_keys=OFF")
+    conn.execute(
+        "INSERT INTO webhook_deliveries "
+        "(delivery_id, payload_sha256, job_id, received_at) VALUES (?, ?, ?, ?)",
+        (rid, "d" * 64, "pruned-job-id", time.time()),
+    )
+    conn.commit()
+    conn.close()
+    assert rid not in store.reconcile_noop_delivery_ids(
+        [(rid, "d" * 64)], now=time.time()
+    )
+    replay = _reconcile_enqueue(store)
+    assert replay.resurrected is True and replay.job_id == first.job_id
+
+
 def _block_with_not_sent(store, job_id, *, aged, sends=3):
     """Block a job (no result) leaving only provably-not-sent attempts
     behind — the live #2098/#2101 rate-limited chain shape, where every
