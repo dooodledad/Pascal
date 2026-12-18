@@ -1792,6 +1792,156 @@ def test_budgeted_rate_limit_releases_the_reservation_402_retains_it(
     assert store2.spend_attempts(job2.job_id)[-1]["state"] == "reserved"
 
 
+def test_budgeted_zero_bound_local_502_releases_the_reservation(tmp_path, monkeypatch):
+    """Regression #2287 (live: Olympus #888/#861 heads blocked
+    2026-12-17 while the local proxy flapped 502s): a $0-bound local
+    route releases its reservation on ANY send failure. Settlement
+    can only ever account $0, so retaining the reservation buys no
+    money protection — it just strands the job `blocked` instead of
+    `retry_later`. RED on base: attempt stays `reserved`, proof None."""
+    monkeypatch.chdir(tmp_path)
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = store.enqueue_review(
+        delivery_id="delivery-zero-bound-502",
+        payload_sha256="e" * 64,
+        repo="owner/repo",
+        number=1,
+        head_sha="f" * 40,
+        installation_id=1,
+        prompt_version="v15",
+    )
+    store.set_review_budget(job.job_id, "0.50")
+    budget = ReviewBudget(ledger=store, job_id=job.job_id, max_completion_tokens=100)
+    route = Route(
+        provider="local",
+        base_url="http://localhost:3001/v1",
+        api_key="local-key",
+        models=("auto",),
+    )
+    settings = Settings(
+        base_url=route.base_url,
+        api_key="local-key",
+        model="auto",
+        min_confidence=0.5,
+        allow_nits=False,
+        routes=(route,),
+        max_blended_rate=10.0,
+    )
+
+    def respond_502(request):
+        return httpx2.Response(
+            502, request=request, json={"error": {"message": "synthetic bad gateway"}}
+        )
+
+    real_client = openai.DefaultHttpxClient
+    monkeypatch.setattr(
+        openai,
+        "DefaultHttpxClient",
+        lambda **kwargs: real_client(
+            transport=httpx2.MockTransport(respond_502), **kwargs
+        ),
+    )
+
+    with pytest.raises(SpendAttemptUnsettled, match=r"status=502\b") as exc_info:
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], settings, "v15", budget=budget
+        )
+    assert exc_info.value.status_code == 502
+    assert exc_info.value.recoverable is True
+    assert exc_info.value.not_sent_proof is not None
+    assert "zero-bound" in exc_info.value.not_sent_proof
+    assert "synthetic bad gateway" not in str(exc_info.value)
+
+    assert store.spend_state(job.job_id)["reserved_usd"] == "0"
+    attempts = store.spend_attempts(job.job_id)
+    assert len(attempts) == 1
+    assert attempts[-1]["state"] == "not_sent"
+    assert attempts[-1]["actual_usd"] == "0"
+    assert attempts[-1]["details"]["not_sent_proof"] == (exc_info.value.not_sent_proof)
+
+
+def test_budgeted_zero_bound_502_falls_through_to_the_next_route(tmp_path, monkeypatch):
+    """#2287 chain leg: a proof-bearing $0-bound 502 from the local
+    route is a released reservation, so the budgeted loop falls
+    through to the next route immediately (no same-route retries)
+    instead of aborting the chain. RED on base: 502 is outside
+    _PROVABLY_NOT_SENT_STATUSES, so chat() raises."""
+    monkeypatch.chdir(tmp_path)
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = store.enqueue_review(
+        delivery_id="zero-bound-fallthrough",
+        payload_sha256="a" * 64,
+        repo="owner/repo",
+        number=1,
+        head_sha="b" * 40,
+        installation_id=1,
+        prompt_version="v5",
+    )
+    store.set_review_budget(job.job_id, "0.01")
+    budget = ReviewBudget(ledger=store, job_id=job.job_id, max_completion_tokens=100)
+    routes = (
+        Route(
+            provider="local",
+            base_url="http://localhost:3001/v1",
+            api_key="key",
+            models=("bad-model",),
+        ),
+        Route(
+            provider="openrouter",
+            base_url="https://openrouter.ai/api/v1",
+            api_key="key2",
+            models=("good-model",),
+        ),
+    )
+    settings = Settings(
+        base_url=routes[0].base_url,
+        api_key="key",
+        model=routes[0].model,
+        min_confidence=0.5,
+        allow_nits=False,
+        routes=routes,
+        max_blended_rate=10.0,
+        local_retry_enabled=True,
+        local_retry_attempts=5,
+    )
+    monkeypatch.setattr(
+        client_mod.providers,
+        "select_target",
+        lambda _base, models, *_a, **_kw: ("good-model", "GoodProvider", 0.000001),
+    )
+    monkeypatch.setattr(
+        client_mod.providers, "direct_cost_bounds", lambda *_a, **_kw: _bound()
+    )
+    monkeypatch.setattr(client_mod.batch, "reconcile", lambda *a, **k: None)
+    calls = []
+    sleeps = []
+
+    def fake_budgeted_route(
+        route, messages, settings_, model, slug, prompt_version, budget_, route_index
+    ):
+        calls.append((route_index, model, slug))
+        if route.provider == "local":
+            raise SpendAttemptUnsettled(
+                "not sent",
+                recoverable=True,
+                status_code=502,
+                not_sent_proof="InternalServerError status=502 zero-bound",
+            )
+        return "good-answer"
+
+    monkeypatch.setattr(client_mod, "_call_budgeted_route", fake_budgeted_route)
+    monkeypatch.setattr(client_mod.time, "sleep", lambda s: sleeps.append(s))
+
+    assert (
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], settings, "v5", budget=budget
+        )
+        == "good-answer"
+    )
+    assert calls == [(0, "bad-model", "local"), (1, "good-model", "GoodProvider")]
+    assert sleeps == []
+
+
 def test_budgeted_length_truncation_settles_spend_and_refuses_the_review(
     tmp_path, monkeypatch
 ):
