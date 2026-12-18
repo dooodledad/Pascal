@@ -1144,6 +1144,47 @@ def test_legacy_truncation_falls_through_each_route_once_1542(monkeypatch):
     assert calls["n"] == 2  # one send per route, no per-route retry storm
 
 
+@pytest.mark.parametrize("content", ["", " \n\t "])
+def test_legacy_chat_refuses_empty_completion_and_never_caches_it_1539(
+    tmp_path, monkeypatch, content
+):
+    """Regression #1539: an empty/whitespace legacy completion was returned
+    and cached for 30 days, poisoning that cache key. It must be refused
+    and never cached."""
+    monkeypatch.chdir(tmp_path)
+    fake_openai = types.ModuleType("openai")
+    calls = {"n": 0}
+
+    class _Completions:
+        def create(self, **kw):
+            calls["n"] += 1
+            return types.SimpleNamespace(
+                choices=[
+                    types.SimpleNamespace(
+                        finish_reason="stop",
+                        message=types.SimpleNamespace(content=content),
+                    )
+                ]
+            )
+
+    class _FakeClient:
+        def __init__(self, **kw):
+            self.chat = types.SimpleNamespace(completions=_Completions())
+
+        def close(self):
+            pass
+
+    fake_openai.OpenAI = _FakeClient
+    monkeypatch.setitem(sys.modules, "openai", fake_openai)
+    monkeypatch.setattr(client_mod.time, "sleep", lambda *a, **k: None)
+    msgs = [{"role": "user", "content": "hi"}]
+    with pytest.raises(Exception, match="empty"):
+        client_mod.chat(msgs, _settings(), "v1")
+    assert calls["n"] >= 1
+    key = cache.cache_key("m", "v1", None, msgs)
+    assert cache.read(key) is None  # empty text never cached
+
+
 def test_spend_details_refuses_record_served_by_another_provider():
     """#893: _spend_details must not attest a generation record served
     by a provider other than the priced slug; the provider match is

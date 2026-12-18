@@ -483,6 +483,12 @@ def _call_route(
                         "completion truncated (finish_reason=length); "
                         "refusing partial legacy response"
                     )
+                if not content.strip():
+                    # #1539: an empty/whitespace completion is not a review;
+                    # refuse it so it can never be cached as a valid answer.
+                    raise RuntimeError(
+                        "completion is empty; refusing empty legacy response"
+                    )
                 return content
             except _TruncatedCompletion:
                 # #1542: deterministic refusal — never retried on this route.
@@ -951,6 +957,10 @@ def _call_budgeted_route(
         # corrupts the cohort. The refusal is raised after settlement below,
         # since the tokens were genuinely billed.
         truncated = getattr(choice, "finish_reason", None) == "length"
+        # #1539: an empty/whitespace completion is unusable exactly like a
+        # truncated one — journal it under the same flag so crash recovery
+        # also refuses to resurrect it.
+        unusable = truncated or not content.strip()
         generation_id = getattr(response, "id", None)
         if not isinstance(generation_id, str) or not generation_id:
             raise ValueError("provider response has no generation id")
@@ -981,8 +991,8 @@ def _call_budgeted_route(
             "quantization": bounds.quantization,
             "price_policy_id": bounds.price_policy_id,
             "served_model_names": list(bounds.served_model_names),
-            # Journalled so crash recovery applies the same refusal (#994).
-            "truncated": truncated,
+            # Journalled so crash recovery applies the same refusal (#994/#1539).
+            "truncated": unusable,
         }
         if is_openrouter:
             response_identity["inline_spend_facts"] = {
@@ -1090,7 +1100,7 @@ def _call_budgeted_route(
             valid = (
                 served_matches
                 and completion_tokens <= budget.max_completion_tokens
-                and not truncated
+                and not unusable
             )
             details = response_identity | {
                 "model": actual_model,
@@ -1123,17 +1133,23 @@ def _call_budgeted_route(
                 "reservation bound and the review is refused",
                 recoverable=False,
             )
-        if truncated:
-            # Fold truncation into attestation before settle (#994): a
-            # settled length-truncated answer must never be resurrected
-            # by cached_response/recovery as a valid review.
+        if unusable:
+            # Fold truncation/emptiness into attestation before settle
+            # (#994/#1539): a settled unusable answer must never be
+            # resurrected by cached_response/recovery as a valid review.
             details = dict(details)
             details["attestation_valid"] = False
         budget.settle(attempt_id, actual_cost, details=details)
-        if truncated:
+        if unusable:
+            if truncated:
+                reason = (
+                    f"completion truncated at max_completion_tokens="
+                    f"{budget.max_completion_tokens}"
+                )
+            else:
+                reason = "completion is empty"
             raise SpendAttemptUnsettled(
-                f"completion truncated at max_completion_tokens="
-                f"{budget.max_completion_tokens}; spend settled, review refused",
+                f"{reason}; spend settled, review refused",
                 recoverable=False,
             )
         if not details["attestation_valid"]:
