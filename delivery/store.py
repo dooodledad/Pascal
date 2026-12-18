@@ -270,9 +270,12 @@ def _reconcile_row_resurrectable(
     """
     if state not in ("failed", "blocked"):
         return False
-    if conn.execute(
-        "SELECT 1 FROM review_results WHERE job_id = ?", (job_id,)
-    ).fetchone() is not None:
+    if (
+        conn.execute(
+            "SELECT 1 FROM review_results WHERE job_id = ?", (job_id,)
+        ).fetchone()
+        is not None
+    ):
         return False
     return state == "failed" or _aged_transient_block(conn, job_id, now, updated_at)
 
