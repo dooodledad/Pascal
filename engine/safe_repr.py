@@ -24,6 +24,14 @@ def bounded_repr(
         if fallback is None:
             return f"<{type(value).__name__}>"
         return fallback
+    if limit <= 0:
+        # #2244: a negative slice bound (`text[: limit - 3]`) counted from
+        # the END of the string, so a limit below 3 EXPANDED the output
+        # past the cap (and past len(text)). Nothing fits: return empty.
+        return ""
     if len(text) > limit:
+        if limit < 3:
+            # No room for the "..." marker plus content; keep the cap.
+            return text[:limit]
         return text[: limit - 3] + "..."
     return text

@@ -1,0 +1,32 @@
+"""Tests for engine/safe_repr.py — the shared bounded-repr helper (#2048)."""
+
+from engine.safe_repr import bounded_repr
+
+
+def test_bounded_repr_respects_tiny_limits():
+    """Regression #2244: a limit below 3 made `text[: limit - 3]` slice
+    from the END of the string, so the output grew past the cap (and past
+    len(text)). The cap must hold for every limit."""
+    text = repr("hello world")
+    for limit in (2, 1, 0, -1):
+        result = bounded_repr("hello world", limit=limit)
+        assert len(result) <= max(0, limit), (limit, result)
+    assert bounded_repr("hello world", limit=2) == text[:2]
+    assert bounded_repr("hello world", limit=0) == ""
+    assert bounded_repr("hello world", limit=-1) == ""
+
+
+def test_bounded_repr_keeps_the_marker_when_it_fits():
+    """The truncation marker stays for a limit that can hold it."""
+    assert bounded_repr("x" * 200, limit=40) == repr("x" * 200)[:37] + "..."
+    assert bounded_repr("x" * 200, limit=3) == "..."
+    assert bounded_repr("x" * 200) == repr("x" * 200)[:117] + "..."
+
+
+def test_bounded_repr_never_raises_for_unrepresentable_values():
+    class _DeepRepr:
+        def __repr__(self):
+            raise RecursionError("deep")
+
+    assert bounded_repr(_DeepRepr()) == "<_DeepRepr>"
+    assert bounded_repr(_DeepRepr(), limit=0) == "<_DeepRepr>"
