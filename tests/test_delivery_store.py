@@ -1285,6 +1285,62 @@ def test_reconcile_replay_prior_hit_with_unmatched_job_still_enqueues(tmp_path):
     assert claim.number == 17 and claim.pass_mode == "single"
 
 
+def test_reconcile_replay_resurrects_blocked_spawned_incarnation(tmp_path):
+    """#2324 (live librepool#519 / Pascal#2069): the sweep's deterministic
+    delivery row stays bound to the head's FIRST incarnation. When an
+    explicit re-review spawns a fresh incarnation (#2194) and that
+    incarnation blocks with no result leaving an aged orphan, the
+    sweep must judge the head's CURRENT row: the delivery ids read as
+    no-op against the retired completed job, so neither the pre-check
+    nor enqueue_review's prior-hit branch may dedupe onto it — the
+    blocked current row resurrects and the delivery re-points at it."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    reconcile_id = f"reconcile:owner/repo#17:{'a' * 40}:v5"
+    first = _enqueue(store, delivery_id=reconcile_id, digest="d" * 64)
+    _complete_posted(store, first, {"comments": [{"path": "x.py", "body": "b"}]})
+    # Explicit @pascal review spawns a fresh incarnation for the head;
+    # the reconcile delivery row still points at the retired first job.
+    spawned = _explicit_resurrect(store)
+    assert spawned.created is True and spawned.job_id != first.job_id
+    store.set_review_budget(spawned.job_id, "0.50")
+    assert (
+        store.reserve_attempt(
+            spawned.job_id, "orphan-1", "0.10", request_fingerprint="a" * 64
+        )
+        is True
+    )
+    _block_with_orphan(store, spawned.job_id, aged=True)
+
+    import time
+
+    items = [(reconcile_id, "d" * 64)]
+    assert store.reconcile_noop_delivery_ids(items, now=time.time()) == set()
+    res = _reconcile_enqueue(store)
+    assert res.resurrected is True and res.job_id == spawned.job_id
+    conn = sqlite3.connect(store.path)
+    delivery_job = conn.execute(
+        "SELECT job_id FROM webhook_deliveries WHERE delivery_id = ?",
+        (reconcile_id,),
+    ).fetchone()
+    state = conn.execute(
+        "SELECT state FROM review_jobs WHERE job_id = ?", (spawned.job_id,)
+    ).fetchone()
+    conn.close()
+    assert delivery_job == (spawned.job_id,)
+    assert state == ("queued",)
+    # Converged: the re-pointed binding no-ops again, and an exact
+    # replay dedupes without minting another job for the head.
+    assert store.reconcile_noop_delivery_ids(items, now=time.time()) == {reconcile_id}
+    again = _reconcile_enqueue(store)
+    assert again.duplicate_delivery is True and again.job_id == spawned.job_id
+    conn = sqlite3.connect(store.path)
+    count = conn.execute(
+        "SELECT count(*) FROM review_jobs WHERE repo = 'owner/repo' AND number = 17"
+    ).fetchone()[0]
+    conn.close()
+    assert count == 2
+
+
 def test_resurrection_supersedes_settled_invalid_attempt(tmp_path):
     """#1904 (live #1894/#1895): a settled-but-unattested attempt
     (money accounted, attestation refused) blocks an explicitly

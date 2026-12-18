@@ -1937,7 +1937,7 @@ class DeliveryStore:
                     (prior[1],),
                 ).fetchone()
                 prior_state = prior_row[0] if prior_row is not None else None
-                if (
+                prior_resurrectable = (
                     delivery_id.startswith("reconcile:")
                     and prior_row is not None
                     and (
@@ -1957,7 +1957,50 @@ class DeliveryStore:
                             )
                         )
                     )
-                ):
+                )
+                if not prior_resurrectable and delivery_id.startswith("reconcile:"):
+                    # #2324 (live librepool#519 / Pascal#2069): the
+                    # delivery row stays bound to the head's FIRST
+                    # incarnation. When an explicit re-review spawned a
+                    # fresh incarnation (#2194) that later blocked with
+                    # no result, judging only the retired prior job
+                    # dedupes onto it forever and the sweep never
+                    # resurrects the current row. Fall through when
+                    # the head's CURRENT row (the #2225 ordering) is a
+                    # different job in the same resurrectable shape;
+                    # the delivery re-points at it below. Webhook and
+                    # command replays keep the exact-replay early
+                    # return (this arm is reconcile-only).
+                    current_row = conn.execute(
+                        "SELECT job_id, state, updated_at FROM review_jobs "
+                        "WHERE repo = ? AND number = ? AND head_sha = ? "
+                        "AND prompt_version = ? AND pass_mode = ? "
+                        "ORDER BY (received_at IS NULL) DESC, rowid DESC LIMIT 1",
+                        (repo, number, head_sha, prompt_version, pass_mode),
+                    ).fetchone()
+                    if (
+                        current_row is not None
+                        and current_row[0] != prior[1]
+                        and (
+                            current_row[1] == "failed"
+                            or (
+                                current_row[1] == "blocked"
+                                and conn.execute(
+                                    "SELECT 1 FROM review_results WHERE job_id = ?",
+                                    (current_row[0],),
+                                ).fetchone()
+                                is None
+                                and _aged_transient_block(
+                                    conn,
+                                    current_row[0],
+                                    now,
+                                    current_row[2],
+                                )
+                            )
+                        )
+                    ):
+                        prior_resurrectable = True
+                if prior_resurrectable:
                     prior_hit = True
                 else:
                     conn.commit()
@@ -2301,11 +2344,15 @@ class DeliveryStore:
                     "VALUES (?, ?, ?, ?)",
                     (delivery_id, payload_sha256, job_id, now),
                 )
-            elif created:
+            elif created or job_id != prior[1]:
                 # #2031 review: the prior delivery pointed at a job
                 # this lookup did not match and a fresh job was
                 # created; re-point the delivery row so the new job
-                # stays linked and future replays track it.
+                # stays linked and future replays track it. #2324:
+                # the same re-point applies when falling through bound
+                # the head's current incarnation instead of the
+                # retired prior job (resurrected or deduped onto),
+                # so later replays judge the current row.
                 conn.execute(
                     "UPDATE webhook_deliveries SET job_id = ? WHERE delivery_id = ?",
                     (job_id, delivery_id),
@@ -4204,7 +4251,8 @@ class DeliveryStore:
                 rows = conn.execute(
                     "SELECT d.delivery_id, d.payload_sha256, d.job_id, j.state, "
                     "EXISTS(SELECT 1 FROM review_results r "
-                    "WHERE r.job_id = d.job_id), j.updated_at "
+                    "WHERE r.job_id = d.job_id), j.updated_at, j.repo, "
+                    "j.number, j.head_sha, j.prompt_version, j.pass_mode "
                     "FROM webhook_deliveries d "
                     "LEFT JOIN review_jobs j ON j.job_id = d.job_id "
                     f"WHERE d.delivery_id IN ({placeholders})",
@@ -4217,6 +4265,11 @@ class DeliveryStore:
                     state,
                     has_result,
                     updated_at,
+                    repo,
+                    number,
+                    head_sha,
+                    prompt_version,
+                    pass_mode,
                 ) in rows:
                     if payload_sha != wanted[delivery_id]:
                         continue  # conflict: let enqueue_review raise/log
@@ -4236,6 +4289,23 @@ class DeliveryStore:
                         and _aged_transient_block(conn, job_id, now, updated_at)
                     ):
                         continue  # #2031/#2101 aged transient resurrection
+                    # #2324: a delivery bound to a retired incarnation
+                    # (the head was spawned/taken over since) says
+                    # nothing about the head's CURRENT row — a blocked
+                    # current incarnation would read as a no-op against
+                    # the retired completed job and strand the head.
+                    # Stay out of the set so enqueue_review judges the
+                    # current row under the write lock (it re-points
+                    # the delivery there, restoring this fast path).
+                    current = conn.execute(
+                        "SELECT job_id FROM review_jobs "
+                        "WHERE repo = ? AND number = ? AND head_sha = ? "
+                        "AND prompt_version = ? AND pass_mode = ? "
+                        "ORDER BY (received_at IS NULL) DESC, rowid DESC LIMIT 1",
+                        (repo, number, head_sha, prompt_version, pass_mode),
+                    ).fetchone()
+                    if current is None or current[0] != job_id:
+                        continue
                     noops.add(delivery_id)
         return noops
 
