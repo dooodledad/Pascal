@@ -219,15 +219,18 @@ _NO_TAKEOVER_RAMP = 0.0
 # refusal, so it stays explicit-retry-only (#2101). A route refusal
 # that was *provably not sent* is reported with its own reason below and
 # is handed on: that is the #2098 transient chain.
-_NOT_HANDED_ON_REASONS = (
-    "PR head changed",
-    "unknown pass mode",
-    "unsupported prompt version",
-    "GitHub rejected review POST",
-    "budget exceeded",
-    "spend breach",
-    "unpriceable route",
-    "spend attempt unsettled",
+_NOT_HANDED_ON_REASONS = frozenset(
+    {
+        "PR head changed or no longer open",
+        "PR head changed before review submission",
+        "unknown pass mode",
+        "unsupported prompt version",
+        "GitHub rejected review POST",
+        "budget exceeded",
+        "spend breach",
+        "unpriceable route",
+        "spend attempt unsettled",
+    }
 )
 
 
@@ -910,15 +913,22 @@ class DeliveryWorker:
         """True when a block is about this head, not its transport.
 
         A merged or closed PR, a changed head, an unknown pass mode or
-        prompt version, and a git host that rejected the whole review
-        (400/401/403/404/422) end the work for reasons a retry meets
-        again, so they stay explicit-retry-only (#2101). Every other
-        block is transport- or config-shaped and gets the head handed
-        on: the takeover is ramped when the last attempt may still be
-        billable, so a head whose refusal was deterministic is retried
-        once, not in a loop.
+        prompt version, a git host that rejected the whole review
+        (400/401/403/404/422), and the deterministic pre-send refusals
+        end the work for reasons a retry meets again, so they stay
+        explicit-retry-only (#2101). Every other block is transport- or
+        config-shaped and gets the head handed on, ramped while the last
+        attempt may still be billable.
+
+        The match is exact on the reason token the worker itself writes
+        (no prefix: a transport block whose message merely starts with
+        one of these words must still be handed on).
         """
-        return str(result.get("reason") or "").startswith(_NOT_HANDED_ON_REASONS)
+        reason = str(result.get("reason") or "").strip()
+        if reason.startswith("GitHub rejected review POST"):
+            # It carries the HTTP status: the only reason with detail.
+            return True
+        return reason in _NOT_HANDED_ON_REASONS
 
     def _enqueue_follow_up(self, follow: dict, reason: str) -> set[str]:
         """Queue one head as a takeover job.
