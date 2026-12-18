@@ -346,6 +346,16 @@ def test_parse_linked_issue_numbers_tab_indented_run_is_not_a_fence_2293():
     assert parse_linked_issue_numbers("```\nCloses #1\n\t```\nCloses #2") == []
 
 
+def test_parse_linked_issue_numbers_require_same_length_maximal_span_2292():
+    """Regression #2292: a code span closes only on a MAXIMAL backtick run
+    of the opener's own length (CommonMark §6.1). `Closes #99` followed by
+    a longer `` run is literal prose, so #99 is a real reference."""
+    assert parse_linked_issue_numbers("Closes #1 `Closes #99`` Closes #2") == [1, 99, 2]
+    # A proper same-length span is still code.
+    assert parse_linked_issue_numbers("Closes #1 ``Closes #99`` Closes #2") == [1, 2]
+    assert parse_linked_issue_numbers("Closes #1 `Closes #99` Closes #2") == [1, 2]
+
+
 def test_parse_linked_issue_numbers_linear_on_pathological_fence_runs():
     """Regression #1792/#1824: the fence passes must stay linear.
 

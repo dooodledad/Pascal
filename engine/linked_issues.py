@@ -74,12 +74,18 @@ _NUMBER_LIST_RE = re.compile(r"(?:[ \t]*#(\d+)[ \t]*(?:,|\band\b)?)+", re.IGNORE
 _INDENTED_BLOCK_RE = re.compile(
     r"(?:\A|\r?\n[ \t]*\r?\n)(?:(?:    |\t)[^\n]*\n?|[ \t]*\r?\n(?=(?:    |\t)))+"
 )
-# Inline code span: a backtick run closed by the SAME-length run,
-# possibly across lines — ``Closes #123`` (double-backtick) and
+# Inline code span: a backtick run closed by the SAME-length MAXIMAL
+# run, possibly across lines — ``Closes #123`` (double-backtick) and
 # multi-line spans must not leak their contents as real references.
+# CommonMark §6.1: a backtick string is a maximal run, so the opener
+# must not be part of a longer run and the closer must be exactly the
+# opener's length — `Closes #99` followed by `` (a longer run) is
+# literal prose, not a span (#2292).
 # No blank line inside a span: a stray backtick in one paragraph
 # must not swallow a real reference in the next paragraph.
-_INLINE_SPAN_RE = re.compile(r"(`+)(?:(?!\r?\n[ \t]*\r?\n).)*?\1", re.DOTALL)
+_INLINE_SPAN_RE = re.compile(
+    r"(?<!`)(`+)(?!`)(?:(?!\r?\n[ \t]*\r?\n).)*?(?<!`)\1(?!`)", re.DOTALL
+)
 _FENCE_RUN_RE = re.compile(r"`{3,}|~{3,}")
 _BLANK_LINE_RE = re.compile(r"\r?\n[ \t]*\r?\n")
 
