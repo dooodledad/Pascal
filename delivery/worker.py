@@ -117,11 +117,22 @@ def _follow_from(
 
 
 def _takeover_delivery_id(follow: dict) -> str:
-    """Stable within one follow-up, distinct across incarnations (#2101)."""
-    return (
+    """Stable within one follow-up, distinct across incarnations (#2101).
+
+    The store rejects a delivery id over 128 chars, which a readable
+    takeover id reaches for any long repo name or a SHA-256 head (#2181):
+    _enqueue_follow_up retried the same over-long id every tick and the
+    head was stranded. Mirror #1786: keep the readable id when it fits,
+    else digest the same identity (stable within one follow-up because the
+    nonce is the retired incarnation's job id)."""
+    delivery_id = (
         f"takeover:{follow['repo']}#{follow['number']}:"
         f"{follow['head_sha']}:{follow['nonce']}"
     )
+    if len(delivery_id) <= 128:
+        return delivery_id
+    seed = f"{follow['repo']}#{follow['number']}:{follow['head_sha']}:{follow['nonce']}"
+    return f"takeover:{hashlib.sha256(seed.encode('utf-8')).hexdigest()}"
 
 
 # Floor for the total lease-age cap in _renew_lease_loop: renewal never

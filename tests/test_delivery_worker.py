@@ -8131,3 +8131,46 @@ def test_feedback_memory_and_cross_repo_budget_cjk_in_utf8_bytes_2094(
     contracts = captured["pr"]["contracts"]
     assert contracts
     assert sum(_utf8_len(json.dumps(c, ensure_ascii=False)) for c in contracts) <= 4000
+
+
+def test_takeover_delivery_id_falls_back_to_digest_when_too_long(tmp_path):
+    """Regression #2181: a long repo path plus a SHA-256 head blows past
+    the store's 128-char delivery-id cap, so the readable id must fall
+    back to a bounded digest or the head is never enqueued."""
+    import sqlite3
+
+    from delivery.store import DeadLetter
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    repo = "dooodledad/very-long-repository-name-example"
+    head_sha = "a" * 64
+    job = store.enqueue_review(
+        delivery_id="delivery-1",
+        payload_sha256="a" * 64,
+        repo=repo,
+        number=12345,
+        head_sha=head_sha,
+        installation_id=3,
+        prompt_version=PROMPT_VERSION,
+    )
+    with sqlite3.connect(store.path) as conn:
+        conn.execute("UPDATE review_jobs SET state = 'failed', attempt_count = 5")
+        conn.commit()
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, StatusGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+        takeover_ramp_s=0,
+    )
+    deads = [DeadLetter(job.job_id, repo, 12345, head_sha, 3)]
+    ready = worker._requeue_dead_letters(deads)
+    assert ready, "over-long takeover identity must still enqueue"
+    with sqlite3.connect(store.path) as conn:
+        ids = [
+            row[0] for row in conn.execute("SELECT delivery_id FROM webhook_deliveries")
+        ]
+    assert max(map(len, ids)) <= 128
+    assert any(d.startswith("takeover:") for d in ids)
