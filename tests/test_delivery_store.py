@@ -3,6 +3,7 @@ from decimal import Decimal
 import json
 import sqlite3
 import sys
+import time
 
 import pytest
 
@@ -1016,6 +1017,48 @@ def test_reconcile_replay_resurrects_aged_unsettled_blocked_job(tmp_path):
     claim = store.claim_next(worker_id="w")
     assert claim is not None and claim.job_id == first.job_id
     assert claim.attempt == 1
+
+
+def test_reconcile_replay_follows_explicit_spawn_to_current_blocked_row(tmp_path):
+    """#2194 follow-up: an explicit re-review retires a posted completion
+    and spawns a fresh incarnation, but the deterministic reconcile
+    delivery row still points at the retired completion. When that new
+    incarnation later blocks in the aged unsettled shape, the sweep's
+    replay must evaluate the CURRENT row and resurrect it instead of
+    deduping onto the old posted row forever."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    first = _enqueue(store)
+    initial = _reconcile_enqueue(store)
+    assert initial.job_id == first.job_id and initial.created is False
+    _complete_posted(store, first, {"comments": [{"path": "x.py", "body": "b"}]})
+    spawned = store.enqueue_review(
+        delivery_id="command:c1",
+        payload_sha256="c" * 64,
+        repo="owner/repo",
+        number=17,
+        head_sha="a" * 40,
+        installation_id=3,
+        prompt_version="v5",
+        explicit_retry=True,
+    )
+    assert spawned.created is True and spawned.job_id != first.job_id
+    store.set_review_budget(spawned.job_id, "0.50")
+    assert (
+        store.reserve_attempt(
+            spawned.job_id, "orphan-1", "0.10", request_fingerprint="a" * 64
+        )
+        is True
+    )
+    _block_with_orphan(store, spawned.job_id, aged=True)
+    rid = f"reconcile:owner/repo#17:{'a' * 40}:v5"
+    assert rid not in store.reconcile_noop_delivery_ids(
+        [(rid, "d" * 64)], now=time.time()
+    )
+    replay = _reconcile_enqueue(store)
+    assert replay.job_id == spawned.job_id and replay.created is False
+    assert replay.duplicate_delivery is False and replay.resurrected is True
+    claim = store.claim_next(worker_id="w")
+    assert claim is not None and claim.job_id == spawned.job_id
 
 
 def _block_with_not_sent(store, job_id, *, aged, sends=3):

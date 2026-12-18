@@ -234,6 +234,49 @@ def _loads_result_json(raw):
         return None
 
 
+def _current_head_job_row(
+    conn: sqlite3.Connection,
+    repo: str,
+    number: int,
+    head_sha: str,
+    prompt_version: str,
+    pass_mode: str,
+):
+    """Return the head's CURRENT incarnation row.
+
+    The unique-key holder (received_at IS NULL) wins when present; after
+    a takeover spawn the newest row is the spawned incarnation. Shared
+    by enqueue_review and the reconcile replay check so a retired twin
+    never shadows the live incarnation (#2225, #2194 spawns).
+    """
+    return conn.execute(
+        "SELECT job_id, allow_draft, state, updated_at FROM review_jobs "
+        "WHERE repo = ? AND number = ? "
+        "AND head_sha = ? AND prompt_version = ? AND pass_mode = ? "
+        "ORDER BY (received_at IS NULL) DESC, rowid DESC LIMIT 1",
+        (repo, number, head_sha, prompt_version, pass_mode),
+    ).fetchone()
+
+
+def _reconcile_row_resurrectable(
+    conn: sqlite3.Connection, job_id: str, state: str, updated_at, now: float
+) -> bool:
+    """True when a reconcile replay would resurrect this job row.
+
+    Mirrors enqueue_review's resurrect predicate: no stored result and
+    either dead-lettered (failed) or blocked in the aged transient money
+    shape. A retired completed row is not resurrectable, but the head's
+    current incarnation may still be (#2194 spawns).
+    """
+    if state not in ("failed", "blocked"):
+        return False
+    if conn.execute(
+        "SELECT 1 FROM review_results WHERE job_id = ?", (job_id,)
+    ).fetchone() is not None:
+        return False
+    return state == "failed" or _aged_transient_block(conn, job_id, now, updated_at)
+
+
 def _posted_result_has_comments(conn, job_id: str) -> bool:
     """True when the job's stored result is posted AND carries findings.
 
@@ -1932,31 +1975,32 @@ class DeliveryStore:
                 # to the resurrection evaluation below instead of
                 # deduping onto the dead row forever. Webhook and
                 # command replays keep the exact-replay early return.
+                # #2194: an explicit re-review retires the posted row
+                # and spawns a fresh incarnation for the same head, but
+                # the deterministic reconcile delivery row still points
+                # at the retired completion. Evaluate the head's CURRENT
+                # incarnation so the sweep can resurrect a later blocked
+                # or dead-lettered spawn instead of deduping onto history.
                 prior_row = conn.execute(
-                    "SELECT state, updated_at FROM review_jobs WHERE job_id = ?",
+                    "SELECT job_id, state, updated_at FROM review_jobs "
+                    "WHERE job_id = ?",
                     (prior[1],),
                 ).fetchone()
-                prior_state = prior_row[0] if prior_row is not None else None
-                if (
-                    delivery_id.startswith("reconcile:")
-                    and prior_row is not None
-                    and (
-                        prior_state == "failed"
-                        or (
-                            prior_state == "blocked"
-                            and conn.execute(
-                                "SELECT 1 FROM review_results WHERE job_id = ?",
-                                (prior[1],),
-                            ).fetchone()
-                            is None
-                            and _aged_transient_block(
-                                conn,
-                                prior[1],
-                                now,
-                                prior_row[1],
-                            )
-                        )
+                current_row = _current_head_job_row(
+                    conn, repo, number, head_sha, prompt_version, pass_mode
+                )
+                prior_resurrectable = prior_row is not None and (
+                    _reconcile_row_resurrectable(
+                        conn, prior_row[0], prior_row[1], prior_row[2], now
                     )
+                )
+                current_resurrectable = current_row is not None and (
+                    _reconcile_row_resurrectable(
+                        conn, current_row[0], current_row[2], current_row[3], now
+                    )
+                )
+                if delivery_id.startswith("reconcile:") and (
+                    prior_resurrectable or current_resurrectable
                 ):
                     prior_hit = True
                 else:
@@ -2002,13 +2046,9 @@ class DeliveryStore:
             row = (
                 None
                 if spawn
-                else conn.execute(
-                    "SELECT job_id, allow_draft, state, updated_at FROM review_jobs "
-                    "WHERE repo = ? AND number = ? "
-                    "AND head_sha = ? AND prompt_version = ? AND pass_mode = ? "
-                    "ORDER BY (received_at IS NULL) DESC, rowid DESC LIMIT 1",
-                    (repo, number, head_sha, prompt_version, pass_mode),
-                ).fetchone()
+                else _current_head_job_row(
+                    conn, repo, number, head_sha, prompt_version, pass_mode
+                )
             )
             created = row is None
             resurrect = False
@@ -4202,11 +4242,19 @@ class DeliveryStore:
                 chunk = ids[start : start + 500]
                 placeholders = ", ".join("?" for _ in chunk)
                 rows = conn.execute(
-                    "SELECT d.delivery_id, d.payload_sha256, d.job_id, j.state, "
+                    "SELECT d.delivery_id, d.payload_sha256, cur.job_id, cur.state, "
                     "EXISTS(SELECT 1 FROM review_results r "
-                    "WHERE r.job_id = d.job_id), j.updated_at "
+                    "WHERE r.job_id = cur.job_id), cur.updated_at "
                     "FROM webhook_deliveries d "
                     "LEFT JOIN review_jobs j ON j.job_id = d.job_id "
+                    "LEFT JOIN review_jobs cur ON cur.job_id = ("
+                    "SELECT cj.job_id FROM review_jobs cj "
+                    "WHERE cj.repo = j.repo AND cj.number = j.number "
+                    "AND cj.head_sha = j.head_sha "
+                    "AND cj.prompt_version = j.prompt_version "
+                    "AND cj.pass_mode = j.pass_mode "
+                    "ORDER BY (cj.received_at IS NULL) DESC, cj.rowid DESC LIMIT 1"
+                    ") "
                     f"WHERE d.delivery_id IN ({placeholders})",
                     chunk,
                 ).fetchall()
