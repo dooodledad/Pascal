@@ -249,6 +249,10 @@ _NOT_HANDED_ON_REASONS = frozenset(
         "spend breach",
         "unpriceable route",
         "spend attempt unsettled",
+        # #1803: pagination-bound overflows are permanent per head —
+        # a fresh review would hit the same bound.
+        "diff exceeds supported size bound",
+        "review history exceeds supported size bound",
     }
 )
 # Worker-level terminal result for the permanent pagination-bound

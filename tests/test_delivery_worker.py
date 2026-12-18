@@ -2319,6 +2319,8 @@ def test_worker_blocks_deterministic_budget_refusals_before_send(
         ("unknown pass mode", True),
         ("unknown pass mode: 'bogus'", True),
         ("GitHub rejected review POST (HTTP 422)", True),
+        ("diff exceeds supported size bound: PR exceeds the 3000-file bound", True),
+        ("review history exceeds supported size bound: too many reviews", True),
         # Transport/config blocks: the head is handed on.
         ("attempt timed out", False),
         ("route refused every send before it was dispatched", False),
