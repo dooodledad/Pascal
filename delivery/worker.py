@@ -2529,13 +2529,7 @@ class DeliveryWorker:
             reason = f"diff exceeds supported size bound: {exc}"
             marker = f"<!-- pascal:{claim.job_id} -->"
             try:
-                # A reclaim after lease loss may already have a stored
-                # result row (ready/posting/blocked): block it through
-                # the idempotent path instead of saving a fresh blocked
-                # row, which would always conflict (#1803 review).
                 try:
-                    self.store.get_review_result(claim.job_id)
-                except KeyError:
                     self.store.save_review_result(
                         claim.job_id,
                         marker,
@@ -2552,8 +2546,20 @@ class DeliveryWorker:
                         state="blocked",
                         reason=reason,
                     )
-                else:
-                    self.store.block_review_result(claim.job_id, marker, reason)
+                except SpendSettlementConflict as save_conflict:
+                    # A reclaim after lease loss (or a concurrent writer)
+                    # may already have stored a result row (ready/posting/
+                    # blocked): block that row through the idempotent path
+                    # instead of treating the conflict as terminal
+                    # (#1803 review). Doing the save first avoids a
+                    # check-then-act race between the two calls.
+                    try:
+                        self.store.block_review_result(claim.job_id, marker, reason)
+                    except KeyError:
+                        # No row exists for this job (e.g. the marker
+                        # belongs to another job): the original conflict
+                        # is the real cause.
+                        raise save_conflict
             except SpendSettlementConflict as conflict:
                 # #1803 review: a conflict means the stored result cannot
                 # truthfully be marked blocked. The condition is permanent
