@@ -394,6 +394,10 @@ def test_parse_linked_issue_numbers_container_prefixed_fences_2321():
     assert parse_linked_issue_numbers("> ```\n> Closes #42\n\n> ```\n\nFixes #43") == [
         43
     ]
+    # Backtick fences with a backtick in the info string are not valid
+    # openers (CommonMark §4.5) and must never blank following references.
+    assert parse_linked_issue_numbers("``` ```\n\nCloses #42") == [42]
+    assert parse_linked_issue_numbers("```a`b\n\nFixes #43") == [43]
     # Up to three spaces of indentation before an unterminated opener
     # still count (the container-stripping must not lose that allowance).
     for indent in ("", " ", "  ", "   "):
