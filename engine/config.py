@@ -289,7 +289,8 @@ DEFAULT_MAX_BLENDED_RATE = 0.3
 def _models_of(spec: RouteSpec) -> tuple[str, ...]:
     """The spec's model ids, stripped and de-duplicated, order kept."""
     if isinstance(spec.model, str):
-        return (spec.model,)
+        stripped = spec.model.strip()
+        return (stripped,) if stripped else ()
     return tuple(
         dict.fromkeys(str(m).strip() for m in spec.model if str(m or "").strip())
     )

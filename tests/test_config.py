@@ -649,6 +649,42 @@ def test_review_model_in_unkeyed_group_refuses_keyless(tmp_path, monkeypatch):
         Settings.from_env(model="m/two")
 
 
+def test_models_of_single_string_strips_and_drops_blank_1571():
+    """Regression #1571: the single-string _models_of branch returned the
+    spec verbatim, so blank/padded models bypassed normalization that the
+    list branch already applied."""
+    _or = "https://openrouter.ai/api/v1"
+    assert config._models_of(
+        RouteSpec("openrouter", _or, "  m/x  ", "OPENROUTER_API_KEY")
+    ) == ("m/x",)
+    assert (
+        config._models_of(RouteSpec("openrouter", _or, "", "OPENROUTER_API_KEY")) == ()
+    )
+    assert (
+        config._models_of(RouteSpec("openrouter", _or, "   ", "OPENROUTER_API_KEY"))
+        == ()
+    )
+    assert config._models_of(
+        RouteSpec("openrouter", _or, [" m/x ", "m/x"], "OPENROUTER_API_KEY")
+    ) == ("m/x",)
+
+
+def test_blank_single_string_route_is_refused(tmp_path, monkeypatch):
+    """Regression #1571: the blank single-string ROUTES form must raise the
+    startup ValueError, matching the blank list form."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        config,
+        "ROUTES",
+        [
+            RouteSpec("openrouter", _OR, "   ", "OPENROUTER_API_KEY"),
+        ],
+    )
+    with pytest.raises(ValueError, match="lists no models"):
+        Settings.from_env()
+
+
 def test_empty_model_list_is_refused(tmp_path, monkeypatch):
     """A route that names no models is a config error, not a skip."""
     _clear_route_env(monkeypatch)
