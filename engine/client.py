@@ -119,6 +119,21 @@ def _route_attempts(route: Route, settings: Settings) -> int:
 # 402 is deliberately absent — a durable refusal that retains.
 _PROVABLY_NOT_SENT_STATUSES = (400, 401, 403, 404, 429)
 
+# Per-route client refusals that resending the same request cannot fix
+# (#2099). A local route retries every other released failure, while a
+# priced route only retries a 429 or an upstream 5xx.
+_DETERMINISTIC_REFUSAL_STATUSES = (400, 401, 402, 403, 404)
+
+
+def _is_server_error_status(status: int | None) -> bool:
+    """True for an upstream 5xx response (a server error, likely unbilled)."""
+    return (
+        isinstance(status, int)
+        and not isinstance(status, bool)
+        and 500 <= status <= 599
+    )
+
+
 # The cost basis of a spend settled without a verifiable usage report: the
 # conservative reservation maximum for that exact request, which bounds the
 # real charge from above. Used when a provider bills a response whose usage
@@ -383,27 +398,35 @@ def _call_route(
                     )
                 except SpendAttemptUnsettled as exc:
                     # A proof is only ever carried when the reservation
-                    # was released — a definitive gateway refusal, or
-                    # a $0-bound reservation no send can bill (#2287) —
-                    # so proof-bearing + recoverable is provably-not-
-                    # sent whatever the status code (a local-route 502
-                    # included), and the chain falls through.
+                    # was released — a definitive gateway refusal, an
+                    # upstream 5xx server error, or a $0-bound
+                    # reservation no send can bill (#2287) — so
+                    # proof-bearing + recoverable is provably-not-sent
+                    # whatever the status code.
                     provably_not_sent = (
                         exc.recoverable and exc.not_sent_proof is not None
                     )
-                    # #2099: 404 (model_not_found), 400, 401 and 403 are
-                    # deterministic per-route refusals — resending the same
-                    # request to the same endpoint cannot change the answer.
-                    # Only 429 (rate limit) earns same-route backoff retries.
+                    # #2099: 404 (model_not_found), 400, 401, 402 and 403
+                    # are deterministic per-route refusals — resending the
+                    # same request cannot change the answer. A local route
+                    # retries every other released failure up to its
+                    # configurable cap (#2070/#2287); any provider retries
+                    # a 429 rate limit and an upstream 5xx server error
+                    # (most likely unbilled) up to the route cap.
                     deterministic_not_sent = (
-                        provably_not_sent and exc.status_code != 429
+                        provably_not_sent
+                        and exc.status_code in _DETERMINISTIC_REFUSAL_STATUSES
                     )
-                    if (
-                        exc.status_code not in _PROVABLY_NOT_SENT_STATUSES
-                        or exc.not_sent_proof is None
-                        or deterministic_not_sent
-                        or retry == attempts - 1
-                    ):
+                    retryable = (
+                        provably_not_sent
+                        and not deterministic_not_sent
+                        and (
+                            route.provider == "local"
+                            or exc.status_code == 429
+                            or _is_server_error_status(exc.status_code)
+                        )
+                    )
+                    if not retryable or retry == attempts - 1:
                         # Non-recoverable error, a deterministic refusal, or
                         # max retries reached: try the next route when the
                         # failure proved nothing was sent.
@@ -1186,12 +1209,26 @@ def _call_budgeted_route(
         # job `blocked` (the worker cannot prove the reserved attempt
         # unbilled) and stops the route chain falling through, all
         # for a transient 5xx/transport failure on a free endpoint.
-        # Priced routes keep the retain-and-age behaviour above.
+        #
+        # An upstream 5xx server error on any provider also releases:
+        # the server failed before billing in the common case, and the
+        # caller retries it up to the route's attempt cap. A priced
+        # 402 (payment required) and ambiguous transport errors keep
+        # the retain-and-age behaviour above.
+        server_error = _is_server_error_status(status)
+        release = (
+            status in _PROVABLY_NOT_SENT_STATUSES or server_error or maximum_charge == 0
+        )
         not_sent_proof = None
-        if status in _PROVABLY_NOT_SENT_STATUSES or maximum_charge == 0:
+        if release:
             not_sent_proof = _safe_provider_error_context(e)
-            if status not in _PROVABLY_NOT_SENT_STATUSES:
-                not_sent_proof = f"{not_sent_proof} zero-bound"
+            reasons = []
+            if server_error and status not in _PROVABLY_NOT_SENT_STATUSES:
+                reasons.append("server-error")
+            if maximum_charge == 0 and status not in _PROVABLY_NOT_SENT_STATUSES:
+                reasons.append("zero-bound")
+            if reasons:
+                not_sent_proof = f"{not_sent_proof} {' '.join(reasons)}"
             try:
                 budget.release(attempt_id, proof=not_sent_proof)
             except Exception:  # noqa: BLE001 — release is best-effort here
@@ -1758,12 +1795,10 @@ def chat(
             # A provably-not-sent refusal releases the reservation;
             # fall back to the next route in the chain instead of halting.
             # A proof is carried only when the reservation was released
-            # (definitive refusal, or a $0-bound release at any status,
-            # #2287), so it counts even outside the status set.
-            if exc.recoverable and (
-                exc.status_code in _PROVABLY_NOT_SENT_STATUSES
-                or exc.not_sent_proof is not None
-            ):
+            # (definitive refusal, an upstream 5xx, or a $0-bound release
+            # at any status, #2287), so it counts even outside the status
+            # set.
+            if exc.recoverable and exc.not_sent_proof is not None:
                 logger.warning(
                     "route %s@%s provably-not-sent %s (%s) — trying next route",
                     route.model,
