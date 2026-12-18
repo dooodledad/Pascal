@@ -275,6 +275,11 @@ _NOT_HANDED_ON_REASONS = frozenset(
         # pending/failure statuses on every tick.
         "diff too large to review",
         "spend attempt unsettled",
+        # #2209: a billed, settled review whose spend attestation cannot
+        # be proven will repeat identically on the next incarnation while
+        # the provider condition persists — handing the head on re-bills
+        # a full review every tick, so it stays explicit-retry-only.
+        "attestation unavailable",
         # #1803: pagination-bound overflows are permanent per head —
         # a fresh review would hit the same bound.
         "diff exceeds supported size bound",
