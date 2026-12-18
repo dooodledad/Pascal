@@ -249,6 +249,33 @@ def test_prune_ignores_unrelated_json_in_shared_cache_dir(tmp_path):
     assert fresh.exists() and not second.exists()
 
 
+def test_prune_skips_stat_for_non_owned_json(tmp_path, monkeypatch):
+    """Regression #2258: _prune_cache_dir used Path.glob + is_file() +
+    stat() — stat()ing every *.json (including an unrelated
+    settings.json) on every cache write. Filename-shape filtering via
+    os.scandir must avoid os.stat() on non-owned entries entirely."""
+    now = 1000.0
+    owned_old = _write_file(tmp_path, "a" * 40 + ".json", 1)
+    owned_new = _write_file(tmp_path, "b" * 40 + ".json", now)
+    settings = _write_file(tmp_path, "settings.json", 1)
+    statted = []
+    real_stat = os.stat
+
+    def spy_stat(path, *args, **kwargs):
+        statted.append(str(path))
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(cache.os, "stat", spy_stat)
+    try:
+        cache._prune_cache_dir(tmp_path, max_files=10, max_age_s=100, now=now)
+    finally:
+        monkeypatch.setattr(cache.os, "stat", real_stat)
+
+    assert not owned_old.exists()
+    assert owned_new.exists() and settings.exists()
+    assert statted == []
+
+
 def test_cache_key_lone_surrogates_raise_unkeyable_not_encode_error():
     """Regression #1347: with ensure_ascii=False a lone surrogate
     passes json.dumps untouched and exploded at seed.encode() —

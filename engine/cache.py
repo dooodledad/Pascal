@@ -65,6 +65,17 @@ def max_cache_age_s() -> int:
     return _env_positive_int("REVIEW_CACHE_MAX_AGE_DAYS", 30) * 86400
 
 
+def _is_cache_owned_name(name: str) -> bool:
+    """Ownership check on a bare filename (no stat needed, #2258)."""
+    stem, dot, ext = name.rpartition(".")
+    return (
+        dot == "."
+        and ext == "json"
+        and len(stem) == 40
+        and all(c in "0123456789abcdef" for c in stem)
+    )
+
+
 def _is_cache_owned(path: Path) -> bool:
     """True iff `path` is a Pascal response-cache file (#1036).
 
@@ -73,12 +84,7 @@ def _is_cache_owned(path: Path) -> bool:
     `*.json` in a shared REVIEW_CACHE_DIR (e.g. an operator's own
     settings.json): ownership is the exact 40-char lowercase-hex stem.
     """
-    stem = path.stem
-    return (
-        path.suffix == ".json"
-        and len(stem) == 40
-        and all(c in "0123456789abcdef" for c in stem)
-    )
+    return _is_cache_owned_name(path.name)
 
 
 def _prune_cache_dir(
@@ -98,19 +104,32 @@ def _prune_cache_dir(
     to it on later writes. Skipping keep does not consume an
     eviction slot (#1037): the required number of other oldest
     survivors is removed, so the directory still ends at max_files."""
-    try:
-        entries = [
-            p for p in directory.glob("*.json") if p.is_file() and _is_cache_owned(p)
-        ]
-    except OSError:
-        return
     cutoff = (time.time() if now is None else now) - max_age_s
     aged: list[tuple[float, Path]] = []
-    for entry in entries:
-        try:
-            aged.append((entry.stat().st_mtime, entry))
-        except OSError:
-            continue
+    # os.scandir + filename-shape filter before any stat (#2258): the
+    # old Path.glob("*.json") + is_file() + _is_cache_owned() path did
+    # a stat() on every *.json (including non-Pascal files) and then
+    # another stat() for the mtime on each owned entry. DirEntry caches
+    # the stat result, and non-owned names are skipped by pure string
+    # matching.
+    try:
+        with os.scandir(directory) as scanner:
+            for entry in scanner:
+                if not _is_cache_owned_name(entry.name):
+                    continue
+                try:
+                    if not entry.is_file(follow_symlinks=True):
+                        continue
+                    aged.append(
+                        (
+                            entry.stat(follow_symlinks=True).st_mtime,
+                            Path(entry.path),
+                        )
+                    )
+                except OSError:
+                    continue
+    except OSError:
+        return
     aged.sort(key=lambda item: item[0])
     # Count capacity against the SURVIVORS of age eviction, and never
     # award the newest/oldest slot to the protected `keep` entry and
