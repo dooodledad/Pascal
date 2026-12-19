@@ -6585,3 +6585,29 @@ def test_recent_jobs_surfaces_verify_skipped_1775(tmp_path):
     )
     rows = {r["number"]: r for r in store.recent_jobs(limit=2)}
     assert rows[18]["verify_skipped"] is False
+
+
+def test_finish_rejected_after_same_token_lease_expiry_1409(tmp_path):
+    """Regression #1409: the finish() lease_until > now conjunct had no
+    coverage with the SAME token after expiry (nobody reclaimed yet).
+    An expired-lease worker must not terminate the job."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    claim = store.claim_next(worker_id="worker-a", now=100.0, lease_seconds=10.0)
+    assert claim is not None and claim.job_id == job.job_id
+
+    # Lease is now 110.0; the same token past expiry is rejected.
+    assert store.finish(job.job_id, claim.lease_token, now=110.0) is False
+    assert store.finish(job.job_id, claim.lease_token, now=120.0) is False
+    # The job is still processing and reclaimable by another worker.
+    assert (
+        store.claim_next(worker_id="worker-b", now=111.0, lease_seconds=60.0)
+        is not None
+    )
+
+    # Control: a live lease (same token, before expiry) finishes normally.
+    store2 = DeliveryStore(tmp_path / "delivery2.sqlite3")
+    job2 = _enqueue(store2, delivery_id="delivery-2")
+    c2 = store2.claim_next(worker_id="worker-c", now=100.0, lease_seconds=10.0)
+    assert c2 is not None and c2.job_id == job2.job_id
+    assert store2.finish(job2.job_id, c2.lease_token, now=105.0) is True
