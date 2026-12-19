@@ -86,6 +86,24 @@ def _to_float(value) -> float:
         raise ValueError(f"value must be finite: {value!r}") from exc
 
 
+def _metrics_day(created_at) -> str:
+    """UTC YYYY-MM-DD bucket for a stored created_at, or "unknown" (#1464).
+
+    A TEXT/BLOB or non-finite stored created_at must not poison the
+    whole review_metrics report at datetime.fromtimestamp.
+    """
+    if (
+        isinstance(created_at, bool)
+        or not isinstance(created_at, (int, float))
+        or not _is_finite(created_at)
+    ):
+        return "unknown"
+    try:
+        return datetime.fromtimestamp(created_at, tz=timezone.utc).strftime("%Y-%m-%d")
+    except (OverflowError, OSError, ValueError):
+        return "unknown"
+
+
 def _is_finite(value) -> bool:
     """math.isfinite that returns False instead of raising
     OverflowError on huge ints (#608) or TypeError on non-numeric
@@ -4802,9 +4820,7 @@ class DeliveryStore:
                 repo_entry["completed"] += 1
             if result_state == "posted":
                 repo_entry["posted_reviews"] += 1
-            day = datetime.fromtimestamp(created_at, tz=timezone.utc).strftime(
-                "%Y-%m-%d"
-            )
+            day = _metrics_day(created_at)
             day_entry = daily.setdefault(
                 day, {"day": day, "jobs": 0, "findings": 0, "cost_usd": "0"}
             )
@@ -4850,9 +4866,7 @@ class DeliveryStore:
                     repos[repo_name]["cost_usd"] = str(
                         Decimal(repos[repo_name]["cost_usd"]) + amount
                     )
-                day = datetime.fromtimestamp(created_at, tz=timezone.utc).strftime(
-                    "%Y-%m-%d"
-                )
+                day = _metrics_day(created_at)
                 day_entry = daily.setdefault(
                     day, {"day": day, "jobs": 0, "findings": 0, "cost_usd": "0"}
                 )

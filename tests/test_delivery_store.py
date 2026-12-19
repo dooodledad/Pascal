@@ -6585,3 +6585,25 @@ def test_recent_jobs_surfaces_verify_skipped_1775(tmp_path):
     )
     rows = {r["number"]: r for r in store.recent_jobs(limit=2)}
     assert rows[18]["verify_skipped"] is False
+
+
+def test_review_metrics_tolerates_text_and_blob_created_at_1464(tmp_path):
+    """Regression #1464: TEXT/BLOB created_at row aborted the whole
+    review_metrics report at fromtimestamp; it now buckets as unknown."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    store.set_review_budget(job.job_id, "5")
+    store.reserve_attempt(job.job_id, "a1", "1")
+    store.settle_attempt(job.job_id, "a1", "0.20", details={})
+    conn = sqlite3.connect(store.path)
+    for poison in ("abc", b"\x01\x02"):
+        conn.execute(
+            "UPDATE review_jobs SET created_at = ? WHERE job_id = ?",
+            (poison, job.job_id),
+        )
+        conn.commit()
+        metrics = store.review_metrics()
+        assert metrics["jobs_by_state"].get("queued") == 1
+        assert metrics["cost_usd_total"] == "0.20"
+        assert [d["day"] for d in metrics["daily"]] == ["unknown"]
+    conn.close()
