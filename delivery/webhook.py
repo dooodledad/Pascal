@@ -98,8 +98,11 @@ def _command_re(app_slug: object = None) -> re.Pattern[str]:
         slug = "pascal"  # unusable slug: plain mention only
     alternatives = "pascal" if slug == "pascal" else rf"(?:pascal|{re.escape(slug)})"
     mention = rf"{alternatives}(?:\[bot\])?"
+    # #1444: the verb boundary must reject word chars AND hyphens.
+    # `\b` fired on hyphen-glued compound tokens (`review-foo` spent a
+    # paid review; `explain-1` swallowed the number as no argument).
     return re.compile(
-        rf"@{mention}[ \t]+(review|explain)\b(?:[ \t]+(\S+))?", re.IGNORECASE
+        rf"@{mention}[ \t]+(review|explain)(?![\w-])(?:[ \t]+(\S+))?", re.IGNORECASE
     )
 
 
