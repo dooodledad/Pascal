@@ -336,6 +336,93 @@ class GitHubApp:
         if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
             raise ValueError("PR number must be a positive integer")
 
+    def _app_api_json(self, path: str):
+        """GET an app-level endpoint with the app JWT, not an installation token.
+
+        #1780: /app/installations endpoints are JWT-only — installation
+        tokens are rejected there. Same response cap/deadline as _api_json.
+        """
+        request = urllib.request.Request(
+            f"{GITHUB_API}{path}",
+            method="GET",
+            headers={
+                "Accept": "application/vnd.github+json",
+                "Authorization": f"Bearer {self._make_jwt()}",
+                "X-GitHub-Api-Version": GITHUB_API_VERSION,
+            },
+        )
+        with self._opener.open(request, timeout=self._timeout_s) as response:
+            raw = _read_bounded(response, timeout_s=self._timeout_s)
+        if not raw:
+            return None
+        return json.loads(raw)
+
+    def _app_paged_list(self, base: str, *, what: str) -> list[dict]:
+        """Paginate an app-JWT endpoint (100/page, 30-page bound, probe 31).
+
+        Any malformed page (non-list, non-dict entry) raises ValueError so
+        the worker's reconciliation sweep falls back to its ledger repos.
+        """
+
+        def fetch(page: int) -> list[dict]:
+            query = urlencode({"per_page": 100, "page": page})
+            result = self._app_api_json(f"{base}?{query}")
+            if not isinstance(result, list) or any(
+                not isinstance(item, dict) for item in result
+            ):
+                raise ValueError(f"GitHub returned invalid {what}")
+            return result
+
+        items: list[dict] = []
+        for page in range(1, _MAX_PAGES + 1):
+            page_items = fetch(page)
+            items.extend(page_items)
+            if len(page_items) < 100:
+                return items
+        if fetch(_MAX_PAGES + 1):
+            raise PageBoundExceeded(
+                f"{what} exceed the supported 3000-record page bound"
+            )
+        return items
+
+    def list_installation_repos(self) -> list[tuple[str, int]]:
+        """Every repo the app is installed on, as (full_name, installation_id)
+        pairs (#1780).
+
+        Lets the reconciliation sweep reach repos with ZERO ledger history
+        (fresh install whose first webhook was lost). JWT-only app
+        endpoints: GET /app/installations then each installation's
+        /repositories, both paginated. Malformed responses raise ValueError.
+        """
+        installations = self._app_paged_list(
+            "/app/installations", what="app installations"
+        )
+        pairs: list[tuple[str, int]] = []
+        seen: set[tuple[str, int]] = set()
+        for install in installations:
+            installation_id = install.get("id")
+            if (
+                isinstance(installation_id, bool)
+                or not isinstance(installation_id, int)
+                or installation_id <= 0
+            ):
+                raise ValueError("GitHub returned invalid app installations")
+            repos = self._app_paged_list(
+                f"/app/installations/{installation_id}/repositories",
+                what="installation repositories",
+            )
+            for repo in repos:
+                full_name = repo.get("full_name")
+                if not isinstance(full_name, str) or not full_name.strip():
+                    raise ValueError(
+                        "GitHub returned invalid installation repositories"
+                    )
+                pair = (full_name, installation_id)
+                if pair not in seen:
+                    seen.add(pair)
+                    pairs.append(pair)
+        return pairs
+
     def _api_json(
         self,
         method: str,

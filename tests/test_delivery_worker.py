@@ -9450,3 +9450,95 @@ def test_takeover_delivery_id_falls_back_to_digest_when_too_long(tmp_path):
         ]
     assert max(map(len, ids)) <= 128
     assert any(d.startswith("takeover:") for d in ids)
+
+
+class _DiscoveringGitHub(ReconcilingGitHub):
+    """Reconciling fake with app-installation repo discovery (#1780)."""
+
+    def __init__(self, discovered, pulls_by_repo):
+        super().__init__([])
+        self._discovered = discovered
+        self._pulls_by_repo = pulls_by_repo
+
+    def list_installation_repos(self):
+        if isinstance(self._discovered, Exception):
+            raise self._discovered
+        return list(self._discovered)
+
+    def list_open_pull_requests(self, repo, installation_id):
+        self.list_calls.append((repo, installation_id))
+        return list(self._pulls_by_repo.get(repo, []))
+
+
+def test_reconcile_reaches_zero_history_discovered_repo_1780(tmp_path, monkeypatch):
+    """Regression #1780: a fresh install whose first webhook was lost has
+    zero ledger history, so known_repos() cannot see it. Discovery via
+    the app's installation repos must be merged into the sweep."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)  # ledger knows owner/repo only
+    github = _DiscoveringGitHub(
+        [("owner/fresh", 9)],
+        {"owner/fresh": [_open_pull(55, "d" * 40)]},
+    )
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    t0 = time.time()
+    worker._maybe_reconcile(t0)
+    assert ("owner/fresh", 9) in github.list_calls
+    first = store.claim_next(worker_id="next", now=t0)
+    assert first is not None and first.number == 17
+    claim = store.claim_next(worker_id="next", now=t0)
+    assert claim is not None and claim.repo == "owner/fresh" and claim.number == 55
+
+
+def test_reconcile_discovery_failure_falls_back_to_ledger_repos_1780(
+    tmp_path, monkeypatch
+):
+    """Regression #1780: malformed/failed discovery degrades to the
+    ledger-known repos and still sweeps them (never fails the pass)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    github = _DiscoveringGitHub(
+        ValueError("GitHub returned invalid app installations"),
+        {"owner/repo": [_open_pull(77, "e" * 40)]},
+    )
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    t0 = time.time()
+    worker._maybe_reconcile(t0)
+    assert github.list_calls == [("owner/repo", 3)]
+    first = store.claim_next(worker_id="next", now=t0)
+    assert first is not None and first.number == 17
+    claim = store.claim_next(worker_id="next", now=t0)
+    assert claim is not None and claim.number == 77
+
+
+def test_reconcile_discovery_respects_allowed_installations_1780(tmp_path, monkeypatch):
+    """Regression #1780: the PASCAL_ALLOWED_INSTALLATIONS boundary must
+    apply to discovered repos too, not only ledger-known ones."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)  # owner/repo on installation 3
+    monkeypatch.setenv("PASCAL_ALLOWED_INSTALLATIONS", "3")
+    github = _DiscoveringGitHub(
+        [("evil/repo", 99)],
+        {"evil/repo": [_open_pull(55, "d" * 40)]},
+    )
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    worker._maybe_reconcile(time.time())
+    assert ("evil/repo", 99) not in github.list_calls

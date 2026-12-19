@@ -2136,3 +2136,71 @@ def test_split_diff_patches_keys_combined_diff_sections(header):
     assert GitHubApp._split_diff_patches(bare) == {
         "dir/quoted name.py": "@@@ -1,1 -1,1 +1,2 @@@\n++y = 3"
     }
+
+
+def test_list_installation_repos_uses_jwt_and_paginates_1780(tmp_path, monkeypatch):
+    """Regression #1780: repos with zero ledger history need app-JWT
+    discovery — GET /app/installations then each installation's
+    /repositories (paginated 100/page), returning (full_name, id)."""
+    path, _ = _key_file(tmp_path)
+    requests = []
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            requests.append(request)
+            url = urlsplit(request.full_url)
+            page = int(parse_qs(url.query)["page"][0])
+            if url.path == "/app/installations":
+                assert page == 1
+                return _Response([{"id": 7}, {"id": 9}])
+            if url.path == "/app/installations/7/repositories":
+                if page == 1:
+                    return _Response([{"full_name": f"owner/r{i}"} for i in range(100)])
+                return _Response([{"full_name": "owner/last"}])
+            if url.path == "/app/installations/9/repositories":
+                return _Response([{"full_name": "other/repo"}])
+            raise AssertionError(url.path)
+
+    monkeypatch.setattr(github.urllib.request, "build_opener", lambda *_: FakeOpener())
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    # Discovery must use the app JWT, never an installation token.
+    monkeypatch.setattr(
+        app, "installation_token", lambda _id: (_ for _ in ()).throw(AssertionError())
+    )
+    pairs = app.list_installation_repos()
+    assert len(pairs) == 102
+    assert pairs[0] == ("owner/r0", 7)
+    assert pairs[100] == ("owner/last", 7)
+    assert pairs[101] == ("other/repo", 9)
+    assert all(
+        r.headers.get("Authorization", "").startswith("Bearer ") for r in requests
+    )
+    assert requests[0].method == "GET"
+
+
+def test_list_installation_repos_rejects_malformed_pages_1780(tmp_path, monkeypatch):
+    """Regression #1780: a malformed discovery page raises ValueError so
+    the worker falls back to its ledger repos instead of crashing."""
+    path, _ = _key_file(tmp_path)
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            return _Response({"not": "a list"})
+
+    monkeypatch.setattr(github.urllib.request, "build_opener", lambda *_: FakeOpener())
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    with pytest.raises(ValueError, match="invalid app installations"):
+        app.list_installation_repos()
+
+    class BadRepoOpener:
+        def open(self, request, timeout):
+            if "/repositories" in request.full_url:
+                return _Response([{"full_name": ""}])
+            return _Response([{"id": 7}])
+
+    monkeypatch.setattr(
+        github.urllib.request, "build_opener", lambda *_: BadRepoOpener()
+    )
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    with pytest.raises(ValueError, match="invalid installation repositories"):
+        app.list_installation_repos()
