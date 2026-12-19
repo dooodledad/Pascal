@@ -92,6 +92,15 @@ def _hunk_start(match) -> int | None:
         return None
 
 
+def _hunk_count(match) -> int | None:
+    """int() of a hunk's new-side line count (default 1), None on junk."""
+    try:
+        raw = match.group(2)
+        return 1 if raw is None else int(raw)
+    except (ValueError, IndexError):
+        return None
+
+
 def changed_right_lines(patch: str | None) -> set[int]:
     """Return new-side added lines from a unified diff patch.
 
@@ -104,16 +113,36 @@ def changed_right_lines(patch: str | None) -> set[int]:
     added: set[int] = set()
     right_line: int | None = None
     combined = False
+    # Remaining new-side line count for the current hunk (#1416): when a
+    # full-diff text is fed whole, the next file's `---`/`+++` headers
+    # appear outside any hunk and must not be counted as body lines.
+    remaining: int | None = None
     for line in patch.splitlines():
+        if line.startswith(("diff --git ", "diff --cc ", "diff --combined ")):
+            # #1416: a new file section resets numbering; identifiers
+            # from the previous file must not carry across.
+            right_line = None
+            combined = False
+            remaining = None
+            continue
         if line.startswith("@@@"):
             match = _COMBINED_HUNK.match(line)
             right_line = _hunk_start(match) if match else None
             combined = right_line is not None
+            remaining = _hunk_count(match) if match else None
             continue
         if line.startswith("@@"):
             match = _HUNK.match(line)
             right_line = _hunk_start(match) if match else None
             combined = False
+            remaining = _hunk_count(match) if match else None
+            continue
+        if line.startswith(("--- ", "+++ ")) and (remaining is None or remaining <= 0):
+            # File headers outside a hunk (e.g. after a +0,0 deletion
+            # hunk left right_line=0): not added lines.
+            right_line = None
+            combined = False
+            remaining = None
             continue
         if right_line is None or line.startswith("\\"):
             continue
@@ -130,10 +159,14 @@ def changed_right_lines(patch: str | None) -> set[int]:
             # shift every later addition in the hunk (#449 review).
             if prefix[1] in "+ " and prefix[0] != "-":
                 right_line += 1
+                if remaining is not None:
+                    remaining -= 1
             continue
         if line.startswith("+"):
             added.add(right_line)
             right_line += 1
+            if remaining is not None:
+                remaining -= 1
         elif line.startswith("-"):
             continue
         elif line.startswith(" ") or line == "":
@@ -141,6 +174,8 @@ def changed_right_lines(patch: str | None) -> set[int]:
             # was stripped in transit; git apply treats it as
             # context, so it advances the counter (#227).
             right_line += 1
+            if remaining is not None:
+                remaining -= 1
     return added
 
 
