@@ -246,6 +246,48 @@ def test_quick_start_copy_fallback_textarea_is_readonly_and_cleaned_up() -> None
     assert data["afterLabel"] == "Copied"
 
 
+def test_copy_handler_ignores_stale_completion_after_newer_click_1451() -> None:
+    """Regression #1451: click #1's late rejection overwrote click #2's
+    "Copied" label and forcibly re-selected. A sequence guard must make
+    stale then/catch completions inert."""
+    script = _script()
+    probe = """
+const listeners = {};
+const button = { textContent: 'Copy', addEventListener: (ev, fn) => { listeners[ev] = fn; } };
+const code = { innerText: 'cmd-text' };
+global.document = {
+  querySelector: () => button,
+  getElementById: (id) => (id === 'cmd' ? code : null),
+  createElement: (tag) => ({ tagName: tag, value: '', style: {}, select: function() {}, focus: function() {} }),
+  createRange: () => ({ selectNodeContents: function(n) { this.node = n; } }),
+  body: { appendChild: function() {}, removeChild: function() {} } };
+let reject1 = null, resolve2 = null, n = 0, selected = false;
+Object.defineProperty(globalThis, 'navigator', { value: { clipboard: { writeText: (t) => {
+  n += 1;
+  if (n === 1) return new Promise((res, rej) => { reject1 = rej; });
+  return new Promise((res) => { resolve2 = res; });
+} } }, configurable: true });
+global.window = { getSelection: () => { selected = true; return { removeAllRanges: function() {}, addRange: function() {} }; } };
+__SCRIPT__
+listeners['click']({ currentTarget: button });
+listeners['click']({ currentTarget: button });
+setTimeout(() => {
+  resolve2();
+  setTimeout(() => {
+    reject1(new Error('late failure from click 1'));
+    setTimeout(() => {
+      console.log(JSON.stringify({ text: button.textContent, selected }));
+      process.exit(0);
+    }, 20);
+  }, 10);
+}, 10);
+"""
+    out = _run_node(probe.replace("__SCRIPT__", script))
+    data = json.loads(out)
+    assert data["text"] == "Copied"
+    assert data["selected"] is False
+
+
 def test_quick_start_copy_range_selection_shows_ctrl_c_hint():
     """Primary fallback path: Range selection succeeds, so the hint
     must appear (and the textarea legacy path must not run)."""
