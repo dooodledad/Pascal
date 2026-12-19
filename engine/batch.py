@@ -815,7 +815,12 @@ def reconcile(base_url: str, api_key: str) -> list[str]:
             logger.warning("batch claim %s has a non-cache-key stem — skipped", p.name)
             continue
         owner = claim.get("owner")
-        if owner and owner.split("|", 1)[0] != base_url:
+        # #1352: a well-formed claim with a non-str owner (123/True/[]/…)
+        # crashed the whole pass on .split; skip it like another route's
+        # claim instead of wedging reconcile forever.
+        if owner is not None and (
+            not isinstance(owner, str) or owner.split("|", 1)[0] != base_url
+        ):
             continue  # #983: another route's batch — its reconcile owns it
         if cache.read(key) is not None:
             _clear(key)  # already filed — drop the claim
