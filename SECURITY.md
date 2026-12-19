@@ -86,7 +86,9 @@ the GitHub API and an LLM provider.
   review path are: SDK `chat.completions.create` to the configured
   route endpoint (the per-review model call), LLM batch submission,
   GitHub installation-token mint, review create, commit status,
-  issue comment; GitLab MR note, MR discussion, MR approve, status.
+  issue comment; GitLab MR note, MR discussion, MR approve, status;
+  and the operator-run redelivery endpoint `POST /app/hook/deliveries/{id}/attempts`
+  (`scripts/redeliver.py`, not part of the review path).
   `tests/test_capability_boundary.py` pins this allowlist — the raw
   HTTP POSTs by endpoint and the SDK `chat.completions.create` call
   sites by count — a new endpoint fails CI until deliberately
