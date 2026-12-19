@@ -205,9 +205,18 @@ def handle_webhook(
     delivery_id = normalized.get("x-github-delivery", "") or "unknown"
     event = normalized.get("x-github-event", "unknown")
     signature = normalized.get("x-hub-signature-256", "")
-    expected = (
-        "sha256=" + hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
-    )
+    # #1315: a lone-surrogate secret (POSIX env decoded with
+    # surrogateescape) raised UnicodeEncodeError on every delivery and
+    # surfaced as a 500. Degrade to the structured refusal like GitLab.
+    try:
+        secret_bytes = secret.encode("utf-8")
+    except UnicodeEncodeError:
+        logger.warning(
+            "webhook %s rejected: configured secret is not UTF-8 encodable",
+            delivery_id,
+        )
+        return _response(401, "invalid_signature")
+    expected = "sha256=" + hmac.new(secret_bytes, body, hashlib.sha256).hexdigest()
     if not hmac.compare_digest(
         signature.encode("utf-8", errors="surrogatepass"), expected.encode("utf-8")
     ):

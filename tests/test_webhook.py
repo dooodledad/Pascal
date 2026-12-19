@@ -749,3 +749,21 @@ def test_non_ascii_signature_is_rejected_with_401(tmp_path):
         401,
         {"status": "invalid_signature"},
     )
+
+
+def test_lone_surrogate_secret_returns_401_not_raise_1315(tmp_path):
+    """Regression #1315: a configured secret with a lone surrogate
+    (surrogateescape env decoding) made secret.encode('utf-8') raise
+    UnicodeEncodeError on every delivery, turning into a 500 through the
+    server. It must be a structured 401 invalid_signature."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    headers = {
+        "X-GitHub-Event": "pull_request",
+        "X-GitHub-Delivery": "surrogate-1315",
+        "X-Hub-Signature-256": "sha256=" + "0" * 64,
+    }
+    assert handle_webhook(headers, b"{}", "\udcffsecret", store) == (
+        401,
+        {"status": "invalid_signature"},
+    )
+    assert store.claim_next(worker_id="w") is None
