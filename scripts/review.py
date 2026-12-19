@@ -1335,12 +1335,21 @@ def _run_fix_loop(args) -> int:
             return 1
         if iteration >= args.max_fix_iterations:
             break
-        applied = apply_suggestions(
-            comments,
-            repo_root,
-            allowed_paths=allowed_paths,
-            reviewed_snapshot=reviewed_snapshot,
-        )
+        try:
+            applied = apply_suggestions(
+                comments,
+                repo_root,
+                allowed_paths=allowed_paths,
+                reviewed_snapshot=reviewed_snapshot,
+            )
+        except OSError as exc:
+            # #1396: an apply-time OSError (e.g. PermissionError on the
+            # second file after the first was already rewritten) used to
+            # escape as a raw traceback with no summary. Report cleanly
+            # like the sibling fetch/review steps and exit nonzero;
+            # apply_suggestions' own pinned raise is unchanged.
+            print(f"Error applying suggestions: {exc}", file=sys.stderr)
+            return 1
         if not applied:
             break
         applied_total += len(applied)
