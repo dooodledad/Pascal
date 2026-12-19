@@ -4716,6 +4716,49 @@ def test_settle_attempt_int_key_details_replay_idempotently(tmp_path):
     )
 
 
+def test_2101_rebuild_repairs_stale_constrained_values_2220(tmp_path):
+    """Regression #2220: the #2101 review_jobs_spawn rebuild only repaired
+    state; a legacy row with allow_draft=2 / number=0 / installation_id=0
+    failed the fresh CHECKs and wedged every DeliveryStore init."""
+    path = tmp_path / "legacy.sqlite3"
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        "CREATE TABLE review_jobs ("
+        "job_id TEXT PRIMARY KEY, repo TEXT NOT NULL, number INTEGER NOT NULL, "
+        "head_sha TEXT NOT NULL, installation_id INTEGER NOT NULL, "
+        "prompt_version TEXT NOT NULL, pass_mode TEXT NOT NULL DEFAULT 'single', "
+        "state TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL, "
+        "attempt_count INTEGER NOT NULL DEFAULT 0, lease_owner TEXT, "
+        "lease_token TEXT, lease_until REAL, allow_draft INTEGER NOT NULL DEFAULT 0, "
+        "UNIQUE (repo, number, head_sha, prompt_version, pass_mode));"
+        "INSERT INTO review_jobs (job_id, repo, number, head_sha, installation_id, "
+        "prompt_version, state, created_at, updated_at, allow_draft) "
+        "VALUES ('valid', 'owner/repo', 1, '" + "a" * 40 + "', 3, 'v5', "
+        "'queued', 1.0, 2.0, 0);"
+        "INSERT INTO review_jobs (job_id, repo, number, head_sha, installation_id, "
+        "prompt_version, state, created_at, updated_at, allow_draft) "
+        "VALUES ('bad', 'owner/repo', 0, '" + "b" * 40 + "', 0, 'v5', "
+        "'bogus', 1.0, 2.0, 2);",
+    )
+    conn.commit()
+    conn.close()
+    store = DeliveryStore(path)
+    conn = sqlite3.connect(path)
+    rows = {
+        r[0]: r[1:]
+        for r in conn.execute(
+            "SELECT job_id, number, installation_id, allow_draft, state "
+            "FROM review_jobs"
+        )
+    }
+    conn.close()
+    assert rows["valid"] == (1, 3, 0, "queued")
+    number, inst, draft, state = rows["bad"]
+    assert number > 0 and number != 1
+    assert inst > 0 and draft in (0, 1) and state == "failed"
+    assert store is not None
+
+
 def test_settle_attempt_nested_int_key_details_normalize_recursively(tmp_path):
     """Regression #856 (review follow-up): _normalize_detail_keys
     only coerced top-level keys, so a nested {7: "seven"} value
