@@ -112,9 +112,25 @@ def test_dockerfile_runs_nonroot_with_deps_split():
     )
     assert "pytest" not in (REPO_ROOT / "requirements.txt").read_text()
     assert "pytest" in (REPO_ROOT / "requirements-dev.txt").read_text()
-    # httpx2 is likewise test-only (#112): fakes in test_budgeted_client.
-    assert "httpx2" not in (REPO_ROOT / "requirements.txt").read_text()
+    # httpx2 has no direct runtime pin: it is a test fake provider
+    # (test_budgeted_client). It still reaches the runtime image
+    # transitively via openai 3.x's SDK-3 transport (#1656).
+    runtime_reqs = (REPO_ROOT / "requirements.txt").read_text()
+    assert "httpx2" not in runtime_reqs
     assert "httpx2" in (REPO_ROOT / "requirements-dev.txt").read_text()
+    # #1656: every direct runtime requirement must carry a next-major
+    # upper bound so a breaking major cannot enter the image silently.
+    req_lines = [
+        line.strip()
+        for line in runtime_reqs.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    assert req_lines
+    for line in req_lines:
+        assert "<" in line, f"runtime dependency lacks an upper bound: {line}"
+    assert any(
+        line.startswith("openai>=") and line.endswith(",<4") for line in req_lines
+    )
 
 
 def _dockerignore_ignored(path: str, patterns: list[str]) -> bool:
