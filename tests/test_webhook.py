@@ -749,3 +749,25 @@ def test_non_ascii_signature_is_rejected_with_401(tmp_path):
         401,
         {"status": "invalid_signature"},
     )
+
+
+def test_comment_actor_login_sanitised_at_record_time_1443(tmp_path):
+    """Regression #1443: malformed logins (newline/@/spaces/overlong)
+    must not be stored as the command actor; a well-formed login is."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+
+    def queue(login, delivery, comment_id):
+        payload = _comment_payload(body="@pascal review")
+        payload["comment"]["id"] = comment_id
+        payload["comment"]["user"] = {"login": login, "type": "User"}
+        headers, raw = _request(payload, delivery=delivery, event="issue_comment")
+        return handle_webhook(headers, raw, SECRET, store)
+
+    for i, login in enumerate(["alice\n@victim", " alice bob ", "@victim", "a" * 40]):
+        assert queue(login, f"bad-login-{i}", 700 + i) == (
+            202,
+            {"status": "command_queued"},
+        )
+    assert queue("good-user", "good-login", 800) == (202, {"status": "command_queued"})
+    actors = [cmd["actor"] for cmd in store.pending_commands()]
+    assert actors == [None, None, None, None, "good-user"]
