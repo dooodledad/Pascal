@@ -1342,6 +1342,22 @@ def test_gitlab_webhook_non_dict_body_is_invalid_payload_not_ignored(tmp_path):
     )
 
 
+def test_gitlab_create_methods_reject_nonpositive_response_ids_1362():
+    """Regression #1362: create_review/create_issue_comment accepted
+    id <= 0 note ids while the GitHub twins require > 0; a bogus id then
+    keyed later feedback/reaction matching."""
+    import pytest
+
+    client = _client([("merge_requests/7/notes", {"id": 0})])
+    with pytest.raises(ValueError, match="no valid id"):
+        client.create_review(
+            "g/p", 7, 1, commit_id="a" * 40, body="summary", comments=[]
+        )
+    client = _client([("merge_requests/7/notes", {"id": -5})])
+    with pytest.raises(ValueError, match="no valid id"):
+        client.create_issue_comment("g/p", 7, 1, "hello")
+
+
 def test_create_status_rejects_unhashable_state_with_value_error():
     """Regression #871: `state not in state_map` hashed the key,
     so a list/dict state raised TypeError: unhashable instead of
