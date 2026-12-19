@@ -18,7 +18,7 @@
 
 | Feature | Pascal |
 |---------|--------|
-| **Local-first** | Run on your GPU via `http://localhost:8080/v1` — zero API costs, zero data leaves your machine |
+| **Local-first** | Run on your GPU via `http://localhost:8080/v1` — zero API costs. Local is primary when pinned (`REVIEW_MODEL=auto` or your local model id); the keyless Kilo route and any configured cloud fallbacks stay in the chain and receive the diff if the local route fails. For strict no-egress, pin the single-route `REVIEW_BASE_URL` hatch (see Local Model Setup) |
 | **BYOK** | Bring your own keys: OpenRouter, OpenAI, Anthropic, NVIDIA, Nous, Google |
 | **GitHub native** | Real GitHub App — posts inline comments, respects your repo permissions |
 | **Precision gates** | Confidence thresholds, category-aware filtering, spend caps per review |
@@ -404,6 +404,8 @@ Any OpenAI-compatible server on `http://localhost:8080/v1` works:
 - **llama.cpp**: `./server -m model.gguf --port 8080`
 
 Set `LOCAL_API_KEY` in `.env` (any non-empty string) and `REVIEW_MODEL=auto`. In Docker, use `REVIEW_LOCAL_BASE_URL=http://host.docker.internal:8080/v1` (with `LOCAL_API_KEY` + `REVIEW_MODEL=auto`) to reach the host model; `REVIEW_BASE_URL` is the separate experiment hatch and never sends `LOCAL_API_KEY`.
+
+Pinning `REVIEW_MODEL=auto` makes the local route primary, but the keyless Kilo route (and any other configured cloud routes) remain fallbacks and receive the diff if the local model errors. Unpinned (`LOCAL_API_KEY` without `REVIEW_MODEL`), the chain puts keyed routes and keyless Kilo before local, so code can leave the machine on the first attempt. For strict no-egress, use `REVIEW_BASE_URL` to pin a single route to your local server (e.g. `REVIEW_BASE_URL=http://localhost:8080/v1`, `REVIEW_API_KEY=local`, `REVIEW_MODEL=<served model>`): the hatch disables the fallback chain entirely.
 
 ## Development
 

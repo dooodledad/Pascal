@@ -439,6 +439,23 @@ def test_no_dangerous_execution_primitives():
     assert not offenders, "\n".join(sorted(offenders))
 
 
+def test_local_privacy_claims_qualify_cloud_fallbacks_1580():
+    """Regression #1580: the README and landing page claimed local runs
+    mean no code leaves the machine, but keyless Kilo/cloud routes stay
+    in the fallback chain and receive the diff if the local route fails
+    (and unpinned LOCAL_API_KEY runs Kilo first). Both claims must
+    qualify that and point at the single-route REVIEW_BASE_URL hatch
+    for strict no-egress."""
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    page = (ROOT / "index.html").read_text(encoding="utf-8")
+    assert "zero data leaves your machine" not in readme
+    assert "No API costs and no code leaves your machine" not in page
+    assert "REVIEW_BASE_URL" in readme and "strict no-egress" in readme.lower()
+    assert "REVIEW_BASE_URL" in page and "no-egress" in page.lower()
+    assert "fallback" in readme.lower()
+    assert "keyless Kilo" in readme
+
+
 def _subprocess_attr_counts(tree: ast.AST) -> dict[str, int]:
     """Count every subprocess entry-point reference, call or not.
 

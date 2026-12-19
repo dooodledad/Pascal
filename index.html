@@ -189,7 +189,7 @@ footer a:hover{color:var(--ink)}
       <p class="sub">Most review bots comment on everything. Pascal checks each finding before it reaches your PR.</p>
       <ul class="features">
         <li><h3>Precision gates</h3><p>Confidence thresholds, category-aware filtering and a spend cap on every review.</p></li>
-        <li><h3>Local-first</h3><p>Use a model on your own GPU through any OpenAI-compatible endpoint. No API costs and no code leaves your machine.</p></li>
+        <li><h3>Local-first</h3><p>Use a model on your own GPU through any OpenAI-compatible endpoint. No API costs; pin it as primary with <code>REVIEW_MODEL=auto</code>, though keyless Kilo and cloud fallbacks still receive the diff if local fails. For strict no-egress, use the single-route <code>REVIEW_BASE_URL</code> hatch.</p></li>
         <li><h3>Bring your own key</h3><p>OpenRouter, OpenAI, Anthropic, NVIDIA NIM, Nous or Google. Providers without a key are skipped.</p></li>
         <li><h3>GitHub native</h3><p>A real GitHub App that posts inline comments and respects your repository permissions.</p></li>
         <li><h3>Deploy anywhere</h3><p>One Docker image runs the webhook server and the worker together.</p></li>
