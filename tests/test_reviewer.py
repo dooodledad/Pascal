@@ -2716,6 +2716,19 @@ def test_dedupe_comments_collapses_cross_batch_near_duplicates_724():
     ]
 
 
+@pytest.mark.parametrize(
+    "effort, kept", [(0, False), (1, True), (2, True), (5, True), (6, False)]
+)
+def test_parse_review_v15_effort_boundaries_435(effort, kept):
+    """Regression #435: v15 effort boundaries 1 and 5 must be kept;
+    0 and 6 are dropped."""
+    text = json.dumps({"summary": "s", "effort": effort, "findings": []})
+    _summary, _raw, extras = reviewer.parse_review_v15(text, _pr())
+    assert ("effort" in extras) is kept
+    if kept:
+        assert extras["effort"] == effort
+
+
 def test_duplicate_json_keys_are_first_wins():
     """#1608: duplicate keys in model output must not silently erase the
     first (real) value — last-wins turned a blocker-bearing v15 envelope
