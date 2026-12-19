@@ -7,6 +7,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import socket
 import stat
 import sys
@@ -25,6 +26,10 @@ from .webhook import MAX_BODY_BYTES, handle_webhook
 
 logger = logging.getLogger(__name__)
 WEBHOOK_PATH = "/github/webhook"
+# #1511: RFC 7230 §5.4 Host = uri-host [ ":" port ]; IP-literal or reg-name.
+_HOST_HEADER_RE = re.compile(
+    r"^(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+)(?::[0-9]{1,5})?$"
+)
 _MAX_ACTIVE_REQUESTS = 32
 # Total pre-dispatch deadline (#869): the 10s socket timeout in
 # Handler.setup() is per-recv, so a client dripping bytes inside
@@ -668,11 +673,27 @@ def create_server(
             # beyond the handler slots (#869 review). The per-recv
             # socket timeout still guards the body read from here on.
             try:
-                return super().parse_request()
+                ok = super().parse_request()
+                if ok and not self._valid_http11_host():
+                    # #1511: RFC 7230 §5.4 requires exactly one valid,
+                    # non-empty Host on HTTP/1.1 requests.
+                    self.close_connection = True
+                    self._send(400, {"status": "invalid_host"})
+                    return False
+                return ok
             finally:
                 watchdog = getattr(self, "_header_watchdog", None)
                 if watchdog is not None:
                     watchdog.cancel()
+
+        def _valid_http11_host(self) -> bool:
+            if self.request_version < "HTTP/1.1":
+                return True
+            hosts = self.headers.get_all("Host") if self.headers is not None else None
+            if not hosts or len(hosts) != 1:
+                return False
+            host = hosts[0].strip()
+            return bool(host) and _HOST_HEADER_RE.fullmatch(host) is not None
 
         def _expire_body_deadline(self) -> None:
             try:
