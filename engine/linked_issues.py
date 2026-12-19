@@ -46,13 +46,20 @@ _KEYWORD_RE = re.compile(
     r"\b(?:clos(?:e|es|ed)|fix(?:es|ed)?|resolv(?:e|es|ed)|refs|references)\b",
     re.IGNORECASE,
 )
-# Same-line only: [ \t] (not \s) so a bare #N on a following line is
-# not swept into the previous keyword's list as a continuation.
+# Same-line only: horizontal Unicode whitespace (not \s) so a bare #N
+# on a following line is not swept into the previous keyword's list as
+# a continuation, while NBSP/em-space pasted from web/Word still count
+# (#1417).
+# Horizontal whitespace only: exclude every character Python treats as
+# a line boundary (\r, \n, \v, \f, \x1c-\x1e, \x85, U+2028, U+2029)
+# so "Closes #1<sep>#2" keeps the same-line-only invariant for all
+# separators splitlines() recognizes (#1417 Pascal review).
 # Separators between numbers: an optional comma, optional `and`, or
 # `, and` (Oxford comma, #231) — plus the plain whitespace continuation
 # `#12 #34`.
+_HWS = r"[^\S\r\n\u2028\u2029\x0b\x0c\x1c-\x1e\x85]"
 _NUMBER_LIST_RE = re.compile(
-    r"(?:[ \t]*#(\d+)[ \t]*(?:,(?:[ \t]*\band\b)?|\band\b)?)+", re.IGNORECASE
+    rf"(?:{_HWS}*#(\d+){_HWS}*(?:,(?:{_HWS}*\band\b)?|\band\b)?)+", re.IGNORECASE
 )
 
 # Markdown code constructs (#1039): a keyword+#N inside a code span,
