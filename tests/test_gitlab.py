@@ -1545,3 +1545,20 @@ def test_create_review_changes_lookup_failure_falls_back_to_same_path():
     )
     assert seen[0]["position"]["old_path"] == "same.py"
     assert seen[0]["position"]["new_path"] == "same.py"
+
+
+def test_gitlab_webhook_whitespace_secret_rejected_and_padded_stripped_1363(tmp_path):
+    """Regression #1363: a whitespace-only secret was accepted as the
+    credential (202 queued) and a padded configured secret never matched
+    the token. Mirror the GitHub twin: strip then reject empty."""
+    import pytest
+
+    store = DeliveryStore(tmp_path / "s.sqlite3")
+    headers, body = _gitlab_request(_mr_payload(), token="   ")
+    with pytest.raises(ValueError, match="secret is required"):
+        handle_gitlab_webhook(headers, body, "   ", store)
+    headers, body = _gitlab_request(_mr_payload(), token="tok124")
+    assert handle_gitlab_webhook(headers, body, " tok124\n", store) == (
+        202,
+        {"status": "queued"},
+    )

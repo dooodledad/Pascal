@@ -778,8 +778,12 @@ def handle_gitlab_webhook(headers, body: bytes, secret: str, store) -> tuple[int
     id as the tenancy key (`installation_id` — the GitLab client
     ignores it; the token is instance-wide).
     """
-    if not isinstance(secret, str) or not secret:
+    # #1363: mirror the GitHub twin (#976): reject a whitespace-only
+    # secret and strip surrounding OWS from a padded configured secret so
+    # it matches the token the sender compares against.
+    if not isinstance(secret, str) or not secret.strip():
         raise ValueError("GitLab webhook secret is required")
+    secret = secret.strip()
     if not isinstance(body, bytes):
         return 400, {"status": "invalid_body"}
     if len(body) > MAX_BODY_BYTES:
