@@ -1001,6 +1001,11 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--check-command requires --fix")
         if args.max_fix_iterations is not None:
             parser.error("--max-fix-iterations requires --fix")
+    # #1432: an explicit empty --check-command is not "no check": it was
+    # silently falsy in _run_fix_loop, skipping the verification gate while
+    # exiting 0. Reject it at parse time like other invalid option values.
+    if args.fix and args.check_command == "":
+        parser.error("--check-command requires a non-empty command")
     if args.max_fix_iterations is None:
         args.max_fix_iterations = 2
     if args.fix and not 1 <= args.max_fix_iterations <= HARD_MAX_FIX_ITERATIONS:
