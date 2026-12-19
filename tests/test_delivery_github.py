@@ -2136,3 +2136,15 @@ def test_split_diff_patches_keys_combined_diff_sections(header):
     assert GitHubApp._split_diff_patches(bare) == {
         "dir/quoted name.py": "@@@ -1,1 -1,1 +1,2 @@@\n++y = 3"
     }
+
+
+def test_make_jwt_normalizes_key_parse_failures_to_valueerror_1498(tmp_path):
+    """Regression #1498: a garbage/unsupported key surfaced raw
+    InvalidKeyError/TypeError/AttributeError from jwt.encode, escaping
+    the worker's ValueError blocked path; it is now a chained ValueError."""
+    bad = tmp_path / "garbage.pem"
+    bad.write_bytes(b"not a pem key")
+    app = GitHubApp(app_id="123", private_key_path=bad)
+    with pytest.raises(ValueError, match="not usable") as excinfo:
+        app._make_jwt()
+    assert excinfo.value.__cause__ is not None
