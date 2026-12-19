@@ -483,3 +483,17 @@ def test_run_check_decodes_child_output_as_utf8_under_ascii_locale_1484(tmp_path
     )
     assert out.returncode == 0, out.stderr
     assert out.stdout.strip() == "caf\\xe9-\\xfc"
+
+
+def test_run_check_iterator_raising_mid_iteration_returns_error_1480(tmp_path):
+    """Regression #1480: only TypeError was caught around tuple(argv), so
+    an iterator raising RuntimeError mid-iteration escaped run_check's
+    never-raises contract."""
+
+    def badgen():
+        yield "/bin/echo"
+        raise RuntimeError("boom mid-iteration")
+
+    result = run_check(badgen(), workspace=tmp_path)
+    assert result.returncode is None
+    assert result.error == "argv must be an iterable of strings"
