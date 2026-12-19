@@ -246,6 +246,38 @@ def test_budgeted_chat_prefers_the_generation_record_when_it_is_visible(
     assert details["attestation_valid"] is True
 
 
+@pytest.mark.parametrize("bad_id", ["", None, 123])
+def test_budgeted_invalid_generation_id_settles_at_reservation_maximum_1591(
+    tmp_path, monkeypatch, bad_id
+):
+    """Regression #1591: a billed response with an empty/non-string id
+    raised ValueError before journalling, stranding the reservation
+    forever. It must record, settle at the reservation bound with
+    attestation_valid=False, refuse the content, and leave nothing open."""
+    response = _openrouter_inline_response()
+    response.id = bad_id
+    store, job, budget, settings, sent = _openrouter_harness(
+        monkeypatch,
+        tmp_path,
+        generation_stats=_unavailable_generation_record,
+        response=response,
+    )
+
+    with pytest.raises(SpendAttemptUnsettled, match="generation id"):
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], settings, "v5", budget=budget
+        )
+    assert sent["calls"] == 1
+    attempt = store.spend_attempts(job.job_id)[-1]
+    assert attempt["state"] == "settled"
+    assert attempt["details"]["attestation_valid"] is False
+    assert attempt["details"]["cost_basis"] == client_mod.RESERVATION_MAXIMUM_COST_BASIS
+    assert Decimal(attempt["actual_usd"]) > 0
+    assert store.spend_state(job.job_id)["reserved_usd"] == "0"
+    with pytest.raises(SpendAttemptUnsettled):
+        budget.cached_response()
+
+
 def test_budgeted_chat_refuses_when_neither_source_reports_a_cost(
     tmp_path, monkeypatch
 ):
