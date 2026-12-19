@@ -11761,6 +11761,74 @@ def test_429_rearm_transient_store_error_reverts_posting_not_false_block_1564(
     assert store.get_review_result(job.job_id)["state"] == "ready"
 
 
+def test_worker_skips_pr_with_only_patchless_files_1308(tmp_path, monkeypatch):
+    """Regression #1308: a PR with only binary/rename/mode changes
+    (empty patches) was sent to the model and got a live APPROVE review.
+    It must finish skipped before the model call."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+
+    def fail_review(pr, settings, *, budget):
+        raise AssertionError("patchless PR must not be reviewed")
+
+    monkeypatch.setattr("delivery.worker.review_pr", fail_review)
+    github = RepoRulesGitHub(
+        files={},
+        listing=(),
+        pull_files=[
+            {"filename": "vendor/tool.jar", "patch": "", "status": "added"},
+            {
+                "filename": "old.py",
+                "patch": "",
+                "status": "renamed",
+                "previous_filename": "new.py",
+            },
+        ],
+    )
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "skipped"
+    assert store.recent_jobs(limit=5) != []
+    job = store.recent_jobs(limit=5)[0]
+    assert job["state"] == "complete"
+
+
+def test_worker_withheld_patch_blocks_not_skips_2712(tmp_path, monkeypatch):
+    """Regression #2712: the #1308 patchless guard must not preempt the
+    #1218 withheld-diff block — a withheld patch is also empty, and must
+    block naming the file instead of being finished skipped/complete."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+
+    def fail_review(pr, settings, *, budget):
+        raise AssertionError("withheld diff must not be reviewed")
+
+    monkeypatch.setattr("delivery.worker.review_pr", fail_review)
+    github = RepoRulesGitHub(
+        files={},
+        listing=(),
+        pull_files=[
+            {"filename": "package-lock.json", "patch": "", "patch_omitted": True},
+        ],
+    )
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "blocked"
+    assert "package-lock.json" in result["reason"]
+
+
 def test_429_revert_false_is_logged_1564(tmp_path, monkeypatch, caplog):
     """Regression #1564 (Pascal review): a False revert result (lease
     mismatch) must be logged so the residual failure is observable."""
