@@ -9450,3 +9450,60 @@ def test_takeover_delivery_id_falls_back_to_digest_when_too_long(tmp_path):
         ]
     assert max(map(len, ids)) <= 128
     assert any(d.startswith("takeover:") for d in ids)
+
+
+def test_all_paths_skipped_pr_pays_only_for_the_config_and_file_listing_1543(
+    tmp_path, monkeypatch
+):
+    """Regression #1543: rules/contracts were fetched before
+    list_pull_files and the skip_paths filter, so a PR whose every path
+    is skipped paid the full rules + auto-file + contract fetch. They
+    must be fetched only after the path-skip gate."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+
+    def fail_review(pr, settings, *, budget):
+        raise AssertionError("fully-skipped PR must not be reviewed")
+
+    monkeypatch.setattr("delivery.worker.review_pr", fail_review)
+    fetched = []
+    listed = []
+
+    class RecordingGitHub(RepoRulesGitHub):
+        def get_file_contents(self, repo, path, ref, installation_id):
+            fetched.append(path)
+            return super().get_file_contents(repo, path, ref, installation_id)
+
+        def list_directory(self, repo, path, ref, installation_id):
+            listed.append(path)
+            return super().list_directory(repo, path, ref, installation_id)
+
+    github = RecordingGitHub(
+        files={
+            ".pascal/review.toml": (
+                'skip_paths = ["docs/**"]\ncontext_files = ["CONTRACT.md"]\n'
+            ),
+            ".pascal/rules/db.md": "Never raw SQL.\n",
+            "AGENTS.md": "Always add tests.\n",
+            "CONTRACT.md": "Contract text.\n",
+            "docs/readme.md": "doc change\n",
+        },
+        pull_files=[
+            {
+                "filename": "docs/readme.md",
+                "patch": "@@ -1 +1 @@\n+doc",
+                "status": "modified",
+            }
+        ],
+    )
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "skipped"
+    assert fetched == [".pascal/review.toml"]
+    assert listed == []
