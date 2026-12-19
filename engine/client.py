@@ -1900,6 +1900,13 @@ def chat(
                 not_sent_err = exc
                 continue
             raise
+        except SpendBreachError:
+            # #1397: a settle breach is terminal (money accounted for,
+            # reservation not retained, retrying would re-bill). Never
+            # fall through to the next route; propagate it as itself
+            # instead of letting the generic fallback replace it with
+            # the store's BudgetExceeded from the next reserve.
+            raise
         except Exception as e:  # noqa: BLE001 — try the next route in the chain
             last_err = e
             logger.warning(

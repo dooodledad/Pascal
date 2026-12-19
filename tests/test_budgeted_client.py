@@ -6272,3 +6272,93 @@ def test_recovery_tolerates_non_dict_journalled_facts_1589(tmp_path, monkeypatch
     attempt = store.spend_attempts(job.job_id)[-1]
     assert attempt["state"] == "settled"
     assert Decimal(attempt["actual_usd"]) == Decimal("0.0003")
+
+
+def test_chat_propagates_spend_breach_without_falling_through_routes_1397(
+    tmp_path, monkeypatch
+):
+    """Regression #1397: chat()'s generic route fallback swallowed the
+    terminal SpendBreachError and iterated to the next route, surfacing
+    the raw store BudgetExceeded instead. The breach must propagate
+    immediately with the second route never touched."""
+    monkeypatch.chdir(tmp_path)
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = store.enqueue_review(
+        delivery_id="breach-delivery-1397",
+        payload_sha256="e" * 64,
+        repo="owner/repo",
+        number=7,
+        head_sha="d" * 40,
+        installation_id=1,
+        prompt_version="openai-v1",
+    )
+    store.set_review_budget(job.job_id, "0.10")
+    budget = ReviewBudget(ledger=store, job_id=job.job_id, max_completion_tokens=1024)
+    route = Route(
+        provider="openai",
+        base_url="https://api.openai.com/v1",
+        api_key="test-key",
+        models=("gpt-6-luna",),
+    )
+    route2 = Route(
+        provider="openai",
+        base_url="https://api.openai.com/v1",
+        api_key="second-key",
+        models=("gpt-6-luna",),
+    )
+    settings = Settings(
+        base_url=route.base_url,
+        api_key=route.api_key,
+        model=route.model,
+        min_confidence=0.5,
+        allow_nits=False,
+        routes=(route, route2),
+    )
+    created = []
+
+    class FakeHTTPClient:
+        def __init__(self, **kwargs):
+            pass
+
+    class FakeCompletion:
+        def __init__(self, api_key):
+            self.api_key = api_key
+
+        def create(self, **kwargs):
+            if self.api_key == "second-key":
+                raise AssertionError("second route must not be tried after a breach")
+            return types.SimpleNamespace(
+                id="chatcmpl-breach",
+                model="gpt-6-luna",
+                choices=[
+                    types.SimpleNamespace(message=types.SimpleNamespace(content="[]"))
+                ],
+                usage=types.SimpleNamespace(
+                    prompt_tokens=100,
+                    completion_tokens=99999,
+                ),
+            )
+
+    class FakeOpenAI:
+        def __init__(self, **kwargs):
+            created.append(kwargs.get("api_key"))
+            self.chat = types.SimpleNamespace(
+                completions=FakeCompletion(kwargs.get("api_key"))
+            )
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(openai, "DefaultHttpxClient", FakeHTTPClient)
+    monkeypatch.setattr(openai, "OpenAI", FakeOpenAI)
+
+    with pytest.raises(SpendBreachError):
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}],
+            settings,
+            "openai-v1",
+            budget=budget,
+        )
+    assert created == ["test-key"]
+    attempts = store.spend_attempts(job.job_id)
+    assert [a["state"] for a in attempts] == ["breach"]
