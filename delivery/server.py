@@ -219,7 +219,12 @@ DEFAULT_WEBHOOK_PORT = 8765
 
 
 def _env_port() -> int:
-    port = int(os.environ.get("GITHUB_WEBHOOK_PORT", str(DEFAULT_WEBHOOK_PORT)))
+    raw_port = os.environ.get("GITHUB_WEBHOOK_PORT", str(DEFAULT_WEBHOOK_PORT))
+    if not is_strict_int(raw_port):
+        # #1274: bare int() accepted "8_765", Unicode digits, "+" and
+        # padding; require strict ASCII decimal.
+        raise ValueError(f"GITHUB_WEBHOOK_PORT must be an integer, got {raw_port!r}")
+    port = int(raw_port)
     # Out-of-range values passed straight to the socket bind: 0 binds
     # an ephemeral port the entrypoint/healthcheck never probes (a
     # healthy-looking process that is permanently "unhealthy"), and

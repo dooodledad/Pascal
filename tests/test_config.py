@@ -1262,6 +1262,36 @@ def test_readme_docker_example_publishes_webhook_to_loopback_only_1556():
     assert "  -p 8765:8765 \\" not in text
 
 
+@pytest.mark.parametrize(
+    "raw", ["1_0", "\u0665", "+5", " 5", "5 ", "5\n", "0x10", "1,5"]
+)
+def test_env_float_rejects_non_strict_spellings_1274(monkeypatch, raw):
+    """Regression #1274: _env_float rejects Python/Unicode numeric
+    spellings and padding instead of silently coercing them."""
+    from engine.config import _env_float
+
+    monkeypatch.setenv("REVIEW_TEST_FLOAT", raw)
+    with pytest.raises(ValueError, match="REVIEW_TEST_FLOAT"):
+        _env_float("REVIEW_TEST_FLOAT", 1.0)
+
+
+@pytest.mark.parametrize(
+    "raw,expected", [("1200", 1200.0), ("0.7", 0.7), ("1e3", 1000.0), ("-2.5", -2.5)]
+)
+def test_env_float_accepts_strict_spellings_1274(monkeypatch, raw, expected):
+    from engine.config import _env_float
+
+    monkeypatch.setenv("REVIEW_TEST_FLOAT", raw)
+    assert _env_float("REVIEW_TEST_FLOAT", 1.0) == expected
+
+
+def test_env_float_unset_returns_default_1274(monkeypatch):
+    from engine.config import _env_float
+
+    monkeypatch.delenv("REVIEW_TEST_FLOAT", raising=False)
+    assert _env_float("REVIEW_TEST_FLOAT", 42.0) == 42.0
+
+
 def test_readme_config_table_lists_local_fallback_1424():
     """Regression #1424: REVIEW_LOCAL_FALLBACK was live in code and
     .env.example but absent from the README configuration table, so
