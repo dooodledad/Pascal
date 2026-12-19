@@ -446,3 +446,40 @@ def test_execution_result_has_no_write_only_argv_1602():
     from engine.executor import ExecutionResult
 
     assert "argv" not in {field.name for field in fields(ExecutionResult)}
+
+
+def test_run_check_decodes_child_output_as_utf8_under_ascii_locale_1484(tmp_path):
+    """Regression #1484: under an ascii parent locale, UTF-8 child
+    output was decoded with the parent locale and became U+FFFD; the
+    Popen now pins encoding='utf-8' (matching the child's LANG)."""
+    import os
+    import subprocess
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    env = dict(
+        os.environ,
+        LC_ALL="C",
+        PYTHONCOERCECLOCALE="0",
+        PYTHONUTF8="0",
+        PYTHONIOENCODING="ascii",
+    )
+    env["PYTHONPATH"] = str(root) + os.pathsep + env.get("PYTHONPATH", "")
+    script = (
+        "import sys\n"
+        f"sys.path.insert(0, {str(root)!r})\n"
+        "from engine.executor import run_check\n"
+        "r = run_check([sys.executable, '-c', "
+        "\"import sys; sys.stdout.buffer.write(b'caf\\\\xc3\\\\xa9-\\\\xc3\\\\xbc')\"], "
+        f"workspace={str(tmp_path)!r})\n"
+        "print(r.stdout_tail.strip().encode('unicode_escape').decode('ascii'))\n"
+    )
+    out = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip() == "caf\\xe9-\\xfc"
