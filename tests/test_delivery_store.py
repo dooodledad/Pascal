@@ -6542,3 +6542,34 @@ def test_loads_spend_details_rejects_exponent_overflow_float(tmp_path):
             (job.job_id,),
         ).fetchone()[0]
     assert "Infinity" not in details and "generation_id" in details
+
+
+def test_corrupt_store_raises_named_value_error_not_sqlite_error_1514(tmp_path):
+    """Regression #1514: a corrupt DB (garbage header) leaked a raw
+    sqlite3.DatabaseError from construction; it must map to a named
+    ValueError carrying the store path so mains can exit cleanly."""
+    db = tmp_path / "delivery.sqlite3"
+    db.write_bytes(b"this is not a sqlite database at all" * 10)
+    with pytest.raises(ValueError) as excinfo:
+        DeliveryStore(db)
+    assert not isinstance(excinfo.value, sqlite3.Error)
+    message = str(excinfo.value)
+    assert "delivery store" in message
+    assert str(db) in message
+
+
+def test_read_only_store_probes_corrupt_db_at_construction_1514(tmp_path):
+    """Regression #1514: read-only construction succeeded on garbage,
+    deferring a raw DatabaseError to the first query. Construction must
+    probe the file and raise the same clean ValueError."""
+    db = tmp_path / "delivery.sqlite3"
+    db.write_bytes(b"garbage header bytes" * 100)
+    with pytest.raises(ValueError, match="delivery store"):
+        DeliveryStore(db, read_only=True)
+
+
+def test_unopenable_store_path_raises_value_error_1514(tmp_path):
+    """Regression #1514: a DB path that is a directory raised a raw
+    sqlite3.OperationalError from construction instead of ValueError."""
+    with pytest.raises(ValueError, match="delivery store"):
+        DeliveryStore(tmp_path)

@@ -9450,3 +9450,13 @@ def test_takeover_delivery_id_falls_back_to_digest_when_too_long(tmp_path):
         ]
     assert max(map(len, ids)) <= 128
     assert any(d.startswith("takeover:") for d in ids)
+
+
+def test_main_corrupt_ledger_exits_cleanly_not_sqlite_traceback(monkeypatch, tmp_path):
+    """Regression #1514: a corrupt delivery DB must produce main()'s
+    clean SystemExit naming the store, not an uncaught sqlite3 error."""
+    db_path = tmp_path / "delivery.sqlite3"
+    db_path.write_bytes(b"not a sqlite database" * 20)
+    _main_env(monkeypatch, tmp_path, REVIEW_DELIVERY_DB=str(db_path))
+    with pytest.raises(SystemExit, match="delivery store"):
+        worker_module.main(["--once"])

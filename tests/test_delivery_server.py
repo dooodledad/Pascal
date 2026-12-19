@@ -1632,3 +1632,21 @@ def test_server_sanitizes_unverified_delivery_header_in_handler_error_log(
             assert "\x00" not in m
     finally:
         server.server_close()
+
+
+def test_main_corrupt_ledger_exits_cleanly_not_sqlite_traceback(tmp_path, monkeypatch):
+    """Regression #1514: a corrupt delivery DB must map to server
+    main()'s clean SystemExit naming the store."""
+    import pytest
+
+    import delivery.server as server_module
+
+    db = tmp_path / "delivery.sqlite3"
+    db.write_bytes(b"not a sqlite database" * 20)
+    monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", "test-secret-for-main")
+    monkeypatch.setenv("GITHUB_WEBHOOK_PORT", "65342")
+    monkeypatch.setenv("REVIEW_DELIVERY_DB", str(db))
+    monkeypatch.setattr(server_module, "load_dotenv", lambda: None)
+    monkeypatch.setattr(server_module, "configure_logging", lambda log_to=None: None)
+    with pytest.raises(SystemExit, match="delivery store"):
+        server_module.main()
