@@ -2411,6 +2411,54 @@ def test_serialized_prompt_bound_rejects_empty_messages():
     )
 
 
+def test_cost_bound_refuses_capacity_none_with_named_error_1406(monkeypatch):
+    """Regression #1406: deleting the capacity-None guard still raised
+    later (missing supported_parameters), so only the specific error
+    message pins the fail-closed capacity invariant."""
+    endpoint = _ep(
+        "Pinned",
+        "0.000001",
+        "0.000002",
+        supported_parameters=["max_completion_tokens"],
+    )
+    # Isolate the module-level catalog cache: clear it before the first
+    # call and restore any prior entries afterward so this test neither
+    # reads a stale entry nor leaks its fake endpoint to later tests.
+    saved_cache = dict(providers._catalog_cache)
+    providers._catalog_cache.clear()
+    try:
+        # No context_length / max_prompt_tokens at all.
+        assert providers._usable_capacity(endpoint) is None
+        monkeypatch.setattr(providers, "fetch_endpoints", lambda *a: [endpoint])
+        with pytest.raises(
+            providers.UnpriceableRoute, match="no sound prompt-token bound"
+        ):
+            providers.provider_cost_bounds(
+                "https://openrouter.ai/api/v1", "m/x", "Pinned", "k"
+            )
+        # Also a malformed nonzero-bool/negative capacity counts as None.
+        for bad in (True, 0, -5, "4000"):
+            endpoint["context_length"] = bad
+            assert providers._usable_capacity(endpoint) is None
+            providers._catalog_cache.clear()
+            with pytest.raises(
+                providers.UnpriceableRoute, match="no sound prompt-token bound"
+            ):
+                providers.provider_cost_bounds(
+                    "https://openrouter.ai/api/v1", "m/x", "Pinned", "k"
+                )
+        # Control: a positive int capacity prices.
+        endpoint["context_length"] = 4000
+        providers._catalog_cache.clear()
+        bounds = providers.provider_cost_bounds(
+            "https://openrouter.ai/api/v1", "m/x", "Pinned", "k"
+        )
+        assert bounds.max_prompt_tokens == 4000
+    finally:
+        providers._catalog_cache.clear()
+        providers._catalog_cache.update(saved_cache)
+
+
 def test_upper_charge_rejects_out_of_bounds_usage():
     """#905: upper_charge's bounds guard refuses usage outside the
     priced route (over max_prompt_tokens, negative, bool, or non-int
