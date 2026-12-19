@@ -586,11 +586,21 @@ def _spend_details(
     # alias. The accepted names come from the catalog the route was
     # priced against, which names that exact served model, so the
     # record is matched against what the priced entry can serve.
-    accepted_names = {model} | set(served_model_names)
+    # #1373: a corrupt journalled requested_model/requested_provider
+    # (list/None) used to crash {model}/slug.casefold()/sorted() during
+    # recovery, stranding the reservation; such a journal now attests
+    # invalid but still settles at the reported cost.
+    safe_model = model if isinstance(model, str) else ""
+    safe_slug = slug if isinstance(slug, str) else ""
+    accepted_names = {safe_model} | {
+        name for name in served_model_names if isinstance(name, str)
+    }
     valid = (
-        actual_model in accepted_names
+        isinstance(model, str)
+        and isinstance(slug, str)
+        and actual_model in accepted_names
         and isinstance(actual_provider, str)
-        and actual_provider.casefold() == slug.casefold()
+        and actual_provider.casefold() == safe_slug.casefold()
         and prompt_tokens is not None
         and prompt_tokens <= max_prompt_tokens
         and completion_tokens is not None
@@ -599,8 +609,8 @@ def _spend_details(
     return {
         "generation_id": generation_id,
         "response_content": content,
-        "requested_model": model,
-        "requested_provider": slug,
+        "requested_model": safe_model,
+        "requested_provider": safe_slug,
         "model": actual_model,
         "provider": actual_provider,
         "quantization": quantization,
@@ -803,12 +813,22 @@ def _inline_spend_details(
     # The served model is the one OpenRouter reports it ran: the endpoint it
     # marked as selected, else the first endpoint it reports.
     actual_model = selected_model or (served_models[0] if served_models else None)
-    accepted_names = {model} | set(served_model_names)
+    # #1373: same guard as _spend_details — a non-str requested model or
+    # provider (or unhashable actual model) must invalidate the
+    # attestation, never crash recovery and strand the reservation.
+    safe_model = model if isinstance(model, str) else ""
+    safe_slug = slug if isinstance(slug, str) else ""
+    accepted_names = {safe_model} | {
+        name for name in served_model_names if isinstance(name, str)
+    }
     valid = (
         actual_cost is not None
+        and isinstance(model, str)
+        and isinstance(slug, str)
+        and isinstance(actual_model, str)
         and actual_model in accepted_names
         and isinstance(actual_provider, str)
-        and actual_provider.casefold() == slug.casefold()
+        and actual_provider.casefold() == safe_slug.casefold()
         and isinstance(prompt_tokens, int)
         and not isinstance(prompt_tokens, bool)
         and prompt_tokens >= 0
@@ -821,8 +841,8 @@ def _inline_spend_details(
     details = {
         "generation_id": generation_id,
         "response_content": content,
-        "requested_model": model,
-        "requested_provider": slug,
+        "requested_model": safe_model,
+        "requested_provider": safe_slug,
         "model": actual_model,
         "provider": actual_provider,
         "quantization": quantization,
@@ -1365,6 +1385,10 @@ def _journalled_served_model_names(
     names = identity.get("served_model_names")
     if isinstance(names, list) and all(isinstance(n, str) for n in names):
         return tuple(names)
+    # #1373: a corrupt non-str requested_model must not crash the legacy
+    # slug lookup during recovery.
+    if not isinstance(requested_model, str):
+        requested_model = ""
     slug = providers.canonical_model_slug(base_url, requested_model, api_key)
     if not slug:
         return ()
@@ -1392,9 +1416,26 @@ def _recover_budgeted_response(
 ) -> str | None:
     """Settle a response whose generation id was journaled before a crash."""
     for attempt in budget.ledger.spend_attempts(budget.job_id):
-        if attempt["state"] != "reserved":
+        # #1373: a corrupt ledger row (non-dict attempt/details) used to
+        # escape as raw TypeError/AttributeError/KeyError from chat();
+        # fail closed as a typed refusal like the missing-identity branch.
+        if not isinstance(attempt, dict):
+            raise SpendAttemptUnsettled(
+                "prior spend attempt has no recoverable response identity; "
+                "reservation retained",
+                recoverable=False,
+            )
+        if attempt.get("state") != "reserved":
             continue
-        identity = attempt["details"]
+        identity = attempt.get("details")
+        if not isinstance(identity, dict) or not isinstance(
+            attempt.get("attempt_id"), str
+        ):
+            raise SpendAttemptUnsettled(
+                "prior request has no recoverable response identity; "
+                "reservation retained",
+                recoverable=False,
+            )
         generation_id = identity.get("generation_id")
         content = identity.get("response_content")
         route_index = identity.get("route_index")
@@ -1565,8 +1606,11 @@ def _recover_budgeted_response(
                     raise ValueError(
                         "saved OpenAI response identity does not match the request"
                     )
-                saved_cost = Decimal(str(identity.get("actual_cost_usd")))
-                if not saved_cost.is_finite():
+                # #1373: finite-only allowed a negative journalled charge
+                # through to a negative settle; _finite_cost rejects it
+                # (finite and >= 0) before any settle is recorded.
+                saved_cost = _finite_cost(identity.get("actual_cost_usd"))
+                if saved_cost is None:
                     raise ValueError("saved OpenAI usage cost is unavailable")
                 if (
                     identity.get("cost_basis")
@@ -1650,9 +1694,11 @@ def _recover_budgeted_response(
     if budget.cached_response() is None:
         return None
     for attempt in reversed(budget.ledger.spend_attempts(budget.job_id)):
-        if attempt["state"] != "settled":
+        if not isinstance(attempt, dict):
             continue
-        details = attempt["details"]
+        if attempt.get("state") != "settled":
+            continue
+        details = attempt.get("details")
         # #1905: a resurrection-superseded settlement (#1838/#1904) is
         # accounted-but-unusable — cached_response already skipped it
         # when it returned the older valid content above; skip it here
@@ -1662,7 +1708,11 @@ def _recover_budgeted_response(
         if not isinstance(details, dict):
             continue
         requested_model = details.get("requested_model")
+        if not isinstance(requested_model, str):
+            requested_model = None
         requested_provider = details.get("requested_provider")
+        if not isinstance(requested_provider, str):
+            requested_provider = None
         base_url = details.get("base_url")
         matching_route = next(
             (
