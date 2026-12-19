@@ -5142,6 +5142,22 @@ def test_worker_explain_dry_run_posts_nothing_but_consumes_command(
     assert store.pending_commands() == []
 
 
+@pytest.mark.parametrize("bad", [1e308, 86400.01, 1e-300])
+def test_lease_seconds_magnitudes_bounded_1379(tmp_path, bad):
+    """Regression #1379: worker ctor must bound lease_seconds at both
+    ends (huge wedges forever, sub-ulp is born-expired)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    with pytest.raises(ValueError, match="lease_seconds"):
+        DeliveryWorker(
+            store,
+            cast(GitHubApp, FakeGitHub()),
+            _settings(),
+            budget_usd="0.01",
+            max_completion_tokens=100,
+            lease_seconds=bad,
+        )
+
+
 def test_worker_retries_command_after_transient_failure(tmp_path, monkeypatch):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     _seed_stored_review(store, [_STORED_FINDING])

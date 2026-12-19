@@ -27,6 +27,11 @@ logger = logging.getLogger(__name__)
 # comfortably holds deeply nested group/project paths.
 _MAX_REVIEW_MARKER_CHARS = 2048
 
+# #1379: upper bound for a job lease (24h). A finite-but-huge lease
+# (1e308) wedged a job forever; a sub-ulp lease was born-expired by float
+# rounding. Validated in claim_next/renew_lease and the worker ctor.
+MAX_LEASE_SECONDS = 86400.0
+
 # Terminal review-job states: once here a job is never claimed again,
 # so its dedupe row is the only ledger row that becomes safe to
 # prune once it is also older than the retention window (#455).
@@ -3082,6 +3087,9 @@ class DeliveryStore:
             or not _is_finite(lease_seconds)
             or lease_seconds <= 0
             or not _is_finite(current + lease_seconds)
+            or lease_seconds > MAX_LEASE_SECONDS
+            # #1379: a sub-ulp lease rounds away in current + lease.
+            or current + lease_seconds <= current
         ):
             raise ValueError(
                 "claim time and lease must be finite; lease must be positive"
@@ -3218,6 +3226,7 @@ class DeliveryStore:
     ) -> bool:
         self._ensure_writable()
         requested_now = None if now is None else _to_float(now)
+        base_now = requested_now if requested_now is not None else time.time()
         if (
             isinstance(lease_seconds, bool)
             or not isinstance(lease_seconds, (int, float))
@@ -3228,6 +3237,9 @@ class DeliveryStore:
                 requested_now is not None
                 and not _is_finite(requested_now + lease_seconds)
             )
+            # #1379: same magnitude/rounding bounds as claim_next.
+            or lease_seconds > MAX_LEASE_SECONDS
+            or base_now + lease_seconds <= base_now
         ):
             # #853: type check first — Decimal/str leases pass _is_finite
             # or crash later on `current + lease_seconds`.

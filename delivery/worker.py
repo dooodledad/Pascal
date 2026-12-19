@@ -57,6 +57,7 @@ from engine.providers import OverBudgetError, UnpriceableRoute
 from .review_payload import build_inline_comments
 from .store import (
     _SHA_RE,
+    MAX_LEASE_SECONDS,
     RESURRECTION_ORPHAN_MIN_AGE_S,
     BudgetExceeded,
     DeadLetter,
@@ -851,6 +852,10 @@ class DeliveryWorker:
             # guarded helper so the ctor reports its documented ValueError.
             or not _isfinite_number(lease_seconds)
             or lease_seconds <= 0
+            # #1379: bound both ends — a huge lease wedges a job forever
+            # and a sub-ulp lease is born-expired by float rounding.
+            or lease_seconds > MAX_LEASE_SECONDS
+            or time.time() + lease_seconds <= time.time()
         ):
             raise ValueError("lease_seconds must be a finite positive number")
         if retention_days is not None and (

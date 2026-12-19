@@ -8082,6 +8082,23 @@ def test_review_metrics_includes_breach_charges_263(tmp_path):
     assert repo["cost_usd"] == "0.07"
 
 
+def test_lease_magnitudes_bounded_in_claim_and_renew_1379(tmp_path):
+    """Regression #1379: a 1e308 lease wedged the job forever and a
+    1e-300 lease was born-expired by float rounding."""
+    import time as _time
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    for bad in (1e308, 86400.01, 1e-300):
+        with pytest.raises(ValueError, match="lease"):
+            store.claim_next(worker_id="w", now=1000.0, lease_seconds=bad)
+        with pytest.raises(ValueError, match="lease"):
+            store.renew_lease(job.job_id, "tok", now=_time.time(), lease_seconds=bad)
+    # Ceiling itself is accepted and claims with a sensible lease.
+    claim = store.claim_next(worker_id="w", now=1000.0, lease_seconds=86400.0)
+    assert claim is not None and claim.lease_until == 1000.0 + 86400.0
+
+
 def test_review_metrics_tolerates_text_and_blob_created_at_1464(tmp_path):
     """Regression #1464: TEXT/BLOB created_at row aborted the whole
     review_metrics report at fromtimestamp; it now buckets as unknown."""
