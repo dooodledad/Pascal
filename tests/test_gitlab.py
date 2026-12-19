@@ -1471,6 +1471,36 @@ def test_create_review_rejects_non_dict_inline_comments():
     assert seen == []  # nothing posted: no marker note, no discussions
 
 
+def test_get_pull_request_draft_fallback_and_precedence_436():
+    """Regression #436: an old-shape MR payload with no `draft` key but
+    `work_in_progress: true` must normalize as draft.
+
+    Contract is OR semantics (updated by #1672, matching the webhook
+    twin): either truthy signal makes the MR a draft, so `draft: false`
+    with `work_in_progress: true` stays draft. This fail-safe choice
+    skips the MR rather than reviewing a WIP one; the expression quoted
+    in #436 (`mr.get("draft", mr.get("work_in_progress", False))`) had
+    default-only fallback and is no longer the production code.
+    """
+    mr = dict(MR)
+    mr.pop("draft", None)
+    mr["work_in_progress"] = True
+    client = _client([("/merge_requests/7", mr)])
+    assert client.get_pull_request("group/sub/proj", 7, 99)["draft"] is True
+
+    explicit = dict(MR)
+    explicit["draft"] = False
+    explicit["work_in_progress"] = True
+    client2 = _client([("/merge_requests/7", explicit)])
+    assert client2.get_pull_request("group/sub/proj", 7, 99)["draft"] is True
+
+    neither = dict(MR)
+    neither.pop("draft", None)
+    neither["work_in_progress"] = False
+    client3 = _client([("/merge_requests/7", neither)])
+    assert client3.get_pull_request("group/sub/proj", 7, 99)["draft"] is False
+
+
 def test_get_pull_request_draft_precedence_honors_work_in_progress():
     """Regression #1672: draft=False + work_in_progress=True must
     normalize to draft=True (webhook twin at :654 semantics).
