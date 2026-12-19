@@ -958,6 +958,23 @@ def test_deeply_nested_claim_does_not_break_reconcile_688(tmp_path, monkeypatch)
     assert len(fake.calls) == 1
 
 
+def test_call_validates_wait_s_before_any_submit_1354(tmp_path, monkeypatch):
+    """Regression #1354: an unvalidated wait_s ("30", 10**400, True)
+    crashed after _record persisted a billed batch_id. It must fail at
+    call() entry, before any HTTP call or claim is written."""
+    monkeypatch.chdir(tmp_path)
+    fake = _install(monkeypatch, [])
+    for bad, exc_type in (
+        ("30", TypeError),
+        (True, TypeError),
+        (float("nan"), ValueError),
+    ):
+        with pytest.raises(exc_type):
+            batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=bad)
+    assert fake.calls == []
+    assert not (tmp_path / "data" / "batch").exists()
+
+
 def test_deeply_nested_claim_does_not_escape_batch_call_688(tmp_path, monkeypatch):
     """Regression #688: a deeply nested claim made _read_claim raise
     RecursionError out of batch.call() instead of treating the claim as
