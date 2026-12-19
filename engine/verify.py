@@ -125,9 +125,11 @@ def build_verify_messages(
 ) -> list[dict]:
     # Same capped payload shaping as the review prompt (#74): the
     # verify pass must not re-bill (or overflow on) the full diff.
+    title = pr.get("title")
     pr_json = json.dumps(
         {
-            "title": pr.get("title") or "",
+            # #1394: non-str/dict titles crashed json.dumps as typed junk.
+            "title": title if isinstance(title, str) else "",
             "files": build_payload_files(pr.get("files", [])),
         },
         ensure_ascii=False,

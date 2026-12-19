@@ -2295,7 +2295,15 @@ def _build_messages_with_system(
     else:
         payload_files = build_payload_files(files)
         filtered_update_diff = []
-    payload = {"title": title or "", "description": body or "", "files": payload_files}
+    # #1394: title/body come from JSONL records (simple_review validates
+    # only that the record is a dict), so non-str junk (ints, lists,
+    # objects) or huge ints would ride into the billed prompt or crash
+    # json.dumps. Normalize non-str to "" like the sibling payload helpers.
+    payload = {
+        "title": title if isinstance(title, str) else "",
+        "description": body if isinstance(body, str) else "",
+        "files": payload_files,
+    }
     if update_diff:
         if filtered_update_diff:
             payload["update_diff"] = filtered_update_diff
