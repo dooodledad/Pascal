@@ -945,7 +945,10 @@ def create_server(
             if parsed.path == "/api/status":
                 self._send(200, _dashboard_status(store, settings))
                 return
-            params = parse_qs(parsed.query)
+            # #1384: keep present-but-blank values so ?limit= and
+            # ?limit reach int() and 400 invalid_limit instead of
+            # silently falling back to the default.
+            params = parse_qs(parsed.query, keep_blank_values=True)
             try:
                 limit = int(params.get("limit", ["20"])[0])
             except ValueError:
