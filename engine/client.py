@@ -116,6 +116,18 @@ class _EmptyCompletion(_DeterministicRefusal):
     """Deterministic empty/whitespace completion refusal (#1539, #2417)."""
 
 
+class _MalformedResponse(RuntimeError):
+    """Deterministic provider response-decode failure (#1496).
+
+    A 200 whose body is not JSON (or not valid UTF-8) surfaces from the
+    SDK as JSONDecodeError/UnicodeDecodeError before Pascal ever sees
+    `choices`. Resending the same request cannot fix provider garbage,
+    so the legacy retry loop fails the route once with this typed error
+    instead of sleeping through every attempt and leaking a raw decode
+    exception.
+    """
+
+
 def _route_attempts(route: Route, settings: Settings) -> int:
     """Attempt budget for one route: configurable for the local router.
 
@@ -507,6 +519,11 @@ def _call_route(
             except _DeterministicRefusal:
                 # #1542/#2417: deterministic refusal — never retried here.
                 raise
+            except (json.JSONDecodeError, UnicodeDecodeError) as e:
+                # #1496: deterministic provider garbage — one send, typed.
+                raise _MalformedResponse(
+                    f"provider returned malformed JSON: {e}"
+                ) from e
             except Exception as e:  # noqa: BLE001 — transient provider errors, retried
                 last_err = e
                 if attempt == attempts - 1:
