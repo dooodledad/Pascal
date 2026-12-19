@@ -472,6 +472,10 @@ def apply_suggestions(
                 # line 1.
                 isinstance(c.suggestion, str)
                 and c.suggestion
+                # #2625: whitespace-only replacements are non-blank
+                # strings but carry no content; mirror the emitter's
+                # #1522 predicate so --fix never blanks a real line.
+                and c.suggestion.strip()
                 and "\n" not in c.suggestion
                 and "\r" not in c.suggestion
                 and isinstance(c.line, int)
