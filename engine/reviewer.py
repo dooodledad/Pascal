@@ -20,6 +20,7 @@ from .gate import (
 )
 from .prompt import (
     EXPERT_SYSTEMS,
+    EXPERTS_PROMPT_VERSION,
     PROMPT_VERSION_CHECKLIST,
     build_messages,
     build_messages_expert,
@@ -1138,7 +1139,7 @@ def review_pr_experts(pr: dict, settings: Settings, *, budget=None) -> list[Comm
         # counts as that pass failing under the quorum rule below,
         # rather than propagating and killing the remaining passes.
         try:
-            text = chat(messages, settings, settings.prompt_version, **kwargs)
+            text = chat(messages, settings, EXPERTS_PROMPT_VERSION, **kwargs)
             findings = parse_findings_v8(text, pr)
             if not _has_parseable_expert_output(text):
                 # #406: garbage output is a failed specialist pass, not a

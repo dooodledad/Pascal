@@ -7,6 +7,11 @@ from __future__ import annotations
 import json
 
 PROMPT_VERSION = "v16"  # v16: v15 envelope + structured intent/proof fields (#659); v15 remains dispatchable
+# #2463: experts mode builds its own version-independent specialist
+# prompts (EXPERT_SYSTEMS); chat keying/cache/fingerprint/reconcile
+# metadata use this stable label so single-pass prompt bumps never
+# re-bill byte-identical specialist prompts.
+EXPERTS_PROMPT_VERSION = "experts"
 
 SYSTEM = """You are a senior code reviewer preparing a PR for merge. You review one
 pull request's diff and report the issues a senior engineer would insist
