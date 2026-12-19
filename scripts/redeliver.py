@@ -30,6 +30,7 @@ from engine.config import load_dotenv
 
 logger = logging.getLogger(__name__)
 _MAX_LISTING_BYTES = 4 * 1024 * 1024
+_LISTING_TIMEOUT_S = 30.0
 
 
 class ListingError(Exception):
@@ -53,12 +54,30 @@ def redeliver_failed(
             },
         )
         with app._opener.open(request, timeout=30) as response:
-            body = _read_bounded(response, cap=_MAX_LISTING_BYTES)
-        return json.loads(body) if body else None
+            # #1313: total read deadline (not just per-recv socket
+            # timeout) so a slow-drip body cannot hold the cron forever.
+            body = _read_bounded(
+                response, cap=_MAX_LISTING_BYTES, timeout_s=_LISTING_TIMEOUT_S
+            )
+        if not body:
+            return None
+        try:
+            return json.loads(body)
+        except (ValueError, RecursionError) as exc:
+            # #1313: deep/huge-int JSON is a clean listing/delivery
+            # failure, never a raw RecursionError/ValueError traceback.
+            raise ListingError("delivery response has invalid JSON") from exc
 
     # shortcut: newest 100 deliveries only; follow the Link cursor if cron runs rarely.
     try:
         deliveries = call("/app/hook/deliveries?per_page=100")
+    except ListingError as exc:
+        # #1313: keep the clean parse-error message instead of wrapping
+        # it as a generic transport failure.
+        if strict_listing:
+            raise
+        logger.warning("redeliver: listing failed (%s)", exc)
+        return 0
     except Exception as exc:  # noqa: BLE001 — cron must never crash on one request
         if strict_listing:
             raise ListingError(

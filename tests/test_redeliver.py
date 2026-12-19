@@ -209,3 +209,34 @@ def test_main_returns_0_when_all_resends_succeed_2461(monkeypatch, capsys, tmp_p
     monkeypatch.setattr(redeliver_module, "GitHubApp", lambda **kwargs: app)
     assert main() == 0
     assert "resend 1" in capsys.readouterr().out
+
+
+def test_redeliver_bounded_read_has_total_deadline_1313(monkeypatch):
+    """Regression #1313: the listing read was capped but had no total
+    deadline (socket timeout is per-recv only), so a slow-drip body
+    could hold the cron forever. _read_bounded must receive timeout_s."""
+    seen = {}
+    real = redeliver_module._read_bounded
+
+    def spy(response, *, cap=None, timeout_s=None):
+        seen["cap"] = cap
+        seen["timeout_s"] = timeout_s
+        return real(response, cap=cap, timeout_s=timeout_s)
+
+    monkeypatch.setattr(redeliver_module, "_read_bounded", spy)
+    app = FakeApp([{"id": 1, "guid": "a", "status": "failed"}])
+    assert redeliver_failed(app) == 1
+    assert seen["timeout_s"] is not None and seen["timeout_s"] > 0
+    assert seen["cap"] == redeliver_module._MAX_LISTING_BYTES
+
+
+def test_redeliver_deep_or_huge_json_is_clean_listing_error_1313():
+    """Regression #1313: deeply nested or huge-int JSON must surface as
+    the module's clean ListingError, not a raw parse exception."""
+    import pytest
+
+    deep = b"[" * 5000 + b"]" * 5000
+    huge_int = b'{"id": ' + b"9" * 5000 + b"}"
+    for body in (deep, huge_int):
+        with pytest.raises(redeliver_module.ListingError, match="invalid JSON"):
+            redeliver_failed(FakeApp(None, listing_body=body), strict_listing=True)
