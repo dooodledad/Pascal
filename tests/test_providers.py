@@ -2526,3 +2526,29 @@ def test_serialized_prompt_bound_counts_raw_utf8_not_escaped_ascii_2479():
     # Lone surrogates are handled instead of crashing the bound.
     surrogate = [{"role": "user", "content": "a\ud800b"}]
     assert providers._serialized_prompt_bound(surrogate, "test-route") > 0
+
+
+def test_worst_rate_groups_provider_slug_case_insensitively_1541():
+    """Regression #1541: rows under case-variant provider spellings
+    (Acme/acme) are the same pinned provider, so the worst-rate cap
+    gate must price them together; the emitted slug keeps the dearest
+    row's original casing."""
+    eps = [
+        _ep("Acme", "0.000001", "0.000001", context_length=200000),
+        _ep("acme", "0.0001", "0.0001", context_length=200000),
+    ]
+    assert [(c[0], c[3]) for c in providers._endpoint_candidates(eps)] == [
+        (0.0001, "acme")
+    ]
+    with pytest.raises(providers.OverBudgetError):
+        providers.cheapest_provider_slug(eps, max_rate=5e-05)
+    # Capacity filter must also treat the variant rows as one provider:
+    # the large Acme row fitting keeps the dearest acme row priced.
+    eps_mixed = [
+        _ep("Acme", "0.000001", "0.000001", context_length=200000),
+        _ep("acme", "0.0001", "0.0001", context_length=4096),
+    ]
+    assert [
+        (c[0], c[3])
+        for c in providers._endpoint_candidates(eps_mixed, est_prompt_tokens=4000)
+    ] == [(0.0001, "acme")]

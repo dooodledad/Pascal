@@ -933,13 +933,14 @@ def _endpoint_candidates(
             continue
         candidates.append((rate, _endpoint_latency(e), _endpoint_throughput(e), slug))
         if est_prompt_tokens is None or _capacity_fits(e, est_prompt_tokens):
-            fitting_slugs.add(slug)
+            fitting_slugs.add(slug.casefold())
     if est_prompt_tokens is not None:
         # #1570: worst-rate pricing must see every priced healthy row of
         # the slug, then drop only slugs with no capacity-fitting row —
         # early filtering let a cheap too-small row price the slug while
-        # its pin could still serve the dearest row.
-        candidates = [c for c in candidates if c[3] in fitting_slugs]
+        # its pin could still serve the dearest row. Slugs compare
+        # case-insensitively (#1541), matching provider_cost_bounds.
+        candidates = [c for c in candidates if c[3].casefold() in fitting_slugs]
     return _worst_rate_per_slug(candidates)
 
 
@@ -954,16 +955,21 @@ def _worst_rate_per_slug(candidates):
     """
     by_slug: dict[str, tuple[float, float | None, float | None, str]] = {}
     for rate, latency, throughput, slug in candidates:
-        current = by_slug.get(slug)
+        # #1541: group provider identities case-insensitively (every
+        # other identity match — allowlist, provider_cost_bounds,
+        # attestation — folds case). The emitted slug keeps the worst
+        # row's original casing.
+        key = slug.casefold()
+        current = by_slug.get(key)
         if current is None:
-            by_slug[slug] = (rate, latency, throughput, slug)
+            by_slug[key] = (rate, latency, throughput, slug)
             continue
         if rate > current[0]:
-            by_slug[slug] = (rate, latency, throughput, slug)
+            by_slug[key] = (rate, latency, throughput, slug)
         elif rate == current[0] and _speed_key(rate, latency, throughput) < _speed_key(
             current[0], current[1], current[2]
         ):
-            by_slug[slug] = (rate, latency, throughput, slug)
+            by_slug[key] = (rate, latency, throughput, slug)
     return list(by_slug.values())
 
 
