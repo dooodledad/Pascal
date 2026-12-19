@@ -586,6 +586,7 @@ class GitLabClient:
             not isinstance(note, dict)
             or not isinstance(note.get("id"), int)
             or isinstance(note.get("id"), bool)
+            or note.get("id") <= 0
         ):
             raise ValueError("GitLab note response has no valid id")
         for payload in positions:
@@ -667,6 +668,7 @@ class GitLabClient:
             not isinstance(result, dict)
             or not isinstance(result.get("id"), int)
             or isinstance(result.get("id"), bool)
+            or result.get("id") <= 0
         ):
             raise ValueError("GitLab note response has no valid id")
         return result["id"]
