@@ -718,8 +718,11 @@ def create_server(
                 self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(raw)
-            except ConnectionError:
-                pass  # peer gone (#987): nothing to report to
+            except OSError:
+                # #1383: peer gone (#987) OR a write timeout on a
+                # stalled peer (TimeoutError is OSError, not a
+                # ConnectionError subclass). Nothing to report to.
+                pass
 
         def _send_html(self, status: int, html: str) -> None:
             raw = html.encode("utf-8")
@@ -735,8 +738,8 @@ def create_server(
                 self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(raw)
-            except ConnectionError:
-                pass  # peer gone (#987)
+            except OSError:
+                pass  # #1383: peer gone or write timeout
 
         def _authorized(self) -> bool:
             provided = self.headers.get("X-Pascal-Secret", "")
