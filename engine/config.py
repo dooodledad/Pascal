@@ -828,6 +828,22 @@ class Settings:
                     normalized_thresholds.get(key, 0), thresh
                 )
             object.__setattr__(self, "category_thresholds", normalized_thresholds)
+        # #1472: direct construction / dataclasses.replace bypassed the
+        # env path's defensive parsing, letting a non-str base_url/model/
+        # api_key or truthy "false" bool field through silently. Validate
+        # and strip the string identity fields; api_key may be empty for
+        # a keyless route (Kilo) but must still be a str.
+        for name in ("base_url", "model", "api_key"):
+            value = getattr(self, name)
+            if not isinstance(value, str):
+                raise ValueError(f"{name} must be a string")
+            stripped = value.strip()
+            if name != "api_key" and not stripped:
+                raise ValueError(f"{name} must be a non-empty string")
+            object.__setattr__(self, name, stripped)
+        for name in ("allow_nits", "repo_context", "verify"):
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(f"{name} must be a bool")
         if self.max_comments is not None and (
             isinstance(self.max_comments, bool)
             or not isinstance(self.max_comments, int)

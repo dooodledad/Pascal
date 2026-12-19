@@ -1986,3 +1986,42 @@ def test_malformed_category_thresholds_json_warns_1532(monkeypatch, caplog):
         monkeypatch.setenv("REVIEW_CATEGORY_THRESHOLDS", '{"style": 0.3}')
         assert _parse_category_thresholds() == {"style": 0.3}
         assert caplog.records == []
+
+
+def test_settings_str_and_bool_fields_are_typed_and_stripped_1472(
+    tmp_path, monkeypatch
+):
+    """Regression #1472: remaining Settings str/bool fields passed
+    unchecked through dataclasses.replace — non-str base_url/model,
+    api_key=None and truthy \"false\" strings constructed silently.
+    They are now validated/normalized in __post_init__; a keyless route's
+    empty api_key stays valid."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("NVIDIA_API_KEY", "nv")
+    base = Settings.from_env()
+    for field, bad in (
+        ("base_url", 123),
+        ("base_url", ""),
+        ("base_url", "   "),
+        ("base_url", None),
+        ("model", ""),
+        ("model", "  "),
+        ("model", 42),
+        ("api_key", None),
+        ("api_key", 5),
+    ):
+        with pytest.raises(ValueError, match=f"{field} must be"):
+            replace(base, **{field: bad})
+    normalized = replace(base, model=" m ", base_url=" https://example.invalid/v1 ")
+    assert normalized.model == "m"
+    assert normalized.base_url == "https://example.invalid/v1"
+    assert replace(base, api_key=" k ").api_key == "k"
+    for field in ("allow_nits", "repo_context", "verify"):
+        with pytest.raises(ValueError, match=f"{field} must be a bool"):
+            replace(base, **{field: "false"})
+        assert replace(base, **{field: True}) is not None
+    # Keyless route still valid with empty api_key.
+    monkeypatch.delenv("NVIDIA_API_KEY", raising=False)
+    kilo = Settings.from_env(model="muse-ember-1.1:free")
+    assert kilo.api_key == ""
