@@ -896,6 +896,19 @@ def test_path_skipped_rejects_bare_string_globs():
     assert path_skipped({"filename": "a.py"}, ("*.py",)) is True
 
 
+def test_path_skipped_rejects_non_iterable_dict_and_non_str_elements():
+    """Regression #2503: non-iterable, mapping, or non-str globs elements
+    must raise a named TypeError rather than raw iteration/fnmatch errors."""
+    from engine.gate import path_skipped
+
+    for bad in (123, 0, {"**/*.py": 1}, [None], ["*.py", 123]):
+        with pytest.raises(TypeError, match="globs must"):
+            path_skipped({"filename": "a.py"}, bad)
+
+    assert path_skipped({"filename": "a.py"}, None) is False
+    assert path_skipped({"filename": "a.py"}, []) is False
+
+
 def test_hunk_headers_reject_unicode_decimal_digits_1524():
     """Regression #1524: Python \\d matches Arabic-Indic digits and int()
     parses them, authorizing lines a git patch never named. Hunk headers

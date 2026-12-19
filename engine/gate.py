@@ -20,7 +20,7 @@ from __future__ import annotations
 import bisect
 import fnmatch
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import replace
 from pathlib import PurePosixPath
 
@@ -57,12 +57,19 @@ def path_skipped(file, globs) -> bool:
     guard (#968/#1331): a file the repo excluded is never reviewed, so a
     diff GitHub/GitLab withheld for it must not fail the whole fetch.
     """
-    if isinstance(globs, (str, bytes, bytearray)):
+    if globs is None:
+        return False
+    if isinstance(globs, (str, bytes, bytearray, Mapping)) or not isinstance(
+        globs, Iterable
+    ):
         raise TypeError("globs must be a sequence of glob strings, not a string")
-    if not globs or not isinstance(file, dict):
+    globs_list = list(globs)
+    if any(not isinstance(g, str) for g in globs_list):
+        raise TypeError("globs must contain only glob strings")
+    if not globs_list or not isinstance(file, dict):
         return False
     path = file_path_key(file)
-    return path is not None and any(fnmatch.fnmatch(path, g) for g in globs)
+    return path is not None and any(fnmatch.fnmatch(path, g) for g in globs_list)
 
 
 _HUNK = re.compile(r"^@@ -[0-9]+(?:,[0-9]+)? \+([0-9]+)(?:,([0-9]+))? @@")
