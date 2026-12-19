@@ -9872,3 +9872,32 @@ def test_worker_records_verify_skipped_in_result_1775(tmp_path, monkeypatch):
     result = worker.run_once(worker_id="test", now=time.time())
     assert result is not None and result["status"] == "dry_run"
     assert store.get_review_result(job.job_id)["result"]["verify_skipped"] is True
+
+
+def test_worker_posts_pending_after_attempt1_crash_before_status_2448(
+    tmp_path, monkeypatch
+):
+    """Regression #2448: the #2205 attempt<=1 guard skipped the pending
+    status forever when attempt 1 claimed the job and crashed before
+    posting it. The marker is only recorded on an actual successful
+    pending POST, so attempt 2 publishes it."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    start = time.time()
+    first = store.claim_next(worker_id="first", now=start, lease_seconds=10.0)
+    assert first is not None and first.attempt == 1
+    # Simulated crash before any status POST: lease expires, no finish.
+    github = StatusGitHub()
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+    )
+    result = worker.run_once(worker_id="second", now=start + 20.0)
+    assert result is not None and result["status"] == "posted"
+    pending = ("owner/repo", "a" * 40, 3, "pending", "Pascal review in progress")
+    assert github.statuses.count(pending) == 1
