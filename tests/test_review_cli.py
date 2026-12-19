@@ -455,7 +455,12 @@ def test_fetch_diff_raises_with_stderr_on_git_failure():
 
 
 def _stub_main(monkeypatch, comments, diff=SAMPLE_DIFF):
+    from engine.rules import RepoConfig
+
     monkeypatch.setattr(cli, "fetch_diff", lambda **kw: diff)
+    monkeypatch.setattr(
+        cli, "load_repo_context", lambda *a, **kw: (RepoConfig(), [], [])
+    )
     monkeypatch.setattr(Settings, "from_env", classmethod(lambda cls, **kw: object()))
     captured = {}
 
@@ -1727,3 +1732,176 @@ def test_git_output_is_decoded_as_utf8_under_ascii_parent_locale(tmp_path):
     )
     assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")
     assert proc.stdout.decode("utf-8") == "diff=café|check=café"
+
+
+def _git_repo(tmp_path, files, *, message="init"):
+    """Create a real git repo in tmp_path with the given files committed."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+
+    def git(*args):
+        subprocess.run(
+            ["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True
+        )
+
+    git("init", "-q")
+    git("config", "user.email", "t@example.com")
+    git("config", "user.name", "T")
+    for path, text in files.items():
+        target = tmp_path / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+    git("add", "-A")
+    git("commit", "-qm", message)
+    return git
+
+
+def test_load_repo_context_reads_base_side_config_rules_and_contracts_1307(tmp_path):
+    """Regression #1307: the local CLI ignored .pascal config/rules.
+    load_repo_context must read review.toml, .pascal/rules/*.md, auto
+    rule files and config contracts from the BASE side (git show), not
+    the working tree — a change under review cannot weaken itself."""
+    _git_repo(
+        tmp_path,
+        {
+            ".pascal/review.toml": (
+                "min_confidence = 0.9\n"
+                "allow_nits = true\n"
+                "max_comments = 3\n"
+                'skip_paths = ["docs/**"]\n'
+                'context_files = ["openapi.yaml"]\n'
+            ),
+            ".pascal/rules/style.md": (
+                '---\npaths: ["src/**"]\nseverity: major\n---\nUse explicit returns.\n'
+            ),
+            "AGENTS.md": "Be careful.\n",
+            "openapi.yaml": "openapi: 3.0.0\n",
+        },
+    )
+    # Working-tree edits/untracked files must NOT be picked up.
+    (tmp_path / ".pascal/review.toml").write_text(
+        "min_confidence = 0.1\nallow_nits = false\n"
+    )
+    (tmp_path / ".pascal/rules/local.md").write_text("working tree rule\n")
+
+    config, rules, contracts = cli.load_repo_context("HEAD", cwd=str(tmp_path))
+    assert config.min_confidence == 0.9
+    assert config.allow_nits is True
+    assert config.max_comments == 3
+    assert config.skip_paths == ("docs/**",)
+    assert [r.source for r in rules] == [".pascal/rules/style.md", "AGENTS.md"]
+    style = rules[0]
+    assert style.paths == ("src/**",)
+    assert style.severity == "major"
+    assert style.text == "Use explicit returns."
+    assert rules[1].text == "Be careful."
+    assert contracts == [{"source": "openapi.yaml", "text": "openapi: 3.0.0\n"}]
+
+
+def test_main_applies_repo_config_skip_rules_and_effective_settings_1307(
+    monkeypatch, tmp_path
+):
+    """Regression #1307: main() must mirror the worker — skip_paths
+    filters the diff, rules_for_files payloads ride on pr, and
+    effective_settings applies min_confidence/allow_nits/max_comments."""
+    _git_repo(
+        tmp_path,
+        {
+            ".pascal/review.toml": (
+                "min_confidence = 0.95\n"
+                "allow_nits = true\n"
+                "max_comments = 2\n"
+                'skip_paths = ["docs/**"]\n'
+            ),
+            ".pascal/rules/src.md": ('---\npaths: ["src/**"]\n---\nRule for src.\n'),
+        },
+    )
+    diff = (
+        "diff --git a/src/a.py b/src/a.py\n"
+        "--- a/src/a.py\n+++ b/src/a.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"
+        "diff --git a/docs/readme.md b/docs/readme.md\n"
+        "--- a/docs/readme.md\n+++ b/docs/readme.md\n@@ -1 +1 @@\n-a\n+b\n"
+    )
+    captured = {}
+
+    def fake_review(pr, settings):
+        captured["pr"] = pr
+        captured["settings"] = settings
+        return []
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "fetch_diff", lambda **kw: diff)
+    monkeypatch.setattr(
+        Settings,
+        "from_env",
+        classmethod(
+            lambda cls, **kw: Settings(
+                base_url="u",
+                api_key="k",
+                model="m",
+                min_confidence=0.5,
+                allow_nits=False,
+            )
+        ),
+    )
+    monkeypatch.setattr(cli, "review_pr", fake_review)
+    assert cli.main([]) == 0
+    pr = captured["pr"]
+    assert [f["filename"] for f in pr["files"]] == ["src/a.py"]
+    assert [r["source"] for r in pr["rules"]] == [".pascal/rules/src.md"]
+    assert pr["rules"][0]["text"] == "Rule for src."
+    settings = captured["settings"]
+    assert settings.min_confidence == 0.95
+    assert settings.allow_nits is True
+    assert settings.max_comments == 2
+
+
+def test_main_all_paths_skipped_reports_no_changes_1307(monkeypatch, tmp_path):
+    """skip_paths removing every changed file must behave like an empty
+    diff: no model call, "No changes to review."."""
+    _git_repo(
+        tmp_path,
+        {".pascal/review.toml": 'skip_paths = ["docs/**"]\n'},
+    )
+    diff = (
+        "diff --git a/docs/readme.md b/docs/readme.md\n"
+        "--- a/docs/readme.md\n+++ b/docs/readme.md\n@@ -1 +1 @@\n-a\n+b\n"
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "fetch_diff", lambda **kw: diff)
+    monkeypatch.setattr(
+        Settings,
+        "from_env",
+        classmethod(
+            lambda cls, **kw: Settings(
+                base_url="u",
+                api_key="k",
+                model="m",
+                min_confidence=0.5,
+                allow_nits=False,
+            )
+        ),
+    )
+
+    def fail_review(pr, settings):
+        raise AssertionError("skipped-to-empty diff must not call the model")
+
+    monkeypatch.setattr(cli, "review_pr", fail_review)
+    assert cli.main([]) == 0
+
+
+def test_main_loads_repo_context_from_base_ref_1307(monkeypatch):
+    """--base REF is the base side for config/rules (not HEAD)."""
+    from engine.rules import RepoConfig
+
+    seen = {}
+
+    def fake_load(ref="HEAD", **kw):
+        seen["ref"] = ref
+        return RepoConfig(), [], []
+
+    monkeypatch.setattr(cli, "fetch_diff", lambda **kw: SAMPLE_DIFF)
+    monkeypatch.setattr(cli, "load_repo_context", fake_load)
+    monkeypatch.setattr(Settings, "from_env", classmethod(lambda cls, **kw: object()))
+    monkeypatch.setattr(cli, "review_pr", lambda pr, settings: [])
+    assert cli.main(["--base", "origin/main"]) == 0
+    assert seen["ref"] == "origin/main"

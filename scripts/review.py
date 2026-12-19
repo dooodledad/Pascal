@@ -47,10 +47,27 @@ import threading
 from pathlib import Path
 
 from engine.config import Settings
+from engine.gate import path_skipped
 from engine.git_path import unquote_git_path
-from engine.prompt import PROMPT_VERSION
+from engine.prompt import PROMPT_VERSION, _utf8_len, _utf8_prefix
 from engine.reviewer import review_pr
+from engine.rules import (
+    AUTO_RULE_FILES,
+    CONFIG_PATH,
+    MAX_CONTRACT_CHARS,
+    MAX_RULES_TOTAL_CHARS,
+    RULES_DIR,
+    _MAX_RULE_FILES,
+    effective_settings,
+    parse_repo_config,
+    parse_rule_file,
+    rules_for_files,
+)
 from engine.schema import SEVERITIES, Comment, is_finite_number
+
+# Single subprocess.run reference (pinned by test_capability_boundary):
+# every helper takes this as its injectable runner default.
+_DEFAULT_RUNNER = subprocess.run
 
 # Same order simple_review.py serializes Comment fields, minus reasoning
 # noise for the compact agent-loop output.
@@ -214,6 +231,138 @@ def build_pr_from_diff(diff: str, *, title: str = "", body: str = "") -> dict:
     return {"title": title, "body": body, "files": parse_unified_diff(diff)}
 
 
+def _git_show(
+    ref: str, path: str, *, cwd: str | None = None, runner=_DEFAULT_RUNNER
+) -> str | None:
+    """Read a blob at ``ref`` (the BASE side) or return None (#1307).
+
+    Best-effort like the worker's fetch_repo_rules: a missing git,
+    missing path, or non-blob is simply "no repo context".
+    """
+    try:
+        result = runner(
+            ["git", "show", f"{ref}:{path}"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            cwd=cwd,
+            check=False,
+            timeout=_FETCH_DIFF_TIMEOUT_S,
+            stdin=subprocess.DEVNULL,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    if getattr(result, "returncode", 1) != 0:
+        return None
+    text = getattr(result, "stdout", None)
+    return text if isinstance(text, str) and text else None
+
+
+def _git_list_md_dir(
+    ref: str, path: str, *, cwd: str | None = None, runner=_DEFAULT_RUNNER
+) -> list[str]:
+    """Names of direct ``.md`` entries under ``path`` at ``ref`` (#1307)."""
+    try:
+        result = runner(
+            ["git", "ls-tree", "--name-only", ref, f"{path}/"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            cwd=cwd,
+            check=False,
+            timeout=_FETCH_DIFF_TIMEOUT_S,
+            stdin=subprocess.DEVNULL,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return []
+    if getattr(result, "returncode", 1) != 0:
+        return []
+    prefix = f"{path}/"
+    names: list[str] = []
+    for line in (getattr(result, "stdout", "") or "").splitlines():
+        entry = line.strip()
+        if not entry.startswith(prefix):
+            continue
+        name = entry[len(prefix) :]
+        if name and "/" not in name and name.endswith(".md"):
+            names.append(name)
+    return names
+
+
+def load_repo_context(
+    ref: str = "HEAD", *, cwd: str | None = None, runner=_DEFAULT_RUNNER
+):
+    """Load ``(config, rules, contracts)`` from the BASE side ref (#1307).
+
+    Mirrors the worker's fetch_repo_rules so pre-push results match the
+    PR review: `.pascal/review.toml`, `.pascal/rules/*.md`, and the
+    auto-detected AGENTS.md / CLAUDE.md / .cursorrules, plus config
+    context contracts. Read via ``git show <ref>:<path>`` — never the
+    working tree — so the change under review cannot weaken its own
+    review (matches the worker reading the PR's base SHA).
+    """
+    config = parse_repo_config(_git_show(ref, CONFIG_PATH, cwd=cwd, runner=runner))
+    rules = []
+    budget = MAX_RULES_TOTAL_CHARS
+
+    def add(source: str, text: str | None) -> None:
+        nonlocal budget
+        if budget <= 0 or not text:
+            return
+        rule = parse_rule_file(
+            source, _utf8_prefix(text, budget), truncated=_utf8_len(text) > budget
+        )
+        if not rule.text:
+            return
+        budget -= _utf8_len(rule.text)
+        rules.append(rule)
+
+    names = sorted(_git_list_md_dir(ref, RULES_DIR, cwd=cwd, runner=runner))[
+        :_MAX_RULE_FILES
+    ]
+    for name in names:
+        add(
+            f"{RULES_DIR}/{name}",
+            _git_show(ref, f"{RULES_DIR}/{name}", cwd=cwd, runner=runner),
+        )
+    for auto in AUTO_RULE_FILES:
+        add(auto, _git_show(ref, auto, cwd=cwd, runner=runner))
+
+    contracts: list[dict] = []
+    contract_budget = MAX_CONTRACT_CHARS
+    for contract_path in config.context_files:
+        if contract_budget <= 0:
+            break
+        text = _git_show(ref, contract_path, cwd=cwd, runner=runner)
+        if not text:
+            continue
+        kept = _utf8_prefix(text, contract_budget)
+        contract_budget -= _utf8_len(kept)
+        contract: dict = {"source": contract_path, "text": kept}
+        if _utf8_len(kept) < _utf8_len(text):
+            contract["truncated"] = True
+        contracts.append(contract)
+    return config, rules, contracts
+
+
+def apply_repo_context(pr: dict, settings, *, base_ref: str = "HEAD"):
+    """Filter/annotate a local PR with base-side config, rules, contracts.
+
+    Returns the effective settings (repo config overrides env settings,
+    like the worker's effective_settings) (#1307).
+    """
+    config, rules, contracts = load_repo_context(base_ref)
+    files = pr.get("files") or []
+    if config.skip_paths:
+        files = [f for f in files if not path_skipped(f, config.skip_paths)]
+        pr["files"] = files
+    pr["rules"] = [r.as_payload() for r in rules_for_files(rules, files)]
+    pr["contracts"] = contracts
+    return effective_settings(settings, config)
+
+
 # Well-known empty-tree object id: `git diff <empty-tree>` works on a
 # repository with no commits.
 _EMPTY_TREE_HASH = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
@@ -318,7 +467,7 @@ def fetch_diff(
     staged: bool = False,
     base: str | None = None,
     cwd: str | None = None,
-    runner=subprocess.run,
+    runner=_DEFAULT_RUNNER,
 ) -> str:
     """Run git diff for the requested surface; raise RuntimeError on failure."""
     if base:
@@ -1020,12 +1169,20 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     pr = build_pr_from_diff(diff, title=args.title)
-    if not any(f["patch"] for f in pr["files"]):
+    if not pr["files"]:
+        print("[]" if args.prompt_only else "No changes to review.")
+        return 0
+    try:
+        settings = _cli_settings()
+        settings = apply_repo_context(pr, settings, base_ref=args.base or "HEAD")
+    except Exception as exc:  # noqa: BLE001 — CLI surface: report, exit nonzero
+        print(f"Error loading repo config: {exc}", file=sys.stderr)
+        return 1
+    if not any(f.get("patch") for f in pr["files"]):
         print("[]" if args.prompt_only else "No changes to review.")
         return 0
 
     try:
-        settings = _cli_settings()
         comments = review_pr(pr, settings)
     except Exception as exc:  # noqa: BLE001 — CLI surface: report, exit nonzero
         print(f"Error reviewing diff: {exc}", file=sys.stderr)
@@ -1077,7 +1234,14 @@ def _run_fix_loop(args) -> int:
             print(f"Error running git diff: {exc}", file=sys.stderr)
             return 1
         pr = build_pr_from_diff(diff, title=args.title, body=check_context)
-        if not any(f["patch"] for f in pr["files"]):
+        try:
+            if settings is None:
+                settings = _cli_settings()
+            settings = apply_repo_context(pr, settings)
+        except Exception as exc:  # noqa: BLE001 — CLI boundary
+            print(f"Error loading repo config: {exc}", file=sys.stderr)
+            return 1
+        if not any(f.get("patch") for f in pr["files"]):
             # Empty diff: keep the last review's findings (#80) — an
             # empty final model round must not clobber them into a
             # false-clean exit 0. BUT when at least one fix was
@@ -1098,8 +1262,6 @@ def _run_fix_loop(args) -> int:
         except Exception:  # noqa: BLE001 — fail closed to no snapshot
             reviewed_snapshot = {}
         try:
-            if settings is None:
-                settings = _cli_settings()
             comments = review_pr(pr, settings)
             _warn_if_verify_skipped(pr)
         except Exception as exc:  # noqa: BLE001 — CLI surface: report, exit nonzero
