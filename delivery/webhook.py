@@ -181,6 +181,28 @@ def _response(status: int, value: str) -> tuple[int, dict[str, str]]:
     return status, {"status": value}
 
 
+def clean_header_value(value: object) -> str | None:
+    """Trim legal surrounding OWS from a presented header value (#1412).
+
+    RFC 9110 §5.5 allows leading/trailing SP/HTAB around a field value
+    (the stdlib parser strips only the leading side), so a valid signed
+    delivery with trailing whitespace on the signature/event/token
+    header used to fail closed. Returns None when the value carries a
+    CR/LF (obs-fold or injected line break), which is never legal in
+    HTTP/1.1 field values and must be rejected as 400.
+    """
+    if not isinstance(value, str):
+        value = str(value)
+    if "\r" in value or "\n" in value:
+        return None
+    return value.strip(" \t")
+
+
+_SINGLETON_HEADERS = frozenset(
+    {"x-github-event", "x-github-delivery", "x-hub-signature-256"}
+)
+
+
 def handle_webhook(
     headers: Mapping[str, str],
     body: bytes,
@@ -201,7 +223,16 @@ def handle_webhook(
     if len(body) > MAX_BODY_BYTES:
         return _response(413, "body_too_large")
 
-    normalized = {str(key).lower(): str(value) for key, value in headers.items()}
+    normalized: dict[str, str] = {}
+    for key, value in headers.items():
+        name = str(key).lower()
+        cleaned = clean_header_value(value)
+        if cleaned is None:
+            if name in _SINGLETON_HEADERS:
+                logger.warning("webhook rejected: obs-fold in %s header (#1412)", name)
+                return _response(400, "invalid_header")
+            cleaned = ""
+        normalized[name] = cleaned
     delivery_id = normalized.get("x-github-delivery", "") or "unknown"
     event = normalized.get("x-github-event", "unknown")
     signature = normalized.get("x-hub-signature-256", "")
