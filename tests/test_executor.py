@@ -19,6 +19,18 @@ def test_evidence_text_never_includes_argv(tmp_path):
     assert "exit 0" in result.evidence_text()
 
 
+def test_ephemeral_workspace_rejects_bad_content_as_valueerror_up_front_1273(tmp_path):
+    """Regression #1273: non-str or lone-surrogate content must raise the
+    documented ValueError before anything is written."""
+    for bad in (123, "x\ud800"):
+        with pytest.raises(ValueError):
+            with ephemeral_workspace({"a.py": "ok", "b.py": bad}):
+                pass
+    # Control: valid content still populates the workspace.
+    with ephemeral_workspace({"a.py": "ok"}) as root:
+        assert (root / "a.py").read_text() == "ok"
+
+
 def test_run_check_executes_and_captures(tmp_path):
     result = run_check(
         [sys.executable, "-c", "print(sum(range(10)))"],

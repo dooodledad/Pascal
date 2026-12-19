@@ -297,6 +297,19 @@ def ephemeral_workspace(files: dict[str, str]):
             or any(part in ("", ".", "..") for part in relative.split("/"))
         ):
             raise ValueError(f"unsafe workspace path {_describe(relative)}")
+        # #1273: validate content up front in this same pass so non-str
+        # or non-UTF-8-encodable content raises the documented
+        # ValueError before the temp dir is created or any file is
+        # written (a raw TypeError/UnicodeEncodeError used to escape
+        # mid-population).
+        if not isinstance(content, str):
+            raise ValueError(f"workspace content for {_describe(relative)} must be str")
+        try:
+            content.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ValueError(
+                f"workspace content for {_describe(relative)} is not UTF-8 encodable"
+            ) from None
         if relative in seen_dirs:
             raise ValueError(
                 f"workspace path {_describe(relative)} collides with file {_describe(seen_dirs[relative])}"
