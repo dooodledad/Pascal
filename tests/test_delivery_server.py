@@ -1632,3 +1632,29 @@ def test_server_sanitizes_unverified_delivery_header_in_handler_error_log(
             assert "\x00" not in m
     finally:
         server.server_close()
+
+
+def test_history_blank_limit_is_invalid_limit_not_default_1384(tmp_path):
+    """Regression #1384: parse_qs dropped blank values, so ?limit= and
+    bare ?limit returned 200 with the default instead of 400
+    invalid_limit like ?limit=abc."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET, settings=_dashboard_settings())
+    try:
+
+        def get(path):
+            conn = http.client.HTTPConnection(
+                "127.0.0.1", server.server_port, timeout=5
+            )
+            conn.request("GET", path, headers={"X-Pascal-Secret": SECRET})
+            resp = conn.getresponse()
+            data = json.loads(resp.read())
+            conn.close()
+            return resp.status, data
+
+        for path in ("/api/history?limit=", "/api/history?limit"):
+            assert get(path) == (400, {"status": "invalid_limit"}), path
+        assert get("/api/history?limit=5")[0] == 200
+        assert get("/api/history")[0] == 200
+    finally:
+        server.server_close()
