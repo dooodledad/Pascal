@@ -10051,3 +10051,17 @@ def test_reconcile_version_check_uses_configured_prompt_version_2462(tmp_path):
     )
     worker._maybe_reconcile(time.time())
     assert seen == ["v15"]
+def test_main_corrupt_store_exits_cleanly_1515(monkeypatch, tmp_path):
+    """Regression #1515: a corrupt ledger raises StoreCorruptionError
+    from construction; worker.main must convert it into the clean
+    SystemExit message instead of a traceback."""
+    from delivery.store import StoreCorruptionError
+
+    _main_env(monkeypatch, tmp_path)
+
+    def corrupt(*a, **k):
+        raise StoreCorruptionError("delivery store failed integrity check: bad page")
+
+    monkeypatch.setattr(worker_module, "DeliveryStore", corrupt)
+    with pytest.raises(SystemExit, match="integrity check"):
+        worker_module.main()

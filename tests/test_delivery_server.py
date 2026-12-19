@@ -1714,3 +1714,25 @@ def test_dashboard_authorized_non_latin1_header_returns_false_1410(tmp_path):
         assert handler_cls._authorized(missing) is False
     finally:
         server.server_close()
+def test_main_corrupt_store_exits_cleanly_before_listening_1515(tmp_path, monkeypatch):
+    """Regression #1515: a corrupt ledger must fail server startup with
+    a clean SystemExit before the listening socket is created."""
+    import pytest
+
+    import delivery.server as server_module
+    from delivery.store import StoreCorruptionError
+
+    monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", "test-secret-for-main")
+    monkeypatch.setenv("REVIEW_DELIVERY_DB", str(tmp_path / "delivery.sqlite3"))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(server_module, "load_dotenv", lambda: None)
+    started = []
+    monkeypatch.setattr(server_module, "create_server", lambda **kw: started.append(kw))
+
+    def corrupt(*a, **k):
+        raise StoreCorruptionError("delivery store failed integrity check: bad page")
+
+    monkeypatch.setattr(server_module, "DeliveryStore", corrupt)
+    with pytest.raises(SystemExit, match="integrity check"):
+        server_module.main()
+    assert started == []

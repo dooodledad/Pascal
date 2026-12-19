@@ -6675,3 +6675,34 @@ def test_mark_review_posted_rejects_review_id_beyond_int64(tmp_path):
     assert store.get_review_result(job.job_id)["state"] == "ready"
     # The int64 ceiling itself remains accepted.
     assert store.mark_review_posted(job.job_id, "marker-x", 2**63 - 1) is True
+def test_construction_fails_fast_on_corrupt_pages_1515(tmp_path):
+    """Regression #1515: page-level corruption passed DeliveryStore()
+    construction and only surfaced as raw DatabaseError mid-operation.
+    Writable construction must run quick_check and fail with a named
+    StoreCorruptionError (server/worker mains turn it into SystemExit)."""
+    from delivery.store import StoreCorruptionError
+
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    for n in range(1, 201):
+        store.enqueue_review(
+            delivery_id=f"delivery-{n}",
+            payload_sha256=f"{n:064x}",
+            repo="owner/repo",
+            number=n,
+            head_sha=f"{n:040x}",
+            installation_id=3,
+            prompt_version="v5",
+            pass_mode="single",
+        )
+    with sqlite3.connect(path) as conn:
+        page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+        assert conn.execute("PRAGMA quick_check").fetchall() == [("ok",)]
+    # Corrupt the b-tree page header of page 2 (first table leaf).
+    raw = bytearray(path.read_bytes())
+    raw[page_size] = 0x05
+    path.write_bytes(raw)
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("PRAGMA quick_check").fetchall() != [("ok",)]
+    with pytest.raises(StoreCorruptionError, match="integrity check"):
+        DeliveryStore(path)

@@ -20,7 +20,7 @@ from urllib.parse import ParseResult, parse_qs, urlparse
 from engine.config import Settings, configure_logging, load_dotenv, log_file
 from engine.prompt import PROMPT_VERSION
 
-from .store import DeliveryStore
+from .store import DeliveryStore, StoreCorruptionError
 from .webhook import MAX_BODY_BYTES, handle_webhook
 
 logger = logging.getLogger(__name__)
@@ -984,7 +984,14 @@ def main(argv=None) -> int:
     platform = os.environ.get("PASCAL_PLATFORM", "github").lower()
     if platform not in ("github", "gitlab"):
         raise SystemExit("PASCAL_PLATFORM must be 'github' or 'gitlab'")
-    store = DeliveryStore(os.environ.get("REVIEW_DELIVERY_DB", "data/delivery.sqlite3"))
+    try:
+        store = DeliveryStore(
+            os.environ.get("REVIEW_DELIVERY_DB", "data/delivery.sqlite3")
+        )
+    except StoreCorruptionError as exc:
+        # #1515: fail before the listening socket opens; a corrupt ledger
+        # must not present as a healthy server enqueueing jobs.
+        raise SystemExit(str(exc)) from exc
     # Dashboard model display (#76) is best-effort: a keyless/misconfigured
     # environment must not stop webhook intake.
     try:
