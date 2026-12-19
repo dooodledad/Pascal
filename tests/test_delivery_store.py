@@ -6542,3 +6542,72 @@ def test_loads_spend_details_rejects_exponent_overflow_float(tmp_path):
             (job.job_id,),
         ).fetchone()[0]
     assert "Infinity" not in details and "generation_id" in details
+
+
+def test_claim_next_reclaims_processing_jobs_with_null_or_text_lease_1545(tmp_path):
+    """Regression #1545: NULL/non-numeric lease_until rows were invisible
+    to the reclaim predicate (`lease_until <= ?` is false/NULL for them),
+    so they were never reclaimed or dead-lettered. They now count as
+    expired and are claimed (or dead-lettered when attempts exhausted)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    future = time.time() + 10_000
+    ids = []
+    for index, lease in enumerate((None, "garbage")):
+        job = _enqueue(
+            store,
+            delivery_id=f"delivery-{lease}",
+            digest=("c" if lease is None else "d") * 64,
+            number=17 + index,
+            head_sha=("a" if lease is None else "f") * 40,
+        )
+        ids.append(job.job_id)
+    conn = sqlite3.connect(store.path)
+    conn.execute(
+        "UPDATE review_jobs SET state = 'processing', lease_owner = 'dead', "
+        "lease_token = 'tok', lease_until = NULL WHERE job_id = ?",
+        (ids[0],),
+    )
+    conn.execute(
+        "UPDATE review_jobs SET state = 'processing', lease_owner = 'dead', "
+        "lease_token = 'tok', lease_until = 'garbage' WHERE job_id = ?",
+        (ids[1],),
+    )
+    conn.commit()
+    conn.close()
+    claimed = []
+    for _ in ids:
+        claim = store.claim_next(worker_id="w", now=future)
+        assert claim is not None, "stranded processing row was not reclaimed"
+        claimed.append(claim.job_id)
+    assert set(claimed) == set(ids)
+
+    # Attempts-exhausted stranded rows now go through the dead-letter
+    # branch instead of staying processing forever.
+    exhausted = _enqueue(
+        store,
+        delivery_id="delivery-exhausted",
+        digest="e" * 64,
+        head_sha="b" * 40,
+        number=18,
+    )
+    conn = sqlite3.connect(store.path)
+    conn.execute(
+        "UPDATE review_jobs SET state = 'processing', attempt_count = 3, "
+        "lease_owner = 'dead', lease_token = 'tok', lease_until = NULL "
+        "WHERE job_id = ?",
+        (exhausted.job_id,),
+    )
+    conn.commit()
+    conn.close()
+    dead = []
+    assert (
+        store.claim_next(worker_id="w", now=future, max_attempts=3, dead_lettered=dead)
+        is None
+    )
+    assert [d.job_id for d in dead] == [exhausted.job_id]
+    conn = sqlite3.connect(store.path)
+    held = conn.execute(
+        "SELECT state FROM review_jobs WHERE job_id = ?", (exhausted.job_id,)
+    ).fetchone()
+    conn.close()
+    assert held == ("failed",)
