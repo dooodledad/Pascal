@@ -409,3 +409,22 @@ def test_write_rejects_non_str_content_1523(tmp_path, monkeypatch):
         assert cache.read("k") is None
     assert cache.write("k", "ok") is True
     assert cache.read("k") == "ok"
+
+
+def test_concurrent_cache_writes_same_key_never_corrupt_1309(tmp_path, monkeypatch):
+    """Concurrent chat() passes (#1309) can write the same cache key;
+    atomic temp+replace must leave a readable, complete entry."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    directory = tmp_path / "cache"
+    monkeypatch.setattr(cache, "cache_dir", lambda: directory)
+    key = "a" * 40
+
+    def write_and_read(n):
+        assert cache.write(key, f"value-{n}") is True
+        return cache.read(key)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        readings = list(pool.map(write_and_read, range(16)))
+    assert all(isinstance(r, str) and r.startswith("value-") for r in readings)
+    assert cache.read(key) in {f"value-{n}" for n in range(16)}

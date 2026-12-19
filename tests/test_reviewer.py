@@ -1484,14 +1484,18 @@ def test_per_file_mode_re_caps_union_at_max_comments(monkeypatch):
     but never re-capped the union, so two batches each returning their
     cap-1 top finding yielded 2 comments for a per-PR cap of 1."""
     batch_count = {"n": 0}
+    count_lock = __import__("threading").Lock()
 
     def fake_chat(messages, settings, prompt_version, **kwargs):
-        # Batch order follows _group_files_for_review: [[a,b],[c]].
         # Each batch returns exactly its own cap-1 top finding, valid
         # against that batch's added lines, so per-batch filtering
         # cannot collapse them — only the missing union re-cap can.
-        batch_count["n"] += 1
-        if batch_count["n"] == 1:
+        # Identify the batch by its unique patch marker rather than
+        # call order: batches run concurrently (#1309).
+        with count_lock:
+            batch_count["n"] += 1
+        payload = json.dumps(messages)
+        if "marker-b" in payload:
             return json.dumps(
                 [
                     {
@@ -1523,8 +1527,8 @@ def test_per_file_mode_re_caps_union_at_max_comments(monkeypatch):
     pr = _pr()
     pr["files"] = [
         {"path": "a.py", "patch": "@@ -9 +10 @@\n+x"},
-        {"path": "b.py", "patch": "@@ -19 +20 @@\n+y"},
-        {"path": "c.py", "patch": "@@ -29 +30 @@\n+z"},
+        {"path": "b.py", "patch": "@@ -19 +20 @@\n+marker-b"},
+        {"path": "c.py", "patch": "@@ -29 +30 @@\n+marker-c"},
     ]
     batches = reviewer._group_files_for_review(pr["files"])
     assert len(batches) >= 2  # premise: >1 batch, else cap multiplies nothing
@@ -2306,3 +2310,73 @@ def test_expert_categories_dedupes_duplicate_specialists_1538(monkeypatch):
     assert [(c.title, c.expert_origin) for c in out] == [("same bug", "correctness")]
     assert len(systems) == 3
     assert sum("specializing in CORRECTNESS" in s for s in systems) == 1
+
+
+def test_map_parallel_returns_results_in_input_order_1309():
+    import time
+
+    def slow(item):
+        # Earlier items finish last: result order must still be input order.
+        time.sleep(0.05 if item == 0 else 0.0)
+        return item * 10
+
+    assert reviewer._map_parallel(slow, [0, 1, 2, 3]) == [0, 10, 20, 30]
+
+
+def test_experts_passes_run_concurrently_1309(monkeypatch):
+    import threading
+
+    barrier = threading.Barrier(3, timeout=5)
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        # All three specialists must be in flight at once; a sequential
+        # loop breaks the barrier and fails the quorum.
+        barrier.wait()
+        system = messages[0]["content"]
+        if "specializing in CORRECTNESS" in system:
+            return _finding(10, "same bug", 0.9)
+        if "specializing in SECURITY" in system:
+            return _finding(10, "same bug", 0.85)
+        return "[]"
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    out = reviewer.review_pr(
+        _expert_pr(), _settings(pass_mode="experts", min_confidence=0.7)
+    )
+    assert [(c.title, c.expert_origin) for c in out] == [("same bug", "correctness")]
+
+
+def test_per_file_batches_run_concurrently_1309(monkeypatch):
+    import threading
+
+    barrier = threading.Barrier(2, timeout=5)
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        barrier.wait()
+        return "[]"
+
+    monkeypatch.setattr(
+        reviewer,
+        "_group_files_for_review",
+        lambda files: [[files[0]], [files[1]]],
+    )
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    pr = _pr()
+    pr["files"] = [
+        {"path": "a.py", "patch": "@@ -9 +10 @@\n+x"},
+        {"path": "b.py", "patch": "@@ -9 +10 @@\n+y"},
+    ]
+    assert reviewer.review_pr(pr, _settings(pass_mode="per_file")) == []
+
+
+def test_experts_spend_attempt_unsettled_propagates_1309(monkeypatch):
+    from engine.budget import SpendAttemptUnsettled
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        if "specializing in SECURITY" in messages[0]["content"]:
+            raise SpendAttemptUnsettled("a prior model call may be billed")
+        return _finding(10, "same bug", 0.9)
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    with pytest.raises(SpendAttemptUnsettled, match="may be billed"):
+        reviewer.review_pr(_expert_pr(), _settings(pass_mode="experts"))

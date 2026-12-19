@@ -1280,3 +1280,23 @@ def test_poll_oversized_success_body_fails_fast_1497(tmp_path, monkeypatch):
         batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=1800)
     assert reads["n"] == 1  # no re-download loop
     assert sleeps == []
+
+
+def test_concurrent_claim_creation_allows_only_one_owner_1309(tmp_path, monkeypatch):
+    """Concurrent chat() passes (#1309) racing for the same batch key
+    must not both submit: O_EXCL lets exactly one claim win."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    monkeypatch.chdir(tmp_path)
+
+    def claim(_):
+        return batch._create_claim(KEY, owner=batch._owner_identity(OR, None))
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(claim, range(16)))
+    assert sum(results) == 1
+    claim_path = tmp_path / "data" / "batch" / f"{KEY}.json"
+    assert claim_path.exists()
+    data = json.loads(claim_path.read_text())
+    assert data["custom_id"] == KEY
+    assert data["owner"] == f"{OR}|"

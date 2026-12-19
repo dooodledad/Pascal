@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import re
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 
 from .budget import SpendAttemptUnsettled
@@ -40,6 +41,24 @@ from .verify import VERIFY_PROMPT_VERSION, build_verify_messages
 logger = logging.getLogger(__name__)
 
 VALID_SEVERITIES = ("blocker", "major", "minor", "nit")
+
+# Bound on concurrent specialist/batch passes (#1309): independent
+# model calls run in parallel, but never unboundedly many at once.
+_MAX_PARALLEL_PASSES = 4
+
+
+def _map_parallel(fn, items):
+    """Run ``fn(item)`` on a small bounded pool, returning results in
+    input order (#1309). A single item runs inline without a thread."""
+    items = list(items)
+    workers = min(_MAX_PARALLEL_PASSES, len(items))
+    if workers <= 1:
+        return [fn(item) for item in items]
+    with ThreadPoolExecutor(
+        max_workers=workers, thread_name_prefix="review-pass"
+    ) as executor:
+        futures = [executor.submit(fn, item) for item in items]
+        return [future.result() for future in futures]
 
 
 def _first_wins_object(pairs: list[tuple[str, object]]) -> dict:
@@ -957,7 +976,8 @@ def review_pr_experts(pr: dict, settings: Settings, *, budget=None) -> list[Comm
 
     union: list[Comment] = []
     failures: list[Exception] = []
-    for category in categories:
+
+    def run_expert_pass(category: str):
         messages = build_messages_expert(
             pr.get("title", ""),
             pr.get("body") or "",
@@ -986,6 +1006,16 @@ def review_pr_experts(pr: dict, settings: Settings, *, budget=None) -> list[Comm
             raise
         except Exception as exc:  # noqa: BLE001 — one specialist down ≠ review down
             logger.warning("expert pass %s failed (%s)", category, type(exc).__name__)
+            return None, exc
+        return comments, None
+
+    # Specialists are independent calls (#1309): run them on a bounded
+    # pool but collect in category order so findings/failures stay
+    # deterministic. The pool exits only after all passes finish; a
+    # SpendAttemptUnsettled still propagates immediately.
+    results = _map_parallel(run_expert_pass, categories)
+    for comments, exc in results:
+        if exc is not None:
             failures.append(exc)
             continue
         union.extend(comments)
@@ -1039,8 +1069,13 @@ def review_pr_per_file(pr: dict, settings: Settings, *, budget=None) -> list[Com
         batch_budget = budget.for_batch(shares)
 
     all_comments = []
-    for batch in batches:
-        batch_comments = _review_files_batch(pr, batch, settings, budget=batch_budget)
+    # Batches are independent calls (#1309): run them on a bounded pool
+    # and concatenate results in batch order so the union stays
+    # deterministic. Exceptions surface in batch input order.
+    for batch_comments in _map_parallel(
+        lambda batch: _review_files_batch(pr, batch, settings, budget=batch_budget),
+        batches,
+    ):
         all_comments.extend(batch_comments)
 
     # Union + dedupe by (path, line), keeping highest confidence,
