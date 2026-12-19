@@ -6585,3 +6585,25 @@ def test_recent_jobs_surfaces_verify_skipped_1775(tmp_path):
     )
     rows = {r["number"]: r for r in store.recent_jobs(limit=2)}
     assert rows[18]["verify_skipped"] is False
+
+
+def test_review_metrics_skips_non_canonical_settled_money_spellings_1462(tmp_path):
+    """Regression #1462: review_metrics summed non-canonical money text
+    (1e2, +1.50, .5, 00.50, -0.00) as settled cost; only _money_text
+    output counts now."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    store.set_review_budget(job.job_id, "5")
+    store.reserve_attempt(job.job_id, "a1", "1")
+    store.settle_attempt(job.job_id, "a1", "0.20", details={})
+    conn = sqlite3.connect(store.path)
+    for bad in ("1e2", "1E+2", "+1.50", ".5", "5.", "00.50", "-0.00"):
+        conn.execute("UPDATE spend_attempts SET actual_usd = ?", (bad,))
+        conn.commit()
+        metrics = store.review_metrics()
+        assert metrics["cost_usd_total"] == "0", (bad, metrics["cost_usd_total"])
+    # Canonical spelling still sums.
+    conn.execute("UPDATE spend_attempts SET actual_usd = '0.20'")
+    conn.commit()
+    assert store.review_metrics()["cost_usd_total"] == "0.20"
+    conn.close()
