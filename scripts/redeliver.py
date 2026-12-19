@@ -19,6 +19,7 @@ import logging
 import os
 import sys
 import urllib.request
+from urllib.parse import quote
 
 from delivery.github import (
     GITHUB_API,
@@ -66,24 +67,30 @@ def redeliver_failed(app: GitHubApp, *, strict_listing: bool = False) -> int:
             raise ListingError("malformed delivery listing")
         logger.warning("redeliver: malformed delivery listing")
         return 0
-    # A redelivery keeps the guid: skip any guid that has succeeded once.
-    done = {
-        d.get("guid")
+    # #1433: validate row types before building sets/URLs. A non-str
+    # (unhashable) guid crashed pre-transport in the set comprehension,
+    # and a non-int/string id was interpolated raw into the endpoint
+    # path (traversal/bool/float). Malformed rows are skipped.
+    rows = [
+        d
         for d in deliveries
-        if isinstance(d, dict) and d.get("status") == "OK"
-    }
-    failed = {
-        d["guid"]: d["id"]
-        for d in reversed(deliveries)
         if isinstance(d, dict)
-        and d.get("guid") not in done
+        and isinstance(d.get("guid"), str)
         and d.get("guid")
-        and d.get("id") is not None
-    }
+        and isinstance(d.get("id"), int)
+        and not isinstance(d.get("id"), bool)
+        and d.get("id") > 0
+    ]
+    # A redelivery keeps the guid: skip any guid that has succeeded once.
+    done = {d["guid"] for d in rows if d.get("status") == "OK"}
+    failed = {d["guid"]: d["id"] for d in reversed(rows) if d["guid"] not in done}
     sent = 0
     for delivery_id in failed.values():
         try:
-            call(f"/app/hook/deliveries/{delivery_id}/attempts", method="POST")
+            call(
+                f"/app/hook/deliveries/{quote(str(delivery_id), safe='')}/attempts",
+                method="POST",
+            )
         except Exception as exc:  # noqa: BLE001 — continue with the remaining ones
             logger.warning(
                 "redeliver: delivery %s failed (%s)", delivery_id, type(exc).__name__
