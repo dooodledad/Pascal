@@ -3174,6 +3174,9 @@ class DeliveryWorker:
                 and isinstance(f.get("patch"), str)
                 and bool(f.get("patch"))
                 and file_path_key(f) is not None
+                # #1227: a removed file has no content at the head SHA;
+                # fetching it can only 404 and wastes a context slot.
+                and f.get("status") != "removed"
             )
 
         candidates = sorted(

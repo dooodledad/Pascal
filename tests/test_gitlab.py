@@ -226,6 +226,29 @@ def test_diffs_to_files_normalizes_non_string_filename():
     assert all(f["patch"] == "@@ -1 +1 @@\n+x" for f in files)
 
 
+def test_diffs_to_files_marks_deleted_file_as_removed_1227():
+    """Regression #1227: GitLab deleted_file maps to status=removed like
+    GitHub, so removed files do not take repo-context slots."""
+    files = GitLabClient._diffs_to_files(
+        [
+            {
+                "old_path": "old.py",
+                "new_path": "old.py",
+                "diff": "@@ -1 +0,0 @@\n-x\n",
+                "deleted_file": True,
+            },
+            {
+                "old_path": "keep.py",
+                "new_path": "keep.py",
+                "diff": "@@ -1 +1 @@\n-a\n+b\n",
+                "deleted_file": False,
+            },
+        ]
+    )
+    assert files[0]["status"] == "removed"
+    assert "status" not in files[1]
+
+
 def test_diffs_to_files_withheld_refusal_formats_sanitized_filename():
     """Regression #1951: the withheld-diff refusal used raw
     new_path/old_path with !r, so huge-int/deep-container paths escaped

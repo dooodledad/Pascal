@@ -283,6 +283,10 @@ class GitLabClient:
             else:
                 patch = ""
             record = {"filename": filename, "patch": patch}
+            if diff.get("deleted_file") is True:
+                # #1227: mirror GitHub's status so a removed file cannot
+                # take a repo-context slot the worker would 404 on.
+                record["status"] = "removed"
             if withheld:
                 if not mark_omitted:
                     raise ValueError(

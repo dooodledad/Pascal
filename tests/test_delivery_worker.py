@@ -2105,6 +2105,44 @@ def test_failed_job_log_names_the_raise_site_but_not_the_message(
     assert "secret-marker" not in caplog.text
 
 
+def test_removed_files_do_not_take_repo_context_slots(tmp_path):
+    """Regression #1227: deleted files have no content at head, so their
+    large patches must not consume the 20 repo-context slots."""
+    asked = []
+
+    class GH(RepoRulesGitHub):
+        def get_file_contents(self, repo, path, ref, installation_id):
+            asked.append(path)
+            return None
+
+    removed = [
+        {
+            "filename": f"old/f{i}.py",
+            "status": "removed",
+            "patch": "@@ -1,9 +0,0 @@\n" + "-x\n" * 9,
+        }
+        for i in range(25)
+    ]
+    changed = {
+        "filename": "src/app.py",
+        "status": "modified",
+        "patch": "@@ -1 +1 @@\n-a\n+b",
+    }
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, GH(files={}, listing=[])),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+
+    worker._add_repo_context(store.claim_next(worker_id="test"), removed + [changed])
+
+    assert asked == ["src/app.py"]
+
+
 def test_retry_backoff_clamps_a_stale_now_to_the_wall_clock(tmp_path):
     """Regression #1219 review: a `now` behind the wall clock must not set
     lease_until in the past and skip the backoff into a tight loop."""
