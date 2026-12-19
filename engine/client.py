@@ -344,13 +344,20 @@ def _call_route(
             base_url=route.base_url,
             api_key=route.api_key or "",
             model=model,
+            # #1540: the batch key is the logical request identity only
+            # (model/prompt/messages/route), NOT the ephemeral provider
+            # pin. A pin flip or catalog outage changes the resolved pin;
+            # keying by it made the new call miss the open claim and
+            # submit a second billed batch for the same request. The pin
+            # still travels as provider_only/claim owner (#983), so a
+            # flipped pin stands down via the cross-pin refusal rather
+            # than resubmitting, and reconcile files under the same key.
             custom_id=cache.cache_key(
                 model,
                 prompt_version,
                 settings.reasoning,
                 messages,
                 route=_route_cache_identity(route, model, settings.reasoning),
-                pin=(pin_slug if pin_slug is not None else (slug or "")),
             ),
             request_body=request_body,
             provider_only=only,
@@ -1791,19 +1798,34 @@ def chat(
                         member_pin = _pin_slug(route, member, settings, messages, None)
                     except Exception:  # noqa: BLE001 — catalog: unpinned
                         member_pin = ""
+                # Batch keys are pin-independent (#1540): sweep the
+                # logical key so a filed batch answer is found after a
+                # pin flip (and before any over-cap send gate).
+                cache_pin = "" if member.endswith(":batch") else member_pin
                 try:
-                    hit = cache.read(
-                        cache.cache_key(
-                            member,
-                            prompt_version,
-                            settings.reasoning,
-                            messages,
-                            route=_route_cache_identity(
-                                route, member, settings.reasoning
-                            ),
-                            pin=member_pin,
-                        )
+                    cache_key = cache.cache_key(
+                        member,
+                        prompt_version,
+                        settings.reasoning,
+                        messages,
+                        route=_route_cache_identity(route, member, settings.reasoning),
+                        pin=cache_pin,
                     )
+                    hit = cache.read(cache_key)
+                    if (
+                        hit is not None
+                        and member.endswith(":batch")
+                        and not batch.cached_owner_allows(
+                            cache_key,
+                            route.base_url,
+                            [member_pin] if member_pin else None,
+                        )
+                    ):
+                        # The pin-independent batch key can hold an answer
+                        # another provider produced; never serve it across
+                        # pins (#1540 Pascal review) — fall through so the
+                        # send path raises the #983 cross-pin refusal.
+                        hit = None
                 except cache.UnkeyableMessages:
                     # Hostile messages (#1243): unkeyable input is a
                     # cache miss, never a chat()-killing crash — the
@@ -1877,6 +1899,12 @@ def chat(
             # (_recover_budgeted_response), which never touches this
             # cache; unkeyable messages simply never cache (#1243).
             write_pin = sweep_pin or _pin_slug(route, model, settings, messages, slug)
+            if model.endswith(":batch"):
+                # Consistent with the sweep and the batch ledger (#1540):
+                # batch answers live at the pin-independent logical key;
+                # `batch.cached_owner_allows` enforces the producing pin
+                # on every read instead of keying by the ephemeral pin.
+                write_pin = ""
             try:
                 cache.write(
                     cache.cache_key(

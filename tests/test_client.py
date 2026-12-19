@@ -867,6 +867,7 @@ def test_batch_winner_goes_through_the_batch_api(tmp_path, monkeypatch):
     assert calls["model"] == "m/x:batch"
     assert calls["provider_only"] == ["Anthropic"]  # pin from ranking
     assert calls["wait_s"] == 1800.0  # default budget
+    # #1540: batch identity is pin-independent; the pin rides provider_only.
     assert calls["custom_id"] == cache.cache_key(
         "m/x:batch",
         "v1",
@@ -875,7 +876,7 @@ def test_batch_winner_goes_through_the_batch_api(tmp_path, monkeypatch):
         route=client_mod._route_cache_identity(
             _group_route(["m/x", "m/x:batch"]), "m/x:batch", None
         ),
-        pin="Anthropic",
+        pin="",
     )
     assert cache.read(calls["custom_id"]) == "batch-answer"  # filed + cached
 
@@ -1560,3 +1561,80 @@ def test_spend_details_coerces_float_token_counts_1465():
     assert details["completion_tokens"] is None
     assert details["attestation_valid"] is False
     json.dumps(details)
+
+
+def test_batch_custom_id_is_pin_independent_across_pin_flip_1540(tmp_path, monkeypatch):
+    """Regression #1540: batch identity was keyed by the ephemeral
+    catalog pin, so a pin flip between submit and poll/reconcile made
+    the new call miss the open claim and submit a duplicate billed
+    batch. custom_id must stay the same; the pin stays in provider_only."""
+    monkeypatch.chdir(tmp_path)
+    _install_fake_openai(monkeypatch, {})
+    monkeypatch.setattr(client_mod.batch, "reconcile", lambda *a, **kw: [])
+    state = {"pin": "SlugA"}
+    seen = []
+
+    def fake_batch_call(**kw):
+        seen.append(kw)
+        if len(seen) == 1:
+            raise batch.BatchPendingError("claim kept")
+        return "batch-answer"
+
+    monkeypatch.setattr(client_mod.batch, "call", fake_batch_call)
+    monkeypatch.setattr(
+        client_mod.providers,
+        "provider_pin",
+        lambda *a, **kw: {
+            "provider": {"only": [state["pin"]], "allow_fallbacks": False}
+        },
+    )
+    msgs = [{"role": "user", "content": "hi"}]
+    routes = (_group_route(["m/x:batch"]),)
+    with pytest.raises(batch.BatchPendingError):
+        client_mod.chat(msgs, _settings(routes=routes), "v1")
+    state["pin"] = "SlugB"
+    assert client_mod.chat(msgs, _settings(routes=routes), "v1") == "batch-answer"
+    assert len(seen) == 2
+    assert seen[0]["custom_id"] == seen[1]["custom_id"]
+    assert seen[0]["provider_only"] == ["SlugA"]
+    assert seen[1]["provider_only"] == ["SlugB"]
+
+
+def test_batch_filed_answer_is_swept_after_pin_flip_1540(tmp_path, monkeypatch):
+    """Regression #1540 (Pascal review): a batch answer filed under pin A
+    keeps the pin-independent key, but the member sweep must not serve
+    it to a caller pinned to provider B. The sweep gates on the recorded
+    producing pin and falls through to the #983 cross-pin refusal
+    instead of serving another provider's answer or resubmitting."""
+    monkeypatch.chdir(tmp_path)
+    _install_fake_openai(monkeypatch, {})
+    monkeypatch.setattr(client_mod.batch, "reconcile", lambda *a, **kw: [])
+    state = {"pin": "SlugA"}
+    calls = []
+    base_url = str(_group_route(["m/x:batch"]).base_url)
+
+    def fake_batch_call(**kw):
+        calls.append(kw)
+        if len(calls) == 1:
+            cache.write(kw["custom_id"], "batch-answer")
+            client_mod.batch._record_cached_owner(kw["custom_id"], f"{base_url}|SlugA")
+            return "batch-answer"
+        raise client_mod.batch.BatchError("refusing cross-pin reuse")
+
+    monkeypatch.setattr(client_mod.batch, "call", fake_batch_call)
+    monkeypatch.setattr(
+        client_mod.providers,
+        "provider_pin",
+        lambda *a, **kw: {
+            "provider": {"only": [state["pin"]], "allow_fallbacks": False}
+        },
+    )
+    msgs = [{"role": "user", "content": "hi"}]
+    routes = (_group_route(["m/x:batch"]),)
+    assert client_mod.chat(msgs, _settings(routes=routes), "v1") == "batch-answer"
+    state["pin"] = "SlugB"
+    with pytest.raises(client_mod.batch.BatchError, match="cross-pin"):
+        client_mod.chat(msgs, _settings(routes=routes), "v1")
+    # The sweep did not return SlugA's cached answer to SlugB; the send
+    # path was reached (and refused) instead.
+    assert len(calls) == 2
