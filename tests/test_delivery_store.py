@@ -6585,3 +6585,60 @@ def test_recent_jobs_surfaces_verify_skipped_1775(tmp_path):
     )
     rows = {r["number"]: r for r in store.recent_jobs(limit=2)}
     assert rows[18]["verify_skipped"] is False
+
+
+def test_rearm_review_post_rejects_wrong_token_state_and_expired_434(tmp_path):
+    """Regression #434: rearm_review_post must require the owning lease
+    token, a posting result, a processing job, and a live lease."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    store.save_review_result(job.job_id, "marker-1", {"comments": []})
+    claim = store.claim_next(worker_id="worker-a", now=100.0, lease_seconds=10.0)
+    assert claim is not None and claim.job_id == job.job_id
+    assert store.begin_review_post(job.job_id, "marker-1") is True
+    assert store.get_review_result(job.job_id)["state"] == "posting"
+
+    # Wrong lease token: refused, result stays posting.
+    assert (
+        store.rearm_review_post(
+            job.job_id, "marker-1", "WRONG-TOKEN", now=105.0, retry_after_s=5.0
+        )
+        is False
+    )
+    assert store.get_review_result(job.job_id)["state"] == "posting"
+
+    # Correct token but expired lease (lease_until == 110): refused.
+    assert (
+        store.rearm_review_post(
+            job.job_id, "marker-1", claim.lease_token, now=110.0, retry_after_s=5.0
+        )
+        is False
+    )
+    assert store.get_review_result(job.job_id)["state"] == "posting"
+
+    # Not in posting state: a ready result cannot be rearmed.
+    job2 = _enqueue(store, delivery_id="delivery-2", number=18)
+    store.save_review_result(job2.job_id, "marker-2", {"comments": []})
+    claim2 = store.claim_next(worker_id="worker-b", now=100.0, lease_seconds=10.0)
+    assert claim2 is not None and claim2.job_id == job2.job_id
+    assert (
+        store.rearm_review_post(
+            job2.job_id, "marker-2", claim2.lease_token, now=105.0, retry_after_s=5.0
+        )
+        is False
+    )
+
+    # Control: owning token, posting state, live lease rearms and defers.
+    assert (
+        store.rearm_review_post(
+            job.job_id, "marker-1", claim.lease_token, now=105.0, retry_after_s=5.0
+        )
+        is True
+    )
+    assert store.get_review_result(job.job_id)["state"] == "ready"
+    # Lease deferred to 110; still live at 109, expired at 110.
+    assert store.claim_next(worker_id="worker-c", now=109.0, lease_seconds=10.0) is None
+    assert (
+        store.claim_next(worker_id="worker-c", now=110.0, lease_seconds=10.0)
+        is not None
+    )
