@@ -952,6 +952,14 @@ def _meets_fail_threshold(comments: list[Comment], fail_on: str | None) -> bool:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # #1486: valid Unicode findings must not crash under an ascii stdout
+    # locale (cron/CI with LANG=C) after the billed review has already
+    # run. Guarded because pytest capsys and embedded runs may replace
+    # sys.stdout with a stream that has no reconfigure().
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except (AttributeError, ValueError):
+        pass
     parser = argparse.ArgumentParser(
         prog="review",
         description="Review a git diff locally with Pascal before pushing.",
