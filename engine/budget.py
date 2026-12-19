@@ -138,15 +138,32 @@ class ReviewBudget:
             raise RpcBudgetExceeded(
                 f"request bound ${amount} exceeds per-RPC cap ${self.max_rpc_cost_usd}"
             )
-        return self.ledger.reserve_attempt(
-            self.job_id,
-            attempt_id,
-            amount,
-            request_fingerprint=request_fingerprint,
-        )
+        try:
+            return self.ledger.reserve_attempt(
+                self.job_id,
+                attempt_id,
+                amount,
+                request_fingerprint=request_fingerprint,
+            )
+        except Exception as exc:
+            # #1372: the store's UnresolvedSpendAttempt ("settle before
+            # retry or fallback") must not escape untranslated into chat's
+            # per-route fallback (which would try the next route) or the
+            # worker's generic retry path. Match by name to keep the
+            # engine layer free of store imports (same pattern as settle).
+            if type(exc).__name__ == "UnresolvedSpendAttempt":
+                raise SpendAttemptUnsettled(str(exc), recoverable=False) from exc
+            raise
 
     def request_response(self, request_fingerprint: str) -> str | None:
-        return self.ledger.request_response(self.job_id, request_fingerprint)
+        try:
+            return self.ledger.request_response(self.job_id, request_fingerprint)
+        except Exception as exc:
+            # #1372: same translation as reserve — a still-unresolved
+            # attempt is a typed terminal refusal, not a fallback trigger.
+            if type(exc).__name__ == "UnresolvedSpendAttempt":
+                raise SpendAttemptUnsettled(str(exc), recoverable=False) from exc
+            raise
 
     def settle(self, attempt_id: str, actual_charge: Decimal, *, details: dict) -> bool:
         """Settle one attempt. A post-commit breach surfaces as
