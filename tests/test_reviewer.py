@@ -2276,3 +2276,40 @@ def test_parse_findings_v7_rejects_quote_spanning_blob_seam_1506():
     assert seam == []
     real = reviewer.parse_findings_v7(json.dumps(finding("lineA-tail")), pr)
     assert [d["evidence_quote"] for d in real] == ["lineA-tail"]
+
+
+def test_to_comment_drops_contentless_finding_with_whitespace_suggestion_2629():
+    """Regression #2629: a blank title/body finding whose only content
+    is a whitespace-only suggestion must be dropped, not kept alive to
+    post a bare header after the emitter drops the suggestion."""
+    c = reviewer.to_comment(
+        {
+            "path": "a.py",
+            "line": 1,
+            "severity": "blocker",
+            "category": "correctness",
+            "title": "",
+            "body": "",
+            "confidence": 0.99,
+            "suggestion": "   ",
+        }
+    )
+    assert c is None
+
+
+def test_to_comment_keeps_indented_nonblank_suggestion_2629():
+    """Whitespace-only normalization must not strip meaningful leading
+    indentation from a real replacement."""
+    c = reviewer.to_comment(
+        {
+            "path": "a.py",
+            "line": 1,
+            "severity": "major",
+            "title": "T",
+            "body": "B",
+            "confidence": 0.9,
+            "suggestion": "    return x",
+        }
+    )
+    assert c is not None
+    assert c.suggestion == "    return x"
