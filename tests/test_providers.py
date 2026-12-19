@@ -2431,3 +2431,20 @@ def test_estimate_prompt_tokens_parts_count_utf8_bytes_2401():
     assert (
         providers.estimate_prompt_tokens([{"role": "user", "content": parts}]) == 3010
     )
+
+
+def test_bounded_cache_refresh_moves_entry_to_end_1421():
+    """Regression #1421: updating an existing key kept its original dict
+    position, so the just-refreshed entry was evicted as 'oldest' on the
+    next overflow while stale entries survived. Refreshing moves it to
+    the end (most recent)."""
+    cache_dict: dict = {}
+    for i in range(4):
+        providers._bounded_cache_put(cache_dict, f"k{i}", (float(i), []), 4)
+    # Refresh the oldest key k0 — it is now the freshest (ts 9).
+    providers._bounded_cache_put(cache_dict, "k0", (9.0, []), 4)
+    providers._bounded_cache_put(cache_dict, "k5", (5.0, []), 4)
+    assert len(cache_dict) == 4
+    assert "k0" in cache_dict and cache_dict["k0"] == (9.0, [])
+    assert "k1" not in cache_dict  # true least-recently-refreshed evicted
+    assert {"k2", "k3", "k5"} <= set(cache_dict)
