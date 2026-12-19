@@ -382,6 +382,10 @@ def call(
     chat-completions shape; it must NOT set ``model`` (it inherits the
     batch-level value) or ``stream`` (rejected in batch).
     """
+    # #1354: validate the wait budget before any submit/claim I/O — an
+    # unvalidated str/huge-int wait_s previously crashed at the deadline
+    # addition after the billed submit had already been persisted.
+    wait_s = providers._validate_deadline(wait_s, "wait_s")
     # Reject str/bytes pins before iteration (#865): list("Slug")
     # would submit the pin char-by-char. Fail before any submit.
     if isinstance(provider_only, (str, bytes)):
