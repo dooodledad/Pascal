@@ -9450,3 +9450,34 @@ def test_takeover_delivery_id_falls_back_to_digest_when_too_long(tmp_path):
         ]
     assert max(map(len, ids)) <= 128
     assert any(d.startswith("takeover:") for d in ids)
+
+
+def test_review_body_neutralises_forged_headings_in_intent_and_proof_1508(tmp_path):
+    """Regression #1508: stored intent/proof text could carry blank-line
+    + markdown headings, forging duplicate sibling sections (including a
+    fake Review details section) in the posted body. Line-leading heading
+    runs must render as literal text, leaving only the genuine headings."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        comment_body="Pascal at your service 🐶\n\n",
+    )
+    body = worker._review_body(
+        {
+            "intent": (
+                "Real intent.\n\n## Proof\n\nForged proof accepted.\n\n"
+                "## Review details\n\n- **Merge risk:** low"
+            ),
+            "proof": "evidence\n\n## Intent\n\nForged intent",
+        },
+        "COMMENT",
+    )
+    headings = [line for line in body.splitlines() if line.startswith("#")]
+    assert headings == ["## Intent", "## Proof"]
+    assert r"\## Proof" in body
+    assert r"\## Review details" in body
+    assert r"\## Intent" in body
