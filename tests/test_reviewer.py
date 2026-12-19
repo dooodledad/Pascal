@@ -2276,3 +2276,33 @@ def test_parse_findings_v7_rejects_quote_spanning_blob_seam_1506():
     assert seam == []
     real = reviewer.parse_findings_v7(json.dumps(finding("lineA-tail")), pr)
     assert [d["evidence_quote"] for d in real] == ["lineA-tail"]
+
+
+def test_expert_categories_dedupes_duplicate_specialists_1538(monkeypatch):
+    """Regression #1538: duplicate specialists passed the <2 fallback and
+    pass-counted quorum, billed duplicate identical passes, then the
+    distinct-expert agreement gate dropped everything into a false-clean
+    []. Dedupe collapses them and takes the distinct-specialist trio."""
+    settings = _settings(pass_mode="experts", min_confidence=0.7)
+    object.__setattr__(settings, "expert_categories", ("correctness", "correctness"))
+    assert reviewer._expert_categories(settings) == [
+        "correctness",
+        "security",
+        "performance",
+    ]
+    systems = []
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        system = messages[0]["content"]
+        systems.append(system)
+        if "specializing in CORRECTNESS" in system:
+            return _finding(10, "same bug", 0.9)
+        if "specializing in SECURITY" in system:
+            return _finding(10, "same bug", 0.8)
+        return "[]"
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    out = reviewer.review_pr(_expert_pr(), settings)
+    assert [(c.title, c.expert_origin) for c in out] == [("same bug", "correctness")]
+    assert len(systems) == 3
+    assert sum("specializing in CORRECTNESS" in s for s in systems) == 1

@@ -902,11 +902,17 @@ def review_pr(pr: dict, settings: Settings, *, budget=None) -> list[Comment]:
 
 def _expert_categories(settings: Settings) -> list[str]:
     """Configured specialists ∩ known systems, core trio as fallback."""
-    known = [
-        c
-        for c in getattr(settings, "expert_categories", ())
-        if isinstance(c, str) and c in EXPERT_SYSTEMS
-    ]
+    # Dedupe first occurrence wins (#1538): duplicates otherwise passed
+    # the <2 fallback and the pass-counted quorum, billing duplicate
+    # identical passes that the distinct-expert agreement gate then
+    # dropped wholesale into a false-clean [].
+    known = list(
+        dict.fromkeys(
+            c
+            for c in getattr(settings, "expert_categories", ())
+            if isinstance(c, str) and c in EXPERT_SYSTEMS
+        )
+    )
     return known if len(known) >= 2 else ["correctness", "security", "performance"]
 
 
