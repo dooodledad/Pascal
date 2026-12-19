@@ -467,14 +467,27 @@ def call(
                 f"batch submit rejected (HTTP {status}): {json.dumps(body)[:200]}"
             )
         batch_id = _batch_of(body).get("id") if body else None
-        if status != 202 or not batch_id:
-            # 5xx or a body without an id: the batch may exist — keep the
-            # claim and let the chain answer this request.
-            raise BatchError(f"batch submit returned HTTP {status} without a usable id")
+        usable_id = isinstance(batch_id, str) and bool(batch_id)
+        if status not in (200, 201, 202) or not usable_id:
+            # 200/201 are OR-compatible acceptances of a created batch
+            # (#1537): accept them when a usable string id was returned,
+            # record and poll it as with 202. Other statuses, or a body
+            # without a usable string id, may still have created a batch
+            # — keep the claim and let the chain answer this request.
+            # Include any returned id so an operator can recover the
+            # created batch without resubmitting.
+            detail = (
+                f" (returned id: {_safe_id(batch_id)[:200]})"
+                if batch_id is not None
+                else ""
+            )
+            raise BatchError(
+                f"batch submit returned HTTP {status} without a usable id{detail}"
+            )
         try:
             _record(custom_id, batch_id, owner)
         except OSError as e:
-            # The submit SUCCEEDED (202) — this id is the only handle
+            # The submit SUCCEEDED (2xx) — this id is the only handle
             # to a billed batch. Log it at error level and carry it
             # in the ambiguous-fate BatchError so it survives even if
             # logs are lost (#657). The claim file stays with a null
