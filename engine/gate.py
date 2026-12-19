@@ -409,7 +409,9 @@ def filter_expert_agreement(
         raise ValueError("min_experts must be a positive integer")
     comments = [c for c in comments if is_well_formed(c)]
     if min_experts == 1:
-        return list(comments)
+        # #1441: keep the qualify-then-dedupe composition every other
+        # branch maintains; the raw early return emitted duplicates.
+        return dedupe(list(comments))
 
     def _attributed(c: Comment) -> bool:
         # A non-str expert_origin (list/dict/int/mixed) is malformed:
