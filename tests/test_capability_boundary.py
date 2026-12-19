@@ -927,3 +927,15 @@ def test_ci_smoke_healthz_curls_bypass_proxy():
     assert curls, "expected at least one CI smoke healthz curl"
     for line in curls:
         assert '--noproxy "127.0.0.1"' in line, line
+
+
+def test_pytest_records_test_durations_1318():
+    """Regression #1318: pytest's durations were never recorded — no
+    --durations in pytest.ini addopts and no CI summary — so slow-test
+    regressions were invisible until manual audits. Both must be wired
+    so every run surfaces the slowest tests."""
+    ini = (ROOT / "pytest.ini").read_text(encoding="utf-8")
+    assert "--durations=25" in ini
+    ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert "GITHUB_STEP_SUMMARY" in ci
+    assert "pytest-output.txt" in ci

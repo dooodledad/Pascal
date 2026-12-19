@@ -46,6 +46,10 @@ Run the full suite:
 unset PYTHONPATH && .venv/bin/python -m pytest -q
 ```
 
+The 25 slowest tests are printed at the end of every run (`--durations=25`
+in `pytest.ini`, also summarized in the CI job summary) so slow-test
+regressions stay visible.
+
 Key test modules:
 - `tests/test_delivery_*.py` — webhook, worker, GitHub API, payload, store
 - `tests/test_reviewer.py` — parse robustness, gate integration

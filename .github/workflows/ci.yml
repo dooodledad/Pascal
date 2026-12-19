@@ -73,4 +73,16 @@ jobs:
       - run: pip install -r requirements-dev.txt
       - name: Run tests
         # Pascal engine + delivery suite (offline: fakes/mocks only).
-        run: python -m pytest -q
+        # Tee the output so the --durations table can be summarized below.
+        run: python -m pytest -q | tee pytest-output.txt
+      - name: Summarize slowest tests
+        # #1318: record the slowest-test durations in the job summary on
+        # every run so suite wall-clock regressions are visible in CI.
+        if: always()
+        run: |
+          {
+            echo "### Slowest tests"
+            echo '```'
+            sed -n '/slowest .* durations/,$p' pytest-output.txt | head -40 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
