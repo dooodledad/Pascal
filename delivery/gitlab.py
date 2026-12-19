@@ -31,6 +31,7 @@ import logging
 import re
 import sqlite3
 import urllib.error
+import urllib.parse
 import urllib.request
 from urllib.parse import quote, urlencode
 
@@ -64,7 +65,29 @@ class GitLabClient:
         # #2233: validation stripped surrounding whitespace but the raw
         # token was stored, sending `PRIVATE-TOKEN: <tok>\n` in the
         # request headers (InvalidHeader / 401). Store the trimmed form.
-        self._token = token.strip()
+        trimmed = token.strip()
+        # #1360: interior whitespace/control chars, non-latin-1 chars
+        # (e.g. lone surrogates) and NULs poison every request with a
+        # deferred ValueError/UnicodeEncodeError. Fail at construction.
+        if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in trimmed):
+            raise ValueError("GitLab token contains invalid characters")
+        try:
+            trimmed.encode("latin-1")
+        except UnicodeEncodeError as exc:
+            raise ValueError("GitLab token contains invalid characters") from exc
+        if not isinstance(base_url, str):
+            raise ValueError("GitLab base_url must be an http(s) URL")
+        parsed_base = urllib.parse.urlsplit(base_url)
+        if (
+            parsed_base.scheme not in ("http", "https")
+            or not parsed_base.netloc
+            or parsed_base.query
+            or parsed_base.fragment
+        ):
+            raise ValueError(
+                "GitLab base_url must be an http(s) URL without query or fragment"
+            )
+        self._token = trimmed
         self._base = base_url.rstrip("/")
         self._timeout_s = float(timeout_s)
         self._opener = urllib.request.build_opener(_NoRedirectHandler())
