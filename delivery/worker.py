@@ -1220,6 +1220,38 @@ class DeliveryWorker:
             self._last_reconcile_at = self._reconcile_failed_at(now)
             logger.warning("reconciliation sweep skipped (%s)", exc)
             return
+        # #1780: also discover repos the app is installed on with ZERO
+        # ledger history (fresh install whose first webhook was lost).
+        # GitHub-only (JWT app endpoints); GitLab stays ledger-bounded.
+        # A discovery failure degrades to the ledger repos, never fails
+        # the sweep.
+        discover = getattr(self.github, "list_installation_repos", None)
+        if discover is not None:
+            try:
+                discovered = discover()
+            except Exception as exc:  # noqa: BLE001 — fall back to ledger repos
+                logger.warning(
+                    "reconciliation repo discovery failed (%s); using ledger repos",
+                    exc,
+                )
+                discovered = []
+            if isinstance(discovered, list):
+                seen = set(known)
+                merged = list(known)
+                for pair in discovered:
+                    if (
+                        isinstance(pair, tuple)
+                        and len(pair) == 2
+                        and isinstance(pair[0], str)
+                        and pair[0]
+                        and not isinstance(pair[1], bool)
+                        and isinstance(pair[1], int)
+                        and pair[1] > 0
+                        and pair not in seen
+                    ):
+                        seen.add(pair)
+                        merged.append(pair)
+                known = merged
         # #1783: PASCAL_ALLOWED_INSTALLATIONS is enforced at webhook intake,
         # and the sweep must honor the same boundary — a de-listed
         # installation's repos are skipped before listing/enqueueing so the
