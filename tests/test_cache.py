@@ -81,13 +81,14 @@ def test_write_directory_destination_degrades_without_raising(tmp_path, monkeypa
     cache.write("a" * 40, "hello")
     assert not list(tmp_path.glob(".*.tmp"))
     # Control: a normal entry still writes and reads.
-    cache.write("other", "world")
-    assert cache.read("other") == "world"
+    other_key = "b" * 40
+    cache.write(other_key, "world")
+    assert cache.read(other_key) == "world"
     # Unwritable destination: a regular file where the cache dir belongs.
     blocker = tmp_path / "not-a-dir"
     blocker.write_text("x")
     monkeypatch.setenv("REVIEW_CACHE_DIR", str(blocker))
-    cache.write("k", "v")
+    cache.write("c" * 40, "v")
 
 
 def test_dotenv_values_take_effect_after_import(tmp_path, monkeypatch):
@@ -110,9 +111,10 @@ def test_dotenv_values_take_effect_after_import(tmp_path, monkeypatch):
         load_dotenv()
         assert cache.cache_dir() == target
         assert cache.max_cache_files() == 7
-        cache.write("k-dotenv", "v")
-        assert cache.read("k-dotenv") == "v"
-        assert (target / "k-dotenv.json").exists()
+        dotenv_key = "d" * 40
+        cache.write(dotenv_key, "v")
+        assert cache.read(dotenv_key) == "v"
+        assert (target / f"{dotenv_key}.json").exists()
     finally:
         for key, value in saved.items():
             if value is None:
@@ -182,22 +184,25 @@ def test_write_prune_never_evicts_just_written_entry(tmp_path, monkeypatch):
         # sorts oldest and used to be the eviction victim.
         os.utime(p, (2_000_000_000, 2_000_000_000))
 
-    cache.write("newkey", "hello")
+    newkey = "d" * 40
+    cache.write(newkey, "hello")
 
-    assert (tmp_path / "newkey.json").exists()
-    assert cache.read("newkey") == "hello"
+    assert (tmp_path / f"{newkey}.json").exists()
+    assert cache.read(newkey) == "hello"
 
 
 def test_read_directory_entry_is_a_miss(tmp_path, monkeypatch):
     """#180: an entry path that is a directory (or otherwise unreadable)
     is a cache miss instead of raising out of read()."""
     monkeypatch.setenv("REVIEW_CACHE_DIR", str(tmp_path))
-    (tmp_path / "dirkey.json").mkdir()
-    assert cache.read("dirkey") is None
+    dirkey = "e" * 40
+    (tmp_path / f"{dirkey}.json").mkdir()
+    assert cache.read(dirkey) is None
     # Control: missing key stays a miss and a regular entry still reads.
-    assert cache.read("missing") is None
-    cache.write("good", "hello")
-    assert cache.read("good") == "hello"
+    assert cache.read("f" * 40) is None
+    goodkey = "1" * 40
+    cache.write(goodkey, "hello")
+    assert cache.read(goodkey) == "hello"
 
 
 def test_write_fsyncs_parent_directory_after_replace(tmp_path, monkeypatch):
@@ -211,10 +216,11 @@ def test_write_fsyncs_parent_directory_after_replace(tmp_path, monkeypatch):
         return real_fsync(fd)
 
     monkeypatch.setattr(os, "fsync", spy)
-    cache.write("abc123", "hello")
+    fsync_key = "2" * 40
+    cache.write(fsync_key, "hello")
     # File fsync + directory fsync = at least 2 calls.
     assert len(seen) >= 2
-    assert cache.read("abc123") == "hello"
+    assert cache.read(fsync_key) == "hello"
 
 
 def test_prune_protected_entry_does_not_consume_an_eviction_slot(tmp_path):
@@ -357,6 +363,20 @@ def test_cache_key_shared_dag_hits_visit_budget_fast_1277():
     assert cache.cache_key("m", "v1", None, [{"content": [shared, shared]}]) == (
         cache.cache_key("m", "v1", None, [{"content": [["x"], ["x"]]}])
     )
+
+
+def test_cache_read_write_reject_non_40_hex_keys_1296(tmp_path, monkeypatch):
+    """Regression #1296: read/write validate the 40-hex ownership rule
+    at the module boundary before touching the filesystem."""
+    monkeypatch.setenv("REVIEW_CACHE_DIR", str(tmp_path))
+    valid = "a" * 40
+    cache.write(valid, "ok")
+    for bad in ("../evil", "../../etc/passwd", "abc123", "A" * 40, "g" * 40, "a" * 39):
+        assert cache.read(bad) is None
+        with pytest.raises(ValueError):
+            cache.write(bad, "x")
+    assert cache.read(valid) == "ok"
+    assert sorted(p.name for p in tmp_path.iterdir()) == [f"{valid}.json"]
 
 
 def test_cache_key_seed_has_no_field_boundary_collisions():
