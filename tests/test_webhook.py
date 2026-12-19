@@ -749,3 +749,35 @@ def test_non_ascii_signature_is_rejected_with_401(tmp_path):
         401,
         {"status": "invalid_signature"},
     )
+
+
+def test_comment_user_without_login_is_ignored_1442(tmp_path):
+    """Regression #1442: type=="User" with a missing/non-string/empty
+    login queued a command with actor=None; it must be ignored like every
+    other malformed user shape, while a real User+login still queues."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    cases = [
+        {"type": "User"},
+        {"type": "User", "login": None},
+        {"type": "User", "login": 123},
+        {"type": "User", "login": ["alice"]},
+        {"type": "User", "login": ""},
+        {"type": "User", "login": "   "},
+    ]
+    for i, user in enumerate(cases):
+        payload = _comment_payload()
+        payload["comment"]["user"] = user
+        headers, raw = _request(payload, delivery=f"nologin-{i}", event="issue_comment")
+        assert handle_webhook(headers, raw, SECRET, store) == (
+            202,
+            {"status": "ignored"},
+        ), user
+    assert store.pending_commands() == []
+    headers, raw = _request(
+        _comment_payload(), delivery="login-ok", event="issue_comment"
+    )
+    assert handle_webhook(headers, raw, SECRET, store) == (
+        202,
+        {"status": "command_queued"},
+    )
+    assert [c["actor"] for c in store.pending_commands()] == ["alice"]

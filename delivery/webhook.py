@@ -398,6 +398,12 @@ def _handle_comment_event(
     # untrusted noise rather than a command with actor=None.
     if not isinstance(user, dict) or user.get("type") != "User":
         return _response(202, "ignored")
+    # #1442: a type=="User" record without a non-empty string login is an
+    # unrecognized shape — default-deny like #703 instead of queueing a
+    # command with actor=None (an anonymous review-spend trigger).
+    login = user.get("login")
+    if not isinstance(login, str) or not login.strip():
+        return _response(202, "ignored")
     # #1919: require the commenter to be associated with the repo
     # (owner/member/collaborator). The payload's author_association is
     # present on both issue_comment and pull_request_review_comment
@@ -456,7 +462,7 @@ def _handle_comment_event(
         )
         return _response(400, "invalid_payload")
 
-    actor = user.get("login") if isinstance(user, dict) else None
+    actor = login.strip()
     source_comment_id = comment.get("id")
     try:
         command_id = store.record_command(
