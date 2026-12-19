@@ -580,3 +580,16 @@ def test_fetch_linked_issues_multibyte_shrink_terminates_2094():
             assert fetched and fetched[0]["title"]
         for entry in fetched:
             assert _utf8_len(json.dumps(entry, ensure_ascii=False)) <= total_chars
+
+
+def test_fetch_linked_issues_non_iterable_numbers_container_1439():
+    """Regression #1439: a non-iterable numbers container (int/None/
+    object/str/bytes) degrades to [] instead of raising raw TypeError."""
+
+    class FakeGitHub:
+        def get_issue(self, repo, number, installation_id):
+            raise AssertionError("must not fetch for a non-container")
+
+    github = FakeGitHub()
+    for bad in (123, None, object(), "12", b"12"):
+        assert fetch_linked_issues(github, "o/r", bad, 1) == []
