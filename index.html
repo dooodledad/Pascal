@@ -40,6 +40,7 @@ html{scroll-behavior:smooth}
 body{margin:0;background-color:var(--bg);color:var(--ink);font:400 17px/1.6 var(--sans);-webkit-font-smoothing:antialiased}
 a{color:inherit}
 :focus-visible{outline:2px solid var(--accent);outline-offset:3px;border-radius:4px}
+section:focus{outline:none}
 .wrap{max-width:1080px;margin:0 auto;padding:0 24px}
 code,pre,.mono{font-family:var(--mono)}
 
@@ -162,7 +163,7 @@ footer a:hover{color:var(--ink)}
       </figure>
     </div>
 
-    <section id="why">
+    <section id="why" tabindex="-1">
       <h2>Built to be quiet and right</h2>
       <p class="sub">Most review bots comment on everything. Pascal checks each finding before it reaches your PR.</p>
       <ul class="features">
@@ -175,7 +176,7 @@ footer a:hover{color:var(--ink)}
       </ul>
     </section>
 
-    <section id="how">
+    <section id="how" tabindex="-1">
       <h2>How a review happens</h2>
       <p class="sub">From pull request to comment in five steps. Reviews start in dry-run mode, so nothing is posted until you turn it on.</p>
       <ol class="flow">
@@ -191,7 +192,7 @@ footer a:hover{color:var(--ink)}
       </ul>
     </section>
 
-    <section id="start">
+    <section id="start" tabindex="-1">
       <h2>Quick start</h2>
       <p class="sub">You need Python 3.12+ and a GitHub App with Pull requests: Read &amp; Write and Contents: Read access (every token mint requests both).</p>
       <div class="term">
