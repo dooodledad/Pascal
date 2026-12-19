@@ -917,3 +917,44 @@ def test_hunk_headers_reject_unicode_decimal_digits_1524():
     assert changed_right_lines("@@@ -١,1 -١,1 +٢,1 @@@\n++added") == set()
     assert changed_right_lines("@@ -1 +2 @@\n+added") == {2}
     assert changed_right_lines("@@@ -1,1 -1,1 +2,1 @@@\n++added") == {2}
+
+
+def test_passes_gate_enforces_per_category_threshold_1428():
+    """Regression #1428: deleting the per-category threshold block kept
+    the suite green. The category bar applies even when the global
+    min_confidence floor is cleared, and only to its own category."""
+    c = _c(category="correctness", confidence=0.5)
+    assert (
+        passes_gate(
+            c,
+            min_confidence=0.1,
+            allow_nits=True,
+            category_thresholds={"correctness": 0.99},
+        )
+        is False
+    )
+    # Exactly at the bar passes (comparison is strict `<`).
+    assert (
+        passes_gate(
+            _c(category="correctness", confidence=0.99),
+            min_confidence=0.1,
+            allow_nits=True,
+            category_thresholds={"correctness": 0.99},
+        )
+        is True
+    )
+    # A threshold for another category leaves this comment alone.
+    assert (
+        passes_gate(
+            c,
+            min_confidence=0.1,
+            allow_nits=True,
+            category_thresholds={"style": 0.99},
+        )
+        is True
+    )
+    # Empty dict falls back to the global floor only.
+    assert (
+        passes_gate(c, min_confidence=0.1, allow_nits=True, category_thresholds={})
+        is True
+    )
