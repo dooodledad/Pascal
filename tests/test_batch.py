@@ -1184,3 +1184,46 @@ def test_call_rejects_non_str_provider_only_elements(tmp_path, monkeypatch, bad_
     with pytest.raises(TypeError, match="provider_only elements must be strings"):
         batch.call(OR, "test-key", "m/x", KEY, BODY, provider_only=bad_pin)
     assert not (tmp_path / "data" / "batch" / f"{KEY}.json").exists()
+
+
+@pytest.mark.parametrize("status", [200, 201])
+def test_submit_accepts_usable_id_on_http_200_201_1537(tmp_path, monkeypatch, status):
+    """Regression #1537: OR-compatible endpoints answering 200/201 with
+    a usable batch id were rejected, keeping a null-id claim that
+    poisoned the key and orphaned the created batch. Accept the id,
+    record it, poll it, and return the answer like 202."""
+    monkeypatch.chdir(tmp_path)
+    fake = _install(
+        monkeypatch,
+        [
+            (status, {"data": {"id": "b-created", "status": "validating"}}),
+            _completed(KEY, "answer"),
+        ],
+    )
+    assert batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30) == "answer"
+    assert cache.read(KEY) == "answer"
+    assert [c[0] for c in fake.calls] == ["POST", "GET"]
+    assert not (tmp_path / "data" / "batch" / f"{KEY}.json").exists()
+
+
+def test_submit_unusable_id_keeps_claim_and_reports_returned_id_1537(
+    tmp_path, monkeypatch
+):
+    """#1537: a non-string/empty id still keeps the claim (the batch may
+    exist) and the error carries the returned id for operator recovery."""
+    monkeypatch.chdir(tmp_path)
+    for raw_id in (123, "", ["x"]):
+        fake = _install(monkeypatch, [(202, {"data": {"id": raw_id}})])
+        try:
+            with pytest.raises(batch.BatchError) as exc:
+                batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
+            assert "without a usable id" in str(exc.value)
+            if raw_id != "":
+                assert str(raw_id) in str(exc.value)
+            assert [c[0] for c in fake.calls] == ["POST"]
+            claim = json.loads(
+                (tmp_path / "data" / "batch" / f"{KEY}.json").read_text()
+            )
+            assert claim["batch_id"] is None
+        finally:
+            (tmp_path / "data" / "batch" / f"{KEY}.json").unlink(missing_ok=True)
