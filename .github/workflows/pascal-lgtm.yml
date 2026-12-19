@@ -83,8 +83,10 @@ jobs:
           ok = False
           # Latest Pascal review on the exact head wins, whatever its
           # state (#1821): a later COMMENTED findings review must
-          # invalidate an earlier APPROVED on the same head.
-          mine = [r for r in reviews if r.get("commit_id") == head and r.get("state") in ("APPROVED", "CHANGES_REQUESTED", "COMMENTED")]
+          # invalidate an earlier APPROVED on the same head. DISMISSED
+          # counts too (#2239): dismissing the latest approval must
+          # not fall back to an earlier APPROVED on the same head.
+          mine = [r for r in reviews if r.get("commit_id") == head and r.get("state") in ("APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED")]
           if mine and mine[-1].get("state") == "APPROVED":
               markers = re.findall(r"<!-- pascal:lgtm:[^\s#]+#(\d+):([0-9a-f]{64}|[0-9a-f]{40})(?![0-9a-f]) -->", mine[-1].get("body") or "")
               ok = any(m_pr == pr and m_sha == head for m_pr, m_sha in markers)

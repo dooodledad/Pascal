@@ -304,6 +304,14 @@ def test_null_user_review_does_not_crash_filter(tmp_path: Path) -> None:
                 _review("COMMENTED", body="**[major/correctness] Regression**"),
             ]
         ],
+        # A dismissed latest approval must not fall back to an earlier
+        # APPROVED on the same head (#2239).
+        [
+            [
+                _review("APPROVED"),
+                _review("DISMISSED"),
+            ]
+        ],
         # No decisive review at the head fails closed.
         [[]],
     ],
