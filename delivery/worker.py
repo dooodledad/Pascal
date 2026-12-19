@@ -716,6 +716,7 @@ class DeliveryWorker:
         review_body: str = "",
         comment_body: str = "",
         retention_days: float | None = None,
+        reconcile_interval_s: float | None = None,
         attempt_hold_s: float | None = None,
         takeover_ramp_s: float | None = None,
         app_slug: str | None = None,
@@ -785,6 +786,23 @@ class DeliveryWorker:
         self.review_body = review_body
         self.comment_body = comment_body
         self.retention_days = retention_days
+        # #1789: reconciliation cadence knob. 0 disables the sweep
+        # entirely (strict webhook-only / API-incident opt-out); the
+        # default keeps the documented 5-minute cadence.
+        if reconcile_interval_s is not None and (
+            isinstance(reconcile_interval_s, bool)
+            or not isinstance(reconcile_interval_s, (int, float))
+            or not math.isfinite(reconcile_interval_s)
+            or reconcile_interval_s < 0
+        ):
+            raise ValueError(
+                "reconcile_interval_s must be a finite non-negative number"
+            )
+        self.reconcile_interval_s = (
+            _RECONCILE_INTERVAL_S
+            if reconcile_interval_s is None
+            else float(reconcile_interval_s)
+        )
         # #2332: the bot login our own reviews carry, resolved with the
         # same PASCAL_APP_SLUG / deployed-default logic as webhook intake.
         # None when no usable slug is configured: pre-review dedupe then
@@ -1204,9 +1222,12 @@ class DeliveryWorker:
         pass with a failing repo waits a bounded retry delay instead
         of being rescanned every tick against a sick API.
         """
+        # #1789: 0 disables the sweep (strict webhook-only opt-out).
+        if self.reconcile_interval_s <= 0:
+            return
         if (
             self._last_reconcile_at is not None
-            and now - self._last_reconcile_at < _RECONCILE_INTERVAL_S
+            and now - self._last_reconcile_at < self.reconcile_interval_s
         ):
             return
         list_open = getattr(self.github, "list_open_pull_requests", None)
@@ -1420,10 +1441,12 @@ class DeliveryWorker:
         )
         self._reconcile_pair_next_try[pair] = now + delay
 
-    @staticmethod
-    def _reconcile_failed_at(now: float) -> float:
+    def _reconcile_failed_at(self, now: float) -> float:
         """Retry-after mark for a failed pass: bounded delay, not a hot loop."""
-        return now - (_RECONCILE_INTERVAL_S - _RECONCILE_FAILURE_RETRY_S)
+        # #1789: honor the configured interval, capped by the retry delay
+        # so a short configured cadence still retries within one interval.
+        retry_s = min(_RECONCILE_FAILURE_RETRY_S, self.reconcile_interval_s)
+        return now - (self.reconcile_interval_s - retry_s)
 
     def _reconcile_candidate(self, repo: str, pull) -> tuple[int, str, str] | None:
         """Validate one listed open head and derive its reconcile delivery id.
@@ -3797,6 +3820,29 @@ def _parse_retention_days_env() -> float | None:
     return value if value > 0 else None
 
 
+def _parse_reconcile_interval_env() -> float | None:
+    """REVIEW_RECONCILE_INTERVAL_S, fail-closed (#1789): unset/blank
+    keeps the default cadence (returns None); 0 disables the sweep; a
+    finite positive number sets the seconds between passes. Malformed,
+    negative, or non-finite values are a SystemExit, mirroring
+    REVIEW_DRY_RUN / REVIEW_RETENTION_DAYS, so a typo cannot silently
+    disable or hammer reconciliation."""
+    raw = os.environ.get("REVIEW_RECONCILE_INTERVAL_S")
+    if raw is None or not raw.strip():
+        return None
+    try:
+        value = float(raw.strip())
+    except ValueError as exc:
+        raise SystemExit(
+            f"REVIEW_RECONCILE_INTERVAL_S must be a number of seconds, got {raw!r}"
+        ) from exc
+    if not math.isfinite(value) or value < 0:
+        raise SystemExit(
+            f"REVIEW_RECONCILE_INTERVAL_S must be finite and non-negative, got {raw!r}"
+        )
+    return value
+
+
 _DEFAULT_GITLAB_API_URL = "https://gitlab.com/api/v4"
 
 
@@ -3962,6 +4008,7 @@ def main(argv=None) -> int:
     # (#350): unrecognised values abort startup.
     dry_run = _parse_dry_run_env()
     retention_days = _parse_retention_days_env()
+    reconcile_interval_s = _parse_reconcile_interval_env()
     store = DeliveryStore(os.environ.get("REVIEW_DELIVERY_DB", "data/delivery.sqlite3"))
     review_body = os.environ.get(
         "REVIEW_REVIEW_BODY", "Pascal approves this change 🐶\n\n"
@@ -3979,6 +4026,7 @@ def main(argv=None) -> int:
         review_body=review_body,
         comment_body=comment_body,
         retention_days=retention_days,
+        reconcile_interval_s=reconcile_interval_s,
     )
     try:
         run_worker_loop(worker, once=args.once, poll_seconds=args.poll_seconds)
