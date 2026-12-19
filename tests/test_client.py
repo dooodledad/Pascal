@@ -962,6 +962,58 @@ def test_group_survives_raising_catalog_unpinned(tmp_path, monkeypatch):
 # ── batch winners (engine/batch.py) ───────────────────────────────────
 
 
+def test_single_model_over_cap_flip_serves_cached_answer_1400(tmp_path, monkeypatch):
+    """Regression #1400: on a single-model route, an over-cap price flip
+    made _pin_slug raise during the sweep, erasing the pin to "" so a
+    paid cached answer filed under the priced slug was missed and chat()
+    refused. The cap gates the RPC, not the cache: the cached answer
+    must serve with zero SDK calls; uncached still refuses."""
+    monkeypatch.chdir(tmp_path)
+    seen = {}
+    _install_fake_openai(monkeypatch, seen)
+    providers = client_mod.providers
+    endpoints = [
+        {
+            "provider_name": "Foo",
+            "status": 0,
+            "pricing": {"prompt": "0.000001", "completion": "0.000001"},
+        }
+    ]  # $1.00/Mtok > cap $0.30/Mtok
+    monkeypatch.setattr(providers, "fetch_endpoints", lambda *a: endpoints)
+    providers._catalog_cache.clear()
+    route = Route(
+        provider="openrouter",
+        base_url="https://openrouter.ai/api/v1",
+        api_key="k",
+        models=("m/x",),
+    )
+    msgs = [{"role": "user", "content": "hi"}]
+    key = cache.cache_key(
+        "m/x",
+        "v1",
+        None,
+        msgs,
+        route=client_mod._route_cache_identity(route, "m/x", None),
+        pin="Foo",
+    )
+    d = tmp_path / "data" / "cache"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"{key}.json").write_text(
+        json.dumps({"content": "cached-from-foo"}), encoding="utf-8"
+    )
+    settings = _settings(routes=(route,), max_rate=0.3)
+    out = client_mod.chat(msgs, settings, "v1")
+    assert out == "cached-from-foo"
+    assert seen.get("n", 0) == 0
+
+    # Control: with no cached entry, the over-cap single-model route still
+    # refuses without any SDK send.
+    msgs2 = [{"role": "user", "content": "other"}]
+    with pytest.raises(providers.OverBudgetError):
+        client_mod.chat(msgs2, settings, "v1")
+    assert seen.get("n", 0) == 0
+
+
 def test_batch_winner_goes_through_the_batch_api(tmp_path, monkeypatch):
     """A :batch ref that wins the price ranking rides the Batch API, not
     the sync endpoint — the transition is price-driven per call."""

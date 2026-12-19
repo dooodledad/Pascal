@@ -304,6 +304,30 @@ def _resolve_target(
     return model, slug, rate
 
 
+def _pin_slug_lenient(route, model: str, messages: list[dict]) -> str:
+    """Best-effort pin slug for a legacy cache sweep (#1400).
+
+    Mirrors ``_pin_slug`` but resolves the cheapest slug WITHOUT the
+    price cap, so an over-cap catalog flip does not erase the pin and
+    strand a paid cached answer. Returns "" on any catalog/allowlist
+    failure (the strict send path decides)."""
+    if model.endswith(":free") or not providers.is_openrouter(route.base_url):
+        return ""
+    try:
+        pin = providers.provider_pin(
+            route.base_url,
+            model,
+            route.api_key or "",
+            providers.estimate_prompt_tokens(messages),
+            allowed_providers=route.allowed_providers,
+            max_rate=None,
+        )
+    except Exception:  # noqa: BLE001 — sweep is cache-only; send gate refuses
+        return ""
+    only = (pin.get("provider") or {}).get("only") or []
+    return only[0] if only else ""
+
+
 def _pin_slug(
     route, model: str, settings: Settings, messages: list[dict], slug: str | None = None
 ) -> str:
@@ -2051,7 +2075,15 @@ def chat(
                             route, member, settings, messages, probe_slug
                         )
                     except Exception:  # noqa: BLE001 — defer to send gate
-                        member_pin = ""
+                        # #1400: an over-cap price flip on a single-model
+                        # route (probe_slug=None) raised inside the sweep
+                        # and erased the pin to "", missing a cached
+                        # answer filed under the priced slug. The cap
+                        # gates the RPC, not the cache: learn the slug
+                        # ignoring max_rate so the cached entry still
+                        # serves; the strict send path re-raises if
+                        # uncached.
+                        member_pin = _pin_slug_lenient(route, member, messages)
                     resolved_pin = member_pin
                 else:
                     try:
