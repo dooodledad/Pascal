@@ -2178,3 +2178,18 @@ def test_create_review_rejects_blank_inline_comment_body_1577(tmp_path, monkeypa
         comments=[{"path": "src/a.py", "line": 1, "side": "RIGHT", "body": "finding"}],
     )
     assert len(calls) == 1
+
+
+def test_github_app_private_key_read_is_capped_1499(tmp_path):
+    """Regression #1499: the startup key read had no bound, buffering a
+    32MiB file and retaining it for process life; it is now capped at
+    64 KiB with a named ValueError (exact cap still accepted)."""
+    cap = github.MAX_PRIVATE_KEY_BYTES
+    ok = tmp_path / "ok.pem"
+    ok.write_bytes(b"k" * cap)
+    app = GitHubApp(app_id="123", private_key_path=ok)
+    assert len(app._private_key) == cap
+    huge = tmp_path / "huge.pem"
+    huge.write_bytes(b"k" * (cap + 1))
+    with pytest.raises(ValueError, match="exceeds"):
+        GitHubApp(app_id="123", private_key_path=huge)
