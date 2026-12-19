@@ -530,6 +530,20 @@ CREATE TABLE IF NOT EXISTS webhook_deliveries (
 -- migrates existing DBs at init like the other indexes.
 CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_received
     ON webhook_deliveries(received_at);
+-- #1609: durable outbox for terminal commit statuses. The worker queues
+-- an intent before finishing a terminal job, so a crash or transient
+-- GitHub 500 after the ledger row is terminal cannot leave the PR stuck
+-- at `pending` forever; the sweep retries and clears on success.
+CREATE TABLE IF NOT EXISTS terminal_status_outbox (
+    job_id          TEXT PRIMARY KEY,
+    repo            TEXT NOT NULL,
+    head_sha        TEXT NOT NULL,
+    installation_id INTEGER NOT NULL,
+    state           TEXT NOT NULL,
+    description     TEXT NOT NULL,
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    created_at      REAL NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_review_jobs_claim
     ON review_jobs(state, lease_until, created_at);
 -- known_repos() aggregates MAX(updated_at) per (repo, installation_id)
@@ -2882,6 +2896,101 @@ class DeliveryStore:
             )
             conn.commit()
             return cursor.rowcount == 1
+
+    def queue_terminal_status(
+        self,
+        job_id: str,
+        repo: str,
+        head_sha: str,
+        installation_id: int,
+        state: str,
+        description: str,
+    ) -> None:
+        """Record a terminal commit status intent durably (#1609)."""
+        if (
+            not isinstance(job_id, str)
+            or not job_id
+            or not isinstance(repo, str)
+            or not repo
+            or not isinstance(head_sha, str)
+            or not head_sha
+            or isinstance(installation_id, bool)
+            or not isinstance(installation_id, int)
+            or installation_id <= 0
+            or state not in ("success", "failure", "error")
+            or not isinstance(description, str)
+        ):
+            raise ValueError("invalid terminal status intent")
+        with closing(self._connect()) as conn:
+            conn.execute(
+                "INSERT INTO terminal_status_outbox "
+                "(job_id, repo, head_sha, installation_id, state, description, "
+                "attempts, created_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?) "
+                "ON CONFLICT(job_id) DO UPDATE SET state = excluded.state, "
+                "description = excluded.description",
+                (
+                    job_id,
+                    repo,
+                    head_sha,
+                    installation_id,
+                    state,
+                    description,
+                    time.time(),
+                ),
+            )
+            conn.commit()
+
+    def pending_terminal_statuses(self, limit: int = 20) -> list[dict]:
+        """Terminal status intents still needing a successful POST (#1609)."""
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            raise ValueError("limit must be a positive integer")
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT job_id, repo, head_sha, installation_id, state, "
+                "description, attempts FROM terminal_status_outbox "
+                "ORDER BY created_at, job_id LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [
+            {
+                "job_id": row[0],
+                "repo": row[1],
+                "head_sha": row[2],
+                "installation_id": row[3],
+                "state": row[4],
+                "description": row[5],
+                "attempts": row[6],
+            }
+            for row in rows
+        ]
+
+    def clear_terminal_status(self, job_id: str) -> None:
+        with closing(self._connect()) as conn:
+            conn.execute(
+                "DELETE FROM terminal_status_outbox WHERE job_id = ?", (job_id,)
+            )
+            conn.commit()
+
+    def record_terminal_status_failure(self, job_id: str, *, max_attempts: int) -> bool:
+        """Bump attempts; True when the intent was dropped at the cap."""
+        if (
+            isinstance(max_attempts, bool)
+            or not isinstance(max_attempts, int)
+            or max_attempts <= 0
+        ):
+            raise ValueError("max_attempts must be a positive integer")
+        with closing(self._connect()) as conn:
+            conn.execute(
+                "UPDATE terminal_status_outbox SET attempts = attempts + 1 "
+                "WHERE job_id = ?",
+                (job_id,),
+            )
+            conn.execute(
+                "DELETE FROM terminal_status_outbox WHERE job_id = ? AND attempts >= ?",
+                (job_id, max_attempts),
+            )
+            conn.commit()
+        return False
 
     def register_spend_cap(self, cap_id: str, limit_usd) -> bool:
         """Register one immutable shared spend ceiling for multiple reviews."""
