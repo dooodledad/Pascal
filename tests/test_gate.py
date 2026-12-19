@@ -796,7 +796,9 @@ def test_filter_expert_agreement_drops_malformed_comments_at_one_expert():
 )
 def test_sort_key_never_raises_on_a_malformed_field(bad):
     key = _comment(**bad).sort_key()
-    assert len(key) == 4
+    # #1440: the key grew deterministic tiebreak fields beyond the
+    # documented 4-tuple prefix; the point here is purely no-raise.
+    assert isinstance(key, tuple) and len(key) >= 4
 
 
 def test_apply_gate_survives_a_malformed_comment():
@@ -894,3 +896,30 @@ def test_path_skipped_rejects_bare_string_globs():
 
     assert path_skipped({"filename": "readme.md"}, ("*.txt",)) is False
     assert path_skipped({"filename": "a.py"}, ("*.py",)) is True
+
+
+def test_dedupe_exact_tie_resolved_deterministically_1440():
+    """Regression #1440: sort_key stopped at (severity, confidence, path,
+    line), so distinct comments with equal keys let input order decide
+    the dedupe survivor. Tiebreaks must make the result order-independent."""
+    a = _c(
+        path="a.py",
+        line=32,
+        severity="blocker",
+        category="testing",
+        title="Bug X",
+        body="body-A",
+        confidence=1.0,
+    )
+    b = _c(
+        path="a.py",
+        line=32,
+        severity="blocker",
+        category="correctness",
+        title="",
+        body="body-B",
+        confidence=1.0,
+    )
+    assert a.sort_key() != b.sort_key()
+    assert dedupe([a, b]) == dedupe([b, a])
+    assert len(dedupe([a, b])) == 1
