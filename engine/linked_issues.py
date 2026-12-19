@@ -532,7 +532,10 @@ def fetch_linked_issues(
     # every byte value would become a "requested" issue number and
     # silently fetch unrelated issues (#1722). It never means that --
     # mirrors the str outcome below (no numbers -> no context).
-    if isinstance(numbers, (bytes, bytearray)) or not numbers:
+    # A non-iterable container (int/None/object) previously escaped raw
+    # TypeError at the loop below (#1439): only real collections are
+    # numbers containers, anything else means no numbers -> no context.
+    if not isinstance(numbers, (list, tuple, set, frozenset)) or not numbers:
         return []
     # Input hygiene (#1251): only real positive ints, deduped in
     # order — bools (True == 1), floats and duplicates previously
