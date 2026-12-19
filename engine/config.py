@@ -22,6 +22,27 @@ from urllib.parse import urlsplit
 from .providers import normalize_base_url
 from .safe_repr import bounded_repr
 
+_STRICT_DECIMAL_RE = re.compile(
+    r"^-?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE]-?[0-9]+)?\Z"
+)
+_STRICT_INT_RE = re.compile(r"^-?[0-9]+\Z")
+
+
+def is_strict_decimal(raw: object) -> bool:
+    """True when raw is a plain ASCII decimal spelling (#1278).
+
+    Accepts an optional leading "-", ASCII digits with an optional
+    decimal point, and an optional exponent (no "+" sign). Rejects
+    underscores, surrounding whitespace, "+", and non-ASCII digits, so
+    the enforced value matches what an operator reads in .env/query
+    strings."""
+    return isinstance(raw, str) and bool(_STRICT_DECIMAL_RE.match(raw))
+
+
+def is_strict_int(raw: object) -> bool:
+    """True when raw is a plain ASCII integer spelling (#1278)."""
+    return isinstance(raw, str) and bool(_STRICT_INT_RE.match(raw))
+
 
 class _ObjectPairs(list):
     """Marker list for ``json.loads(object_pairs_hook=...)`` pairs.

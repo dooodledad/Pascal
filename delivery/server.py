@@ -18,7 +18,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import ParseResult, parse_qs, urlparse
 
-from engine.config import Settings, configure_logging, load_dotenv, log_file
+from engine.config import (
+    Settings,
+    configure_logging,
+    is_strict_int,
+    load_dotenv,
+    log_file,
+)
 from engine.prompt import PROMPT_VERSION
 
 from .store import DeliveryStore
@@ -1113,11 +1119,13 @@ def create_server(
             # ?limit reach int() and 400 invalid_limit instead of
             # silently falling back to the default.
             params = parse_qs(parsed.query, keep_blank_values=True)
-            try:
-                limit = int(params.get("limit", ["20"])[0])
-            except ValueError:
+            raw_limit = params.get("limit", ["20"])[0]
+            if not is_strict_int(raw_limit):
+                # #1278: bare int() accepted "1_0", "+5", padding and
+                # non-ASCII digits as valid limits.
                 self._send(400, {"status": "invalid_limit"})
                 return
+            limit = int(raw_limit)
             limit = max(1, min(limit, 100))
             # Cap comments at parse time (#945): comments_count
             # is the full total from the store, the list itself
