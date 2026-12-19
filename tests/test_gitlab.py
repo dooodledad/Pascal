@@ -1619,6 +1619,8 @@ def test_gitlab_webhook_whitespace_secret_rejected_and_padded_stripped_1363(tmp_
         202,
         {"status": "queued"},
     )
+
+
 def test_list_pull_files_keeps_octopus_combined_diff_hunks_1490():
     """Regression #1490: octopus (3+-parent) combined hunks begin with
     @@@@; the adapter only matched '@@ '/'@@@ ', erasing the patch."""
@@ -1639,3 +1641,34 @@ def test_list_pull_files_keeps_octopus_combined_diff_hunks_1490():
     files = client.list_pull_files("g/p", 7, 1)
     expected_patch = "@@@@ -1,3 -1,3 -1,3 +1,3 @@@@\n+++x\n +++x\n  y\n"
     assert files == [{"filename": "a.py", "patch": expected_patch}]
+
+
+def test_list_pull_files_keeps_hunk_headers_with_section_headings_2458():
+    """Pascal review of #2458: git appends the enclosing function/section
+    after the closing @@ marker (and CRLF lines carry a trailing \\r).
+    Matching endswith("@@") erased those patches; the header must allow a
+    trailing section heading for both ordinary and octopus hunks."""
+    patch = (
+        "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n"
+        "@@ -1,3 +1,3 @@ def foo():\n-x\n+y\n"
+        "@@@@ -2,3 -2,3 -2,3 +2,3 @@@@ def bar():\n--z\n++w\n"
+    )
+    crlf = (
+        "diff --git a/b.py b/b.py\r\n--- a/b.py\r\n+++ b/b.py\r\n"
+        "@@ -1 +1 @@ class C:\r\n-x\r\n+y\r\n"
+    )
+    client = _client(
+        [
+            (
+                "/diffs",
+                [
+                    {"new_path": "a.py", "old_path": "a.py", "diff": patch},
+                    {"new_path": "b.py", "old_path": "b.py", "diff": crlf},
+                ],
+            )
+        ]
+    )
+    files = client.list_pull_files("g/p", 7, 1)
+    assert files[0]["patch"].startswith("@@ -1,3 +1,3 @@ def foo():\n")
+    assert files[0]["patch"] == "\n".join(patch.split("\n")[3:])
+    assert files[1]["patch"] == ("@@ -1 +1 @@ class C:\n-x\n+y\n")
