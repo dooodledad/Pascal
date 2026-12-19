@@ -2187,3 +2187,28 @@ def test_github_app_directory_key_path_raises_valueerror_1500(tmp_path):
     key_dir.mkdir()
     with pytest.raises(ValueError, match="private key file could not be read"):
         GitHubApp(app_id="12345", private_key_path=key_dir)
+
+
+def test_github_app_warns_on_loose_private_key_mode_1503(tmp_path, caplog):
+    """Regression #1503: a group/world-readable private key constructed
+    silently. Construction now logs a warning naming the path (never
+    refuses: #416 depends on 0644 keys still working)."""
+    import logging
+
+    key_file, _public_key = _key_file(tmp_path)
+    key_file.chmod(0o644)
+    with caplog.at_level(logging.WARNING, logger="delivery.github"):
+        GitHubApp(app_id="12345", private_key_path=key_file)
+    assert any(
+        "group/world-accessible" in rec.getMessage()
+        and str(key_file) in rec.getMessage()
+        for rec in caplog.records
+    )
+
+    caplog.clear()
+    key_file.chmod(0o600)
+    with caplog.at_level(logging.WARNING, logger="delivery.github"):
+        GitHubApp(app_id="12345", private_key_path=key_file)
+    assert not any(
+        "group/world-accessible" in rec.getMessage() for rec in caplog.records
+    )
