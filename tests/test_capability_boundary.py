@@ -925,3 +925,17 @@ def test_ci_smoke_healthz_curls_bypass_proxy():
     assert curls, "expected at least one CI smoke healthz curl"
     for line in curls:
         assert '--noproxy "127.0.0.1"' in line, line
+
+
+def test_review_md_lint_docs_match_provisioned_tooling_1582():
+    """Regression #1582: REVIEW.md must not claim ruff is absent from the
+    dev venv or name black as a lint tool; ruff from requirements-dev is
+    what CI enforces."""
+    review = (ROOT / "REVIEW.md").read_text(encoding="utf-8")
+    assert "not installed in this venv" not in review
+    assert "(black/ruff)" not in review.lower()
+    assert "`black` is not" in review
+    assert "ruff check ." in review
+    assert "ruff format --check ." in review
+    dev = (ROOT / "requirements-dev.txt").read_text(encoding="utf-8")
+    assert "ruff" in dev
