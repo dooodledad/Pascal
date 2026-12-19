@@ -483,3 +483,33 @@ def test_run_check_decodes_child_output_as_utf8_under_ascii_locale_1484(tmp_path
     )
     assert out.returncode == 0, out.stderr
     assert out.stdout.strip() == "caf\\xe9-\\xfc"
+
+
+def test_ephemeral_workspace_cleans_child_created_deep_tree_1435():
+    """Regression #1435: a check command can create a 1200+ level nested
+    directory tree via relative mkdir/chdir. Cleanup used shutil.rmtree,
+    which recursed per level (RecursionError) or joined absolute paths
+    past PATH_MAX (OSError ENAMETOOLONG), escaping the context exit and
+    leaking the temp dir. Cleanup must be iterative and never raise."""
+    import os
+    import subprocess
+
+    leaked = None
+    with ephemeral_workspace({"seed.txt": "x = 1\n"}) as root:
+        leaked = root
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import os\n"
+                "for _ in range(1200):\n"
+                "    os.mkdir('d')\n"
+                "    os.chdir('d')\n",
+            ],
+            cwd=root,
+            check=True,
+            timeout=30,
+        )
+    assert not leaked.exists(), "deep tree temp dir leaked after context exit"
+    # Unrelated sibling temp dirs are untouched: the root above is gone.
+    assert not os.path.exists(str(leaked))

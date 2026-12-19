@@ -264,6 +264,86 @@ def parse_check_command(command: str) -> list[str]:
     return shlex.split(command)
 
 
+def _remove_tree_iterative(root: Path) -> None:
+    """Best-effort iterative rmtree using dir_fd-relative operations (#1435).
+
+    shutil.rmtree cannot clean a tree a check command builds from 1200+
+    nested mkdir/chdir steps: the fd-based implementation recurses per
+    level (RecursionError), path-based ones join absolute paths past
+    PATH_MAX (OSError ENAMETOOLONG). Walk with an explicit stack, keep
+    every path relative to an open parent descriptor, and never let a
+    cleanup error escape the context manager.
+    """
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        root_fd = os.open(str(root), dir_flags)
+    except OSError:
+        return
+
+    def _scan(fd: int) -> list[tuple[str, bool]]:
+        try:
+            with os.scandir(fd) as it:
+                out: list[tuple[str, bool]] = []
+                for entry in it:
+                    try:
+                        is_dir = entry.is_dir(follow_symlinks=False)
+                    except OSError:
+                        is_dir = False
+                    out.append((entry.name, is_dir))
+                return out
+        except OSError:
+            return []
+
+    # Each level: [fd, parent_fd, own_name, entries, next_index].
+    levels: list[list] = [[root_fd, None, None, _scan(root_fd), 0]]
+    try:
+        while levels:
+            level = levels[-1]
+            fd, parent_fd, name, entries, idx = level
+            descended = False
+            while idx < len(entries):
+                entry_name, is_dir = entries[idx]
+                level[4] = idx + 1
+                idx += 1
+                if is_dir:
+                    try:
+                        child_fd = os.open(entry_name, dir_flags | nofollow, dir_fd=fd)
+                    except OSError:
+                        continue
+                    levels.append([child_fd, fd, entry_name, _scan(child_fd), 0])
+                    descended = True
+                    break
+                try:
+                    os.unlink(entry_name, dir_fd=fd)
+                except OSError:
+                    pass
+            if descended:
+                continue
+            levels.pop()
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            if parent_fd is not None:
+                try:
+                    os.rmdir(name, dir_fd=parent_fd)
+                except OSError:
+                    pass
+    except Exception:  # noqa: BLE001 — cleanup must never escape (#1435)
+        pass
+    finally:
+        for lvl in levels:
+            try:
+                os.close(lvl[0])
+            except OSError:
+                pass
+    try:
+        os.rmdir(str(root))
+    except OSError:
+        pass
+
+
 @contextlib.contextmanager
 def ephemeral_workspace(files: dict[str, str]):
     """Context manager: temp dir populated with {repo_path: content}.
@@ -307,8 +387,8 @@ def ephemeral_workspace(files: dict[str, str]):
             seen_dirs.setdefault(prefix, relative)
         seen_targets.add(relative)
         validated.append((relative, content))
-    with tempfile.TemporaryDirectory(prefix="pascal-exec-") as tmp:
-        root = Path(tmp).resolve()
+    root = Path(tempfile.mkdtemp(prefix="pascal-exec-")).resolve()
+    try:
         for relative, content in validated:
             # Validation rejects POSIX-style absolute paths only; keep
             # the resolved-root confinement for Windows drive/UNC keys.
@@ -318,3 +398,7 @@ def ephemeral_workspace(files: dict[str, str]):
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content, encoding="utf-8")
         yield root
+    finally:
+        # #1435: iterative, never-raising cleanup — a check command can
+        # leave a tree too deep for shutil.rmtree.
+        _remove_tree_iterative(root)
