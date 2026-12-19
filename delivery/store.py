@@ -1677,26 +1677,33 @@ class DeliveryStore:
         # partial index (whose predicate it does not model); the
         # per-head dedup guarantee moves to idx_review_jobs_head.
         with closing(self._connect()) as conn:
-            columns = [row[1] for row in conn.execute("PRAGMA table_info(review_jobs)")]
-            has_partial = any(
-                row[1] == "idx_review_jobs_head"
-                for row in conn.execute("PRAGMA index_list(review_jobs)")
-            )
-            if columns and not has_partial:
-                # The 5-col UNIQUE predicates below are replaced by the
-                # partial index, so none of them may be replayed.
-                index_sql = [
-                    row[0]
-                    for row in conn.execute(
-                        "SELECT sql FROM sqlite_master WHERE type = 'index' "
-                        "AND tbl_name = 'review_jobs' AND sql IS NOT NULL "
-                        "AND name NOT IN ('uq_review_jobs_unique', "
-                        "'idx_review_jobs_head')"
-                    ).fetchall()
+            conn.execute("PRAGMA foreign_keys=OFF")
+            try:
+                # #2200: detection must happen under the write lock, like
+                # the #47 migration above. Outside it, two concurrent
+                # inits both see a pre-received_at ledger and the loser
+                # runs ALTER TABLE on the rebuilt table, raising
+                # "duplicate column name: received_at".
+                conn.execute("BEGIN IMMEDIATE")
+                columns = [
+                    row[1] for row in conn.execute("PRAGMA table_info(review_jobs)")
                 ]
-                conn.execute("PRAGMA foreign_keys=OFF")
-                try:
-                    conn.execute("BEGIN IMMEDIATE")
+                has_partial = any(
+                    row[1] == "idx_review_jobs_head"
+                    for row in conn.execute("PRAGMA index_list(review_jobs)")
+                )
+                if columns and not has_partial:
+                    # The 5-col UNIQUE predicates below are replaced by
+                    # the partial index, so none may be replayed.
+                    index_sql = [
+                        row[0]
+                        for row in conn.execute(
+                            "SELECT sql FROM sqlite_master WHERE type = 'index' "
+                            "AND tbl_name = 'review_jobs' AND sql IS NOT NULL "
+                            "AND name NOT IN ('uq_review_jobs_unique', "
+                            "'idx_review_jobs_head')"
+                        ).fetchall()
+                    ]
                     if "received_at" not in columns:
                         conn.execute(
                             "ALTER TABLE review_jobs ADD COLUMN received_at REAL"
@@ -1753,11 +1760,17 @@ class DeliveryStore:
                         "pass_mode) WHERE received_at IS NULL"
                     )
                     conn.commit()
-                except Exception:
+                else:
+                    # The no-op path still holds the BEGIN IMMEDIATE write
+                    # lock (this is a fresh _connect() connection, so no
+                    # caller transaction exists to lose); roll back only to
+                    # release that lock.
                     conn.rollback()
-                    raise
-                finally:
-                    conn.execute("PRAGMA foreign_keys=ON")
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.execute("PRAGMA foreign_keys=ON")
 
         # Migration: legacy narrower CHECK constraints (#1637).
         # CREATE TABLE IF NOT EXISTS no-ops on legacy DBs, so an old
