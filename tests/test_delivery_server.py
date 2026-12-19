@@ -1686,3 +1686,25 @@ def test_post_transfer_encoding_with_content_length_rejected_1510(tmp_path):
         assert store.recent_jobs(limit=5) == []
     finally:
         server.server_close()
+
+
+def test_dashboard_authorized_non_latin1_header_returns_false_1410(tmp_path):
+    """Regression #1410: a header value whose latin-1 encode raises
+    (direct handler call with a stub header mapping carrying a non-latin-1
+    char) must yield False, not raise UnicodeEncodeError and drop the
+    connection instead of answering 401."""
+    import types
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server = create_server(store=store, secret=SECRET, port=0)
+    try:
+        handler_cls = server.RequestHandlerClass
+        bad = types.SimpleNamespace(headers={"X-Pascal-Secret": "\u0100"})
+        assert handler_cls._authorized(bad) is False
+        # Control: the real secret still authenticates.
+        good = types.SimpleNamespace(headers={"X-Pascal-Secret": SECRET})
+        assert handler_cls._authorized(good) is True
+        missing = types.SimpleNamespace(headers={})
+        assert handler_cls._authorized(missing) is False
+    finally:
+        server.server_close()
