@@ -9450,3 +9450,95 @@ def test_takeover_delivery_id_falls_back_to_digest_when_too_long(tmp_path):
         ]
     assert max(map(len, ids)) <= 128
     assert any(d.startswith("takeover:") for d in ids)
+
+
+class _SlowListGitHub(ReconcilingGitHub):
+    """Fake listing that burns wall time per repo, like a sick API."""
+
+    def __init__(self, *, delay=0.2, pulls_by_repo=None):
+        super().__init__([])
+        self._delay = delay
+        self._pulls_by_repo = pulls_by_repo or {}
+
+    def list_open_pull_requests(self, repo, installation_id):
+        self.list_calls.append((repo, installation_id))
+        time.sleep(self._delay)
+        return list(self._pulls_by_repo.get(repo, []))
+
+
+def _seed_known_repos(store, count):
+    for i in range(count):
+        store.enqueue_review(
+            delivery_id=f"seed-1782-{i}",
+            payload_sha256=f"{i:064x}",
+            repo=f"owner/r{i}",
+            number=17,
+            head_sha=f"{i + 1:040x}",
+            installation_id=3,
+            prompt_version=PROMPT_VERSION,
+        )
+
+
+def test_reconcile_pass_deadline_bounds_sick_api_1782(tmp_path, monkeypatch):
+    """Regression #1782: a slow API made one reconcile pass block the
+    whole tick for repos x pages x timeout. The pass must stop near its
+    wall-clock deadline, keep what it enqueued, and mark the pass failed
+    so the bounded retry cadence applies."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    _seed_known_repos(store, 19)
+    # First listed repo is a real missed head: it must be kept even
+    # though the pass stops at its deadline before the rest.
+    github = _SlowListGitHub(
+        delay=0.2,
+        pulls_by_repo={"owner/repo": [_open_pull(99, "c" * 40)]},
+    )
+    monkeypatch.setattr(worker_module, "_RECONCILE_PASS_DEADLINE_S", 0.35)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    t0 = time.time()
+    started = time.monotonic()
+    worker._maybe_reconcile(t0)
+    elapsed = time.monotonic() - started
+    # 20 repos x 0.2s would be ~4s; the deadline stops after a few.
+    assert elapsed < 1.5, f"pass ran {elapsed:.2f}s past its deadline"
+    assert 1 <= len(github.list_calls) < 10
+    # Already-enqueued head is kept.
+    claim = store.claim_next(worker_id="next", now=t0)
+    assert claim is not None and claim.number == 17
+    # Failure cadence: retry after the bounded failure delay, not the
+    # full interval and not immediately.
+    assert worker._last_reconcile_at is not None
+    assert worker._last_reconcile_at < t0
+
+
+def test_reconcile_pass_deadline_refreshes_heartbeat_1782(tmp_path, monkeypatch):
+    """Regression #1782: the worker heartbeat was written only at tick
+    start, so a sweep stuck in slow list calls looked dead."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _seed_known_repos(store, 10)
+    github = _SlowListGitHub(delay=0.12)
+    monkeypatch.setattr(worker_module, "_RECONCILE_PASS_DEADLINE_S", 0.35)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    beats = []
+    monkeypatch.setattr(
+        worker,
+        "_record_heartbeat",
+        lambda worker_id, now: beats.append((worker_id, now)),
+    )
+    t0 = time.time()
+    worker._maybe_reconcile(t0, worker_id="w-1782")
+    assert len(beats) >= 2
+    assert all(worker_id == "w-1782" for worker_id, _ in beats)
+    assert beats[-1][1] > t0
