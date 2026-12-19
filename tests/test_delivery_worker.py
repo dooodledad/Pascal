@@ -9450,3 +9450,99 @@ def test_takeover_delivery_id_falls_back_to_digest_when_too_long(tmp_path):
         ]
     assert max(map(len, ids)) <= 128
     assert any(d.startswith("takeover:") for d in ids)
+
+
+def test_reconcile_examined_cap_resumes_open_pr_listing_2178(tmp_path):
+    """Regression #2178: the examined cap permanently cut off PRs past
+    the first 200 entries because each pass restarted the open-PR
+    listing at entry 0; a per-repo scan cursor must resume at entry 201."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    pulls = []
+    for number in range(1, 202):
+        sha = f"{number:040x}"
+        delivery_id = f"reconcile:owner/repo#{number}:{sha}:{PROMPT_VERSION}"
+        pulls.append(_open_pull(number, sha))
+        if number <= 200:
+            store.enqueue_review(
+                delivery_id=delivery_id,
+                payload_sha256=hashlib.sha256(delivery_id.encode("utf-8")).hexdigest(),
+                repo="owner/repo",
+                number=number,
+                head_sha=sha,
+                installation_id=3,
+                prompt_version=PROMPT_VERSION,
+                pass_mode="single",
+            )
+    github = ReconcilingGitHub(pulls)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    t0 = time.time()
+    worker._maybe_reconcile(t0)
+    with sqlite3.connect(store.path) as conn:
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM review_jobs WHERE number = 201"
+            ).fetchone()[0]
+            == 0
+        )
+    worker._maybe_reconcile(t0 + 1000.0)
+    with sqlite3.connect(store.path) as conn:
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM review_jobs WHERE number = 201"
+            ).fetchone()[0]
+            == 1
+        )
+
+
+def test_reconcile_examined_cap_does_not_skip_later_repos_2178(tmp_path):
+    """Regression #2178: a repo filling the examined cap must not cause
+    the sweep to skip the repos behind it every pass; resuming its
+    listing lets the next repo be reached on the following pass."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    store.known_repos = lambda: [("owner/a", 3), ("owner/b", 3)]
+    pulls = []
+    for number in range(1, 202):
+        sha = f"{number:040x}"
+        delivery_id = f"reconcile:owner/a#{number}:{sha}:{PROMPT_VERSION}"
+        pulls.append(_open_pull(number, sha))
+        if number <= 200:
+            store.enqueue_review(
+                delivery_id=delivery_id,
+                payload_sha256=hashlib.sha256(delivery_id.encode("utf-8")).hexdigest(),
+                repo="owner/a",
+                number=number,
+                head_sha=sha,
+                installation_id=3,
+                prompt_version=PROMPT_VERSION,
+                pass_mode="single",
+            )
+    github = _ListFakeGitHub(
+        {
+            "owner/a": pulls,
+            "owner/b": [_open_pull(999, "f" * 40)],
+        }
+    )
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    t0 = time.time()
+    worker._maybe_reconcile(t0)
+    assert github.list_calls == [("owner/a", 3)]
+    worker._maybe_reconcile(t0 + 1000.0)
+    with sqlite3.connect(store.path) as conn:
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM review_jobs WHERE repo = 'owner/b' AND number = 999"
+            ).fetchone()[0]
+            == 1
+        )
