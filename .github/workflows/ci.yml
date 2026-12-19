@@ -59,6 +59,12 @@ jobs:
             fi
             sleep 1
           done
+          # #1616: the entrypoint spawns the worker only after its own
+          # health probe succeeds. Give a docker-only worker startup
+          # crash time to surface, then assert the container (and thus
+          # its supervised worker) is still running before going green.
+          sleep 3
+          test "$(docker inspect -f '{{.State.Running}}' "$cid")" = "true"
           test "$(docker inspect -f '{{.Config.User}}' "$cid")" = "pascal"
           curl -fsS --noproxy "127.0.0.1" http://127.0.0.1:8765/healthz
 
