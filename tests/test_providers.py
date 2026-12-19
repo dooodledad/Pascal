@@ -2822,6 +2822,34 @@ def test_catalog_cache_key_includes_api_key(monkeypatch):
 # ── fetch_endpoints never-raises contract (#1573) ─────────────────────
 
 
+def test_worst_rate_groups_provider_slug_case_insensitively_1541():
+    """Regression #1541: rows under case-variant provider spellings
+    (Acme/acme) are the same pinned provider, so the worst-rate cap
+    gate must price them together; the emitted slug keeps the dearest
+    row's original casing."""
+    eps = [
+        _ep("Acme", "0.000001", "0.000001", context_length=200000),
+        _ep("acme", "0.0001", "0.0001", context_length=200000),
+    ]
+    assert [(c[0], c[3]) for c in providers._endpoint_candidates(eps)] == [
+        (0.0001, "acme")
+    ]
+    with pytest.raises(providers.OverBudgetError):
+        providers.cheapest_provider_slug(eps, max_rate=5e-05)
+    # Capacity filter must also treat the variant rows as one provider:
+    # the dearest acme row is too small for the prompt (2048 < 4000) but
+    # the cheap Acme row fits, so the case-folded slug keeps the dearest
+    # row priced — without the casefold the filter would drop it.
+    eps_mixed = [
+        _ep("Acme", "0.000001", "0.000001", context_length=200000),
+        _ep("acme", "0.0001", "0.0001", context_length=2048),
+    ]
+    assert [
+        (c[0], c[3])
+        for c in providers._endpoint_candidates(eps_mixed, est_prompt_tokens=4000)
+    ] == [(0.0001, "acme")]
+
+
 @pytest.mark.parametrize("base_url", ["https://[::1", "https://[::1/"])
 def test_fetch_endpoints_malformed_ipv6_base_url_degrades_to_empty(base_url, caplog):
     """A base URL that fails Request construction degrades to [] with a warning.
