@@ -59,6 +59,15 @@ jobs:
             fi
             sleep 1
           done
+          # #1616: the entrypoint spawns the worker only after its own
+          # health probe succeeds, and a worker startup crash takes a
+          # couple of seconds to exit the container. Poll the container
+          # state for 10s so a late crash cannot slip past a single
+          # fixed settle sleep (Pascal review) before going green.
+          for i in $(seq 1 10); do
+            test "$(docker inspect -f '{{.State.Running}}' "$cid")" = "true"
+            sleep 1
+          done
           test "$(docker inspect -f '{{.Config.User}}' "$cid")" = "pascal"
           curl -fsS --noproxy "127.0.0.1" http://127.0.0.1:8765/healthz
 
