@@ -1208,6 +1208,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    # #1431: --base "" fell through fetch_diff's `if base:` and silently
+    # reviewed the default HEAD surface (a false-clean pre-push gate when
+    # "$BASE" is unset). Reject an empty ref at parse time.
+    if args.base is not None and not args.base.strip():
+        parser.error("--base requires a non-empty ref")
+
     if args.fix and (args.staged or args.base):
         parser.error(
             "--fix requires the default working-tree diff (cannot combine with --staged/--base)"
