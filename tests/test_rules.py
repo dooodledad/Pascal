@@ -997,3 +997,19 @@ def test_parse_repo_config_preserves_glob_and_context_edge_spaces_1531():
         "docs/other.md ",
         "openapi.yaml",
     )
+
+
+def test_parse_rule_file_quoted_padded_severity_2490():
+    """Regression #2490: quotes were stripped after the only whitespace
+    trim, so severity: " major " became ' major ' and fell back to None."""
+    from engine.rules import parse_rule_file
+
+    for severity, expected in (
+        ('"major"', "major"),
+        ('" major "', "major"),
+        ("' minor '", "minor"),
+        ("  blocker  ", "blocker"),
+        ('"nonsense"', None),
+    ):
+        rule = parse_rule_file("s", f"---\nseverity: {severity}\n---\nbody\n")
+        assert rule.severity == expected, severity

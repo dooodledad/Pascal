@@ -455,7 +455,9 @@ def parse_rule_file(source: str, text: str, *, truncated: bool = False) -> Rule:
                         if item:
                             collected = [item]
                 elif key == "severity":
-                    candidate = value.strip().strip("'\"").lower()
+                    # #2490: trim whitespace inside the quotes too, so
+                    # severity: " minor " normalizes like unquoted  minor .
+                    candidate = value.strip().strip("'\"").strip().lower()
                     severity = candidate if candidate in _SEVERITIES else None
             paths = tuple(collected[:_MAX_PATH_GLOBS])
     return Rule(
