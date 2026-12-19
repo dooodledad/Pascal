@@ -15,15 +15,28 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import sys
 import urllib.request
 
-from delivery.github import GITHUB_API, GITHUB_API_VERSION, GitHubApp
+from delivery.github import (
+    GITHUB_API,
+    GITHUB_API_VERSION,
+    GitHubApp,
+    _read_bounded,
+)
 from engine.config import load_dotenv
 
+logger = logging.getLogger(__name__)
+_MAX_LISTING_BYTES = 4 * 1024 * 1024
 
-def redeliver_failed(app: GitHubApp) -> int:
+
+class ListingError(Exception):
+    """The delivery listing could not be fetched or parsed."""
+
+
+def redeliver_failed(app: GitHubApp, *, strict_listing: bool = False) -> int:
     def call(path: str, method: str = "GET"):
         request = urllib.request.Request(
             f"{GITHUB_API}{path}",
@@ -35,12 +48,23 @@ def redeliver_failed(app: GitHubApp) -> int:
             },
         )
         with app._opener.open(request, timeout=30) as response:
-            body = response.read()
+            body = _read_bounded(response, cap=_MAX_LISTING_BYTES)
         return json.loads(body) if body else None
 
     # shortcut: newest 100 deliveries only; follow the Link cursor if cron runs rarely.
-    deliveries = call("/app/hook/deliveries?per_page=100")
+    try:
+        deliveries = call("/app/hook/deliveries?per_page=100")
+    except Exception as exc:  # noqa: BLE001 — cron must never crash on one request
+        if strict_listing:
+            raise ListingError(
+                f"could not list deliveries ({type(exc).__name__})"
+            ) from exc
+        logger.warning("redeliver: listing failed (%s)", type(exc).__name__)
+        return 0
     if not isinstance(deliveries, list):
+        if strict_listing:
+            raise ListingError("malformed delivery listing")
+        logger.warning("redeliver: malformed delivery listing")
         return 0
     # A redelivery keeps the guid: skip any guid that has succeeded once.
     done = {
@@ -56,9 +80,17 @@ def redeliver_failed(app: GitHubApp) -> int:
         and d.get("guid")
         and d.get("id") is not None
     }
+    sent = 0
     for delivery_id in failed.values():
-        call(f"/app/hook/deliveries/{delivery_id}/attempts", method="POST")
-    return len(failed)
+        try:
+            call(f"/app/hook/deliveries/{delivery_id}/attempts", method="POST")
+        except Exception as exc:  # noqa: BLE001 — continue with the remaining ones
+            logger.warning(
+                "redeliver: delivery %s failed (%s)", delivery_id, type(exc).__name__
+            )
+            continue
+        sent += 1
+    return sent
 
 
 def main(argv=None) -> int:
@@ -80,7 +112,12 @@ def main(argv=None) -> int:
     except (ValueError, OSError) as exc:
         print(f"cannot start redeliver: {exc}", file=sys.stderr)
         return 1
-    print(f"asked GitHub to resend {redeliver_failed(app)} failed deliveries")
+    try:
+        sent = redeliver_failed(app, strict_listing=True)
+    except ListingError as exc:
+        print(f"redeliver failed: {exc}", file=sys.stderr)
+        return 1
+    print(f"asked GitHub to resend {sent} failed deliveries")
     return 0
 
 

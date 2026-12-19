@@ -6,18 +6,43 @@ from scripts.redeliver import main, redeliver_failed
 
 
 class FakeApp:
-    def __init__(self, deliveries):
+    def __init__(
+        self,
+        deliveries,
+        *,
+        listing_body=None,
+        listing_error=None,
+        fail_posts=(),
+        post_error=None,
+    ):
         self.posted = []
         self._deliveries = deliveries
+        self._listing_body = listing_body
+        self._listing_error = listing_error
+        self._fail_posts = set(fail_posts)
+        self._post_error = post_error
         self._opener = self
 
     def _make_jwt(self):
         return "jwt"
 
     def open(self, request, timeout):
+        import urllib.error
+
         if request.get_method() == "POST":
-            self.posted.append(request.full_url.split("/")[-2])
+            delivery_id = request.full_url.split("/")[-2]
+            self.posted.append(delivery_id)
+            if delivery_id in self._fail_posts:
+                raise urllib.error.HTTPError(
+                    request.full_url, 500, "Server Error", {}, None
+                )
+            if self._post_error is not None:
+                raise self._post_error
             return io.BytesIO(b"{}")
+        if self._listing_error is not None:
+            raise self._listing_error
+        if self._listing_body is not None:
+            return io.BytesIO(self._listing_body)
         return io.BytesIO(json.dumps(self._deliveries).encode())
 
 
@@ -42,6 +67,52 @@ def test_redeliver_tolerates_malformed_listing():
     assert redeliver_failed(FakeApp({"unexpected": "shape"})) == 0
     app = FakeApp([{"id": 1}, "garbage", {"guid": "x"}])
     assert redeliver_failed(app) == 0
+
+
+def test_redeliver_listing_http_error_and_deep_json_return_zero_1276():
+    """Regression #1276: listing transport/parse failures must degrade
+    to 0 resends instead of crashing the cron entrypoint."""
+    import urllib.error
+
+    err = urllib.error.HTTPError("https://api.github.com/x", 401, "bad", {}, None)
+    assert redeliver_failed(FakeApp(None, listing_error=err)) == 0
+    assert redeliver_failed(FakeApp(None, listing_body=b"[" * 5000 + b"]" * 5000)) == 0
+
+
+def test_redeliver_failed_post_continues_remaining_1276():
+    """Regression #1276: one failed POST must not skip later deliveries;
+    only successful resends are counted."""
+    app = FakeApp(
+        [
+            {"id": 2, "guid": "b", "status": "failed"},
+            {"id": 1, "guid": "a", "status": "failed"},
+        ],
+        fail_posts={"2"},
+    )
+    assert redeliver_failed(app) == 1
+    assert app.posted == ["1", "2"]
+
+
+def test_main_listing_failure_returns_1_with_clean_error_1276(monkeypatch, capsys):
+    import urllib.error
+
+    class BadApp(FakeApp):
+        def __init__(self):
+            super().__init__(
+                None,
+                listing_error=urllib.error.HTTPError(
+                    "https://api.github.com/x", 401, "bad", {}, None
+                ),
+            )
+
+    monkeypatch.setenv("GITHUB_APP_ID", "12345")
+    monkeypatch.setenv("GITHUB_APP_PRIVATE_KEY_PATH", "/does/not/matter.pem")
+    monkeypatch.setattr(redeliver_module, "load_dotenv", lambda: None)
+    monkeypatch.setattr(redeliver_module, "GitHubApp", lambda **kwargs: BadApp())
+    assert main() == 1
+    err = capsys.readouterr().err
+    assert "redeliver failed" in err
+    assert "Traceback" not in err
 
 
 def test_main_missing_env_returns_1_without_traceback(monkeypatch, capsys):
@@ -82,7 +153,7 @@ def test_main_success_path_still_resends(monkeypatch, capsys, tmp_path):
     monkeypatch.setenv("GITHUB_APP_ID", "12345")
     monkeypatch.setenv("GITHUB_APP_PRIVATE_KEY_PATH", str(key))
     monkeypatch.setattr(redeliver_module, "load_dotenv", lambda: None)
-    monkeypatch.setattr(redeliver_module, "redeliver_failed", lambda app: 3)
+    monkeypatch.setattr(redeliver_module, "redeliver_failed", lambda app, **kwargs: 3)
     assert main() == 0
     assert "resend 3" in capsys.readouterr().out
 
