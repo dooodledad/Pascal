@@ -20,7 +20,7 @@ from urllib.parse import ParseResult, parse_qs, urlparse
 from engine.config import Settings, configure_logging, load_dotenv, log_file
 from engine.prompt import PROMPT_VERSION
 
-from .store import DeliveryStore
+from .store import DeliveryStore, WALHeaderInvalidError
 from .webhook import MAX_BODY_BYTES, handle_webhook
 
 logger = logging.getLogger(__name__)
@@ -984,7 +984,14 @@ def main(argv=None) -> int:
     platform = os.environ.get("PASCAL_PLATFORM", "github").lower()
     if platform not in ("github", "gitlab"):
         raise SystemExit("PASCAL_PLATFORM must be 'github' or 'gitlab'")
-    store = DeliveryStore(os.environ.get("REVIEW_DELIVERY_DB", "data/delivery.sqlite3"))
+    try:
+        store = DeliveryStore(
+            os.environ.get("REVIEW_DELIVERY_DB", "data/delivery.sqlite3")
+        )
+    except WALHeaderInvalidError as exc:
+        # #1516: fail before listening; a bad WAL header means SQLite
+        # would silently discard committed jobs.
+        raise SystemExit(str(exc)) from exc
     # Dashboard model display (#76) is best-effort: a keyless/misconfigured
     # environment must not stop webhook intake.
     try:

@@ -8,6 +8,7 @@ import math
 import json
 import re
 import sqlite3
+import struct
 import time
 import uuid
 from contextlib import closing
@@ -909,6 +910,83 @@ class JobClaim:
     budget_limit: Decimal | None = None
 
 
+class WALHeaderInvalidError(sqlite3.DatabaseError):
+    """The ledger's -wal sidecar has an invalid header/checksum (#1516).
+
+    SQLite silently ignores such a WAL, so committed transactions that
+    existed only in uncheckpointed WAL frames are discarded while
+    PRAGMA integrity_check on the main file still says ok. Failing
+    construction turns that silent data loss into a visible signal.
+    """
+
+
+_WAL_MAGIC_LE = 0x377F0682
+_WAL_MAGIC_BE = 0x377F0683
+_WAL_FORMAT_VERSION = 3007000
+_WAL_HEADER_SIZE = 32
+
+
+def _wal_header_checksum(data: bytes, *, big_endian: bool) -> tuple[int, int]:
+    """SQLite's WAL header checksum over ``data`` (a multiple of 8 bytes).
+
+    Returns (s1, s0) in the order SQLite stores them (checksum-1, -2).
+    """
+    order = ">" if big_endian else "<"
+    words = struct.unpack(order + str(len(data) // 4) + "I", data)
+    s0 = s1 = 0
+    for i in range(0, len(words), 2):
+        s1 = (s1 + words[i] + s0) & 0xFFFFFFFF
+        s0 = (s0 + words[i + 1] + s1) & 0xFFFFFFFF
+    return s1, s0
+
+
+def _validate_wal_header(path: Path) -> None:
+    """Raise if a non-empty -wal sidecar has an invalid header (#1516).
+
+    Only header validation is attempted: a WAL whose header magic was
+    zeroed or garbled is discarded wholesale by SQLite, and that is the
+    silent-loss mode this check surfaces. Absent, empty, or valid-header
+    WALs pass.
+    """
+    wal = path.with_name(path.name + "-wal")
+    try:
+        size = wal.stat().st_size
+    except OSError:
+        return
+    if size == 0:
+        return
+    try:
+        with wal.open("rb") as f:
+            header = f.read(_WAL_HEADER_SIZE)
+    except OSError as exc:
+        raise WALHeaderInvalidError(
+            f"delivery store WAL header unreadable: {exc}"
+        ) from exc
+    problem = None
+    if len(header) < _WAL_HEADER_SIZE:
+        problem = "truncated header"
+    else:
+        magic, version, page_size = struct.unpack(">III", header[:12])
+        c1, c2 = struct.unpack(">II", header[24:32])
+        if magic not in (_WAL_MAGIC_LE, _WAL_MAGIC_BE):
+            problem = f"bad magic 0x{magic:08x}"
+        elif version != _WAL_FORMAT_VERSION:
+            problem = f"unexpected format version {version}"
+        elif page_size < 512 or page_size > 65536 or (page_size & (page_size - 1)):
+            problem = f"invalid page size {page_size}"
+        elif _wal_header_checksum(header[:24], big_endian=magic == _WAL_MAGIC_BE) != (
+            c1,
+            c2,
+        ):
+            problem = "header checksum mismatch"
+    if problem is not None:
+        raise WALHeaderInvalidError(
+            f"delivery store WAL header is invalid ({problem}); SQLite would "
+            "discard this WAL, silently losing any committed transactions "
+            f"that were only in it ({wal})"
+        )
+
+
 class DeliveryConflict(ValueError):
     """A GitHub delivery id was reused for a different signed payload."""
 
@@ -1047,6 +1125,9 @@ class DeliveryStore:
                 raise FileNotFoundError(f"read-only store does not exist: {self.path}")
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        # #1516: an invalid -wal header is silently discarded by SQLite —
+        # surface it before opening (which may reset the sidecar).
+        _validate_wal_header(self.path)
         with closing(self._connect()) as conn:
             _set_wal_mode(conn)
             try:

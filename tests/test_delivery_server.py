@@ -1714,3 +1714,27 @@ def test_dashboard_authorized_non_latin1_header_returns_false_1410(tmp_path):
         assert handler_cls._authorized(missing) is False
     finally:
         server.server_close()
+
+
+def test_main_bad_wal_header_exits_cleanly_before_listening_1516(tmp_path, monkeypatch):
+    """Regression #1516: server main must exit cleanly on an invalid WAL
+    header before opening the listening socket."""
+    import pytest
+
+    import delivery.server as server_module
+    from delivery.store import WALHeaderInvalidError
+
+    monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", "test-secret-for-main")
+    monkeypatch.setenv("REVIEW_DELIVERY_DB", str(tmp_path / "delivery.sqlite3"))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(server_module, "load_dotenv", lambda: None)
+    started = []
+    monkeypatch.setattr(server_module, "create_server", lambda **kw: started.append(kw))
+
+    def bad_wal(*a, **k):
+        raise WALHeaderInvalidError("delivery store WAL header is invalid (bad magic)")
+
+    monkeypatch.setattr(server_module, "DeliveryStore", bad_wal)
+    with pytest.raises(SystemExit, match="WAL header"):
+        server_module.main()
+    assert started == []
