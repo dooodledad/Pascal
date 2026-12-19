@@ -9578,9 +9578,16 @@ def test_pending_follow_up_survives_a_tick_that_claims_a_job(tmp_path):
     }
     worker._follow_up = [(follow, "leash")]
     worker.run_once(worker_id="test")
-    # The tick claimed `other`, so the mark was never delivered; it must
-    # still be queued for the next tick.
-    assert worker._follow_up == [(follow, "leash")]
+    # #2485: the tick claimed a job, and the pending mark is now retried
+    # on that same tick (not only on an unclaimed one): it was durably
+    # delivered and cleared, and the takeover row is queued for the next
+    # claim.
+    assert worker._follow_up == []
+    with sqlite3.connect(store.path) as conn:
+        rows = conn.execute(
+            "SELECT COUNT(*) FROM review_jobs WHERE repo = 'owner/repo' AND number = 17"
+        ).fetchone()
+    assert rows[0] == 2
 
 
 def test_reconcile_cursor_always_advances_for_any_carried_layout(tmp_path):
@@ -9872,3 +9879,38 @@ def test_worker_records_verify_skipped_in_result_1775(tmp_path, monkeypatch):
     result = worker.run_once(worker_id="test", now=time.time())
     assert result is not None and result["status"] == "dry_run"
     assert store.get_review_result(job.job_id)["result"]["verify_skipped"] is True
+
+
+def test_failed_follow_up_mark_retried_on_claimed_tick_2485(tmp_path):
+    """Regression #2485: a failed follow-up mark was only retried on an
+    unclaimed tick; while claim_next kept handing out other jobs (or
+    with once=True), the lapped head's takeover stayed stranded."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)  # PR #17 queued -> the tick claims this one
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=True,
+    )
+    follow = {
+        "repo": "owner/repo",
+        "number": 2,
+        "head_sha": "c" * 40,
+        "installation_id": 3,
+        "pass_mode": "single",
+        "allow_draft": False,
+        "first_seen": 1.0,
+        "nonce": "n",
+    }
+    worker._follow_up = [(follow, "leash")]
+    worker.run_once(worker_id="t", now=time.time(), once=True)
+    assert worker._follow_up == []
+    with sqlite3.connect(store.path) as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM review_jobs WHERE number = 2 AND head_sha = ?",
+            ("c" * 40,),
+        ).fetchone()
+    assert row[0] == 1
