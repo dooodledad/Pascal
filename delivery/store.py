@@ -4730,7 +4730,12 @@ class DeliveryStore:
     def pending_commands(
         self, *, limit: int = 5, now: float | None = None
     ) -> list[dict]:
-        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or not 0 < limit <= _SQLITE_INT64_MAX
+        ):
+            # #1388: huge ints reached SQLite bind and raised raw OverflowError.
             raise ValueError("command limit must be a positive integer")
         current = _command_now(now)
         with closing(self._connect()) as conn:
@@ -5318,13 +5323,13 @@ class DeliveryStore:
         if (
             isinstance(comment_id, bool)
             or not isinstance(comment_id, int)
-            or comment_id <= 0
+            or not 0 < comment_id <= _SQLITE_INT64_MAX
         ):
             raise ValueError("comment_id must be a positive integer")
         if (
             isinstance(reaction_count, bool)
             or not isinstance(reaction_count, int)
-            or reaction_count < 0
+            or not 0 <= reaction_count <= _SQLITE_INT64_MAX
         ):
             raise ValueError("reaction_count must be a non-negative integer")
         for value, cap, name in (
@@ -5764,12 +5769,16 @@ class DeliveryStore:
         prefix is returned — the dashboard previously paid to build
         every comment just to truncate to 10 in the handler.
         """
-        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or not 0 < limit <= _SQLITE_INT64_MAX
+        ):
             raise ValueError("limit must be a positive integer")
         if comments_limit is not None and (
             isinstance(comments_limit, bool)
             or not isinstance(comments_limit, int)
-            or comments_limit < 0
+            or not 0 <= comments_limit <= _SQLITE_INT64_MAX
         ):
             raise ValueError("comments_limit must be a non-negative integer or None")
         with closing(self._connect()) as conn:
@@ -5847,10 +5856,14 @@ class DeliveryStore:
         if (
             isinstance(min_total, bool)
             or not isinstance(min_total, int)
-            or min_total <= 0
+            or not 0 < min_total <= _SQLITE_INT64_MAX
         ):
             raise ValueError("min_total must be a positive integer")
-        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or not 0 < limit <= _SQLITE_INT64_MAX
+        ):
             raise ValueError("limit must be a positive integer")
         with closing(self._connect()) as conn:
             rows = conn.execute(
