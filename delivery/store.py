@@ -4843,7 +4843,16 @@ class DeliveryStore:
                     amount = Decimal(actual)
                 except InvalidOperation:
                     continue
-                if not amount.is_finite() or amount < 0:
+                if (
+                    not amount.is_finite()
+                    or amount.is_signed()
+                    or amount >= _MAX_SANE_STORED_USD
+                ):
+                    continue
+                # #1462: require canonical writer text (_money_text output)
+                # so exponent/plus/leading-dot/zero-padded spellings
+                # (1e2, +1.50, .5, 00.50) never silently skew settled totals.
+                if _money_text(amount) != actual:
                     continue
                 total_cost += amount
                 if repo_name in repos:
