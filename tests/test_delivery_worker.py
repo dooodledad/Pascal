@@ -9900,3 +9900,13 @@ def test_lease_seconds_and_run_once_now_huge_int_are_valueerror_1471(tmp_path):
     for bad_now in (10**400, float("inf"), "not-a-number"):
         with pytest.raises(ValueError, match="now must be a finite epoch timestamp"):
             worker.run_once(now=bad_now)
+
+
+def test_main_corrupt_ledger_exits_cleanly_not_sqlite_traceback(monkeypatch, tmp_path):
+    """Regression #1514: a corrupt delivery DB must produce main()'s
+    clean SystemExit naming the store, not an uncaught sqlite3 error."""
+    db_path = tmp_path / "delivery.sqlite3"
+    db_path.write_bytes(b"not a sqlite database" * 20)
+    _main_env(monkeypatch, tmp_path, REVIEW_DELIVERY_DB=str(db_path))
+    with pytest.raises(SystemExit, match="delivery store"):
+        worker_module.main(["--once"])

@@ -4070,7 +4070,14 @@ def main(argv=None) -> int:
     # (#350): unrecognised values abort startup.
     dry_run = _parse_dry_run_env()
     retention_days = _parse_retention_days_env()
-    store = DeliveryStore(os.environ.get("REVIEW_DELIVERY_DB", "data/delivery.sqlite3"))
+    try:
+        store = DeliveryStore(
+            os.environ.get("REVIEW_DELIVERY_DB", "data/delivery.sqlite3")
+        )
+    except (ValueError, TypeError, OSError) as exc:
+        # #1514: corrupt/unopenable ledger -> clean one-line exit, not a
+        # raw sqlite3 traceback under a supervisor.
+        raise SystemExit(str(exc)) from exc
     review_body = os.environ.get(
         "REVIEW_REVIEW_BODY", "Pascal approves this change 🐶\n\n"
     )
