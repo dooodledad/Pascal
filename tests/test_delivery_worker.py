@@ -10935,3 +10935,187 @@ def test_failed_follow_up_mark_retried_on_claimed_tick_2485(tmp_path):
             ("c" * 40,),
         ).fetchone()
     assert row[0] == 1
+
+
+def test_reconcile_examined_cap_resumes_open_pr_listing_2178(tmp_path):
+    """Regression #2178: the examined cap permanently cut off PRs past
+    the first 200 entries because each pass restarted the open-PR
+    listing at entry 0; a per-repo scan cursor must resume at entry 201."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    pulls = []
+    for number in range(1, 202):
+        sha = f"{number:040x}"
+        delivery_id = f"reconcile:owner/repo#{number}:{sha}:{PROMPT_VERSION}"
+        pulls.append(_open_pull(number, sha))
+        if number <= 200:
+            store.enqueue_review(
+                delivery_id=delivery_id,
+                payload_sha256=hashlib.sha256(delivery_id.encode("utf-8")).hexdigest(),
+                repo="owner/repo",
+                number=number,
+                head_sha=sha,
+                installation_id=3,
+                prompt_version=PROMPT_VERSION,
+                pass_mode="single",
+            )
+    github = ReconcilingGitHub(pulls)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    t0 = time.time()
+    worker._maybe_reconcile(t0)
+    with sqlite3.connect(store.path) as conn:
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM review_jobs WHERE number = 201"
+            ).fetchone()[0]
+            == 0
+        )
+    worker._maybe_reconcile(t0 + 1000.0)
+    with sqlite3.connect(store.path) as conn:
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM review_jobs WHERE number = 201"
+            ).fetchone()[0]
+            == 1
+        )
+
+
+def test_reconcile_examined_cap_does_not_skip_later_repos_2178(tmp_path):
+    """Regression #2178: a repo filling the examined cap must not cause
+    the sweep to skip the repos behind it every pass; resuming its
+    listing lets the next repo be reached on the following pass."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    store.known_repos = lambda: [("owner/a", 3), ("owner/b", 3)]
+    pulls = []
+    for number in range(1, 202):
+        sha = f"{number:040x}"
+        delivery_id = f"reconcile:owner/a#{number}:{sha}:{PROMPT_VERSION}"
+        pulls.append(_open_pull(number, sha))
+        if number <= 200:
+            store.enqueue_review(
+                delivery_id=delivery_id,
+                payload_sha256=hashlib.sha256(delivery_id.encode("utf-8")).hexdigest(),
+                repo="owner/a",
+                number=number,
+                head_sha=sha,
+                installation_id=3,
+                prompt_version=PROMPT_VERSION,
+                pass_mode="single",
+            )
+    github = _ListFakeGitHub(
+        {
+            "owner/a": pulls,
+            "owner/b": [_open_pull(999, "f" * 40)],
+        }
+    )
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    t0 = time.time()
+    worker._maybe_reconcile(t0)
+    assert github.list_calls == [("owner/a", 3)]
+    worker._maybe_reconcile(t0 + 1000.0)
+    with sqlite3.connect(store.path) as conn:
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM review_jobs WHERE repo = 'owner/b' AND number = 999"
+            ).fetchone()[0]
+            == 1
+        )
+
+
+def test_reconcile_examined_cap_cursor_stays_absolute_with_offset_2178(tmp_path):
+    """Regression #2178: when the repo rotation offset is non-zero, the
+    truncated repo's cursor must be converted from rotated-list position
+    back to absolute coordinates, or the next pass skips repos."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    repos = [(f"owner/r{i:02d}", 3) for i in range(25)]
+    store.known_repos = lambda: repos
+    pulls_by_repo = {}
+    for i, (repo, _) in enumerate(repos):
+        number_of_pulls = 205 if i == 5 else 1
+        pulls = []
+        for number in range(1, number_of_pulls + 1):
+            sha = f"{number:040x}"
+            delivery_id = f"reconcile:{repo}#{number}:{sha}:{PROMPT_VERSION}"
+            pulls.append(_open_pull(number, sha))
+            if i == 5 and number <= 200:
+                store.enqueue_review(
+                    delivery_id=delivery_id,
+                    payload_sha256=hashlib.sha256(
+                        delivery_id.encode("utf-8")
+                    ).hexdigest(),
+                    repo=repo,
+                    number=number,
+                    head_sha=sha,
+                    installation_id=3,
+                    prompt_version=PROMPT_VERSION,
+                    pass_mode="single",
+                )
+        pulls_by_repo[repo] = pulls
+    github = _ListFakeGitHub(pulls_by_repo)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    worker._reconcile_cursor = 20
+    t0 = time.time()
+    worker._maybe_reconcile(t0)
+    # absolute index 5 (owner/r05), not rotated position 10
+    assert worker._reconcile_cursor == 5
+
+
+def test_reconcile_examined_cap_cursor_survives_list_shift_2178(tmp_path):
+    """Regression #2178: the cursor is keyed by PR number, so closing a
+    PR below the cursor does not shift the resumed window past an
+    unexamined PR."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    pulls = []
+    for number in range(1, 202):
+        sha = f"{number:040x}"
+        delivery_id = f"reconcile:owner/repo#{number}:{sha}:{PROMPT_VERSION}"
+        pulls.append(_open_pull(number, sha))
+        if number <= 200:
+            store.enqueue_review(
+                delivery_id=delivery_id,
+                payload_sha256=hashlib.sha256(delivery_id.encode("utf-8")).hexdigest(),
+                repo="owner/repo",
+                number=number,
+                head_sha=sha,
+                installation_id=3,
+                prompt_version=PROMPT_VERSION,
+                pass_mode="single",
+            )
+    github = ReconcilingGitHub(pulls)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    t0 = time.time()
+    worker._maybe_reconcile(t0)
+    # PR #1 closes: the list now has 200 entries (#2..#201) and #201 must
+    # still be examined on the very next pass.
+    github._pulls = pulls[1:]
+    worker._maybe_reconcile(t0 + 1000.0)
+    with sqlite3.connect(store.path) as conn:
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM review_jobs WHERE number = 201"
+            ).fetchone()[0]
+            == 1
+        )
