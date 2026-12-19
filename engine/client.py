@@ -997,8 +997,11 @@ def _call_budgeted_route(
         # resurrect them and attestation stays invalid.
         unusable = truncated or refused or not content.strip()
         generation_id = getattr(response, "id", None)
-        if not isinstance(generation_id, str) or not generation_id:
-            raise ValueError("provider response has no generation id")
+        generation_id_usable = isinstance(generation_id, str) and bool(generation_id)
+        # #1591: do not raise before journalling — that retained the
+        # reservation forever because recovery had no identity to
+        # reconcile. Treat it like the missing-cost branch below:
+        # record, settle at the reservation bound, and refuse.
         # Read the cost and serving identity the response carries before
         # journalling, so the journal alone is enough to settle this spend
         # offline if the process dies before the generation record is read.
@@ -1008,7 +1011,7 @@ def _call_budgeted_route(
             else {}
         )
         response_identity = {
-            "generation_id": generation_id,
+            "generation_id": generation_id if generation_id_usable else None,
             "requested_model": model,
             "requested_provider": slug,
             "response_content": content,
@@ -1029,6 +1032,20 @@ def _call_budgeted_route(
             # Journalled so crash recovery applies the same refusal (#994/#1539).
             "truncated": unusable,
         }
+        if not generation_id_usable:
+            unsettled_details = response_identity | {
+                "cost_basis": RESERVATION_MAXIMUM_COST_BASIS,
+                "actual_cost_usd": str(maximum_charge),
+                "attestation_valid": False,
+                "generation_id_error": "missing or invalid generation id",
+            }
+            budget.record_response(attempt_id, unsettled_details)
+            budget.settle(attempt_id, maximum_charge, details=unsettled_details)
+            raise SpendAttemptUnsettled(
+                "provider response has no usable generation id; spend settled "
+                "at the reservation bound and the review is refused",
+                recoverable=False,
+            )
         if is_openrouter:
             response_identity["inline_spend_facts"] = {
                 "total_cost": (
