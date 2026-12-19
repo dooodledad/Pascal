@@ -644,7 +644,7 @@ def fetch_repo_config(github, repo: str, ref: str | None, installation_id: int):
 
 
 def fetch_repo_rules(
-    github, repo: str, ref: str | None, installation_id: int, config=None
+    github, repo: str, ref: str | None, installation_id: int, config=None, files=None
 ):
     """Fetch (config, rules, contracts) at a pinned ref; best-effort.
 
@@ -679,12 +679,22 @@ def fetch_repo_rules(
         nonlocal budget
         if budget <= 0 or not text:
             return
-        rule = parse_rule_file(
-            source, _utf8_prefix(text, budget), truncated=_utf8_len(text) > budget
-        )
+        # #1228: parse the whole file BEFORE charging the budget so a
+        # path-scoped rule for an untouched folder neither gets cut
+        # inside its frontmatter nor consumes chars needed by a rule
+        # that matches the changed files.
+        rule = parse_rule_file(source, text)
         if not rule.text:
             return
-        budget -= _utf8_len(rule.text)
+        if files is not None and not rules_for_files([rule], files):
+            return
+        kept = _utf8_prefix(rule.text, budget)
+        rule = replace(
+            rule,
+            text=kept,
+            truncated=rule.truncated or _utf8_len(kept) < _utf8_len(rule.text),
+        )
+        budget -= _utf8_len(kept)
         rules.append(rule)
 
     try:
