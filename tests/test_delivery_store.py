@@ -6542,3 +6542,69 @@ def test_loads_spend_details_rejects_exponent_overflow_float(tmp_path):
             (job.job_id,),
         ).fetchone()[0]
     assert "Infinity" not in details and "generation_id" in details
+
+
+def test_nonposted_result_marker_is_superseded_by_fresh_clean_save_2210(tmp_path):
+    """Regression #2210: a clean review saved 'blocked' (invalid spend
+    attestation) claimed the head-stable LGTM marker; the handed-on
+    takeover's clean save then raised SpendSettlementConflict forever and
+    re-billed per reclaim. A blocked/dry_run owner must yield the marker to
+    the fresh save while staying intact; a posted owner still conflicts."""
+    marker = "<!-- pascal:lgtm:owner/repo#17:" + "a" * 40 + " -->"
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    blocked_job = _enqueue(store)
+    clean_job = _enqueue(
+        store, delivery_id="delivery-2", digest="b" * 64, head_sha="b" * 40
+    )
+    assert clean_job.job_id != blocked_job.job_id
+
+    assert store.save_review_result(
+        blocked_job.job_id,
+        marker,
+        {"comments": [], "outcome": "attestation_unavailable"},
+        state="blocked",
+        reason="attestation unavailable",
+    )
+    # The handed-on takeover's clean save claims the head-stable marker.
+    assert store.save_review_result(
+        clean_job.job_id, marker, {"comments": [], "outcome": "ready"}
+    )
+    stored_clean = store.get_review_result(clean_job.job_id)
+    stored_blocked = store.get_review_result(blocked_job.job_id)
+    assert stored_clean["marker"] == marker
+    assert stored_blocked["marker"] != marker
+    assert stored_blocked["state"] == "blocked"
+
+    # Posting it succeeds and a third clean save now conflicts with a
+    # posted owner (there is a remote review to reconcile).
+    assert store.mark_review_posted(clean_job.job_id, marker, 99) is True
+    third_job = _enqueue(
+        store, delivery_id="delivery-3", digest="c" * 64, head_sha="c" * 40
+    )
+    with pytest.raises(SpendSettlementConflict):
+        store.save_review_result(
+            third_job.job_id, marker, {"comments": [], "outcome": "ready"}
+        )
+
+
+def test_posted_result_save_supersedes_blocked_marker_owner_2210(tmp_path):
+    """The pre-review dedupe save_posted_review_result path must also be
+    able to claim a marker still held by a never-posted blocked row."""
+    marker = "<!-- pascal:lgtm:owner/repo#17:" + "a" * 40 + " -->"
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    blocked_job = _enqueue(store)
+    posted_job = _enqueue(
+        store, delivery_id="delivery-2", digest="b" * 64, head_sha="b" * 40
+    )
+    store.save_review_result(
+        blocked_job.job_id,
+        marker,
+        {"comments": [], "outcome": "attestation_unavailable"},
+        state="blocked",
+        reason="attestation unavailable",
+    )
+    assert store.save_posted_review_result(
+        posted_job.job_id, marker, {"comments": [], "outcome": "posted"}, 77
+    )
+    assert store.get_review_result(posted_job.job_id)["review_id"] == 77
+    assert store.get_review_result(blocked_job.job_id)["marker"] != marker
