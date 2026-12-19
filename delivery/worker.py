@@ -700,6 +700,21 @@ def _marker_safe(text: str) -> str:
     return text.replace("<!-- pascal:", "<! -- pascal:")
 
 
+_MD_HEADING_RE = re.compile(r"(?m)^([ \t]{0,3})(#)")
+
+
+def _prose_safe(text: str) -> str:
+    """Neutralise forged markers and markdown headings in prose (#807, #1508).
+
+    Intent/proof are rendered verbatim under fixed ``## Intent`` /
+    ``## Proof`` headings; a PR author can plant ``\n\n## Proof`` or a
+    fake ``## Review details`` in the description for the model to copy
+    into these fields. Escaping the first ``#`` of every line-leading
+    heading run renders it as literal text instead of a sibling section.
+    """
+    return _MD_HEADING_RE.sub(r"\1\\\2", _marker_safe(text))
+
+
 class DeliveryWorker:
     """Process one leased job; dry-run is the default and performs no GitHub POST."""
 
@@ -3262,9 +3277,9 @@ class DeliveryWorker:
             _proof.strip() if isinstance(_proof, str) and _proof.strip() else ""
         )
         if intent_text:
-            segments.append(f"## Intent\n\n{_marker_safe(intent_text)}")
+            segments.append(f"## Intent\n\n{_prose_safe(intent_text)}")
         if proof_text:
-            segments.append(f"## Proof\n\n{_marker_safe(proof_text)}")
+            segments.append(f"## Proof\n\n{_prose_safe(proof_text)}")
         elif intent_text:
             segments.append(f"## Proof\n\n{_NO_PROOF_LINE}")
         # Follow-up rounds (#634): name the files that changed since
