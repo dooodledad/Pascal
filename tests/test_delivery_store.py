@@ -6542,3 +6542,24 @@ def test_loads_spend_details_rejects_exponent_overflow_float(tmp_path):
             (job.job_id,),
         ).fetchone()[0]
     assert "Infinity" not in details and "generation_id" in details
+
+
+def test_review_metrics_skips_non_str_repo_values_1463(tmp_path):
+    """Regression #1463: a BLOB-typed repo crashed JSON serialization /
+    mixed sorting and corrupted CSV with literal b'...'; metrics now
+    skips non-str repo rows so report output stays clean."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _enqueue(store)
+    other = _enqueue(
+        store, delivery_id="delivery-2", digest="b" * 64, number=18, head_sha="b" * 40
+    )
+    conn = sqlite3.connect(store.path)
+    conn.execute(
+        "UPDATE review_jobs SET repo = ? WHERE job_id = ?",
+        (b"owner/repo", other.job_id),
+    )
+    conn.commit()
+    conn.close()
+    metrics = store.review_metrics()
+    assert [r["repo"] for r in metrics["repos"]] == ["owner/repo"]
+    json.dumps(metrics)

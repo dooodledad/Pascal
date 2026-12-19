@@ -4761,6 +4761,10 @@ class DeliveryStore:
 
         jobs_by_state: dict[str, int] = {}
         for repo_name, job_state, created_at, result_state, result_json in job_rows:
+            # #1463: a BLOB-typed repo is unusable (JSON TypeError, CSV
+            # literal b'...' corruption, mixed sort TypeError); skip it.
+            if not isinstance(repo_name, str):
+                continue
             jobs_by_state[job_state] = jobs_by_state.get(job_state, 0) + 1
             repo_entry = repos.setdefault(
                 repo_name,
@@ -4814,6 +4818,8 @@ class DeliveryStore:
             ctx.prec = 50
             total_cost = Decimal("0")
             for repo_name, created_at, actual in cost_rows:
+                if not isinstance(repo_name, str):
+                    continue
                 # Canonical settled amounts are _money_text output:
                 # finite, non-negative, plain decimal text (#992).
                 if (
