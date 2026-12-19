@@ -6542,3 +6542,30 @@ def test_loads_spend_details_rejects_exponent_overflow_float(tmp_path):
             (job.job_id,),
         ).fetchone()[0]
     assert "Infinity" not in details and "generation_id" in details
+
+
+def test_long_lgtm_marker_for_gitlab_repo_path_is_accepted_1561(tmp_path):
+    """Regression #1561: a clean-PR LGTM marker over 256 chars (long
+    nested GitLab repo path) hit the old 256-char cap and dead-lettered
+    clean MRs instead of saving APPROVE. Markers up to 2048 save, and
+    an over-cap marker gets its own "too long" error, not "is required"."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    long_repo = "/".join(["group" * 12, "subgroup" * 12, "project" * 12])
+    marker = f"<!-- pascal:lgtm:{long_repo}#17:{'a' * 40} -->"
+    assert 256 < len(marker) <= 2048
+    assert store.save_review_result(job.job_id, marker, {"comments": []}) is True
+    assert store.get_review_result(job.job_id)["marker"] == marker
+
+    other = _enqueue(
+        store,
+        delivery_id="delivery-2",
+        digest="b" * 64,
+        number=18,
+        head_sha="b" * 40,
+    )
+    with pytest.raises(ValueError, match="too long") as exc:
+        store.save_review_result(other.job_id, "x" * 2049, {"comments": []})
+    assert "is required" not in str(exc.value)
+    with pytest.raises(ValueError, match="is required"):
+        store.save_review_result(other.job_id, "", {"comments": []})
