@@ -46,9 +46,12 @@ _KEYWORD_RE = re.compile(
     r"\b(?:clos(?:e|es|ed)|fix(?:es|ed)?|resolv(?:e|es|ed)|refs|references)\b",
     re.IGNORECASE,
 )
-# Same-line only: [ \t] (not \s) so a bare #N on a following line is
-# not swept into the previous keyword's list as a continuation.
-_NUMBER_LIST_RE = re.compile(r"(?:[ \t]*#(\d+)[ \t]*(?:,|\band\b)?)+", re.IGNORECASE)
+# Same-line only: horizontal Unicode whitespace (not \s) so a bare #N
+# on a following line is not swept into the previous keyword's list as
+# a continuation, while NBSP/em-space pasted from web/Word still count
+# (#1417).
+_HWS = r"[^\S\r\n]"
+_NUMBER_LIST_RE = re.compile(rf"(?:{_HWS}*#(\d+){_HWS}*(?:,|\band\b)?)+", re.IGNORECASE)
 
 # Markdown code constructs (#1039): a keyword+#N inside a code span,
 # fenced block, or blank-line-preceded indented block is documentation,
