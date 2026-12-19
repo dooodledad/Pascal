@@ -103,6 +103,20 @@ def test_run_check_timeout_is_reported(tmp_path):
     assert "progress" in result.evidence_text()
 
 
+def _poll_absent(path, deadline: float) -> None:
+    """Poll until *deadline*, failing immediately if the file appears.
+
+    Replaces fixed proof-of-absence sleeps (#1647): a surviving
+    descendant writes the marker quickly, so a failure is reported
+    without waiting out the full grace window."""
+    import time
+
+    while time.monotonic() < deadline:
+        assert not path.exists(), f"{path} was written by a surviving descendant"
+        time.sleep(0.02)
+    assert not path.exists()
+
+
 def test_run_check_timeout_kills_grandchildren(tmp_path):
     """Regression #25 review: timeout kills the whole process group."""
     import time
@@ -111,17 +125,17 @@ def test_run_check_timeout_kills_grandchildren(tmp_path):
     script = (
         "import subprocess, sys, time\n"
         "subprocess.Popen([sys.executable, '-c', "
-        f"\"import time; time.sleep(1.5); open({str(marker)!r}, 'w').write('x')\"])\n"
+        f"\"import time; time.sleep(0.4); open({str(marker)!r}, 'w').write('x')\"])\n"
         "time.sleep(30)\n"
     )
+    deadline = time.monotonic() + 1.0
     result = run_check(
         [sys.executable, "-c", script],
         workspace=tmp_path,
         timeout_s=0.3,
     )
     assert result.timed_out is True
-    time.sleep(2.0)  # grandchild would have written by now if it survived
-    assert not marker.exists()
+    _poll_absent(marker, deadline)
 
 
 def test_run_check_success_kills_lingering_grandchildren(tmp_path):
@@ -132,17 +146,17 @@ def test_run_check_success_kills_lingering_grandchildren(tmp_path):
     script = (
         "import subprocess, sys\n"
         "subprocess.Popen([sys.executable, '-c', "
-        f"\"import time; time.sleep(1.5); open({str(marker)!r}, 'w').write('x')\"])\n"
+        f"\"import time; time.sleep(0.4); open({str(marker)!r}, 'w').write('x')\"])\n"
         "print('done')\n"
     )
     started = time.time()
+    deadline = time.monotonic() + 1.0
     result = run_check([sys.executable, "-c", script], workspace=tmp_path, timeout_s=10)
     elapsed = time.time() - started
     assert result.returncode == 0
     assert "done" in result.stdout_tail  # captured output not dropped
     assert elapsed < 5
-    time.sleep(2.0)
-    assert not marker.exists()
+    _poll_absent(marker, deadline)
 
 
 def test_run_check_forces_readers_off_pipes_held_by_escaped_descendant(tmp_path):
@@ -161,7 +175,7 @@ def test_run_check_forces_readers_off_pipes_held_by_escaped_descendant(tmp_path)
     script = (
         "import subprocess, sys\n"
         f"gc = subprocess.Popen([sys.executable, '-c', "
-        f"\"import os, time; open({str(marker)!r}, 'w').write(str(os.getpid())); time.sleep(30)\"], "
+        f"\"import os, time; open({str(marker)!r}, 'w').write(str(os.getpid())); time.sleep(6)\"], "
         "start_new_session=True)\n"
         "print('child-done', flush=True)\n"
     )
@@ -177,7 +191,10 @@ def test_run_check_forces_readers_off_pipes_held_by_escaped_descendant(tmp_path)
         # escapee's 30s life: run_check returned with readers dead
         # (asserted below) while the escapee was still asleep.
         assert marker.exists()
-        assert elapsed < 35
+        # Bounded by the shared 5s join deadline + close/re-join ladder,
+        # not by the escapee's lifetime (#1647): tight enough to catch a
+        # regression to a sequential 10s join.
+        assert elapsed < 8, elapsed
         time.sleep(0.5)
         leaked = [
             t

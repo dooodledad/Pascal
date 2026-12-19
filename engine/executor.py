@@ -34,6 +34,7 @@ import signal
 import subprocess
 import tempfile
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -220,8 +221,12 @@ def run_check(
         os.killpg(proc.pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError, OSError):
         pass
+    # #1647: one shared 5s deadline for both readers. Sequential 5s
+    # joins would let a single escapee hold the return for 10s; the
+    # readers drain in parallel, so both get the same budget.
+    join_deadline = time.monotonic() + 5.0
     for reader in readers:
-        reader.join(timeout=5)
+        reader.join(timeout=max(0.0, join_deadline - time.monotonic()))
     # A setsid descendant that escaped the kill can keep the pipes
     # open after the group is dead, leaving the readers blocked in
     # read() past this return (#1329). Close the parent-side ends
@@ -235,8 +240,9 @@ def run_check(
         for stream in (proc.stdout, proc.stderr):
             with contextlib.suppress(OSError, ValueError):
                 stream.close()
+        rejoin_deadline = time.monotonic() + 2.0
         for reader in readers:
-            reader.join(timeout=2)
+            reader.join(timeout=max(0.0, rejoin_deadline - time.monotonic()))
     else:
         # #1492: readers reached EOF; close the parent-side pipes so the
         # ordinary path does not leave two file objects for GC.
