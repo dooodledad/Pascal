@@ -5942,3 +5942,127 @@ def test_budgeted_chat_deterministic_refusal_still_raises_without_a_not_sent_rou
 
     assert calls == []
     assert store.spend_state(job.job_id)["reserved_usd"] == "0"
+
+
+def _journal_costless_inline_recovery_fixture(tmp_path, monkeypatch, *, record):
+    """Seed a reserved OpenRouter attempt whose journal has inline facts
+    but no total_cost (#1589)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = store.enqueue_review(
+        delivery_id="delivery-costless-recovery",
+        payload_sha256="f" * 64,
+        repo="owner/repo",
+        number=9,
+        head_sha="e" * 40,
+        installation_id=1,
+        prompt_version="v5",
+    )
+    store.set_review_budget(job.job_id, "0.01")
+    budget = ReviewBudget(ledger=store, job_id=job.job_id, max_completion_tokens=100)
+    route = Route(
+        provider="openrouter",
+        base_url="https://openrouter.ai/api/v1",
+        api_key="key",
+        models=("model-x",),
+        allowed_providers=("ProviderX",),
+    )
+    quote = _bound(served_model_names=("model-x-20260826",))
+    monkeypatch.setattr(
+        client_mod.providers, "provider_cost_bounds", lambda *a, **kw: quote
+    )
+    monkeypatch.setattr(client_mod.providers, "get_generation_stats", record)
+    attempt_id = "attempt-costless-recovery"
+    assert budget.reserve(attempt_id, Decimal("0.0012")) is True
+    messages = [{"role": "user", "content": "hi"}]
+    temperature = client_mod.providers.chat_temperature_for_request(
+        "openrouter", route.base_url, "model-x", "medium"
+    )
+    budget.record_response(
+        attempt_id,
+        {
+            "generation_id": "gen-test",
+            "requested_model": "model-x",
+            "requested_provider": "ProviderX",
+            "response_content": "[]",
+            "route_index": 0,
+            "base_url": route.base_url,
+            "request_fingerprint": client_mod._budget_request_fingerprint(
+                "model-x",
+                "v5",
+                "medium",
+                messages,
+                "ProviderX",
+                budget.max_completion_tokens,
+                "max_completion_tokens",
+                temperature,
+            ),
+            "temperature": temperature,
+            "max_prompt_tokens": 1000,
+            "max_completion_tokens": 100,
+            "completion_limit_parameter": "max_completion_tokens",
+            "quantization": "not-reported",
+            "price_policy_id": "test:price-policy",
+            "served_model_names": ["model-x", "model-x-20260826"],
+            "inline_spend_facts": {
+                "provider_name": "ProviderX",
+                "served_models": ["model-x-20260826"],
+                "inline_prompt_tokens": 10,
+                "inline_completion_tokens": 20,
+            },
+        },
+    )
+    return store, job, budget, route, messages, attempt_id
+
+
+def test_recovery_with_costless_inline_facts_waits_for_record_1589(
+    tmp_path, monkeypatch
+):
+    """Regression #1589: inline facts without total_cost must still wait
+    for the eventually-consistent generation record instead of reading it
+    once with wait_s=0 and wedging the reservation."""
+    waits: list[float] = []
+
+    def record(base_url, api_key, generation_id, *, wait_s=0):
+        waits.append(wait_s)
+        if wait_s <= 0:
+            raise RuntimeError("generation record not visible yet")
+        return {
+            "id": generation_id,
+            "model": "model-x",
+            "provider_name": "ProviderX",
+            "total_cost": "0.0003",
+            "tokens_prompt": 10,
+            "tokens_completion": 20,
+        }
+
+    store, job, budget, route, messages, _ = _journal_costless_inline_recovery_fixture(
+        tmp_path, monkeypatch, record=record
+    )
+    recovered = client_mod._recover_budgeted_response(
+        budget, (route,), messages, "v5", "medium"
+    )
+    assert recovered == "[]"
+    assert waits == [62.0]
+    attempt = store.spend_attempts(job.job_id)[-1]
+    assert attempt["state"] == "settled"
+    assert Decimal(attempt["actual_usd"]) == Decimal("0.0003")
+
+
+def test_recovery_costless_facts_without_record_settles_at_reservation_max_1589(
+    tmp_path, monkeypatch
+):
+    """Regression #1589: when the record never becomes visible, a
+    costless journal must not retain the reservation forever — settle at
+    the durable reservation maximum with an invalid attestation."""
+    store, job, budget, route, messages, _ = _journal_costless_inline_recovery_fixture(
+        tmp_path, monkeypatch, record=_unavailable_generation_record
+    )
+    with pytest.raises(SpendAttemptUnsettled, match="valid serving attestation"):
+        client_mod._recover_budgeted_response(
+            budget, (route,), messages, "v5", "medium"
+        )
+    attempt = store.spend_attempts(job.job_id)[-1]
+    assert attempt["state"] == "settled"
+    assert Decimal(attempt["actual_usd"]) == Decimal("0.0012")
+    assert attempt["details"]["attestation_valid"] is False
+    assert attempt["details"]["cost_basis"] == client_mod.RESERVATION_MAXIMUM_COST_BASIS
