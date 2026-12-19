@@ -822,6 +822,20 @@ def test_installation_token_requests_only_minimum_permissions(tmp_path, monkeypa
     assert body.get("permissions") == _ALLOWED_TOKEN_PERMISSIONS, body
 
 
+def test_security_doc_python_pin_matches_dockerfile_2208():
+    """Regression #2208: SECURITY.md advertised a Python 3.12 image pin
+    while the Dockerfile shipped python:3.15-slim, and CI only tests
+    3.12. The doc must name the Dockerfile's tag and say CI runs 3.12."""
+    security = (ROOT / "SECURITY.md").read_text(encoding="utf-8")
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    match = re.search(r"^FROM python:([0-9.]+)-slim@sha256:", dockerfile, re.M)
+    assert match, "Dockerfile must pin python by digest"
+    tag = f"{match.group(1)}-slim"
+    assert tag in security, f"SECURITY.md must name the shipped image pin {tag}"
+    assert "3.12" in security, "SECURITY.md must state the CI-tested Python version"
+    assert "Python 3.12 pinned" not in security
+
+
 def test_gitlab_token_expectation_documented():
     """The GitLab side has no in-code scope request (operator token);
     the SECURITY.md expectation must stay documented so a future

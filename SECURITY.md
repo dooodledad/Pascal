@@ -111,4 +111,4 @@ the GitHub API and an LLM provider.
 
 - GitHub Actions runs tests on every push/PR (`python -m pytest -q`)
 - No secrets in workflow files
-- Python 3.12 pinned
+- Shipped image pins `python:3.15-slim` by digest in the `Dockerfile` (CI lint/test run on Python 3.12; the `docker` job builds and boots the pinned image, but does not run the pytest suite on 3.15 — #2208)
