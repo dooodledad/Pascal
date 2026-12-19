@@ -698,6 +698,23 @@ def compose_explain_reply(finding: dict, index: int, total: int) -> str:
     )
 
 
+_ACTOR_LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
+
+
+def _safe_actor_login(value: object) -> str:
+    """Return a well-formed GitHub login, or "" when it is not one (#1443).
+
+    Explain replies interpolate the actor as ``@login``; a newline,
+    whitespace, control char, or leading ``@`` in a stored actor could
+    ping third parties or break the mention. Real logins are ASCII
+    alphanumerics/hyphens (≤39 chars); anything else drops the mention.
+    """
+    if not isinstance(value, str):
+        return ""
+    value = value.strip()
+    return value if _ACTOR_LOGIN_RE.fullmatch(value) else ""
+
+
 def _marker_safe(text: str) -> str:
     """Neutralise forged clean-PR markers in model-supplied text (#807).
 
@@ -1987,7 +2004,7 @@ class DeliveryWorker:
 
     def _handle_explain(self, command: dict) -> None:
         comments = self.store.latest_review_comments(command["repo"], command["number"])
-        actor = command.get("actor") if isinstance(command.get("actor"), str) else ""
+        actor = _safe_actor_login(command.get("actor"))
         prefix = f"@{actor} " if actor else ""
         argument = command.get("argument")
         try:
