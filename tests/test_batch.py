@@ -1278,3 +1278,21 @@ def test_poll_oversized_success_body_fails_fast_1497(tmp_path, monkeypatch):
         batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=1800)
     assert reads["n"] == 1  # no re-download loop
     assert sleeps == []
+
+
+def test_create_claim_o_excl_rejects_second_claim_1427(tmp_path, monkeypatch):
+    """Regression #1427: dropping O_EXCL let a second _create_claim
+    overwrite the first claim and return True, breaking the
+    never-two-submissions invariant."""
+    monkeypatch.chdir(tmp_path)
+    d = tmp_path / "data" / "batch"
+    d.mkdir(parents=True, exist_ok=True)
+
+    assert batch._create_claim("k-excl", "owner-a") is True
+    claim = d / "k-excl.json"
+    original = claim.read_text()
+    assert json.loads(original)["owner"] == "owner-a"
+
+    # A racing second claimant must stand down and not overwrite.
+    assert batch._create_claim("k-excl", "owner-b") is False
+    assert claim.read_text() == original
