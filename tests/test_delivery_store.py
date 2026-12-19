@@ -6585,3 +6585,22 @@ def test_recent_jobs_surfaces_verify_skipped_1775(tmp_path):
     )
     rows = {r["number"]: r for r in store.recent_jobs(limit=2)}
     assert rows[18]["verify_skipped"] is False
+
+
+def test_head_leftover_has_only_live_fields_2454(tmp_path):
+    """Regression #2454: head_leftover exposed a dead blocked_no_result
+    field with a stale docstring claim; only the consumed fields remain."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = store.enqueue_review(
+        delivery_id="leftover-2454",
+        payload_sha256="a" * 64,
+        repo="owner/repo",
+        number=17,
+        head_sha="a" * 40,
+        installation_id=3,
+        prompt_version=PROMPT_VERSION,
+    )
+    store.set_review_budget(job.job_id, "1.00")
+    assert store.reserve_attempt(job.job_id, "held", "0.10")
+    leftover = store.head_leftover("owner/repo", 17, "a" * 40)
+    assert leftover == {"released_attempts": 0, "has_reserved": True}
