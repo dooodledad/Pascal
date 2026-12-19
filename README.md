@@ -247,7 +247,7 @@ Pascal uses a **route chain** — each entry in `engine/config.py:ROUTES` define
     RouteSpec(
         "openrouter",
         "https://openrouter.ai/api/v1",
-        ["meta/muse-ember-1.1:free"],
+        ["z-ai/glm-5.3:free"],
         "OPENROUTER_API_KEY",
     ),
 )  # ERNIE commented out

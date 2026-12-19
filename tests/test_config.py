@@ -416,18 +416,18 @@ def test_default_chain_is_the_keyed_hermes_routes_in_order(tmp_path, monkeypatch
     monkeypatch.setenv("OPENROUTER_API_KEY", "or")
     s = Settings.from_env()
     assert [(r.provider, r.model) for r in s.routes] == [
-        # the OpenRouter route — Muse Ember only (ERNIE commented out)
-        ("openrouter", "meta/muse-ember-1.1:free"),
+        # the OpenRouter route — GLM only (ERNIE commented out)
+        ("openrouter", "z-ai/glm-5.3:free"),
         # the CrowLLM fallback — after OpenRouter, before local
         ("crowllm", "muse-ember-1-1:free"),
         # the Kilo fallback — keyless, after CrowLLM, before local
         ("kilo", "muse-ember-1.1:free"),
     ]
-    assert s.routes[0].models == ("meta/muse-ember-1.1:free",)
+    assert s.routes[0].models == ("z-ai/glm-5.3:free",)
     # the commented-out nvidia route and unkeyed nous route are skipped
     assert all(r.provider not in ("nvidia", "nous", "experiential") for r in s.routes)
     assert (s.model, s.base_url, s.api_key) == (
-        "meta/muse-ember-1.1:free",
+        "z-ai/glm-5.3:free",
         "https://openrouter.ai/api/v1",
         "or",
     )
@@ -458,12 +458,12 @@ def test_review_model_pin_selects_in_set_route(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("NVIDIA_API_KEY", "nv")
     monkeypatch.setenv("OPENROUTER_API_KEY", "or")
-    s = Settings.from_env(model="meta/muse-ember-1.1:free")
-    assert s.model == "meta/muse-ember-1.1:free"
+    s = Settings.from_env(model="z-ai/glm-5.3:free")
+    assert s.model == "z-ai/glm-5.3:free"
     # the pin matches the OpenRouter group's first candidate: the whole group
     # is promoted, never collapsed to the single pinned member
     assert s.base_url == "https://openrouter.ai/api/v1"
-    assert s.routes[0].model == "meta/muse-ember-1.1:free"
+    assert s.routes[0].model == "z-ai/glm-5.3:free"
     assert len(s.routes[0].models) == 1
     # OpenRouter promoted to primary; the keyless Kilo route trails it
     # (NVIDIA stays commented out).
@@ -1425,7 +1425,7 @@ def test_from_env_strips_padded_review_model_pin(tmp_path, monkeypatch):
     monkeypatch.setenv("REVIEW_MODEL", "  ")
     s = Settings.from_env()
     assert s.routes[0].provider == "openrouter"
-    assert s.model == "meta/muse-ember-1.1:free"
+    assert s.model == "z-ai/glm-5.3:free"
 
 
 def test_settings_rejects_nonsensical_finite_bounds(tmp_path, monkeypatch):

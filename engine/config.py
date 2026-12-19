@@ -163,7 +163,7 @@ ROUTES: list[RouteSpec] = [
         "openrouter",
         "https://openrouter.ai/api/v1",
         [
-            "meta/muse-ember-1.1:free",
+            "z-ai/glm-5.3:free",
             # "baidu/ernie-5.5-flash-preview:free",
         ],
         "OPENROUTER_API_KEY",
