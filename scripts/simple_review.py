@@ -6,19 +6,8 @@ import sys
 from pathlib import Path
 
 from engine.reviewer import review_pr
-from engine.config import Settings
-from engine.prompt import PROMPT_VERSION
 from engine.schema import Comment
-
-
-def _settings() -> Settings:
-    # Sibling of scripts.review._cli_settings (#1234): install .env, never
-    # the tree's (#809), and default to the worker's PROMPT_VERSION instead
-    # of the engine's v6 default, so this one-off runner reviews like the
-    # delivered PR review unless REVIEW_PROMPT_VERSION overrides (#1302).
-    return Settings.from_env(
-        dotenv_install_dir=True, default_prompt_version=PROMPT_VERSION
-    )
+from scripts.review import _cli_settings
 
 
 def _load_pr(path: Path) -> dict:
@@ -91,7 +80,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error loading PR: {exc}", file=sys.stderr)
         return 1
     try:
-        settings = _settings()
+        settings = _cli_settings()
     except Exception as exc:  # noqa: BLE001 — same clean-error pattern as _load_pr
         print(f"Error loading settings: {exc}", file=sys.stderr)
         return 1

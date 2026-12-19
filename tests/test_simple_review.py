@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from engine.prompt import PROMPT_VERSION
-from scripts import simple_review
+from scripts import review as review_cli, simple_review
 
 
 def test_main_empty_list_is_usage_error_regardless_of_sys_argv(monkeypatch, capsys):
@@ -80,7 +80,7 @@ def test_main_non_finite_confidence_is_clean_error(tmp_path, monkeypatch, capsys
     )
     monkeypatch.setattr(simple_review, "review_pr", lambda pr, settings: [bad])
     monkeypatch.setattr(
-        simple_review.Settings, "from_env", staticmethod(lambda **kw: object())
+        review_cli.Settings, "from_env", staticmethod(lambda **kw: object())
     )
     assert simple_review.main([str(pr_file)]) == 1
     err = capsys.readouterr().err
@@ -96,7 +96,7 @@ def test_main_settings_failure_is_clean_error(tmp_path, monkeypatch, capsys):
     def boom(**kw):
         raise ValueError("REVIEW_TIMEOUT_S must be a number, got 'banana'")
 
-    monkeypatch.setattr(simple_review.Settings, "from_env", staticmethod(boom))
+    monkeypatch.setattr(review_cli.Settings, "from_env", staticmethod(boom))
     assert simple_review.main([str(pr_file)]) == 1
     err = capsys.readouterr().err
     assert "Error loading settings" in err
@@ -117,7 +117,7 @@ def test_main_review_failure_is_clean_error(tmp_path, monkeypatch, capsys):
     # Settings.from_env (real route resolution now fails in key-less CI
     # envs — the review-failure path is what this pins, cf. #93 twin).
     monkeypatch.setattr(
-        simple_review.Settings, "from_env", staticmethod(lambda **kw: object())
+        review_cli.Settings, "from_env", staticmethod(lambda **kw: object())
     )
     assert simple_review.main([str(pr_file)]) == 1
     err = capsys.readouterr().err
@@ -243,7 +243,7 @@ def test_simple_review_uses_the_worker_prompt_unless_overridden(
     else:
         monkeypatch.setenv("REVIEW_PROMPT_VERSION", override)
 
-    assert simple_review._settings().prompt_version == expected
+    assert simple_review._cli_settings().prompt_version == expected
 
 
 def test_serialize_comments_degrades_huge_int_line_and_confidence():
@@ -296,7 +296,7 @@ def test_main_huge_int_line_is_clean_not_traceback(tmp_path, monkeypatch, capsys
     )
     monkeypatch.setattr(simple_review, "review_pr", lambda pr, settings: [bad])
     monkeypatch.setattr(
-        simple_review.Settings, "from_env", staticmethod(lambda **kw: object())
+        review_cli.Settings, "from_env", staticmethod(lambda **kw: object())
     )
     assert simple_review.main([str(pr_file)]) == 0
     captured = capsys.readouterr()
@@ -321,10 +321,17 @@ def test_simple_review_warns_when_verification_skipped_1775(
     pr_file = tmp_path / "pr.jsonl"
     pr_file.write_text('{"title": "t", "files": [], "verify_skipped": true}\n')
     monkeypatch.setattr(
-        simple_review.Settings, "from_env", staticmethod(lambda **kw: object())
+        review_cli.Settings, "from_env", staticmethod(lambda **kw: object())
     )
     monkeypatch.setattr(simple_review, "review_pr", lambda pr, settings: [])
     assert simple_review.main([str(pr_file)]) == 0
     captured = capsys.readouterr()
     assert "verification was requested but skipped" in captured.err
     assert captured.out.strip() == "[]"
+
+
+def test_simple_review_shares_review_cli_settings_helper_1457():
+    """Regression #1457: simple_review duplicated scripts.review._cli_settings.
+    It must import the single shared helper so sibling drift (#1302) cannot
+    recur."""
+    assert simple_review._cli_settings is review_cli._cli_settings
