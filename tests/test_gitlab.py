@@ -1545,3 +1545,19 @@ def test_create_review_changes_lookup_failure_falls_back_to_same_path():
     )
     assert seen[0]["position"]["old_path"] == "same.py"
     assert seen[0]["position"]["new_path"] == "same.py"
+
+
+def test_gitlab_create_methods_reject_nonpositive_response_ids_1362():
+    """Regression #1362: create_review/create_issue_comment accepted
+    id <= 0 note ids while the GitHub twins require > 0; a bogus id then
+    keyed later feedback/reaction matching."""
+    import pytest
+
+    client = _client([("merge_requests/7/notes", {"id": 0})])
+    with pytest.raises(ValueError, match="no valid id"):
+        client.create_review(
+            "g/p", 7, 1, commit_id="a" * 40, body="summary", comments=[]
+        )
+    client = _client([("merge_requests/7/notes", {"id": -5})])
+    with pytest.raises(ValueError, match="no valid id"):
+        client.create_issue_comment("g/p", 7, 1, "hello")
