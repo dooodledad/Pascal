@@ -336,3 +336,32 @@ def test_cache_key_seed_has_no_field_boundary_collisions():
     assert cache.cache_key("m", "v1", None, msgs, route="", pin="") == cache.cache_key(
         "m", "v1", None, msgs
     )
+
+
+def test_cache_read_skips_fifo_without_blocking_1590(tmp_path, monkeypatch):
+    """Regression #1590: cache.read on a FIFO entry must return None
+    immediately instead of blocking forever in read_text()."""
+    import os
+    import threading
+
+    monkeypatch.setattr(cache, "cache_dir", lambda: tmp_path)
+    fifo = tmp_path / "key.json"
+    os.mkfifo(fifo)
+    box = {}
+
+    def run():
+        box["value"] = cache.read("key")
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(0.5)
+    alive = thread.is_alive()
+    if alive:
+        try:
+            fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+            os.close(fd)
+        except OSError:
+            pass
+        thread.join(1.0)
+    assert not alive, "cache.read blocked on a FIFO entry"
+    assert box.get("value") is None

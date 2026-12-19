@@ -227,6 +227,10 @@ def cache_key(
 
 def read(key: str) -> str | None:
     cache_file = cache_dir() / f"{key}.json"
+    # #1590: a FIFO at the cache path would block read_text() forever
+    # (open for reading waits for a writer); skip non-regular files.
+    if not cache_file.is_file():
+        return None
     try:
         payload = json.loads(cache_file.read_text())
     except OSError:

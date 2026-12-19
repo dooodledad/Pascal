@@ -1184,3 +1184,48 @@ def test_call_rejects_non_str_provider_only_elements(tmp_path, monkeypatch, bad_
     with pytest.raises(TypeError, match="provider_only elements must be strings"):
         batch.call(OR, "test-key", "m/x", KEY, BODY, provider_only=bad_pin)
     assert not (tmp_path / "data" / "batch" / f"{KEY}.json").exists()
+
+
+def _call_in_thread(fn, timeout=0.5):
+    """Run fn in a daemon thread; return (finished, value, thread, fifo_unblock)."""
+    import threading
+
+    box = {}
+
+    def run():
+        try:
+            box["value"] = fn()
+        except BaseException as exc:  # noqa: BLE001
+            box["error"] = exc
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(timeout)
+    return thread.is_alive(), box, thread
+
+
+def test_reconcile_and_read_claim_skip_fifo_entries_1590(tmp_path, monkeypatch):
+    """Regression #1590: read_text() on a FIFO blocks forever, wedging
+    reconcile/chat() entry housekeeping. Readers must skip non-regular
+    files with is_file() instead of opening them."""
+    import os
+
+    ledger = tmp_path / "batch"
+    ledger.mkdir()
+    monkeypatch.setattr(batch, "LEDGER_DIR", ledger)
+    fifo = ledger / "deadbeef.json"
+    os.mkfifo(fifo)
+
+    alive, _, thread = _call_in_thread(
+        lambda: (batch._read_claim("deadbeef"), batch.reconcile("http://x", "k"))
+    )
+    if alive:
+        # Unblock the base implementation so the test process can exit.
+        try:
+            fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+            os.write(fd, b'{"custom_id":"deadbeef","batch_id":null}')
+            os.close(fd)
+        except OSError:
+            pass
+        thread.join(1.0)
+    assert not alive, "FIFO entry blocked _read_claim/reconcile forever"
