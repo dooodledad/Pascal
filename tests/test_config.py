@@ -1864,6 +1864,32 @@ def test_term_grace_docs_state_process_env_and_3600_range_1579():
     assert "5+-digit" in env_block
 
 
+def test_readme_and_env_example_document_engine_worker_knobs_2189():
+    """Regression #2189: README omitted live engine/worker env vars
+    (timeout, reasoning, posted bodies) and neither README nor
+    .env.example mentioned REVIEW_RETENTION_DAYS at all."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    readme = (root / "README.md").read_text()
+    env = (root / ".env.example").read_text()
+    for name in (
+        "REVIEW_TIMEOUT_S",
+        "REVIEW_REASONING",
+        "REVIEW_REVIEW_BODY",
+        "REVIEW_COMMENT_BODY",
+        "REVIEW_RETENTION_DAYS",
+    ):
+        assert any(line.startswith(f"| `{name}` |") for line in readme.splitlines()), (
+            name
+        )
+    assert "| `REVIEW_TIMEOUT_S` | 1200 |" in readme
+    assert "| `REVIEW_REVIEW_BODY` | Pascal approves this change 🐶 |" in readme
+    assert "| `REVIEW_COMMENT_BODY` | Pascal at your service 🐶 |" in readme
+    assert "unset or non-positive disables" in readme
+    assert any(line.strip() == "# REVIEW_RETENTION_DAYS=" for line in env.splitlines())
+
+
 def test_python_entrypoint_var_documented_as_process_env_only_1581():
     """Regression #1581: the entrypoint reads PYTHON (used to launch
     both server and worker) but it was missing from both .env.example

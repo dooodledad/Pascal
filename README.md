@@ -295,6 +295,8 @@ Pascal uses a **route chain** — each entry in `engine/config.py:ROUTES` define
 | `REVIEW_EXPERT_CATEGORIES` | correctness,security,performance | Specialists for `experts` mode (subset of correctness/security/performance/style/documentation/maintainability) |
 | `REVIEW_MAX_BLENDED_RATE` | 0.3 | $/Mtok cap (OpenRouter only) |
 | `REVIEW_BATCH_WAIT_S` | 1800 | Batch timeout seconds |
+| `REVIEW_TIMEOUT_S` | 1200 | Per-request timeout in seconds (maximum 86400) |
+| `REVIEW_REASONING` | — | Reasoning effort forwarded to providers that accept it (`low` \| `medium` \| `high` \| `none`; unset = provider default) |
 | `REVIEW_MAX_REVIEW_COST_USD` | — | Hard cap per review (worker) |
 | `REVIEW_MAX_COMPLETION_TOKENS` | — | Max output tokens (worker) |
 | `GITHUB_WEBHOOK_HOST` | 127.0.0.1 | Webhook bind address |
@@ -314,6 +316,9 @@ Pascal uses a **route chain** — each entry in `engine/config.py:ROUTES` define
 | `TERM_GRACE_S` | 10 | Container entrypoint SIGTERM→SIGKILL grace in seconds (Docker only, process-env only: pass `docker run -e TERM_GRACE_S=...` — the entrypoint never reads `.env`; valid range 0–3600, invalid, above-3600, or 5+-digit values such as `00060` fall back to 10) |
 | `PYTHON` | python | Interpreter binary the container entrypoint uses for both server and worker (Docker only, process-env only: pass `docker run -e PYTHON=...` — the entrypoint never reads `.env`) |
 | `REVIEW_DRY_RUN` | false | `true` = review and store but never post; unset/false posts live (fail-closed parse) |
+| `REVIEW_REVIEW_BODY` | Pascal approves this change 🐶 | Message on the APPROVE (LGTM) review Pascal posts when a PR has no findings |
+| `REVIEW_COMMENT_BODY` | Pascal at your service 🐶 | Message on COMMENT reviews Pascal posts when it finds issues |
+| `REVIEW_RETENTION_DAYS` | — | Ledger retention age in days for the hourly sweep; unset or non-positive disables, invalid or non-finite values abort at worker start |
 
 ### Dashboard UI
 
