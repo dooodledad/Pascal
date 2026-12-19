@@ -700,6 +700,37 @@ def _marker_safe(text: str) -> str:
     return text.replace("<!-- pascal:", "<! -- pascal:")
 
 
+def _stored_comments_valid(comments: object) -> bool:
+    """True when every stored inline comment is safe to post (#1386).
+
+    Each entry must be an object with a repository-relative ``path``,
+    a positive non-bool integer ``line``, a string ``body`` and a
+    ``side`` that is absent, RIGHT or LEFT (matching the adapters'
+    pre-send validation)."""
+    if not isinstance(comments, list):
+        return False
+    for comment in comments:
+        if not isinstance(comment, dict):
+            return False
+        path = comment.get("path")
+        line = comment.get("line")
+        body = comment.get("body")
+        side = comment.get("side", "RIGHT")
+        if (
+            not isinstance(path, str)
+            or not path
+            or path.startswith("/")
+            or any(part in (".", "..") for part in path.split("/"))
+            or isinstance(line, bool)
+            or not isinstance(line, int)
+            or line <= 0
+            or not isinstance(body, str)
+            or side not in ("RIGHT", "LEFT")
+        ):
+            return False
+    return True
+
+
 class DeliveryWorker:
     """Process one leased job; dry-run is the default and performs no GitHub POST."""
 
@@ -3492,11 +3523,16 @@ class DeliveryWorker:
         for field in ("comments", "rejected_comments"):
             if field in result:
                 value = result[field]
-                if not isinstance(value, list) or any(
-                    not isinstance(item, dict) for item in value
+                if (
+                    not isinstance(value, list)
+                    or any(not isinstance(item, dict) for item in value)
+                    or (field == "comments" and not _stored_comments_valid(value))
                 ):
                     # #1566: a corrupt stored comments list reached the
                     # POST verbatim after begin_review_post claimed it.
+                    # #1386: also reject list items with a malformed
+                    # path/line/body/side shape, which otherwise passed
+                    # begin_review_post and stranded the job in posting.
                     # Terminal-block like the non-dict guard above.
                     self.store.block_review_result(
                         claim.job_id,
@@ -3531,6 +3567,25 @@ class DeliveryWorker:
         event: str = "COMMENT",
     ) -> dict:
         comments = result.get("comments", [])
+        if not isinstance(comments, list) or not _stored_comments_valid(comments):
+            # #1386: a corrupt per-comment entry (non-dict, absolute/
+            # traversal path, negative/bool line, non-str body, bogus
+            # side) reaches the GitHub adapter's pre-send validation and
+            # raises ValueError, which _deliver cannot distinguish from a
+            # post-send failure -> stuck `posting`, then a false
+            # "outcome unresolved" block on reclaim. Block before any
+            # claim, with nothing sent.
+            if state in {"ready", "posting"}:
+                self.store.block_review_result(
+                    claim.job_id, marker, "stored review comments are malformed"
+                )
+            if not self._finish(claim, now=now, state="blocked"):
+                return {"job_id": claim.job_id, "status": "lease_lost"}
+            return {
+                "job_id": claim.job_id,
+                "status": "blocked",
+                "reason": "stored review comments are malformed",
+            }
         if not comments and event != "APPROVE":
             if not self._finish(claim, now=now, state="complete"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
