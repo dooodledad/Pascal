@@ -1261,8 +1261,6 @@ Output ONLY a JSON array — no prose, no markdown fences:
 # prompt was tuned against, not this prompt's version. The version
 # string must match the reviewer dispatch key ("v11") used for cache
 # keys, budget fingerprints, and eval attribution (#52).
-PROMPT_VERSION_V11 = "v11"
-
 SYSTEM_V11 = """You are a senior code reviewer preparing a PR for merge. You review one
 pull request's diff and report the issues that require a fix before merge.
 
@@ -1778,9 +1776,6 @@ def build_messages_v15(
         update_diff=update_diff,
         followup_instruction=_FOLLOWUP_SUMMARY_INSTRUCTION,
     )
-
-
-PROMPT_VERSION_V16 = "v16"
 
 
 def build_messages_v16(
