@@ -4039,6 +4039,38 @@ class DeliveryWorker:
                     else "### Addressed in this update:"
                 )
                 segments.append(heading + "\n\n" + "\n".join(lines))
+        # #1223: number the findings the way @pascal explain counts
+        # them (stored order), without touching the machine-readable
+        # title line that finding identity parses. Every field is
+        # re-validated and sanitized like the other render-time fields.
+        numbered: list[str] = []
+        stored_comments = result.get("comments")
+        if isinstance(stored_comments, list):
+            for comment in stored_comments:
+                if not isinstance(comment, dict):
+                    continue
+                path = comment.get("path")
+                comment_body = comment.get("body")
+                if not isinstance(path, str) or not path:
+                    continue
+                if not isinstance(comment_body, str):
+                    continue
+                title = comment_body.split("\n", 1)[0].strip().strip("*").strip()
+                if not title:
+                    continue
+                safe_path = _marker_safe(" ".join(path.splitlines()).replace("`", "'"))
+                safe_title = _marker_safe(title.replace("`", "'"))
+                line_text = _bounded_int_text(comment.get("line"))
+                where = (
+                    f"{safe_path}:{line_text}" if line_text is not None else safe_path
+                )
+                numbered.append(f"{len(numbered) + 1}. `{where}` {safe_title}")
+        if numbered:
+            segments.append(
+                "## Findings\n\n"
+                + "\n".join(numbered)
+                + "\n\nReply `@pascal explain <number>` to discuss one."
+            )
         segments.append(base)
         return "\n\n".join(segments)
 
