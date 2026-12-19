@@ -1963,3 +1963,36 @@ def test_python_entrypoint_var_documented_as_process_env_only_1581():
     assert "PYTHON" in env_block
     assert "Process-env only" in env_block
     assert "docker run -e PYTHON" in env_block
+
+
+def test_load_dotenv_multiline_quoted_values_1533(tmp_path, monkeypatch):
+    """Regression #1533: multiline quoted .env values must be joined
+    through the closing quote (with escapes decoded for double quotes)
+    instead of silently truncating at the first newline and keeping the
+    stray opening quote."""
+    monkeypatch.chdir(tmp_path)
+    names = [
+        "M1533_CMD",
+        "M1533_JSON",
+        "M1533_ESC",
+        "M1533_SINGLE",
+        "M1533_AFTER",
+    ]
+    for name in names:
+        monkeypatch.delenv(name, raising=False)
+    (tmp_path / ".env").write_text(
+        'M1533_CMD="pytest -q\n'
+        '--maxfail=1"\n'
+        'M1533_JSON="{\n'
+        '  \\"style\\": 0.3\n'
+        '}"\n'
+        'M1533_ESC="line1\\nline2\\tend"\n'
+        "M1533_SINGLE='line1\\nline2'\n"
+        "M1533_AFTER=still-loaded\n"
+    )
+    load_dotenv()
+    assert os.environ["M1533_CMD"] == "pytest -q\n--maxfail=1"
+    assert os.environ["M1533_JSON"] == '{\n  "style": 0.3\n}'
+    assert os.environ["M1533_ESC"] == "line1\nline2\tend"
+    assert os.environ["M1533_SINGLE"] == "line1\\nline2"
+    assert os.environ["M1533_AFTER"] == "still-loaded"
