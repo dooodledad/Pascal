@@ -9450,3 +9450,92 @@ def test_takeover_delivery_id_falls_back_to_digest_when_too_long(tmp_path):
         ]
     assert max(map(len, ids)) <= 128
     assert any(d.startswith("takeover:") for d in ids)
+
+
+class _RecordingStatusGitHub(StatusGitHub):
+    """Records the job's ledger state at each terminal status POST."""
+
+    def __init__(self, store, *, fail_terminal_times=0):
+        super().__init__()
+        self.store = store
+        self.fail_terminal_times = fail_terminal_times
+        self.terminal_job_states = []
+
+    def create_status(self, repo, sha, installation_id, state, description):
+        self.statuses.append((repo, sha, installation_id, state, description))
+        if state != "pending":
+            with sqlite3.connect(self.store.path) as conn:
+                row = conn.execute(
+                    "SELECT state FROM review_jobs WHERE repo = ? AND head_sha = ?",
+                    (repo, sha),
+                ).fetchone()
+            self.terminal_job_states.append(row[0] if row else None)
+            if self.fail_terminal_times > 0:
+                self.fail_terminal_times -= 1
+                raise RuntimeError("transient GitHub 500")
+
+
+def test_terminal_status_posts_before_durable_finish_1609(tmp_path, monkeypatch):
+    """Regression #1609: the success path committed the terminal job
+    state before posting the commit status, so a crash between them left
+    the PR pending forever. The status must post while the job is still
+    processing, then the finish commits."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    github = _RecordingStatusGitHub(store)
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "posted"
+    assert github.terminal_job_states == ["processing"]
+    with sqlite3.connect(store.path) as conn:
+        assert (
+            conn.execute(
+                "SELECT state FROM review_jobs WHERE job_id = ?", (job.job_id,)
+            ).fetchone()[0]
+            == "complete"
+        )
+    assert store.pending_terminal_statuses() == []
+
+
+def test_lost_terminal_status_is_retried_by_outbox_sweep_1609(tmp_path, monkeypatch):
+    """Regression #1609: a transient GitHub 5xx on the terminal status
+    POST was swallowed after the job was already complete, leaving the PR
+    pending forever. The durable intent must be retried on a later tick."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    github = _RecordingStatusGitHub(store, fail_terminal_times=1)
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "posted"
+    with sqlite3.connect(store.path) as conn:
+        assert (
+            conn.execute(
+                "SELECT state FROM review_jobs WHERE job_id = ?", (job.job_id,)
+            ).fetchone()[0]
+            == "complete"
+        )
+    pending = store.pending_terminal_statuses()
+    assert len(pending) == 1
+    assert pending[0]["job_id"] == job.job_id
+    assert pending[0]["state"] == "success"
+    # Next tick retries the terminal status even though no job is queued.
+    worker.run_once(worker_id="test", now=time.time() + 1)
+    assert github.statuses[-1][3] == "success"
+    assert github.statuses[-1][4] == "Pascal review posted"
+    assert store.pending_terminal_statuses() == []
