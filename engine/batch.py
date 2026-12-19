@@ -473,6 +473,14 @@ def _extract(body, batch_id: str, custom_id: str) -> str:
                 f"batch {batch_label} answer for {custom_label} was truncated "
                 f"(finish_reason=length) — not cached; claim kept"
             )
+        if finish_reason == "content_filter":
+            # A filtered answer is not a clean review: caching "" would
+            # pin a false-clean result to the key forever (#1536). Like
+            # length, plain BatchError keeps the claim (the batch billed).
+            raise BatchError(
+                f"batch {batch_label} answer for {custom_label} was filtered "
+                f"(finish_reason=content_filter) — not cached; claim kept"
+            )
         message = choice.get("message")
         content = message.get("content") if isinstance(message, dict) else None
         if not isinstance(content, str):
@@ -480,6 +488,16 @@ def _extract(body, batch_id: str, custom_id: str) -> str:
             # cache.read then refuses, and broke the reviewer's parsers (#1293).
             raise BatchRequestError(
                 f"batch {batch_label} returned no text content for {custom_label}"
+            )
+        if not content.strip():
+            # An empty or whitespace-only answer is never a successful
+            # review: caching "" (or "\n") served false-clean [] forever
+            # for that key (#1536). Match the legacy client's
+            # `not content.strip()` guard. Keep the claim like the other
+            # completed-but-unusable shapes.
+            raise BatchError(
+                f"batch {batch_label} returned empty content for {custom_label} "
+                f"— not cached; claim kept"
             )
         return content
     raise BatchError(f"completed batch {batch_label} has no result for {custom_label}")
