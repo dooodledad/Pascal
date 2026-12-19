@@ -275,7 +275,9 @@ class GitLabClient:
                     (
                         i
                         for i, line in enumerate(lines)
-                        if line.startswith(("@@ ", "@@@ "))
+                        if line.startswith("@@")
+                        and line.endswith("@@")
+                        and " @@" in line
                     ),
                     None,
                 )
