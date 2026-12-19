@@ -674,6 +674,32 @@ def test_model_capability_fields_are_inert():
     assert not hasattr(comment, "create_pr") and not hasattr(comment, "dispatch")
 
 
+def test_contributor_pr_template_and_codeowners_cover_boundary_1323():
+    """Regression #1323: the CONTRIBUTING protocol lived only in prose
+    and nothing routed capability-boundary PRs to extra scrutiny. The
+    PR template must carry the tests/lint/review and capability-boundary
+    checkboxes, and CODEOWNERS must name the boundary surfaces."""
+    github = ROOT / ".github"
+    template = (github / "PULL_REQUEST_TEMPLATE.md").read_text(encoding="utf-8")
+    assert "unset PYTHONPATH" in template
+    assert "ruff check ." in template
+    assert "/review" in template
+    assert "Capability boundary" in template
+    assert "untrusted-data" in template
+    assert ".pascal/review.toml" in template
+    assert template.count("- [ ]") >= 6
+    codeowners = (github / "CODEOWNERS").read_text(encoding="utf-8")
+    for path in (
+        "/engine/prompt.py",
+        "/engine/executor.py",
+        "/engine/config.py",
+        "/delivery/github.py",
+        "/delivery/gitlab.py",
+    ):
+        assert path in codeowners
+        assert "@dooodledad" in codeowners
+
+
 def test_model_capability_fields_do_not_vary_output():
     """The same finding with and without capability fields produces
     the identical Comment — there is no dispatch branch to abuse."""
