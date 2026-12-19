@@ -1979,6 +1979,85 @@ def test_server_sanitizes_control_chars_in_logged_requestline(tmp_path, caplog):
         server.server_close()
 
 
+def test_content_length_with_many_leading_zeros_accepted_both_post_routes_1385(
+    tmp_path,
+):
+    """Regression #1385: a small Content-Length padded with >10 leading
+    zeros was 413'd before parsing although its value was tiny. The
+    significant-digit check must accept it on both POST routes while
+    the overlong-digit 413 guard stays intact."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET, settings=_dashboard_settings())
+    try:
+
+        def raw(payload):
+            with socket.create_connection(("127.0.0.1", server.server_port)) as sock:
+                sock.sendall(payload)
+                sock.shutdown(socket.SHUT_WR)
+                sock.settimeout(10)
+                data = b""
+                while chunk := sock.recv(4096):
+                    data += chunk
+            head, _, body = data.partition(b"\r\n\r\n")
+            return int(head.split(b" ", 2)[1]), json.loads(body)
+
+        body = b"{}"
+        # Webhook route: 2-byte body with 11-character padded length
+        # reaches the signature check (401), not 413.
+        request = (
+            "POST /github/webhook HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            "Content-Length: 00000000002\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+        ).encode() + body
+        assert raw(request) == (401, {"status": "invalid_signature"})
+
+        # Backup-model route: reaches the model check (400 unknown_model).
+        request = (
+            "POST /api/backup-model HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            f"X-Pascal-Secret: {SECRET}\r\n"
+            "Content-Length: 00000000002\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+        ).encode() + body
+        assert raw(request) == (400, {"status": "unknown_model"})
+
+        # Still 413 for a genuinely huge significant value / digit run.
+        request = (
+            "POST /github/webhook HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            f"Content-Length: {'9' * 5000}\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+        ).encode()
+        assert raw(request)[0] == 413
+
+        # All-zero Content-Length (any width) is a legal zero-length body
+        # (#1385 Pascal review): it must not 413; both routes reach their
+        # normal empty-body answer.
+        request = (
+            "POST /github/webhook HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            "Content-Length: 00000000000000000000\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+        ).encode()
+        assert raw(request) == (401, {"status": "invalid_signature"})
+        request = (
+            "POST /api/backup-model HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            f"X-Pascal-Secret: {SECRET}\r\n"
+            "Content-Length: 00000000000000000000\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+        ).encode()
+        assert raw(request) == (400, {"status": "invalid_json"})
+    finally:
+        server.server_close()
+
+
 def test_set_env_model_preserves_symlinked_env(tmp_path):
     """Regression #2176: os.replace replaced a symlinked .env with a
     regular file and left the link target's REVIEW_MODEL stale; the save
