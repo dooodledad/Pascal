@@ -25,7 +25,8 @@
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23050816'/%3E%3Cpath d='M10 24V8h7a5 5 0 010 10h-7' fill='none' stroke='%2322d3ee' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="preload" as="style" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" onload="this.onload=null;this.rel='stylesheet'">
+<noscript><link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet"></noscript>
 <style>
 /* Theme tokens, taken from assets/pascal-hero.png */
 :root{
@@ -157,7 +158,7 @@ footer a:hover{color:var(--ink)}
     <figure class="banner">
       <picture>
         <source type="image/webp" srcset="assets/pascal-hero-600.webp 600w, assets/pascal-hero-1200.webp 1200w" sizes="(max-width: 860px) calc(100vw - 48px), 1032px">
-        <img src="assets/pascal-hero.png" alt="Pascal, the project’s hero image featuring a dog" width="1200" height="600" fetchpriority="high">
+        <img src="assets/pascal-hero.png" alt="Pascal, the project’s hero image featuring a dog" width="1200" height="600" fetchpriority="high" decoding="sync">
       </picture>
     </figure>
 
