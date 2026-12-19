@@ -145,7 +145,14 @@ class GitHubApp:
             raise ValueError("timeout_s must be positive")
         # expanduser (#583): the README suggests saving the key under
         # ~/.config/... — a leading ~/ must resolve, not crash startup.
-        key = Path(private_key_path).expanduser().read_bytes()
+        try:
+            key = Path(private_key_path).expanduser().read_bytes()
+        except OSError as exc:
+            # #1500: a directory or unreadable key path is a config error;
+            # map the OSError to the documented ValueError cleanly.
+            raise ValueError(
+                f"GitHub App private key file could not be read: {exc}"
+            ) from exc
         if not key:
             raise ValueError("GitHub App private key file is empty")
         self.app_id = app_id

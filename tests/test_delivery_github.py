@@ -2178,3 +2178,12 @@ def test_create_review_rejects_blank_inline_comment_body_1577(tmp_path, monkeypa
         comments=[{"path": "src/a.py", "line": 1, "side": "RIGHT", "body": "finding"}],
     )
     assert len(calls) == 1
+
+
+def test_github_app_directory_key_path_raises_valueerror_1500(tmp_path):
+    """Regression #1500: a directory as the private key path leaked a
+    raw IsADirectoryError from the ctor; it now maps to ValueError."""
+    key_dir = tmp_path / "keydir"
+    key_dir.mkdir()
+    with pytest.raises(ValueError, match="private key file could not be read"):
+        GitHubApp(app_id="12345", private_key_path=key_dir)
