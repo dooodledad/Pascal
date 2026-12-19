@@ -1714,3 +1714,29 @@ def test_dashboard_authorized_non_latin1_header_returns_false_1410(tmp_path):
         assert handler_cls._authorized(missing) is False
     finally:
         server.server_close()
+
+
+def test_webhook_port_rejects_loose_int_spellings_probe_cannot_use_1448(monkeypatch):
+    """Regression #1448: int() accepted whitespace/'+'/'_'/unicode-digit
+    spellings that the shell health probe interpolates raw and fails on,
+    so the server exited healthy-looking then got killed. Strict ASCII
+    decimal is the one contract both sides share."""
+    import pytest
+
+    from delivery.server import _env_port
+
+    for bad in (
+        " 8765",
+        "8765 ",
+        "+8765",
+        "8_765",
+        "8765\n",
+        "\u0668\u0667\u0666\u0665",
+    ):
+        monkeypatch.setenv("GITHUB_WEBHOOK_PORT", bad)
+        with pytest.raises(ValueError, match="decimal integer"):
+            _env_port()
+    monkeypatch.setenv("GITHUB_WEBHOOK_PORT", "08765")
+    assert _env_port() == 8765
+    monkeypatch.setenv("GITHUB_WEBHOOK_PORT", "8765")
+    assert _env_port() == 8765
