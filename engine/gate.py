@@ -20,7 +20,7 @@ from __future__ import annotations
 import bisect
 import fnmatch
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import replace
 from pathlib import PurePosixPath
 
@@ -61,8 +61,21 @@ def path_skipped(file, globs) -> bool:
         raise TypeError("globs must be a sequence of glob strings, not a string")
     if not globs or not isinstance(file, dict):
         return False
+    if isinstance(globs, Mapping):
+        # #2503: a truthy mapping is not a sequence of globs; name the
+        # actual shape rather than calling it a string. An empty mapping
+        # stays "no skips" like other falsy containers.
+        raise TypeError("globs must be a sequence of glob strings, not a mapping")
+    try:
+        items = tuple(globs)
+    except TypeError as exc:
+        # #2503: a truthy non-iterable globs (e.g. 123) escaped as a raw
+        # "'int' object is not iterable" TypeError.
+        raise TypeError("globs must be a sequence of glob strings") from exc
+    if any(not isinstance(g, str) for g in items):
+        raise TypeError("globs must be a sequence of glob strings")
     path = file_path_key(file)
-    return path is not None and any(fnmatch.fnmatch(path, g) for g in globs)
+    return path is not None and any(fnmatch.fnmatch(path, g) for g in items)
 
 
 _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")

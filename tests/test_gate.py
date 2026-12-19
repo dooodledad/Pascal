@@ -894,3 +894,14 @@ def test_path_skipped_rejects_bare_string_globs():
 
     assert path_skipped({"filename": "readme.md"}, ("*.txt",)) is False
     assert path_skipped({"filename": "a.py"}, ("*.py",)) is True
+
+
+def test_path_skipped_rejects_malformed_globs_named_error_2503():
+    """Regression #2503: non-iterable globs, non-str elements, and dict
+    keys raised raw errors or were silently accepted; all must be the
+    named TypeError."""
+    from engine.gate import path_skipped
+
+    for bad in (123, [None], {"**/*.py": 1}):
+        with pytest.raises(TypeError, match="globs must be a sequence of glob strings"):
+            path_skipped({"filename": "a.py"}, bad)
