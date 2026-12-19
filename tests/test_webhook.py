@@ -749,3 +749,29 @@ def test_non_ascii_signature_is_rejected_with_401(tmp_path):
         401,
         {"status": "invalid_signature"},
     )
+
+
+def test_trailing_ows_trimmed_and_obs_fold_rejected_on_singleton_headers_1412(tmp_path):
+    """Regression #1412: legal trailing OWS on signature/event headers
+    dropped otherwise-valid deliveries (401 / 202 ignored); an obs-folded
+    security header was neither normalized nor rejected. Trailing SP/HTAB
+    must be trimmed and an embedded CR/LF rejected with 400."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    headers, raw = _request(_payload(), delivery="ows-valid")
+    headers = {
+        k: (v + " ") if k != "X-GitHub-Event" else (v + "\t")
+        for k, v in headers.items()
+    }
+    assert handle_webhook(headers, raw, SECRET, store) == (202, {"status": "queued"})
+    headers, raw = _request(_payload(), delivery="fold-event")
+    headers["X-GitHub-Event"] = "pull_request\r\n X-Ignored: 1"
+    assert handle_webhook(headers, raw, SECRET, store) == (
+        400,
+        {"status": "invalid_header"},
+    )
+    headers, raw = _request(_payload(), delivery="fold-sig")
+    headers["X-Hub-Signature-256"] = headers["X-Hub-Signature-256"] + "\r\n tail"
+    assert handle_webhook(headers, raw, SECRET, store) == (
+        400,
+        {"status": "invalid_header"},
+    )

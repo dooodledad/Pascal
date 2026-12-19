@@ -21,7 +21,7 @@ from engine.config import Settings, configure_logging, load_dotenv, log_file
 from engine.prompt import PROMPT_VERSION
 
 from .store import DeliveryStore
-from .webhook import MAX_BODY_BYTES, handle_webhook
+from .webhook import MAX_BODY_BYTES, clean_header_value, handle_webhook
 
 logger = logging.getLogger(__name__)
 WEBHOOK_PATH = "/github/webhook"
@@ -739,7 +739,12 @@ def create_server(
                 pass  # peer gone (#987)
 
         def _authorized(self) -> bool:
-            provided = self.headers.get("X-Pascal-Secret", "")
+            raw = self.headers.get("X-Pascal-Secret", "")
+            # #1412: legal trailing OWS is trimmed (stdlib strips only
+            # leading OWS); an obs-folded/line-broken value is rejected.
+            provided = clean_header_value(raw)
+            if provided is None:
+                return False
             # Compare as bytes: str compare_digest raises TypeError on
             # non-ASCII headers (latin-1 decoded by http.server).
             try:

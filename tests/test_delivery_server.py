@@ -1632,3 +1632,60 @@ def test_server_sanitizes_unverified_delivery_header_in_handler_error_log(
             assert "\x00" not in m
     finally:
         server.server_close()
+
+
+def test_trailing_ows_headers_accepted_and_obs_fold_rejected_1412(tmp_path):
+    """Regression #1412: raw HTTP — trailing OWS on X-Pascal-Secret and
+    webhook signature/event headers must be tolerated (trimmed), while
+    an obs-folded secret is rejected (401) and an obs-folded webhook
+    event is a 400 invalid_header, not a silent 202 drop."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET, settings=_dashboard_settings())
+    try:
+
+        def raw(payload):
+            with socket.create_connection(("127.0.0.1", server.server_port)) as sock:
+                sock.sendall(payload)
+                sock.shutdown(socket.SHUT_WR)
+                data = b""
+                while chunk := sock.recv(4096):
+                    data += chunk
+            head, _, body = data.partition(b"\r\n\r\n")
+            return int(head.split(b" ", 2)[1]), json.loads(body)
+
+        status, _ = raw(
+            f"GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            f"X-Pascal-Secret: {SECRET} \r\nConnection: close\r\n\r\n".encode()
+        )
+        assert status == 200
+        status, _ = raw(
+            f"GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            f"X-Pascal-Secret:\r\n {SECRET}\r\nConnection: close\r\n\r\n".encode()
+        )
+        assert status == 401
+
+        headers, body = _request()
+        lines = ["POST /github/webhook HTTP/1.1", "Host: 127.0.0.1"]
+        for k, v in headers.items():
+            if k == "X-GitHub-Event":
+                v = v + "\t"
+            elif k == "X-Hub-Signature-256":
+                v = v + " "
+            lines.append(f"{k}: {v}")
+        lines += [f"Content-Length: {len(body)}", "Connection: close", "", ""]
+        status, data = raw("\r\n".join(lines).encode() + body)
+        assert (status, data) == (202, {"status": "queued"})
+
+        headers, body = _request()
+        lines = ["POST /github/webhook HTTP/1.1", "Host: 127.0.0.1"]
+        for k, v in headers.items():
+            if k == "X-GitHub-Event":
+                lines.append(f"{k}:")
+                lines.append(" pull_request")
+            else:
+                lines.append(f"{k}: {v}")
+        lines += [f"Content-Length: {len(body)}", "Connection: close", "", ""]
+        status, data = raw("\r\n".join(lines).encode() + body)
+        assert (status, data) == (400, {"status": "invalid_header"})
+    finally:
+        server.server_close()

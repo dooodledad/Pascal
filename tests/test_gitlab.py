@@ -1545,3 +1545,21 @@ def test_create_review_changes_lookup_failure_falls_back_to_same_path():
     )
     assert seen[0]["position"]["old_path"] == "same.py"
     assert seen[0]["position"]["new_path"] == "same.py"
+
+
+def test_gitlab_trailing_ows_token_trimmed_and_obs_fold_rejected_1412(tmp_path):
+    """Regression #1412: GitLab twin — trailing OWS on X-Gitlab-Token is
+    legal and must authenticate; an obs-folded token/event is a 400."""
+    store = DeliveryStore(tmp_path / "s.sqlite3")
+    headers, body = _gitlab_request(_mr_payload())
+    headers["X-Gitlab-Token"] = "secret "
+    assert handle_gitlab_webhook(headers, body, "secret", store) == (
+        202,
+        {"status": "queued"},
+    )
+    headers, body = _gitlab_request(_mr_payload())
+    headers["X-Gitlab-Token"] = "secret\r\n evil"
+    assert handle_gitlab_webhook(headers, body, "secret", store) == (
+        400,
+        {"status": "invalid_header"},
+    )
