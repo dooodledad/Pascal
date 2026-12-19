@@ -9450,3 +9450,58 @@ def test_takeover_delivery_id_falls_back_to_digest_when_too_long(tmp_path):
         ]
     assert max(map(len, ids)) <= 128
     assert any(d.startswith("takeover:") for d in ids)
+
+
+def test_worker_experts_result_records_experts_label_2463(tmp_path, monkeypatch):
+    """Regression #2463: an experts-mode review stores the stable
+    experts prompt_version label instead of the single-pass version."""
+    from engine.prompt import EXPERTS_PROMPT_VERSION
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(pass_mode="experts", prompt_version="v15"),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None
+    stored = store.get_review_result(job.job_id)
+    assert stored["result"]["prompt_version"] == EXPERTS_PROMPT_VERSION
+
+
+def test_reconcile_experts_mode_checks_experts_label_2463(tmp_path):
+    """Regression #2463: the reconcile sweep compared posted expert heads
+    against the single-pass version; in experts mode it must compare the
+    same stable experts label the specialist runs record."""
+    from engine.prompt import EXPERTS_PROMPT_VERSION
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    sha = "c" * 40
+    store.enqueue_review(
+        delivery_id="seed-experts-version",
+        payload_sha256="a" * 64,
+        repo="owner/repo",
+        number=3,
+        head_sha=sha,
+        installation_id=3,
+        prompt_version=PROMPT_VERSION,
+    )
+    seen = []
+    store.has_other_prompt_version_jobs = lambda repo, num, head, version: (
+        seen.append(version),
+        True,
+    )[1]
+    github = ReconcilingGitHub([_open_pull(3, sha)])
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(pass_mode="experts", prompt_version="v15"),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    worker._maybe_reconcile(time.time())
+    assert seen == [EXPERTS_PROMPT_VERSION]
