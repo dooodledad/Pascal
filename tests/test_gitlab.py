@@ -1545,3 +1545,33 @@ def test_create_review_changes_lookup_failure_falls_back_to_same_path():
     )
     assert seen[0]["position"]["old_path"] == "same.py"
     assert seen[0]["position"]["new_path"] == "same.py"
+
+
+def test_direct_call_duplicate_gitlab_singleton_headers_rejected_1411(tmp_path):
+    """Regression #1411: duplicate X-Gitlab-Token accepted (last-wins) in
+    direct calls while the server path was first-wins; duplicates must be
+    a uniform 400 invalid_header."""
+    from email.message import Message
+
+    store = DeliveryStore(tmp_path / "s.sqlite3")
+    headers, body = _gitlab_request(_mr_payload())
+    msg = Message()
+    for key, value in headers.items():
+        msg[key] = value
+    msg["X-Gitlab-Token"] = "wrong"
+    assert handle_gitlab_webhook(msg, body, "secret", store) == (
+        400,
+        {"status": "invalid_header"},
+    )
+    msg = Message()
+    for key, value in headers.items():
+        msg[key] = value
+    msg["X-Gitlab-Event-UUID"] = "evt-2"
+    assert handle_gitlab_webhook(msg, body, "secret", store) == (
+        400,
+        {"status": "invalid_header"},
+    )
+    assert handle_gitlab_webhook(headers, body, "secret", store) == (
+        202,
+        {"status": "queued"},
+    )
