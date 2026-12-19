@@ -6,6 +6,8 @@ import os
 import socket
 import threading
 
+import pytest
+
 from delivery import server as server_module
 from delivery.server import create_server
 from delivery.store import DeliveryStore
@@ -1690,5 +1692,49 @@ def test_post_transfer_encoding_with_content_length_rejected_1510(tmp_path):
         assert b" 400 " in head, head
         assert json.loads(body) == {"status": "ambiguous_framing"}
         assert store.recent_jobs(limit=5) == []
+    finally:
+        server.server_close()
+
+
+def test_send_handlers_swallow_write_timeout_error_1383(tmp_path):
+    """Regression #1383: _send/_send_html caught only ConnectionError,
+    so a socket-write TimeoutError (OSError sibling, not a
+    ConnectionError subclass) on a stalled peer escaped raw."""
+    from types import SimpleNamespace
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+        handler_cls = server.RequestHandlerClass
+        for method, args in (
+            ("_send", (200, {"status": "ok"})),
+            ("_send_html", (200, "<html></html>")),
+        ):
+            # Instance-level stubs only (Pascal review): never mutate the
+            # shared RequestHandlerClass here.
+            handler = object.__new__(handler_cls)
+
+            def raise_timeout(*_a, **_k):
+                raise TimeoutError("write timed out")
+
+            handler.send_response = raise_timeout
+            handler.send_header = lambda *a, **k: None
+            handler.end_headers = lambda *a, **k: None
+            handler.wfile = SimpleNamespace(write=raise_timeout)
+            getattr(handler, method)(*args)  # must not raise
+
+            # A non-peer OSError is a server bug and must propagate
+            # instead of being swallowed (#1383 Pascal review).
+            handler2 = object.__new__(handler_cls)
+
+            def raise_badfd(*_a, **_k):
+                raise OSError("bad file descriptor")
+
+            handler2.send_response = lambda *a, **k: None
+            handler2.send_header = lambda *a, **k: None
+            handler2.end_headers = lambda *a, **k: None
+            handler2.wfile = SimpleNamespace(write=raise_badfd)
+            with pytest.raises(OSError, match="bad file descriptor"):
+                getattr(handler2, method)(*args)
     finally:
         server.server_close()
