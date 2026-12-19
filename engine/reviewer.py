@@ -34,6 +34,7 @@ from .prompt import (
     build_messages_v16,
     build_messages_checklist,
 )
+from .prompt import build_payload_files
 from .schema import Comment
 from .executor import ephemeral_workspace, parse_check_command, run_check
 from .verify import VERIFY_PROMPT_VERSION, build_verify_messages
@@ -361,6 +362,10 @@ def _review_files_batch(
     """Review a batch of files in a single call."""
     prompt_version = settings.prompt_version
     build, kind = _builder_parser(prompt_version)
+    # #1393: if the payload builder drops every file (e.g. non-string
+    # patches), skip the billed call instead of sending an empty payload.
+    if not build_payload_files(files):
+        return []
     messages = build(
         pr.get("title", ""),
         pr.get("body") or "",
