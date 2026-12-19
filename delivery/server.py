@@ -191,7 +191,15 @@ DEFAULT_WEBHOOK_PORT = 8765
 
 
 def _env_port() -> int:
-    port = int(os.environ.get("GITHUB_WEBHOOK_PORT", str(DEFAULT_WEBHOOK_PORT)))
+    raw = os.environ.get("GITHUB_WEBHOOK_PORT", str(DEFAULT_WEBHOOK_PORT))
+    # #1448: strict ASCII-decimal only. int() also accepts surrounding
+    # whitespace, a leading '+', and underscore separators, which the
+    # shell probes (entrypoint.sh / Dockerfile HEALTHCHECK) interpolate
+    # raw into a curl URL and reject — killing a healthy server after
+    # the readiness loop. One contract both sides agree on.
+    if not raw or not raw.isascii() or not raw.isdigit():
+        raise ValueError(f"GITHUB_WEBHOOK_PORT must be a decimal integer, got {raw!r}")
+    port = int(raw)
     # Out-of-range values passed straight to the socket bind: 0 binds
     # an ephemeral port the entrypoint/healthcheck never probes (a
     # healthy-looking process that is permanently "unhealthy"), and
