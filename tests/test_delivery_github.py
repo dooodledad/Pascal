@@ -2187,3 +2187,45 @@ def test_github_app_directory_key_path_raises_valueerror_1500(tmp_path):
     key_dir.mkdir()
     with pytest.raises(ValueError, match="private key file could not be read"):
         GitHubApp(app_id="12345", private_key_path=key_dir)
+
+
+def test_search_code_strips_query_side_qualifiers_1414(tmp_path, monkeypatch):
+    """Regression #1414: a caller query containing `repo:`/`user:`/`org:`
+    qualifiers was interpolated into the GitHub search string verbatim,
+    so the validated repo did not constrain the search. Qualifier tokens
+    must be dropped while plain terms and the authoritative repo: remain."""
+    from delivery.github import GitHubApp
+
+    key_path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=key_path)
+    seen = {}
+
+    def fake_api_json(method, path, installation_id, **kwargs):
+        seen["path"] = path
+        return {"items": []}
+
+    monkeypatch.setattr(app, "_api_json", fake_api_json)
+    assert app.search_code("owner/repo", "sym repo:evil/x user:evil", 3) == []
+    from urllib.parse import parse_qs, urlparse
+
+    q = parse_qs(urlparse(seen["path"]).query)["q"][0]
+    assert q == "sym repo:owner/repo"
+    # A qualifier-only query leaves no plain terms: fail closed.
+    with pytest.raises(ValueError, match="search query is required"):
+        app.search_code("owner/repo", "repo:evil/x", 3)
+    with pytest.raises(ValueError, match="search query is required"):
+        app.search_code("owner/repo", "   ", 3)
+    # Punctuation-wrapped and quoted multi-word qualifiers must also be
+    # dropped (Pascal review): a `^`-anchored match let `(repo:evil/x)`
+    # and `repo:evil/x,` survive as plain terms.
+    for hostile in (
+        "(repo:evil/x) sym",
+        "sym repo:evil/x,",
+        'user:"evil org" sym',
+        'sym "repo:evil/x"',
+    ):
+        assert app.search_code("owner/repo", hostile, 3) == []
+        q = parse_qs(urlparse(seen["path"]).query)["q"][0]
+        assert q == "sym repo:owner/repo", (hostile, q)
+    with pytest.raises(ValueError, match="search query is required"):
+        app.search_code("owner/repo", '(repo:evil/x), user:"evil org"', 3)
