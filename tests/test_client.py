@@ -1560,3 +1560,32 @@ def test_spend_details_coerces_float_token_counts_1465():
     assert details["completion_tokens"] is None
     assert details["attestation_valid"] is False
     json.dumps(details)
+
+
+def test_legacy_malformed_json_response_is_not_retried_1496(monkeypatch):
+    """Regression #1496: a 200 with a non-JSON body raised raw
+    JSONDecodeError and burned the full retry loop (6 sends + backoff).
+    Decode failures are now a single-send typed route failure."""
+    fake_openai = types.ModuleType("openai")
+    calls = {"n": 0}
+
+    class _Completions:
+        def create(self, **kw):
+            calls["n"] += 1
+            raise json.JSONDecodeError("Expecting value", "not json{", 0)
+
+    class _FakeClient:
+        def __init__(self, **kw):
+            self.chat = types.SimpleNamespace(completions=_Completions())
+
+        def close(self):
+            pass
+
+    fake_openai.OpenAI = _FakeClient
+    monkeypatch.setitem(sys.modules, "openai", fake_openai)
+    monkeypatch.setattr(client_mod.time, "sleep", lambda *a, **k: None)
+    monkeypatch.setattr(client_mod, "MAX_ATTEMPTS", 4)
+    with pytest.raises(RuntimeError, match="malformed JSON") as excinfo:
+        client_mod.chat([{"role": "user", "content": "hi"}], _settings(), "v1")
+    assert isinstance(excinfo.value, client_mod._MalformedResponse)
+    assert calls["n"] == 1
