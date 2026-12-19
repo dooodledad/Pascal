@@ -111,6 +111,9 @@ def parse_unified_diff(diff: str) -> list[dict]:
     files: list[dict] = []
     current: dict | None = None
     old_path = ""
+    # #1660: a submodule pointer change (gitlink, mode 160000) is
+    # header-only numeric data, not file content to review.
+    gitlink = False
     # Split on \n only: str.splitlines() also breaks on \x0b/\x0c/U+0085
     # etc., which git emits verbatim inside changed lines — splitting
     # there would insert spurious newlines mid-hunk.
@@ -131,6 +134,7 @@ def parse_unified_diff(diff: str) -> list[dict]:
             current = {"filename": fallback, "patch": ""}
             files.append(current)
             old_path = ""
+            gitlink = False
             continue
         if line.startswith("diff --git "):
             # Fallback name for files without ---/+++ headers (binary,
@@ -189,6 +193,7 @@ def parse_unified_diff(diff: str) -> list[dict]:
             current = {"filename": fallback, "patch": ""}
             files.append(current)
             old_path = ""
+            gitlink = False
             continue
         if current is None:
             continue
@@ -198,12 +203,36 @@ def parse_unified_diff(diff: str) -> list[dict]:
             # hunk has started, EVERY line is body until the next
             # `diff --git` — a removed line `-- foo` arrives as
             # `--- foo` and must not be reparsed as a file header.
+            if line.startswith("index ") and line.removesuffix("\r").rstrip().endswith(
+                " 160000"
+            ):
+                # #1660: gitlink header — `index <a>..<b> 160000` is a
+                # submodule pointer, not a file. Its body is only
+                # `Subproject commit <hash>` lines in a 1-line pseudo-
+                # hunk; parsing it as text would bill a review of two
+                # hashes and anchor findings at a directory that --fix
+                # can never apply. Treat it as patchless (like binary).
+                gitlink = True
+                continue
             if line.startswith("--- "):
                 old_path = _diff_target_path(line, "")
             elif line.startswith("+++ "):
                 current["filename"] = _diff_target_path(line, old_path)
             elif line.startswith("@@"):
+                if gitlink:
+                    continue
                 current["patch"] += line + "\n"
+            continue
+        if line.startswith(("-Subproject commit ", "+Subproject commit ")) and all(
+            previous.startswith(("@@", "-Subproject commit ", "+Subproject commit "))
+            for previous in current["patch"].splitlines()
+        ):
+            # #1660 belt-and-braces: a gitlink's pointer body is not
+            # reviewable text even if its header carried no index line.
+            # #2665: only clear an all-gitlink pseudo-hunk; an ordinary
+            # file adding/removing such a line keeps its patch.
+            gitlink = True
+            current["patch"] = ""
             continue
         current["patch"] += line + "\n"
     return [f for f in files if f["filename"]]

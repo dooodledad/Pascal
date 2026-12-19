@@ -1727,3 +1727,64 @@ def test_git_output_is_decoded_as_utf8_under_ascii_parent_locale(tmp_path):
     )
     assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")
     assert proc.stdout.decode("utf-8") == "diff=café|check=café"
+
+
+def test_parse_unified_diff_treats_submodule_pointer_change_as_patchless():
+    """Regression #1660: a gitlink (mode 160000) pointer change parsed as a
+    1-line text patch of `Subproject commit` hashes, billing a review and
+    putting `sub` into --fix's allowed paths where apply no-ops. It must
+    stay present with an empty patch, like binary/mode-only entries."""
+    diff = (
+        "diff --git a/sub b/sub\n"
+        "index 1111111..2222222 160000\n"
+        "--- a/sub\n"
+        "+++ b/sub\n"
+        "@@ -1 +1 @@\n"
+        "-Subproject commit 1111111111111111111111111111111111111111\n"
+        "+Subproject commit 2222222222222222222222222222222222222222\n"
+        "diff --git a/q.py b/q.py\n"
+        "--- a/q.py\n"
+        "+++ b/q.py\n"
+        "@@ -1 +1 @@\n"
+        "-old\n"
+        "+new\n"
+    )
+    files = cli.parse_unified_diff(diff)
+    by_name = {f["filename"]: f["patch"] for f in files}
+    assert by_name["sub"] == ""
+    assert by_name["q.py"].startswith("@@ -1 +1 @@")
+    assert "+new" in by_name["q.py"]
+
+    # A dirty-submodule working-tree marker is also patchless.
+    dirty = (
+        "diff --git a/sub b/sub\n"
+        "--- a/sub\n"
+        "+++ b/sub\n"
+        "@@ -1 +1 @@\n"
+        "-Subproject commit 1111111111111111111111111111111111111111\n"
+        "+Subproject commit 1111111111111111111111111111111111111111-dirty\n"
+    )
+    parsed = cli.parse_unified_diff(dirty)
+    assert [(f["filename"], f["patch"]) for f in parsed] == [("sub", "")]
+
+
+def test_parse_unified_diff_keeps_regular_patch_with_subproject_commit_line_2665():
+    """Regression #2665: the belt-and-braces gitlink check fired on any
+    added/removed line starting with 'Subproject commit ' and wiped an
+    ordinary file's accumulated hunks. Only an all-gitlink pseudo-hunk
+    is cleared; a regular file keeps the line as normal patch text."""
+    diff = (
+        "diff --git a/docs/fixture.md b/docs/fixture.md\n"
+        "--- a/docs/fixture.md\n"
+        "+++ b/docs/fixture.md\n"
+        "@@ -1,2 +1,3 @@\n"
+        " Some text\n"
+        "+Subproject commit 1111111111111111111111111111111111111111\n"
+        " more text\n"
+    )
+    parsed = cli.parse_unified_diff(diff)
+    assert len(parsed) == 1
+    assert parsed[0]["filename"] == "docs/fixture.md"
+    assert parsed[0]["patch"].startswith("@@ -1,2 +1,3 @@")
+    assert "+Subproject commit " in parsed[0]["patch"]
+    assert " more text" in parsed[0]["patch"]
