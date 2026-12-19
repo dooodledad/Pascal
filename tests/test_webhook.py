@@ -169,6 +169,17 @@ def test_issue_comment_review_command_is_queued_for_worker(tmp_path):
     assert store.claim_next(worker_id="test") is None
 
 
+def test_parse_pascal_command_rejects_unicode_line_separator_argument_2459():
+    """Pascal review of #2459: \\s matched U+0085/U+2028/U+2029, so an
+    argument after a Unicode line break was parsed as if same-line."""
+    for brk in ("\u0085", "\u2028", "\u2029"):
+        assert parse_pascal_command(f"@pascal explain{brk}2") == ("explain", None)
+        assert parse_pascal_command(f"@pascal explain\u00a0{brk}2") == (
+            "explain",
+            None,
+        )
+
+
 def test_parse_pascal_command_argument_stays_on_command_line():
     r"""Regression #1474: \s separators span newlines, so a comment
     that ends its command line captured the next line's first token
@@ -749,3 +760,14 @@ def test_non_ascii_signature_is_rejected_with_401(tmp_path):
         401,
         {"status": "invalid_signature"},
     )
+
+
+def test_parse_pascal_command_unicode_whitespace_and_newline_1488():
+    """Regression #1488: same-line Unicode horizontal whitespace (NBSP,
+    em-space) and mention-verb newline must parse; newline arguments
+    stay deliberately unparsed."""
+    assert parse_pascal_command("@pascal\u00a0explain\u00a02") == ("explain", "2")
+    assert parse_pascal_command("@pascal explain\u00a02") == ("explain", "2")
+    assert parse_pascal_command("@pascal\u2003review") == ("review", None)
+    assert parse_pascal_command("@pascal\nexplain 2") == ("explain", "2")
+    assert parse_pascal_command("@pascal explain\n2") == ("explain", None)
