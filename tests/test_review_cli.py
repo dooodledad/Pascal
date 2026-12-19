@@ -1662,3 +1662,22 @@ def test_apply_suggestions_skips_huge_int_confidence(tmp_path):
     applied = cli.apply_suggestions([huge], tmp_path, allowed_paths={"a.py"})
     assert applied == []
     assert (tmp_path / "a.py").read_text() == "x = 1\ny = 2\n"
+
+
+def test_main_rejects_empty_base_ref_at_parse_time_1431(monkeypatch, capsys):
+    """Regression #1431: --base "" was falsy in fetch_diff, silently
+    reviewing git diff HEAD instead of failing — a false-clean gate
+    for `--base "$BASE"` with an unset variable. Must exit 2 before
+    any git call."""
+    calls = []
+
+    def fetch_diff(**kwargs):
+        calls.append(kwargs)
+        return ""
+
+    monkeypatch.setattr(cli, "fetch_diff", fetch_diff)
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["--base", ""])
+    assert excinfo.value.code == 2
+    assert "--base" in capsys.readouterr().err
+    assert calls == []
