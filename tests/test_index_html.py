@@ -320,3 +320,14 @@ setTimeout(() => {
     assert data["threw"] is None
     assert data["text"] == "Press Ctrl+C/Cmd+C"
     assert data["taValue"] == "cmd-text"
+
+
+def test_in_page_nav_section_targets_are_focusable_1669() -> None:
+    """Regression #1669: in-page nav links target plain <section>s with
+    no tabindex, so WebKit leaves sequential focus on the nav link after
+    activation. Each destination must be focusable and suppress the
+    whole-section focus ring."""
+    html = PAGE.read_text(encoding="utf-8")
+    for sid in ("why", "how", "start"):
+        assert f'<section id="{sid}" tabindex="-1">' in html, sid
+    assert "section:focus{outline:none}" in html
