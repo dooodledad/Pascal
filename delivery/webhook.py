@@ -144,6 +144,19 @@ def allowed_installations() -> frozenset[int] | None:
     return frozenset(ids)
 
 
+def installation_authorized(
+    allowed: frozenset[int] | None, installation_id: int | None
+) -> bool:
+    """Whether this deployment may act for ``installation_id`` (#1351).
+
+    Shared by the GitHub and GitLab handlers so PASCAL_ALLOWED_INSTALLATIONS
+    is a single default-deny boundary on both platforms. ``allowed is None``
+    means unrestricted; an empty set (unparsable value) denies everything
+    and must not be treated as falsy/open.
+    """
+    return allowed is None or installation_id in allowed
+
+
 def _installation_id_of(payload: dict) -> int | None:
     """The delivery's installation id, or None when absent/malformed."""
     installation = payload.get("installation")
@@ -256,9 +269,7 @@ def handle_webhook(
     # identity and budget. Checked above the event fan-out so comment
     # commands are covered, not just pull_request deliveries.
     allowed = allowed_installations()
-    # `is not None`, not truthiness: an empty set (unparsable value) must deny
-    # every delivery, and `not frozenset()` is True — truthiness here fails open.
-    if allowed is not None and _installation_id_of(payload) not in allowed:
+    if not installation_authorized(allowed, _installation_id_of(payload)):
         logger.warning(
             "webhook %s event=%s rejected: installation_not_allowed id=%r",
             delivery_id,
