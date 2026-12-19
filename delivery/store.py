@@ -632,6 +632,13 @@ CREATE TABLE IF NOT EXISTS worker_heartbeats (
     worker_id TEXT PRIMARY KEY,
     last_seen REAL NOT NULL
 );
+-- #2448: once-per-job marker that the "review in progress" commit
+-- status was actually posted. Lets a retry after an attempt-1 crash
+-- before the status POST publish it, while #2205 retries stay quiet.
+CREATE TABLE IF NOT EXISTS review_job_pending_status (
+    job_id    TEXT PRIMARY KEY,
+    posted_at REAL NOT NULL
+);
 """
 
 
@@ -5012,6 +5019,36 @@ class DeliveryStore:
                 "ON CONFLICT(worker_id) DO UPDATE SET "
                 "last_seen = MAX(last_seen, excluded.last_seen)",
                 (worker_id, current),
+            )
+            conn.commit()
+
+    def pending_status_posted(self, job_id: str) -> bool:
+        """True when this job's pending commit status was recorded posted (#2448)."""
+        if not isinstance(job_id, str) or not job_id:
+            return False
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT 1 FROM review_job_pending_status WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+        return row is not None
+
+    def record_pending_status_posted(
+        self, job_id: str, *, now: float | None = None
+    ) -> None:
+        """Record that this job's pending commit status was posted (#2448)."""
+        self._ensure_writable()
+        if not isinstance(job_id, str) or not job_id:
+            raise ValueError("job_id is required")
+        current = time.time() if now is None else _to_float(now)
+        if not _is_finite(current):
+            raise ValueError("status time must be finite")
+        with closing(self._connect()) as conn:
+            conn.execute(
+                "INSERT INTO review_job_pending_status (job_id, posted_at) "
+                "VALUES (?, ?) ON CONFLICT(job_id) DO UPDATE SET "
+                "posted_at = excluded.posted_at",
+                (job_id, current),
             )
             conn.commit()
 

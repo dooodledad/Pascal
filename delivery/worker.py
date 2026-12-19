@@ -1689,12 +1689,28 @@ class DeliveryWorker:
                 # PR immediately, before the (slow) model work starts.
                 # #2205: once per incarnation — retries of the same job
                 # replace an identical pending status, so only the first
-                # claim posts it; a new head or takeover is a new job and
-                # posts its own pending.
-                if claim.attempt <= 1:
-                    self._post_review_status(
-                        claim, "pending", "Pascal review in progress"
+                # claim that actually posted it records the marker.
+                # #2448: a crash between claim and the status POST leaves
+                # the marker unset, so the next attempt posts pending
+                # instead of skipping forever on attempt > 1.
+                already_posted = False
+                try:
+                    already_posted = self.store.pending_status_posted(claim.job_id)
+                except Exception as exc:  # noqa: BLE001 — status is best-effort
+                    logger.debug(
+                        "pending status marker read skipped (%s)",
+                        type(exc).__name__,
                     )
+                if not already_posted and self._post_review_status(
+                    claim, "pending", "Pascal review in progress"
+                ):
+                    try:
+                        self.store.record_pending_status_posted(claim.job_id)
+                    except Exception as exc:  # noqa: BLE001 — status is best-effort
+                        logger.debug(
+                            "pending status marker write skipped (%s)",
+                            type(exc).__name__,
+                        )
                 result = self._run_held(claim, current)
             self._post_result_status(claim, result)
             return result
@@ -2463,16 +2479,18 @@ class DeliveryWorker:
         #1820): no pending/terminal status is published, so a dry-run
         review never reveals that Pascal ran."""
         if self.dry_run:
-            return
+            return False
         create_status = getattr(self.github, "create_status", None)
         if create_status is None:
-            return
+            return False
         try:
             create_status(
                 claim.repo, claim.head_sha, claim.installation_id, state, description
             )
         except Exception:  # noqa: BLE001 — status feedback is best-effort
             logger.debug("review status post skipped (%s)", state)
+            return False
+        return True
 
     def _post_result_status(self, claim: JobClaim, result: dict) -> None:
         """Map a terminal job result to a commit status.
