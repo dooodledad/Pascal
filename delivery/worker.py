@@ -1397,7 +1397,7 @@ class DeliveryWorker:
                 # not one per head (#1813).
                 try:
                     if self.store.has_other_prompt_version_jobs(
-                        repo, number, head_sha, PROMPT_VERSION
+                        repo, number, head_sha, self.settings.prompt_version
                     ):
                         continue
                 except Exception as exc:  # noqa: BLE001 — one head must not block the sweep
