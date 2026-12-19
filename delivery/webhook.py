@@ -98,8 +98,10 @@ def _command_re(app_slug: object = None) -> re.Pattern[str]:
         slug = "pascal"  # unusable slug: plain mention only
     alternatives = "pascal" if slug == "pascal" else rf"(?:pascal|{re.escape(slug)})"
     mention = rf"{alternatives}(?:\[bot\])?"
+    # #1488: same-line Unicode horizontal whitespace (NBSP/em-space) for
+    # the argument separator; mention-to-verb may wrap onto the next line.
     return re.compile(
-        rf"@{mention}[ \t]+(review|explain)\b(?:[ \t]+(\S+))?", re.IGNORECASE
+        rf"@{mention}\s+(review|explain)\b(?:[^\S\r\n]+(\S+))?", re.IGNORECASE
     )
 
 

@@ -798,3 +798,12 @@ def test_read_only_store_reports_queue_unavailable_not_invalid_payload_1526(tmp_
         503,
         {"status": "queue_unavailable"},
     )
+def test_parse_pascal_command_unicode_whitespace_and_newline_1488():
+    """Regression #1488: same-line Unicode horizontal whitespace (NBSP,
+    em-space) and mention-verb newline must parse; newline arguments
+    stay deliberately unparsed."""
+    assert parse_pascal_command("@pascal\u00a0explain\u00a02") == ("explain", "2")
+    assert parse_pascal_command("@pascal explain\u00a02") == ("explain", "2")
+    assert parse_pascal_command("@pascal\u2003review") == ("review", None)
+    assert parse_pascal_command("@pascal\nexplain 2") == ("explain", "2")
+    assert parse_pascal_command("@pascal explain\n2") == ("explain", None)
