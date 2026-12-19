@@ -1010,6 +1010,25 @@ def test_readme_docker_example_has_restart_policy_1555():
     assert "docker run -d --restart unless-stopped" in text
 
 
+def test_readme_config_table_lists_local_fallback_1424():
+    """Regression #1424: REVIEW_LOCAL_FALLBACK was live in code and
+    .env.example but absent from the README configuration table, so
+    operators had no discoverable local-fallback opt-out."""
+    from pathlib import Path
+
+    text = (Path(__file__).resolve().parent.parent / "README.md").read_text()
+    row = next(
+        (
+            line
+            for line in text.splitlines()
+            if line.startswith("| `REVIEW_LOCAL_FALLBACK` |")
+        ),
+        None,
+    )
+    assert row is not None
+    assert "0" in row and "false" in row and "off" in row and "no" in row
+
+
 def test_readme_config_table_lists_live_delivery_vars():
     """Regression #811: the README Configuration table omitted nine
     live vars — the GitHub App creds, provider keys, PASCAL_PLATFORM,
