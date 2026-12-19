@@ -2697,7 +2697,9 @@ class DeliveryStore:
                         "SELECT job_id, repo, number, head_sha, installation_id, "
                         "prompt_version, pass_mode, attempt_count, allow_draft "
                         "FROM review_jobs WHERE state = 'queued' OR "
-                        "(state = 'processing' AND lease_until <= ?) "
+                        "(state = 'processing' AND (lease_until IS NULL OR "
+                        "typeof(lease_until) NOT IN ('integer', 'real') "
+                        "OR lease_until <= ?)) "
                         "ORDER BY created_at, job_id LIMIT 1",
                         (current,),
                     ).fetchone()
@@ -2706,7 +2708,9 @@ class DeliveryStore:
                         "SELECT job_id, repo, number, head_sha, installation_id, "
                         "prompt_version, pass_mode, attempt_count, allow_draft "
                         "FROM review_jobs WHERE (state = 'queued' OR "
-                        "(state = 'processing' AND lease_until <= ?)) "
+                        "(state = 'processing' AND (lease_until IS NULL OR "
+                        "typeof(lease_until) NOT IN ('integer', 'real') "
+                        "OR lease_until <= ?))) "
                         "AND (received_at IS NULL OR received_at <= ? "
                         "OR job_id IN (SELECT value FROM json_each(?))) "
                         "ORDER BY created_at, job_id LIMIT 1",
