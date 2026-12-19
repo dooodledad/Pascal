@@ -739,7 +739,13 @@ def create_server(
                 pass  # peer gone (#987)
 
         def _authorized(self) -> bool:
-            provided = self.headers.get("X-Pascal-Secret", "")
+            # #1411: a duplicated credential header is ambiguous between
+            # front parsers (first-wins vs last-wins); reject rather than
+            # authenticate on whichever occurrence email.message.get picks.
+            values = self.headers.get_all("X-Pascal-Secret") or []
+            if len(values) > 1:
+                return False
+            provided = values[0] if values else ""
             # Compare as bytes: str compare_digest raises TypeError on
             # non-ASCII headers (latin-1 decoded by http.server).
             try:
@@ -870,17 +876,24 @@ def create_server(
             if body is None or len(body) != length:
                 self._send(400, {"status": "truncated_body"})
                 return
-            headers = {
-                name: self.headers.get(name, "")
-                for name in (
-                    "X-GitHub-Event",
-                    "X-GitHub-Delivery",
-                    "X-Hub-Signature-256",
-                    "X-Gitlab-Token",
-                    "X-Gitlab-Event-UUID",
-                    "X-Gitlab-Event",
-                )
-            }
+            singleton_names = (
+                "X-GitHub-Event",
+                "X-GitHub-Delivery",
+                "X-Hub-Signature-256",
+                "X-Gitlab-Token",
+                "X-Gitlab-Event-UUID",
+                "X-Gitlab-Event",
+            )
+            headers: dict[str, str] = {}
+            for name in singleton_names:
+                # #1411: duplicate singleton security/event headers are a
+                # parser differential; reject the request outright (400)
+                # instead of silently taking the first occurrence.
+                values = self.headers.get_all(name) or []
+                if len(values) > 1:
+                    self._send(400, {"status": "duplicate_header"})
+                    return
+                headers[name] = values[0] if values else ""
             try:
                 if platform == "gitlab":
                     from .gitlab import handle_gitlab_webhook
