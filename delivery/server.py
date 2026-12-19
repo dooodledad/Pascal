@@ -279,6 +279,27 @@ def _sweep_env_tmp_orphans(
             continue
 
 
+def _is_savable_model_token(model: object) -> bool:
+    """True when ``model`` can be persisted as one REVIEW_MODEL token (#1646).
+
+    Mirrors the writer's #889 guard: a non-empty single token with no
+    whitespace, control characters, quotes, or un-encodable surrogates.
+    """
+    if (
+        not isinstance(model, str)
+        or not model
+        or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in model)
+        or '"' in model
+        or "'" in model
+    ):
+        return False
+    try:
+        model.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _set_env_model(env_path: str | Path, model: str) -> None:
     """Persist REVIEW_MODEL=<model> in the .env file (backup selection, #76).
 
@@ -295,13 +316,7 @@ def _set_env_model(env_path: str | Path, model: str) -> None:
     # the first-wins loader means an injected line placed before the
     # real key (e.g. REVIEW_API_KEY) hijacks it on restart. Refuse such
     # values at the writer, before touching the file.
-    if (
-        not isinstance(model, str)
-        or not model
-        or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in model)
-        or '"' in model
-        or "'" in model
-    ):
+    if not _is_savable_model_token(model):
         raise ValueError("model must be a single token without whitespace or quotes")
     path = Path(env_path)
     # Split ONLY on "\n" (#1873, #1814): the loader splits on "\n"
@@ -433,7 +448,7 @@ def _dashboard_status(store: DeliveryStore, settings) -> dict:
                 {
                     "provider": route.provider,
                     "base_url": route.base_url,
-                    "models": list(route.models),
+                    "models": [m for m in route.models if _is_savable_model_token(m)],
                     "allowed_providers": list(route.allowed_providers),
                 }
             )
@@ -1045,11 +1060,22 @@ def create_server(
                 self._send(400, {"status": "invalid_json"})
                 return
             model = payload.get("model")
+            if not _is_savable_model_token(model):
+                # #1646: unsavable tokens (whitespace/quotes/control/
+                # surrogates) are not write failures; reject them before
+                # membership so they never surface as 500 env_write_failed.
+                self._send(400, {"status": "invalid_model"})
+                return
             if settings is None:
                 self._send(503, {"status": "settings_unavailable"})
                 return
-            known_models = {m for route in settings.routes for m in route.models}
-            if not isinstance(model, str) or model not in known_models:
+            known_models = {
+                m
+                for route in settings.routes
+                for m in route.models
+                if _is_savable_model_token(m)
+            }
+            if model not in known_models:
                 self._send(400, {"status": "unknown_model"})
                 return
             try:

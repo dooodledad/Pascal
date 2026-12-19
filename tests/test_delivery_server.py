@@ -2113,6 +2113,71 @@ def test_dashboard_authorized_non_latin1_header_returns_false_1410(tmp_path):
         server.server_close()
 
 
+def test_dashboard_status_filters_unsavable_models_1646(tmp_path):
+    """Regression #1646: the dashboard picker was built from every
+    routes[].models entry, including models the token writer can never
+    persist; unsavable entries must be filtered out of /api/status."""
+    from types import SimpleNamespace
+
+    from delivery.server import _dashboard_status
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    route = SimpleNamespace(
+        provider="local",
+        base_url="http://127.0.0.1/v1",
+        models=(
+            "good-model",
+            "a b",
+            'a"b',
+            "line1\nline2",
+            "\udcffsur",
+            "",
+        ),
+        allowed_providers=(),
+    )
+    settings = SimpleNamespace(
+        routes=(route,),
+        pass_mode="single",
+        prompt_version="v16",
+        min_confidence=0.7,
+        allow_nits=False,
+    )
+    status = _dashboard_status(store, settings)
+    assert status["routes"][0]["models"] == ["good-model"]
+
+
+def test_backup_model_unsavable_token_returns_400_invalid_model_1646(tmp_path):
+    """Regression #1646: selecting an unsavable model returned a
+    misleading 500 env_write_failed; it must now be 400 invalid_model
+    and leave .env untouched."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    env_path = tmp_path / ".env"
+    env_path.write_text("REVIEW_MODEL=model-a\n")
+    server, _thread = _serve(
+        store, SECRET, settings=_dashboard_settings(), env_path=env_path
+    )
+    try:
+        for model in ("a b", 'a"b', "line1\nline2", "\udcffsur", ""):
+            connection = http.client.HTTPConnection("127.0.0.1", server.server_port)
+            connection.request(
+                "POST",
+                "/api/backup-model",
+                json.dumps({"model": model}),
+                headers={
+                    "X-Pascal-Secret": SECRET,
+                    "Content-Type": "application/json",
+                },
+            )
+            response = connection.getresponse()
+            body = response.read()
+            connection.close()
+            assert response.status == 400, (model, response.status, body)
+            assert json.loads(body) == {"status": "invalid_model"}, model
+        assert env_path.read_text() == "REVIEW_MODEL=model-a\n"
+    finally:
+        server.server_close()
+
+
 def test_post_absolute_form_target_routes_like_origin_form_1512(tmp_path):
     """Regression #1512: RFC 7230 §5.3.1 absolute-form POST targets hit
     exact-string comparisons and 404'd; both GET and POST now parse the
