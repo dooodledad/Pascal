@@ -338,6 +338,19 @@ def _rules_for_files_reference(rules, files):
             [("*",), ("*mid*",), ("*.py",)],
             [{"filename": "xmidy.txt"}, {"filename": "a.py"}],
         ),
+        # Mixed-scope globs inside one rule (#1470 perf fix): the
+        # suffix-scoped and prefix-scoped globs must still select
+        # files either one matches, while non-matching files skip.
+        (
+            [("*.ext", "dir/**"), ("*.md", "src/**")],
+            [
+                {"filename": "dir/deep/a.c"},
+                {"filename": "notes.ext"},
+                {"filename": "src/x.py"},
+                {"filename": "README.md"},
+                {"filename": "other.txt"},
+            ],
+        ),
         # Character-class globs end the literal runs.
         (
             [("[a-c].txt",), ("src/[0-9].py",), ("x[]a].zz",)],
@@ -1013,3 +1026,57 @@ def test_parse_rule_file_quoted_padded_severity_2490():
     ):
         rule = parse_rule_file("s", f"---\nseverity: {severity}\n---\nbody\n")
         assert rule.severity == expected, severity
+
+
+def test_rules_for_files_mixed_scope_globs_bucket_per_glob_1470():
+    """Regression #1470: a rule mixing `*.ext` and `dir/**` globs had no
+    common literal prefix/suffix, so the old rule-level bucketing left
+    it unbucketed and ran the full multi-alternative regex per
+    (rule x file). Per-glob bucketing must select exactly the files the
+    globs match and stay fast at the documented caps."""
+    import fnmatch
+    import time
+
+    from engine.rules import Rule
+
+    mixed = Rule(
+        source="mixed.md",
+        text="t",
+        paths=("*.ext", "dir/**"),
+    )
+    files = [
+        {"filename": "notes.ext"},
+        {"filename": "dir/a/b.py"},
+        {"filename": "dir\x5cwindows.txt"},
+        {"filename": "README.md"},
+    ]
+    expected = [
+        f["filename"]
+        for f in files
+        if any(fnmatch.fnmatch(f["filename"], g) for g in mixed.paths)
+    ]
+    got = [f["filename"] for f in files if rules_for_files([mixed], [f])]
+    assert got == expected == ["notes.ext", "dir/a/b.py"]
+
+    # Audit fixture shape: 53 rules x 100 globs (50 `*.extNNN` + 50
+    # `dirN/**`), 3000 distinct long files, no matches. Pre-fix this
+    # ran the 100-glob alternation regex per (rule x file) (~0.5s
+    # here); per-glob buckets reject cheaply (~0.006s). The bound is
+    # generous for slow CI but far below the old cost.
+    rules = [
+        Rule(
+            source=f"r{i}.md",
+            text="t",
+            paths=tuple(
+                [f"*.ext{j:03d}" for j in range(50)] + [f"dir{i}/**" for _ in range(50)]
+            ),
+        )
+        for i in range(53)
+    ]
+    many_files = [
+        {"filename": "src/" + "a" * 40 + f"/file{k}" + "b" * 40} for k in range(3000)
+    ]
+    started = time.perf_counter()
+    assert rules_for_files(rules, many_files) == []
+    elapsed = time.perf_counter() - started
+    assert elapsed < 0.2, f"mixed-scope bucketing regressed: {elapsed:.3f}s"
