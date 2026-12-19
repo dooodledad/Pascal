@@ -852,8 +852,18 @@ def _check_provider_sequence(value, name: str) -> None:
     silently degrading an allowlist into a char set (fail-open
     pin) or a batch pin into single letters. Real sequences
     (list/tuple/set) and None pass through untouched."""
-    if isinstance(value, (str, bytes)):
+    if isinstance(value, (str, bytes, dict)):
         raise TypeError(f"{name} must be a sequence of provider slugs, not a string")
+    if value is None:
+        return
+    try:
+        iter(value)
+    except TypeError as exc:
+        # #2497: a non-iterable allowlist (e.g. 123) passed the guard and
+        # crashed raw inside a comprehension instead of this named error.
+        raise TypeError(
+            f"{name} must be a sequence of provider slugs, not a string"
+        ) from exc
 
 
 def _endpoint_candidates(

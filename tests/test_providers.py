@@ -2431,3 +2431,20 @@ def test_estimate_prompt_tokens_parts_count_utf8_bytes_2401():
     assert (
         providers.estimate_prompt_tokens([{"role": "user", "content": parts}]) == 3010
     )
+
+
+def test_endpoint_candidates_rejects_malformed_allowed_providers_2497():
+    """Regression #2497: non-iterable and dict allowlists raised raw
+    TypeError / silently used dict keys; both must raise the named error."""
+    eps = [_ep("StreamLake", "0.000001", "0.000001")]
+    for bad in (123, {"StreamLake": 1}):
+        with pytest.raises(TypeError, match="allowed_providers"):
+            providers._endpoint_candidates(eps, None, bad)
+    with pytest.raises(TypeError, match="allowed_providers"):
+        providers.provider_cost_bounds(
+            "https://openrouter.ai/api/v1",
+            "m",
+            "StreamLake",
+            "k",
+            allowed_providers=123,
+        )
