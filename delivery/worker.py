@@ -1613,7 +1613,14 @@ class DeliveryWorker:
             else:
                 # Fresh job: make the queued/running state visible on the
                 # PR immediately, before the (slow) model work starts.
-                self._post_review_status(claim, "pending", "Pascal review in progress")
+                # #2205: once per incarnation — retries of the same job
+                # replace an identical pending status, so only the first
+                # claim posts it; a new head or takeover is a new job and
+                # posts its own pending.
+                if claim.attempt <= 1:
+                    self._post_review_status(
+                        claim, "pending", "Pascal review in progress"
+                    )
                 result = self._run_held(claim, current)
             self._post_result_status(claim, result)
             return result

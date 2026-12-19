@@ -3192,14 +3192,20 @@ def test_worker_posts_failure_status_for_dead_lettered_poison_job(
         dry_run=False,
         takeover_ramp_s=0,
     )
+    pending = ("owner/repo", "a" * 40, 3, "pending", "Pascal review in progress")
     # 5 claims (DEFAULT_MAX_ATTEMPTS) at retry_later, lease-expired between.
     for i in range(5):
         result = worker.run_once(worker_id="test", now=1000.0 + i * 10)
         assert result is not None and result["status"] == "retry_later"
+    # #2205: retries of the same incarnation must not repost an identical
+    # pending status; only the first claim posts it.
+    assert github.statuses.count(pending) == 1
     # Next scan dead-letters the job and, as the head's last attempt
     # reserved nothing, claims the takeover it offered at once; exactly
     # one terminal failure status is posted.
     assert worker.run_once(worker_id="test", now=1100.0) is not None
+    # The takeover is a new incarnation, so it posts its own pending once.
+    assert github.statuses.count(pending) == 2
     assert (
         "owner/repo",
         "a" * 40,
