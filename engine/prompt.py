@@ -5,6 +5,7 @@ bumping it deliberately invalidates cached responses when the prompt changes.
 from __future__ import annotations
 
 import json
+import re
 
 PROMPT_VERSION = "v16"  # v16: v15 envelope + structured intent/proof fields (#659); v15 remains dispatchable
 
@@ -670,6 +671,81 @@ def _char_caps(files: list[dict], total_chars: int) -> list[int]:
     return caps
 
 
+_CONTEXT_HUNK_RE = re.compile(r"^@@@? .*\+(\d+)")
+
+
+def _context_anchor_line(patch) -> int:
+    """1-based new-side line to center source_context on (#1550).
+
+    Prefers the first added line from the patch; a deletion-only hunk
+    falls back to its hunk header's new-side start.
+    """
+    if not isinstance(patch, str) or not patch:
+        return 1
+    from .gate import changed_right_lines
+
+    added = changed_right_lines(patch)
+    if added:
+        return min(added)
+    for line in patch.splitlines():
+        if line.startswith("@@"):
+            match = _CONTEXT_HUNK_RE.match(line)
+            if match:
+                return max(1, int(match.group(1)))
+    return 1
+
+
+def _context_window(context: str, patch, cap: int) -> str:
+    """Window source context around the changed line within cap lines.
+
+    Slicing from line 0 dropped the changed hunk entirely on large files
+    and emitted no truncation marker (#1550). The window is centered on
+    the change and marks both cuts; marker lines count inside cap just
+    like the patch channel's `_truncate`.
+    """
+    if cap <= 0:
+        return ""
+    lines = context.split("\n")
+    if len(lines) <= cap:
+        return context
+    anchor = min(max(_context_anchor_line(patch) - 1, 0), len(lines) - 1)
+    if cap == 1:
+        return f"... [truncated {len(lines) - 1} more lines]"
+    if cap == 2:
+        return (
+            f"... [truncated {anchor} earlier lines, "
+            f"{len(lines) - anchor - 1} more lines]\n{lines[anchor]}"
+        )
+    begin = max(0, anchor - cap // 2)
+    end = min(len(lines), begin + cap)
+    if end - begin < cap:
+        begin = max(0, end - cap)
+    while True:
+        lead = begin > 0
+        trail = end < len(lines)
+        markers = int(lead) + int(trail)
+        if end - begin + markers <= cap:
+            break
+        if lead and trail:
+            if anchor - begin >= end - 1 - anchor:
+                begin += 1
+            else:
+                end -= 1
+        elif lead:
+            begin += 1
+        elif trail:
+            end -= 1
+        else:
+            break
+    out = []
+    if begin > 0:
+        out.append(f"... [truncated {begin} earlier lines]")
+    out.extend(lines[begin:end])
+    if end < len(lines):
+        out.append(f"... [truncated {len(lines) - end} more lines]")
+    return "\n".join(out)
+
+
 def _context_allocation_with_texts(files: list[dict], total_chars: int):
     """(line_caps, char_caps, texts) per context-bearing file.
 
@@ -689,8 +765,7 @@ def _context_allocation_with_texts(files: list[dict], total_chars: int):
             texts.append("")
             continue
         capped = _cap_line_chars(f["context"])
-        lines = capped.split("\n")
-        texts.append(capped if cap >= len(lines) else "\n".join(lines[:cap]))
+        texts.append(_context_window(capped, f.get("patch"), cap))
     counts = [_utf8_len(t) for t in texts]
     total = sum(counts)
     if total <= total_chars:
