@@ -580,6 +580,12 @@ def to_comment(d: dict) -> Comment | None:
         # model output (#1633).
         if "```" in suggestion:
             suggestion = ""
+        # #2629: a whitespace-only replacement carries no content. The
+        # #1605 contentless check below must treat it as absent so it
+        # cannot keep a blank title/body finding alive and post a bare
+        # header after the emitter drops the suggestion (#1522).
+        if not suggestion.strip():
+            suggestion = ""
 
     # Present-but-non-str text fields degrade like ``suggestion``
     # above instead of str()-coercing unvalidated values (#1694):
