@@ -2801,3 +2801,41 @@ def test_is_openrouter_rejects_non_official_url_components_1408(base_url, expect
     """Regression #1408: port, userinfo, query and fragment conjuncts
     must be pinned; dropping them accepted non-official URLs as official."""
     assert providers.is_openrouter(base_url) is expected
+
+
+def test_unpriced_healthy_row_disqualifies_whole_slug_1401(monkeypatch):
+    """Regression #1401: legacy grouping dropped unpriced healthy rows
+    per-row, so the cap passed on a pin whose serveable set included the
+    unpriced row. The whole slug must now be unpriceable: a mixed
+    catalog skips it in favour of a fully priced slug, and a catalog
+    with only unpriceable rows refuses instead of going unpinned."""
+    foo_priced = _ep("Foo", "0.00000029", "0.00000029")
+    foo_unpriced = _ep("Foo", "0", "0") | {"pricing": {}}
+    bar = _ep("Bar", "0.00000025", "0.00000025")
+
+    # Mixed: Foo is unpriceable as a whole; Bar is selected.
+    assert providers.cheapest_provider_slug([foo_priced, foo_unpriced, bar]) == "Bar"
+    # Only Foo: no priced candidate.
+    assert providers.cheapest_provider_slug([foo_priced, foo_unpriced]) is None
+
+    # Invalid discount on one healthy row is also unpriceable.
+    foo_discount = _ep("Foo", "10", "10") | {
+        "pricing": {"prompt": "10", "completion": "10", "discount": "garbage"}
+    }
+    assert providers.cheapest_provider_slug([foo_priced, foo_discount]) is None
+
+    # provider_pin refuses instead of returning None (unpinned send).
+    monkeypatch.setattr(
+        providers, "fetch_endpoints", lambda *a: [foo_priced, foo_unpriced]
+    )
+    providers._catalog_cache.clear()
+    with pytest.raises(providers.UnpriceableRoute, match="pricing"):
+        providers.provider_pin("https://openrouter.ai/api/v1", "m/x", "k", max_rate=0.3)
+    # With a fully priced alternative, provider_pin pins Bar.
+    monkeypatch.setattr(
+        providers, "fetch_endpoints", lambda *a: [foo_priced, foo_unpriced, bar]
+    )
+    providers._catalog_cache.clear()
+    assert providers.provider_pin(
+        "https://openrouter.ai/api/v1", "m/x", "k", max_rate=0.3
+    ) == {"provider": {"only": ["Bar"], "allow_fallbacks": False}}
