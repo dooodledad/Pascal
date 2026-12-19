@@ -6675,3 +6675,27 @@ def test_mark_review_posted_rejects_review_id_beyond_int64(tmp_path):
     assert store.get_review_result(job.job_id)["state"] == "ready"
     # The int64 ceiling itself remains accepted.
     assert store.mark_review_posted(job.job_id, "marker-x", 2**63 - 1) is True
+def test_review_metrics_skips_non_str_repo_values_1463(tmp_path):
+    """Regression #1463: a BLOB-typed repo crashed JSON serialization /
+    mixed sorting and corrupted CSV with literal b'...'; metrics now
+    skips non-str repo rows so report output stays clean."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _enqueue(store)
+    other = _enqueue(
+        store, delivery_id="delivery-2", digest="b" * 64, number=18, head_sha="b" * 40
+    )
+    conn = sqlite3.connect(store.path)
+    conn.execute(
+        "UPDATE review_jobs SET repo = ? WHERE job_id = ?",
+        (b"owner/repo", other.job_id),
+    )
+    conn.commit()
+    conn.close()
+    metrics = store.review_metrics()
+    assert [r["repo"] for r in metrics["repos"]] == ["owner/repo"]
+    # The BLOB-repo job still contributes to the global job count and
+    # daily series; only the per-repo breakdown skips it.
+    assert metrics["total_jobs"] == 2
+    assert sum(metrics["jobs_by_state"].values()) == 2
+    assert [d["jobs"] for d in metrics["daily"]] == [2]
+    json.dumps(metrics)

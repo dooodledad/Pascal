@@ -4811,30 +4811,40 @@ class DeliveryStore:
 
         jobs_by_state: dict[str, int] = {}
         for repo_name, job_state, created_at, result_state, result_json in job_rows:
+            # #1463: a BLOB-typed repo is unusable for the per-repo
+            # breakdown (JSON TypeError, CSV literal b'...' corruption,
+            # mixed sort TypeError); it still contributes to the global
+            # aggregates and per-day series.
+            repo_ok = isinstance(repo_name, str)
             jobs_by_state[job_state] = jobs_by_state.get(job_state, 0) + 1
-            repo_entry = repos.setdefault(
-                repo_name,
-                {
-                    "repo": repo_name,
-                    "jobs": 0,
-                    "completed": 0,
-                    "posted_reviews": 0,
-                    "findings_total": 0,
-                    "findings_by_severity": {
-                        "blocker": 0,
-                        "major": 0,
-                        "minor": 0,
-                        "nit": 0,
-                        "unknown": 0,
+            repo_entry = (
+                repos.setdefault(
+                    repo_name,
+                    {
+                        "repo": repo_name,
+                        "jobs": 0,
+                        "completed": 0,
+                        "posted_reviews": 0,
+                        "findings_total": 0,
+                        "findings_by_severity": {
+                            "blocker": 0,
+                            "major": 0,
+                            "minor": 0,
+                            "nit": 0,
+                            "unknown": 0,
+                        },
+                        "cost_usd": "0",
                     },
-                    "cost_usd": "0",
-                },
+                )
+                if repo_ok
+                else None
             )
-            repo_entry["jobs"] += 1
-            if job_state == "complete":
-                repo_entry["completed"] += 1
-            if result_state == "posted":
-                repo_entry["posted_reviews"] += 1
+            if repo_entry is not None:
+                repo_entry["jobs"] += 1
+                if job_state == "complete":
+                    repo_entry["completed"] += 1
+                if result_state == "posted":
+                    repo_entry["posted_reviews"] += 1
             day = _metrics_day(created_at)
             day_entry = daily.setdefault(
                 day, {"day": day, "jobs": 0, "findings": 0, "cost_usd": "0"}
@@ -4855,8 +4865,9 @@ class DeliveryStore:
                         match = severity_re.match(body)
                         severity = match.group(1) if match else "unknown"
                         findings_by_severity[severity] += 1
-                        repo_entry["findings_by_severity"][severity] += 1
-                        repo_entry["findings_total"] += 1
+                        if repo_entry is not None:
+                            repo_entry["findings_by_severity"][severity] += 1
+                            repo_entry["findings_total"] += 1
                         day_entry["findings"] += 1
         with localcontext() as ctx:
             ctx.prec = 50
@@ -4877,7 +4888,9 @@ class DeliveryStore:
                 if not amount.is_finite() or amount < 0:
                     continue
                 total_cost += amount
-                if repo_name in repos:
+                # #1463: non-str repo rows still count toward the global
+                # and per-day totals; only per-repo attribution skips.
+                if isinstance(repo_name, str) and repo_name in repos:
                     repos[repo_name]["cost_usd"] = str(
                         Decimal(repos[repo_name]["cost_usd"]) + amount
                     )
