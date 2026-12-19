@@ -3024,8 +3024,8 @@ def test_failed_follow_up_enqueues_keep_every_pending_head_2329(tmp_path):
         ).fetchall()
     assert sorted(i for (i,) in ids) == sorted(
         [
-            f"takeover:owner/repo#17:{'a' * 40}:first",
-            f"takeover:owner/repo#18:{'b' * 40}:second",
+            f"takeover:leash:owner/repo#17:{'a' * 40}:first",
+            f"takeover:leash:owner/repo#18:{'b' * 40}:second",
         ]
     )
 
@@ -3888,7 +3888,9 @@ def test_worker_posts_failure_status_for_dead_lettered_poison_job(
     # #2101 (Pascal review): the delivery id carries the retired
     # incarnation's job id as its nonce, so a second takeover of this
     # head is a distinct delivery rather than an exact replay.
-    assert delivery == [("takeover:owner/repo#17:" + "a" * 40 + ":" + job.job_id,)]
+    assert delivery == [
+        ("takeover:dead_letter:owner/repo#17:" + "a" * 40 + ":" + job.job_id,)
+    ]
     # The dead-letter status is posted once and never re-posted: a later
     # scan finds the takeover's lease live and the dead letter gone.
     assert worker.run_once(worker_id="test", now=1200.0) is None
@@ -9534,8 +9536,8 @@ def test_second_takeover_of_a_head_is_not_deduped(tmp_path):
         ).fetchone()[0]
     assert ids == sorted(
         [
-            f"takeover:owner/repo#17:{head_sha}:{first.job_id}",
-            f"takeover:owner/repo#17:{head_sha}:{second.job_id}",
+            f"takeover:dead_letter:owner/repo#17:{head_sha}:{first.job_id}",
+            f"takeover:dead_letter:owner/repo#17:{head_sha}:{second.job_id}",
         ]
     )
     assert spawned == 2
@@ -9900,3 +9902,198 @@ def test_lease_seconds_and_run_once_now_huge_int_are_valueerror_1471(tmp_path):
     for bad_now in (10**400, float("inf"), "not-a-number"):
         with pytest.raises(ValueError, match="now must be a finite epoch timestamp"):
             worker.run_once(now=bad_now)
+
+
+def test_takeover_generations_are_bounded_per_head_2254(tmp_path):
+    """Regression #2254: each dead-lettered poison job spawned a fresh
+    takeover with attempt_count=0 forever, defeating max_attempts. The
+    per-head takeover generation cap must stop the chain."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    head_sha = "a" * 40
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, StatusGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+        takeover_ramp_s=0,
+    )
+    base = {
+        "repo": "owner/repo",
+        "number": 17,
+        "head_sha": head_sha,
+        "installation_id": 3,
+        "pass_mode": "single",
+        "allow_draft": False,
+        "first_seen": 1.0,
+    }
+    created = []
+    for generation in range(worker_module._MAX_TAKEOVER_GENERATIONS):
+        ready = worker._enqueue_follow_up({**base, "nonce": f"g{generation}"}, "leash")
+        assert ready
+        created.extend(ready)
+    # The next generation is refused: no row and no new delivery.
+    assert worker._enqueue_follow_up({**base, "nonce": "beyond"}, "leash") == set()
+    with sqlite3.connect(store.path) as conn:
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM webhook_deliveries "
+                "WHERE delivery_id LIKE 'takeover:%'"
+            ).fetchone()[0]
+            == worker_module._MAX_TAKEOVER_GENERATIONS
+        )
+    assert (
+        store.takeover_generations("owner/repo", 17, head_sha, pass_mode="single")
+        == worker_module._MAX_TAKEOVER_GENERATIONS
+    )
+    # An explicit review/other head is unaffected by the head's cap.
+    assert worker._enqueue_follow_up(
+        {**base, "head_sha": "b" * 40, "nonce": "other-head"}, "leash"
+    )
+
+
+def test_requeue_dead_letters_respects_cap_and_dry_run_2254(tmp_path):
+    """Regression #2254: dead-letter requeue must honor the generation
+    cap and a dry-run worker must spawn no takeover rows at all."""
+    from delivery.store import DeadLetter
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    with sqlite3.connect(store.path) as conn:
+        conn.execute("UPDATE review_jobs SET state = 'failed', attempt_count = 5")
+        conn.commit()
+    dead = DeadLetter(job.job_id, "owner/repo", 17, "a" * 40, 3)
+
+    dry_worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, StatusGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=True,
+        takeover_ramp_s=0,
+    )
+    assert dry_worker._requeue_dead_letters([dead]) == set()
+    with sqlite3.connect(store.path) as conn:
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM webhook_deliveries "
+                "WHERE delivery_id LIKE 'takeover:%'"
+            ).fetchone()[0]
+            == 0
+        )
+
+    live_worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, StatusGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+        takeover_ramp_s=0,
+    )
+    # Seed the cap for this head via follow-ups, then dead-letter requeue
+    # of the same head is refused.
+    base = {
+        "repo": "owner/repo",
+        "number": 17,
+        "head_sha": "a" * 40,
+        "installation_id": 3,
+        "pass_mode": "single",
+        "allow_draft": False,
+        "first_seen": 1.0,
+    }
+    for generation in range(worker_module._MAX_TAKEOVER_GENERATIONS):
+        assert live_worker._enqueue_follow_up(
+            {**base, "nonce": f"cap{generation}", "origin": "dead_letter"},
+            "dead_letter",
+        )
+    assert live_worker._requeue_dead_letters([dead]) == set()
+
+
+def test_retire_on_hold_spawns_no_takeover_in_dry_run_2254(tmp_path):
+    """Regression #2254: _retire_on_hold lacked the dry_run guard, so a
+    dry-run worker spawned takeover rows on an attempt-hold timeout."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, StatusGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=True,
+        takeover_ramp_s=0,
+    )
+    claim = store.claim_next(worker_id="w", now=time.time(), lease_seconds=1800)
+    assert claim is not None
+    worker._gate_claim = claim
+    worker._gate_lease_token = claim.lease_token
+    worker._handle_lock = __import__("threading").Lock()
+    worker._handle_expired = False
+    worker._retire_on_hold(claim, 1.0)
+    with sqlite3.connect(store.path) as conn:
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM webhook_deliveries "
+                "WHERE delivery_id LIKE 'takeover:%'"
+            ).fetchone()[0]
+            == 0
+        )
+
+
+def test_takeover_generation_cap_is_scoped_per_origin_2254(tmp_path):
+    """Regression #2254 (Pascal review): leash-driven takeovers must not
+    consume the dead-letter takeover budget for the same head."""
+    from delivery.store import DeadLetter
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    with sqlite3.connect(store.path) as conn:
+        conn.execute("UPDATE review_jobs SET state = 'failed', attempt_count = 5")
+        conn.commit()
+    dead = DeadLetter(job.job_id, "owner/repo", 17, "a" * 40, 3)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, StatusGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+        takeover_ramp_s=0,
+    )
+    base = {
+        "repo": "owner/repo",
+        "number": 17,
+        "head_sha": "a" * 40,
+        "installation_id": 3,
+        "pass_mode": "single",
+        "allow_draft": False,
+        "first_seen": 1.0,
+    }
+    # Exhaust the leash origin's budget.
+    for generation in range(worker_module._MAX_TAKEOVER_GENERATIONS):
+        assert worker._enqueue_follow_up(
+            {**base, "nonce": f"leash{generation}", "origin": "leash"}, "leash"
+        )
+    assert (
+        worker._enqueue_follow_up(
+            {**base, "nonce": "leash-over", "origin": "leash"}, "leash"
+        )
+        == set()
+    )
+    # The dead-letter chain has its own budget and is still allowed.
+    assert worker._requeue_dead_letters([dead])
+    assert (
+        store.takeover_generations(
+            "owner/repo", 17, "a" * 40, pass_mode="single", origin="dead_letter"
+        )
+        == 1
+    )
+    assert (
+        store.takeover_generations(
+            "owner/repo", 17, "a" * 40, pass_mode="single", origin="leash"
+        )
+        == worker_module._MAX_TAKEOVER_GENERATIONS
+    )
