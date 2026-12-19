@@ -333,7 +333,12 @@ def _validate_deadline(value, name: str) -> float:
     instead of a raw comparison error mid-loop."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise TypeError(f"{name} must be a number of seconds")
-    result = float(value)
+    try:
+        result = float(value)
+    except OverflowError as exc:
+        # #1356: a huge int cannot convert to float; the documented
+        # contract is ValueError, not a raw OverflowError.
+        raise ValueError(f"{name} must be finite and non-negative") from exc
     if not math.isfinite(result) or result < 0:
         raise ValueError(f"{name} must be finite and non-negative")
     return result

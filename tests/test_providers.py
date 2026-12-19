@@ -2431,3 +2431,13 @@ def test_estimate_prompt_tokens_parts_count_utf8_bytes_2401():
     assert (
         providers.estimate_prompt_tokens([{"role": "user", "content": parts}]) == 3010
     )
+
+
+def test_validate_deadline_huge_int_raises_value_error_1356():
+    """Regression #1356: a huge-int deadline escaped _validate_deadline
+    as raw OverflowError from float(), breaking its ValueError contract."""
+    import pytest
+
+    with pytest.raises(ValueError, match="finite and non-negative"):
+        providers._validate_deadline(10**400, "wait_s")
+    assert providers._validate_deadline(30, "wait_s") == 30.0
