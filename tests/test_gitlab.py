@@ -1545,3 +1545,31 @@ def test_create_review_changes_lookup_failure_falls_back_to_same_path():
     )
     assert seen[0]["position"]["old_path"] == "same.py"
     assert seen[0]["position"]["new_path"] == "same.py"
+
+
+def test_gitlab_webhook_enforces_allowed_installations_1351(tmp_path, monkeypatch):
+    """Regression #1351: PASCAL_ALLOWED_INSTALLATIONS was enforced only
+    on the GitHub path; the GitLab handler queued any project id. It
+    must reject non-allowlisted and unparsable (deny-all) values with
+    403 installation_not_allowed before enqueue."""
+    from delivery.webhook import ALLOWED_INSTALLATIONS_ENV
+
+    store = DeliveryStore(tmp_path / "s.sqlite3")
+    headers, body = _gitlab_request(_mr_payload())  # project id 42
+    monkeypatch.setenv(ALLOWED_INSTALLATIONS_ENV, "999")
+    assert handle_gitlab_webhook(headers, body, "secret", store) == (
+        403,
+        {"status": "installation_not_allowed"},
+    )
+    assert store.claim_next(worker_id="w") is None
+    monkeypatch.setenv(ALLOWED_INSTALLATIONS_ENV, "not-an-id")
+    assert handle_gitlab_webhook(headers, body, "secret", store) == (
+        403,
+        {"status": "installation_not_allowed"},
+    )
+    assert store.claim_next(worker_id="w") is None
+    monkeypatch.setenv(ALLOWED_INSTALLATIONS_ENV, "42")
+    assert handle_gitlab_webhook(headers, body, "secret", store) == (
+        202,
+        {"status": "queued"},
+    )
