@@ -580,3 +580,15 @@ def test_fetch_linked_issues_multibyte_shrink_terminates_2094():
             assert fetched and fetched[0]["title"]
         for entry in fetched:
             assert _utf8_len(json.dumps(entry, ensure_ascii=False)) <= total_chars
+
+
+def test_parse_linked_issue_numbers_accepts_unicode_horizontal_whitespace_1417():
+    """Regression #1417: keyword references separated by Unicode
+    horizontal whitespace (NBSP/em-space from web/Word paste) were
+    missed and list items lost; newlines still must not continue a list."""
+    assert parse_linked_issue_numbers("Closes\u00a0#5") == [5]
+    assert parse_linked_issue_numbers("Closes\u2003#5") == [5]
+    assert parse_linked_issue_numbers("Closes #1,\u00a0#2") == [1, 2]
+    assert parse_linked_issue_numbers("Fixes #1\u00a0and\u00a0#2") == [1, 2]
+    # Same-line only: a next-line reference is not swept in.
+    assert parse_linked_issue_numbers("Closes #1\n#2") == [1]
