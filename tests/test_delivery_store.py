@@ -4274,6 +4274,22 @@ def test_reserve_attempt_refused_under_closed_benchmark_experiment(tmp_path):
         store.reserve_attempt(job.job_id, "after-close", "0.10")
 
 
+def test_claim_next_rejects_non_numeric_lease_even_when_empty_1378(tmp_path):
+    """Regression #1378: Decimal/str/bool lease_seconds crashed with
+    TypeError (empty queue silently returned None); claim_next must
+    validate the type like renew_lease, on an empty queue too."""
+    from decimal import Decimal
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    for bad in (Decimal("1800"), "1800", True, None, [1]):
+        with pytest.raises(ValueError, match="lease"):
+            store.claim_next(worker_id="w", lease_seconds=bad)
+    # Control: with a queued job a valid lease still claims.
+    job = _enqueue(store)
+    claim = store.claim_next(worker_id="w", now=1000.0, lease_seconds=60)
+    assert claim is not None and claim.job_id == job.job_id
+
+
 def test_benchmark_experiment_cap_enforced_for_experiment_only_bindings_182(
     tmp_path,
 ):
