@@ -1278,3 +1278,43 @@ def test_poll_oversized_success_body_fails_fast_1497(tmp_path, monkeypatch):
         batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=1800)
     assert reads["n"] == 1  # no re-download loop
     assert sleeps == []
+
+
+def test_batch_imports_on_windows_without_fcntl_2633():
+    """Regression #2633: top-level `import fcntl` (Unix-only) crashed every
+    Windows launch at import time. With fcntl unavailable the module must
+    still import and degrade the lock to a no-op."""
+    import subprocess
+    import sys
+
+    code = (
+        "import sys; sys.modules['fcntl'] = None; "
+        "import engine.client, engine.batch as b; "
+        "assert b.fcntl is None"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        cwd=Path(__file__).resolve().parents[1],
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_record_and_aged_tmp_sweep_work_without_fcntl_2633(tmp_path, monkeypatch):
+    """Without fcntl, _record still writes the claim atomically and reconcile's
+    sweep still removes aged tmp orphans."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(batch, "fcntl", None)
+    (tmp_path / "data" / "batch").mkdir(parents=True, exist_ok=True)
+    batch._record("key-nolock", "batch-nolock", "owner")
+    claim = tmp_path / "data" / "batch" / "key-nolock.json"
+    assert json.loads(claim.read_text())["batch_id"] == "batch-nolock"
+
+    claim.unlink()  # no *.json claims for reconcile to poll
+    orphan = claim.with_suffix(".tmp")
+    orphan.write_text("stale")
+    old = batch.time.time() - batch.TMP_ORPHAN_AGE_S - 1
+    os.utime(orphan, (old, old))
+    assert batch.reconcile(OR, "k") == []
+    assert not orphan.exists()
