@@ -2276,3 +2276,16 @@ def test_parse_findings_v7_rejects_quote_spanning_blob_seam_1506():
     assert seam == []
     real = reviewer.parse_findings_v7(json.dumps(finding("lineA-tail")), pr)
     assert [d["evidence_quote"] for d in real] == ["lineA-tail"]
+
+
+@pytest.mark.parametrize(
+    "effort, kept", [(0, False), (1, True), (2, True), (5, True), (6, False)]
+)
+def test_parse_review_v15_effort_boundaries_435(effort, kept):
+    """Regression #435: v15 effort boundaries 1 and 5 must be kept;
+    0 and 6 are dropped."""
+    text = json.dumps({"summary": "s", "effort": effort, "findings": []})
+    _summary, _raw, extras = reviewer.parse_review_v15(text, _pr())
+    assert ("effort" in extras) is kept
+    if kept:
+        assert extras["effort"] == effort
