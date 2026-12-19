@@ -21,6 +21,7 @@ from urllib.parse import ParseResult, parse_qs, urlparse
 from engine.config import Settings, configure_logging, load_dotenv, log_file
 from engine.prompt import PROMPT_VERSION
 
+from . import restore_child_signal_dispositions
 from .store import DeliveryStore
 from .webhook import MAX_BODY_BYTES, handle_webhook
 
@@ -1341,6 +1342,9 @@ def create_server(
 
 
 def main(argv=None) -> int:
+    # #1504: the entrypoint spawns us as an async shell child, so
+    # SIGINT/SIGQUIT inherit SIG_IGN; restore default handling first.
+    restore_child_signal_dispositions()
     # --help prints usage (exit 0); any other flag is a usage error
     # (exit 2) — configuration is via environment/.env only (#1857).
     parser = argparse.ArgumentParser(
