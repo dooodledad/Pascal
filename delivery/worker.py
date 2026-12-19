@@ -12,7 +12,9 @@ import re
 import sys
 import threading
 import time
+import traceback
 import uuid
+from pathlib import Path
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import replace
@@ -139,6 +141,24 @@ def _takeover_delivery_id(follow: dict) -> str:
 # Floor for the total lease-age cap in _renew_lease_loop: renewal never
 # extends a claim beyond max(4 * lease_seconds, this) total (#67 review).
 _MAX_TOTAL_LEASE_S = 3600.0
+
+
+def _describe(exc: BaseException) -> str:
+    """Type, HTTP status and our raise site. No message: it may carry PR data."""
+    parts = [type(exc).__name__]
+    status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    if isinstance(status, int) and not isinstance(status, bool):
+        parts.append(f"status={status}")
+    ours = [
+        frame
+        for frame in traceback.extract_tb(exc.__traceback__)
+        if Path(frame.filename).parent.name in ("delivery", "engine")
+    ]
+    if ours:
+        parts.append(f"at {Path(ours[-1].filename).name}:{ours[-1].lineno}")
+    return " ".join(parts)
+
+
 _DEFAULT_LEASE_S = 1800.0
 # #1219: seconds to wait before retrying a failed attempt, by attempt
 # number. The long lease is right for a worker that died, but a live
@@ -1744,9 +1764,7 @@ class DeliveryWorker:
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "blocked", "reason": reason}
         except Exception as exc:  # noqa: BLE001 — retry after a short backoff
-            logger.warning(
-                "review job %s deferred (%s)", claim.job_id, type(exc).__name__
-            )
+            logger.warning("review job %s deferred (%s)", claim.job_id, _describe(exc))
             # #2228: the renewal thread is still running here; run_once
             # shortens the lease after stopping and joining it.
             self._retry_shorten_pending = True
@@ -1828,7 +1846,7 @@ class DeliveryWorker:
                 logger.warning(
                     "pascal command %s failed (%s); will retry",
                     command["command_id"],
-                    type(exc).__name__,
+                    _describe(exc),
                 )
                 try:
                     self.store.release_command(command["command_id"], claim_token)
@@ -3587,7 +3605,7 @@ class DeliveryWorker:
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "blocked", "reason": reason}
         except Exception as exc:  # noqa: BLE001 — a read-only fetch can retry safely
-            logger.warning("review post preflight deferred (%s)", type(exc).__name__)
+            logger.warning("review post preflight deferred (%s)", _describe(exc))
             self._retry_shorten_pending = True
             return {"job_id": claim.job_id, "status": "retry_later"}
         # A missing/non-str stored head_sha can never equal the
@@ -3751,9 +3769,7 @@ class DeliveryWorker:
             logger.warning("GitHub review POST outcome uncertain (HTTP %s)", exc.code)
             return {"job_id": claim.job_id, "status": "post_uncertain"}
         except Exception as exc:  # noqa: BLE001 — marker lookup is the only safe recovery
-            logger.warning(
-                "GitHub review POST outcome uncertain (%s)", type(exc).__name__
-            )
+            logger.warning("GitHub review POST outcome uncertain (%s)", _describe(exc))
             return {"job_id": claim.job_id, "status": "post_uncertain"}
         self.store.mark_review_posted(claim.job_id, marker, review_id)
         if not self._finish(claim, now=now, state="complete"):

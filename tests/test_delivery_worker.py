@@ -1967,6 +1967,40 @@ def test_hold_outage_retry_later_shortens_lease_2237(tmp_path, monkeypatch):
     assert worker.run_once(worker_id="test", now=start + 61) is not None
 
 
+@pytest.mark.parametrize(
+    "error, expected",
+    [
+        (ValueError("secret-marker"), "ValueError at worker.py:"),
+        (
+            HTTPError("u", 502, "secret-marker", {}, None),
+            "HTTPError status=502 at worker.py:",
+        ),
+    ],
+)
+def test_failed_job_log_names_the_raise_site_but_not_the_message(
+    tmp_path, caplog, error, expected
+):
+    class Broken(RepoRulesGitHub):
+        def list_pull_files(self, *args, **kwargs):
+            raise error
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, Broken(files={}, listing=[])),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+
+    with caplog.at_level("WARNING"):
+        worker.run_once(worker_id="test", now=time.time())
+
+    assert expected in caplog.text
+    assert "secret-marker" not in caplog.text
+
+
 def test_retry_backoff_clamps_a_stale_now_to_the_wall_clock(tmp_path):
     """Regression #1219 review: a `now` behind the wall clock must not set
     lease_until in the past and skip the backoff into a tight loop."""
