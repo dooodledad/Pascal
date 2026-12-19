@@ -5,7 +5,9 @@ from __future__ import annotations
 import base64
 import copy
 import json
+import logging
 import re
+import stat
 import threading
 import time
 import urllib.error
@@ -145,9 +147,25 @@ class GitHubApp:
             raise ValueError("timeout_s must be positive")
         # expanduser (#583): the README suggests saving the key under
         # ~/.config/... — a leading ~/ must resolve, not crash startup.
-        key = Path(private_key_path).expanduser().read_bytes()
+        key_path = Path(private_key_path).expanduser()
+        key = key_path.read_bytes()
         if not key:
             raise ValueError("GitHub App private key file is empty")
+        # #1503: a group/world-readable signing key is a credential leak
+        # on a shared box. Warn (never refuse: #416 — a 0600 host key is
+        # unreadable by the container uid and GitHub downloads land 0644).
+        try:
+            mode = stat.S_IMODE(key_path.stat().st_mode)
+        except OSError:
+            mode = 0
+        if mode & 0o077:
+            logging.getLogger(__name__).warning(
+                "GitHub App private key %s is group/world-accessible "
+                "(mode %04o); chmod 600 it so other local users cannot "
+                "read the signing credential",
+                key_path,
+                mode,
+            )
         self.app_id = app_id
         self._private_key = key
         self._timeout_s = float(timeout_s)

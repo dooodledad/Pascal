@@ -2178,3 +2178,28 @@ def test_create_review_rejects_blank_inline_comment_body_1577(tmp_path, monkeypa
         comments=[{"path": "src/a.py", "line": 1, "side": "RIGHT", "body": "finding"}],
     )
     assert len(calls) == 1
+
+
+def test_github_app_warns_on_loose_private_key_mode_1503(tmp_path, caplog):
+    """Regression #1503: a group/world-readable private key constructed
+    silently. Construction now logs a warning naming the path (never
+    refuses: #416 depends on 0644 keys still working)."""
+    import logging
+
+    key_file, _public_key = _key_file(tmp_path)
+    key_file.chmod(0o644)
+    with caplog.at_level(logging.WARNING, logger="delivery.github"):
+        GitHubApp(app_id="12345", private_key_path=key_file)
+    assert any(
+        "group/world-accessible" in rec.getMessage()
+        and str(key_file) in rec.getMessage()
+        for rec in caplog.records
+    )
+
+    caplog.clear()
+    key_file.chmod(0o600)
+    with caplog.at_level(logging.WARNING, logger="delivery.github"):
+        GitHubApp(app_id="12345", private_key_path=key_file)
+    assert not any(
+        "group/world-accessible" in rec.getMessage() for rec in caplog.records
+    )
