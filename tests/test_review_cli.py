@@ -1686,3 +1686,19 @@ def test_main_stderr_note_when_verification_skipped_1775(monkeypatch, capsys):
     monkeypatch.setattr(cli, "review_pr", lambda pr, settings: [_comment()])
     assert cli.main([]) == 0
     assert "skipped" not in capsys.readouterr().err
+
+
+def test_main_unicode_findings_under_ascii_stdout(monkeypatch):
+    """Regression #1486: valid Unicode findings crashed UnicodeEncodeError
+    on print under an ascii stdout locale, after the billed review."""
+    import io
+    import sys
+
+    _stub_main(monkeypatch, [_comment(title="café bug")])
+    for argv in ([], ["--prompt-only"]):
+        buf = io.BytesIO()
+        fake = io.TextIOWrapper(buf, encoding="ascii", errors="strict")
+        monkeypatch.setattr(sys, "stdout", fake)
+        assert cli.main(argv) == 0
+        fake.flush()
+        assert "café bug" in buf.getvalue().decode("utf-8")
