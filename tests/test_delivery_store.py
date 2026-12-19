@@ -6542,3 +6542,16 @@ def test_loads_spend_details_rejects_exponent_overflow_float(tmp_path):
             (job.job_id,),
         ).fetchone()[0]
     assert "Infinity" not in details and "generation_id" in details
+
+
+def test_huge_int_float_message_avoids_digit_limit_1489(tmp_path):
+    """Regression #1489: _to_float's OverflowError handler repr'd the
+    offending int, so 10**5000 raised the 4300-digit ValueError instead
+    of the documented message."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    with pytest.raises(ValueError) as excinfo:
+        store.record_worker_heartbeat("w", now=10**5000)
+    msg = str(excinfo.value)
+    assert "value must be finite" in msg
+    assert "Exceeds the limit" not in msg
+    assert len(msg) < 200

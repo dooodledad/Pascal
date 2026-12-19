@@ -1963,3 +1963,26 @@ def test_python_entrypoint_var_documented_as_process_env_only_1581():
     assert "PYTHON" in env_block
     assert "Process-env only" in env_block
     assert "docker run -e PYTHON" in env_block
+
+
+def test_category_thresholds_huge_int_value_named_error_1489(tmp_path, monkeypatch):
+    """Regression #1489: a huge-int threshold must raise the documented
+    category_thresholds message, not a raw 4300-digit ValueError from
+    repr() inside the handler."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    route = Settings.from_env().routes[0]
+    base = dict(
+        base_url=route.base_url,
+        api_key=route.api_key,
+        model=route.model,
+        min_confidence=0.7,
+        allow_nits=False,
+        routes=(route,),
+    )
+    with pytest.raises(ValueError, match="category_thresholds") as excinfo:
+        Settings(**base, category_thresholds={"style": 10**5000})
+    msg = str(excinfo.value)
+    assert "finite number in [0, 1]" in msg
+    assert "Exceeds the limit" not in msg
+    assert len(msg) < 300
