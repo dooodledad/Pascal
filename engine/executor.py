@@ -179,6 +179,30 @@ def run_check(
             False,
             f"timeout_s must be a finite number above zero, got {_describe(timeout_s)}",
         )
+    # #1437: validate the workspace shape before spawn. None silently
+    # ran the check in the worker's cwd; int escaped the never-raises
+    # contract as TypeError; bytes was stringified with a literal "b'"
+    # into HOME/cwd. Require str/PathLike and absolutise so HOME resolves
+    # to the workspace itself, not <cwd>/<relative> inside the child.
+    if isinstance(workspace, (bytes, bytearray)) or not isinstance(
+        workspace, (str, os.PathLike)
+    ):
+        return ExecutionResult(
+            tuple(argv),
+            None,
+            "",
+            "",
+            False,
+            f"workspace must be a path, got {_describe(workspace)}",
+        )
+    try:
+        if isinstance(workspace, str) and not workspace:
+            raise ValueError("empty workspace path")
+        workspace = Path(workspace).resolve()
+    except (TypeError, ValueError, OSError) as exc:
+        return ExecutionResult(
+            tuple(argv), None, "", "", False, f"invalid workspace: {exc}"
+        )
     try:
         proc = subprocess.Popen(
             argv,
