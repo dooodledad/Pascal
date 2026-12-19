@@ -6585,3 +6585,33 @@ def test_recent_jobs_surfaces_verify_skipped_1775(tmp_path):
     )
     rows = {r["number"]: r for r in store.recent_jobs(limit=2)}
     assert rows[18]["verify_skipped"] is False
+
+
+def test_settle_attempt_rejects_released_and_different_replay_433(tmp_path):
+    """Regression #433: settle_attempt's state guard and the
+    already-settled-differently conflict were unpinned. A released
+    (not_sent) attempt must raise, not silently return True."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    store.set_review_budget(job.job_id, "0.50")
+    assert store.reserve_attempt(job.job_id, "attempt-1", "0.20") is True
+    assert store.release_attempt(job.job_id, "attempt-1", proof="never sent") is True
+    with pytest.raises(
+        SpendSettlementConflict, match="attempt is not awaiting settlement"
+    ):
+        store.settle_attempt(job.job_id, "attempt-1", "0", details={})
+    assert store.spend_attempts(job.job_id)[0]["state"] == "not_sent"
+
+    # Different replay of an already-settled attempt conflicts.
+    assert store.reserve_attempt(job.job_id, "attempt-2", "0.10") is True
+    assert (
+        store.settle_attempt(job.job_id, "attempt-2", "0.05", details={"model": "m"})
+        is True
+    )
+    with pytest.raises(SpendSettlementConflict, match="already settled differently"):
+        store.settle_attempt(job.job_id, "attempt-2", "0.06", details={"model": "m"})
+    # Identical replay is idempotent (returns False).
+    assert (
+        store.settle_attempt(job.job_id, "attempt-2", "0.05", details={"model": "m"})
+        is False
+    )
