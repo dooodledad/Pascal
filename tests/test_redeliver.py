@@ -171,3 +171,52 @@ def test_main_rejects_args_before_live_redelivery_1554(monkeypatch):
     with pytest.raises(SystemExit) as exc:
         main(["--help"])
     assert exc.value.code == 0
+
+
+def test_redeliver_follows_link_pagination_to_older_failed_deliveries_1530():
+    """Regression #1530: only the newest 100 deliveries were fetched, so
+    older failed deliveries in the same cron interval never resent.
+    Follow the Link rel="next" cursor across pages (bounded)."""
+
+    class PagedResponse(io.BytesIO):
+        def __init__(self, body, headers=None):
+            super().__init__(body)
+            self.headers = headers or {}
+
+    class PagedApp(FakeApp):
+        def __init__(self, pages, total):
+            super().__init__([])
+            self._pages = pages
+            self._total = total
+            self._gets = 0
+
+        def _make_jwt(self):
+            return "jwt"
+
+        def open(self, request, timeout):
+            if request.get_method() == "POST":
+                delivery_id = request.full_url.split("/")[-2]
+                self.posted.append(delivery_id)
+                return PagedResponse(b"{}")
+            page = self._gets
+            self._gets += 1
+            start = self._total - page * 100 - 99
+            end = self._total - page * 100
+            items = [
+                {"id": i, "guid": f"g{i}", "status": "failed"}
+                for i in range(max(start, 1), end + 1)
+            ][::-1]
+            headers = {}
+            if page + 1 < self._pages:
+                headers["Link"] = (
+                    f"<https://api.github.com/app/hook/deliveries"
+                    f'?per_page=100&page={page + 2}>; rel="next", '
+                    f"<https://api.github.com/app/hook/deliveries"
+                    f'?per_page=100&page={self._pages}>; rel="last"'
+                )
+            return PagedResponse(json.dumps(items).encode(), headers)
+
+    app = PagedApp(pages=2, total=150)
+    assert redeliver_failed(app) == 150
+    assert len(app.posted) == 150
+    assert "1" in app.posted and "150" in app.posted
