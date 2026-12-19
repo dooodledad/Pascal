@@ -7229,3 +7229,44 @@ def test_connect_enables_full_synchronous_durability_1324(tmp_path):
             second.close()
     finally:
         conn.close()
+
+
+def test_worker_heartbeat_heals_corrupt_text_and_inf_rows_2447(tmp_path):
+    """Regression #2447: MAX(last_seen, excluded.last_seen) kept a
+    corrupt TEXT (or +inf) row forever because TEXT sorts above REAL, so
+    fresh ticks never healed worker_liveness. Non-finite/non-numeric
+    stored values now lose to the fresh tick."""
+    import sqlite3
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    store.record_worker_heartbeat("w1", now=1000.0)
+    with sqlite3.connect(store.path) as conn:
+        conn.execute(
+            "UPDATE worker_heartbeats SET last_seen = 'abc' WHERE worker_id = 'w1'"
+        )
+        conn.commit()
+    store.record_worker_heartbeat("w1", now=2000.0)
+    live = store.worker_liveness(now=2001.0)
+    assert live["worker_last_seen_at"] == 2000.0
+    assert live["worker_alive"] is True
+    with sqlite3.connect(store.path) as conn:
+        conn.execute(
+            "UPDATE worker_heartbeats SET last_seen = ? WHERE worker_id = 'w1'",
+            (float("inf"),),
+        )
+        conn.commit()
+    store.record_worker_heartbeat("w1", now=2500.0)
+    assert store.worker_liveness(now=2501.0)["worker_last_seen_at"] == 2500.0
+    # -inf and an out-of-range huge integer are non-finite timestamps
+    # too and must also lose to the fresh tick (#2447 review).
+    for bad in (float("-inf"), 1e309):
+        with sqlite3.connect(store.path) as conn:
+            conn.execute(
+                "UPDATE worker_heartbeats SET last_seen = ? WHERE worker_id = 'w1'",
+                (bad,),
+            )
+            conn.commit()
+        store.record_worker_heartbeat("w1", now=3000.0)
+        live = store.worker_liveness(now=3001.0)
+        assert live["worker_last_seen_at"] == 3000.0, bad
+        assert live["worker_alive"] is True
