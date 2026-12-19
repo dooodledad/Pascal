@@ -41,6 +41,11 @@ MAX_CONTENT_BYTES = 65536
 # response. The token fetch uses the same cap (its body is a few
 # hundred bytes; the cap is a transport bound, not a size estimate).
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+# #1414: a GitHub search qualifier token (`repo:`, `user:`, `org:`,
+# `is:`, `-repo:`, quoted forms) — dropped from caller-supplied search
+# terms so the validated repo: qualifier appended by search_code is the
+# only one that can constrain the search.
+_SEARCH_QUALIFIER_RE = re.compile(r"""^[-+]?["']?[A-Za-z][A-Za-z0-9_-]*:""")
 
 
 def _read_bounded(
@@ -859,7 +864,22 @@ class GitHubApp:
         """
         if not isinstance(query, str) or not query.strip():
             raise ValueError("search query is required")
-        search_query = f"{query.strip()} repo:{repo}"
+        # #1414: the caller's query was interpolated verbatim into the
+        # GitHub search string, so a query containing `repo:`/`user:`/
+        # `org:` qualifiers (or a newline starting a new qualifier)
+        # widened or redirected the search despite the validated repo=.
+        # Build the query from plain search terms only and let the
+        # adapter append the one authoritative repo: qualifier.
+        terms = [
+            term
+            for term in query.split()
+            if term
+            and not _SEARCH_QUALIFIER_RE.match(term)
+            and not any(ch in term for ch in "\r\n\x00")
+        ]
+        if not terms:
+            raise ValueError("search query is required")
+        search_query = " ".join(terms) + f" repo:{repo}"
         # text_matches fragments are only returned with this media type.
         result = self._api_json(
             "GET",
