@@ -350,6 +350,42 @@ def test_draft_rules_cli_out_dir_file_is_clean_error(tmp_path, capsys):
     assert "Traceback" not in err
 
 
+def test_worker_and_store_share_finding_title_parser_1263(tmp_path):
+    """Regression #1263: worker._parsed_title and store.finding_clusters
+    must agree on the multiline/invalid header table from the issue."""
+    from delivery.worker import _parsed_title
+
+    bodies = [
+        "**[major/c] l1\nl2**\n\nbody",
+        "**[major/c] a\n\nb**\n\nbody",
+        "**[minor] T**\n\nbody",
+        "**[major/c] T** trailing\n\nbody",
+    ]
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _posted_result(
+        store,
+        delivery="d-parity",
+        head="c" * 40,
+        comments=[
+            {"path": f"src/{i}.py", "line": 1, "body": body}
+            for i, body in enumerate(bodies)
+        ],
+    )
+    clusters = DeliveryStore(
+        tmp_path / "delivery.sqlite3", read_only=True
+    ).finding_clusters(repo="owner/repo", min_occurrences=1)
+    by_path = {c["path"]: c for c in clusters}
+    # Multiline title parses identically in both readers.
+    assert by_path["src/0.py"]["title"] == "l1\nl2"
+    assert _parsed_title({"body": bodies[0]}) == "l1\nl2"
+    # Shapes the store rejects must not manufacture a title in the worker.
+    for i in (1, 2, 3):
+        assert f"src/{i}.py" not in by_path
+        assert _parsed_title({"body": bodies[i]}) == ""
+    # Non-header comment bodies keep the first-line fallback.
+    assert _parsed_title({"body": "plain first line\nrest"}) == "plain first line"
+
+
 @pytest.mark.parametrize(
     "path",
     [

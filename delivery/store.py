@@ -19,6 +19,7 @@ from urllib.parse import unquote
 
 from engine.config import KNOWN_PASS_MODES
 from engine.safe_repr import bounded_repr
+from .finding_text import parse_finding_header
 
 logger = logging.getLogger(__name__)
 
@@ -5784,11 +5785,6 @@ class DeliveryStore:
             raise ValueError("limit must be a positive integer")
         if repo is not None:
             self._validate_command(repo)
-        title_re = re.compile(
-            r"^\*\*\[(blocker|major|minor|nit)/[^\]]*\][^\S\n]*"
-            r"((?:(?!\n\s*\n).)*?)\*\*[^\S\n]*(?=\n|\Z)",
-            re.DOTALL,
-        )
         with closing(self._connect()) as conn:
             rows = conn.execute(
                 "SELECT j.repo, j.job_id, j.created_at, r.result_json "
@@ -5833,12 +5829,10 @@ class DeliveryStore:
                 # category is unrecoverable for the reader — that half
                 # is fixed at the emitter (#991/#212): build_inline_comments
                 # strips ] from the category it writes.
-                match = title_re.match(body)
-                if match is None:
+                header = parse_finding_header(body)
+                if header is None:
                     continue
-                severity, title = match.group(1), match.group(2).strip()
-                if not title:
-                    continue
+                severity, title = header
                 normalized = " ".join(title.lower().split())
                 key = (repo_name, path, normalized)
                 cluster = clusters.setdefault(
