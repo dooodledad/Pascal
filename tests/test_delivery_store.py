@@ -3323,6 +3323,7 @@ def test_read_only_store_rejects_every_write(tmp_path):
         "null",
         "[" * 3000 + "]" * 3000,
         '{"cost_usd": ' + "9" * 5000 + "}",
+        '{"cost": 1e999}',
     ],
 )
 def test_corrupt_spend_details_do_not_wedge_spend_lifecycle(tmp_path, poison):

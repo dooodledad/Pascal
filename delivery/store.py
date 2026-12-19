@@ -207,11 +207,14 @@ def _loads_spend_details(raw) -> dict:
     fail-closed, and the next settle/record write self-heals the row
     with well-formed JSON."""
     try:
-        parsed = json.loads(raw)
+        parsed = json.loads(raw, parse_float=_finite_json_float)
     except (TypeError, ValueError, RecursionError):
         # RecursionError (#1245): json.loads on deeply-nested JSON
         # raises it (a RuntimeError, not a ValueError) — same tolerant
         # {} here so one pathological row cannot wedge spend reads.
+        # Overflowing floats like 1e999 raise via _finite_json_float
+        # (#2400), so a poisoned details row reads as {} and the next
+        # write self-heals instead of crashing on re-dump.
         return {}
     return parsed if isinstance(parsed, dict) else {}
 
