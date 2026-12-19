@@ -8,7 +8,7 @@ from engine.gate import (
     changed_right_lines as changed_right_lines,
     filter_added_line_comments,
 )
-from engine.schema import Comment
+from engine.schema import SEVERITIES, Comment
 
 
 def build_inline_comments(
@@ -46,7 +46,25 @@ def build_inline_comments(
         # underscore the comment above promises to remove.
         category = re.sub(r"[^\w. /-]", "", category).replace("_", "")
         category = category.strip() or "correctness"
-        title_line = f"**[{comment.severity}/{category}] {comment.title}**"
+        # Sanitise severity/title at the emitter too (#1281): a forged
+        # severity with newlines/`**`/brackets could terminate the header
+        # early or forge a second one, and a title with a newline/`**`
+        # broke the bold title line every reader parses. Validate severity
+        # against the canonical set (fallback minor like to_comment), and
+        # collapse line breaks and `**` out of the title; a non-string
+        # title degrades to empty instead of stringifying junk.
+        severity = comment.severity
+        if not isinstance(severity, str):
+            severity = "minor"
+        severity = re.sub(r"[^\w. /-]", "", severity).replace("_", "").strip().lower()
+        if severity not in SEVERITIES:
+            severity = "minor"
+        title = comment.title
+        if not isinstance(title, str):
+            title = ""
+        else:
+            title = re.sub(r"[\r\n]+", " ", title).replace("**", "").strip()
+        title_line = f"**[{severity}/{category}] {title}**"
         body_text = comment.body.strip() if isinstance(comment.body, str) else ""
         body = f"{title_line}\n\n{body_text}" if body_text else title_line
         # Enforce the suggestion contract at the emitter too (#609):
