@@ -483,3 +483,38 @@ def test_run_check_decodes_child_output_as_utf8_under_ascii_locale_1484(tmp_path
     )
     assert out.returncode == 0, out.stderr
     assert out.stdout.strip() == "caf\\xe9-\\xfc"
+
+
+def test_run_check_close_is_bounded_by_escapee_1469(tmp_path):
+    """Regression #1469: a silently-held pipe made stream.close() block
+    in the reader's buffer lock for the escaped descendant's lifetime,
+    so run_check was unbounded despite the join ladder. A long-lived
+    (60s) escapee must not hold run_check past its ladder."""
+    import subprocess
+    import time
+
+    marker = tmp_path / "escapee.pid"
+    script = (
+        "import subprocess, sys\n"
+        f"subprocess.Popen([sys.executable, '-c', "
+        f"\"import os, time; open({str(marker)!r}, 'w').write(str(os.getpid())); time.sleep(60)\"], "
+        "start_new_session=True)\n"
+        "print('child-done', flush=True)\n"
+    )
+    started = time.time()
+    result = run_check([sys.executable, "-c", script], workspace=tmp_path, timeout_s=20)
+    elapsed = time.time() - started
+    try:
+        assert result.returncode == 0
+        assert result.capture_incomplete is True
+        assert marker.exists()
+        # 5s first join + ~0.1s stop poll + close/re-join; nowhere near
+        # the 60s escapee (pre-fix this blocked the full 60s).
+        assert elapsed < 20, f"run_check took {elapsed:.1f}s (unbounded close)"
+    finally:
+        if marker.exists():
+            try:
+                pid = int(marker.read_text().strip())
+                subprocess.run(["kill", "-9", str(pid)], capture_output=True)
+            except (OSError, ValueError):
+                pass

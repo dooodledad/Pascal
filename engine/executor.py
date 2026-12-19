@@ -27,8 +27,10 @@ being run against anything outside the workspace.
 
 from __future__ import annotations
 
+import codecs
 import contextlib
 import os
+import select
 import shlex
 import signal
 import subprocess
@@ -106,20 +108,53 @@ def _scrubbed_env(workspace: Path) -> dict[str, str]:
     }
 
 
-def _drain_stream(stream, sink: dict, key: str) -> None:
+def _drain_stream(
+    stream, sink: dict, key: str, stop: threading.Event | None = None
+) -> None:
     """Stream a pipe into sink[key], keeping only the bounded tail.
 
     Capture is incremental (never buffers the child's whole output),
     so a chatty command cannot OOM the worker before the timeout.
+
+    Reads go through ``select`` on the raw fd with a short timeout and a
+    stop event (#1469): a buffered ``stream.close()`` from another thread
+    blocks on the buffer lock held by a reader stuck in ``read()`` when
+    an escaped descendant silently holds the pipe, making ``run_check``
+    unbounded. Polling lets the stop event end the reader promptly
+    instead, so the parent can close its ends without blocking.
     """
     chunks: list[str] = []
     total = 0
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     try:
-        for chunk in iter(lambda: stream.read(4096), ""):
+        fd = stream.fileno()
+    except (OSError, ValueError):
+        sink[key] = ""
+        return
+    try:
+        while stop is None or not stop.is_set():
+            try:
+                ready, _, _ = select.select([fd], [], [], 0.1)
+            except (OSError, ValueError):
+                break
+            if not ready:
+                continue
+            try:
+                raw = os.read(fd, 4096)
+            except (OSError, ValueError):
+                break
+            if not raw:
+                break
+            chunk = decoder.decode(raw)
+            if not chunk:
+                continue
             chunks.append(chunk)
             total += len(chunk)
             while total > MAX_OUTPUT_CHARS * 2 and len(chunks) > 1:
                 total -= len(chunks.pop(0))
+        tail = decoder.decode(b"", final=True)
+        if tail:
+            chunks.append(tail)
     except (OSError, ValueError):
         pass
     sink[key] = "".join(chunks)[-MAX_OUTPUT_CHARS:]
@@ -193,12 +228,17 @@ def run_check(
         return ExecutionResult(None, "", "", False, str(exc))
     assert proc.stdout is not None and proc.stderr is not None
     sink: dict[str, str] = {}
+    stop_readers = threading.Event()
     readers = [
         threading.Thread(
-            target=_drain_stream, args=(proc.stdout, sink, "out"), daemon=True
+            target=_drain_stream,
+            args=(proc.stdout, sink, "out", stop_readers),
+            daemon=True,
         ),
         threading.Thread(
-            target=_drain_stream, args=(proc.stderr, sink, "err"), daemon=True
+            target=_drain_stream,
+            args=(proc.stderr, sink, "err", stop_readers),
+            daemon=True,
         ),
     ]
     for reader in readers:
@@ -232,11 +272,15 @@ def run_check(
     # silently dropping the escapee's output.
     capture_incomplete = any(reader.is_alive() for reader in readers)
     if capture_incomplete:
+        # #1469: stop the poll-based readers first (bounded by the 0.1s
+        # select timeout), then closing the parent ends cannot block on
+        # a reader stuck in read() behind the buffer lock.
+        stop_readers.set()
+        for reader in readers:
+            reader.join(timeout=2)
         for stream in (proc.stdout, proc.stderr):
             with contextlib.suppress(OSError, ValueError):
                 stream.close()
-        for reader in readers:
-            reader.join(timeout=2)
     else:
         # #1492: readers reached EOF; close the parent-side pipes so the
         # ordinary path does not leave two file objects for GC.
