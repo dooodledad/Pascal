@@ -2522,3 +2522,30 @@ def test_serialized_prompt_bound_counts_raw_utf8_not_escaped_ascii_2479():
     # Lone surrogates are handled instead of crashing the bound.
     surrogate = [{"role": "user", "content": "a\ud800b"}]
     assert providers._serialized_prompt_bound(surrogate, "test-route") > 0
+
+
+@pytest.mark.parametrize("discount", [1.0, 1, "1", 1.5, "2"])
+def test_cost_bound_refuses_discount_at_or_above_one_1407(monkeypatch, discount):
+    """Regression #1407: dropping `_dv >= 1` let discount=1.0 reserve
+    zero rates and >1 reserve negative rates instead of refusing."""
+    endpoint = _ep(
+        "Pinned",
+        "0.000001",
+        "0.000002",
+        context_length=4000,
+        supported_parameters=["max_completion_tokens"],
+    )
+    endpoint["pricing"]["discount"] = discount
+    monkeypatch.setattr(providers, "fetch_endpoints", lambda *a: [endpoint])
+    providers._catalog_cache.clear()
+    with pytest.raises(providers.UnpriceableRoute, match="invalid pricing"):
+        providers.provider_cost_bounds(
+            "https://openrouter.ai/api/v1", "m/x", "Pinned", "k"
+        )
+    # Control: just below 1 still prices positively.
+    providers._catalog_cache.clear()
+    endpoint["pricing"]["discount"] = 0.999
+    bounds = providers.provider_cost_bounds(
+        "https://openrouter.ai/api/v1", "m/x", "Pinned", "k"
+    )
+    assert bounds.prompt_rate > 0
