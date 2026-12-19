@@ -9450,3 +9450,49 @@ def test_takeover_delivery_id_falls_back_to_digest_when_too_long(tmp_path):
         ]
     assert max(map(len, ids)) <= 128
     assert any(d.startswith("takeover:") for d in ids)
+
+
+def test_explain_reply_sanitises_actor_login_1443(tmp_path, monkeypatch):
+    """Regression #1443: a stored actor with a newline/@ was rendered
+    raw into the explain-reply prefix, pinging arbitrary users. Only a
+    well-formed GitHub login yields an @mention; others drop the prefix."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _seed_stored_review(store, [_STORED_FINDING])
+    bad_actors = ["alice\n@victim", " alice bob ", "@victim", "a" * 40, ""]
+    for i, actor in enumerate(bad_actors):
+        store.record_command(
+            repo="owner/repo",
+            number=17,
+            installation_id=3,
+            command="explain",
+            argument="1",
+            actor=actor,
+            source_comment_id=9000 + i,
+        )
+    store.record_command(
+        repo="owner/repo",
+        number=17,
+        installation_id=3,
+        command="explain",
+        argument="1",
+        actor="good-user",
+        source_comment_id=9100,
+    )
+    github = ConversationalGitHub()
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+    )
+    for _ in range(len(bad_actors) + 2):
+        worker.run_once(worker_id="test", now=time.time())
+    assert store.pending_commands() == []
+    bodies = [body for _, _, body in github.issue_comments]
+    assert len(bodies) == len(bad_actors) + 1
+    for body in bodies:
+        assert "\n@" not in body
+        assert body.startswith("Finding #") or body.startswith("@good-user Finding #")
+    assert sum(body.startswith("@good-user Finding #") for body in bodies) == 1
