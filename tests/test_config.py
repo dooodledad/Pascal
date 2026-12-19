@@ -2432,6 +2432,26 @@ def test_python_entrypoint_var_documented_as_process_env_only_1581():
     assert "docker run -e PYTHON" in env_block
 
 
+def test_docker_local_model_docs_include_linux_add_host_1425():
+    """Regression #1425: the docs prescribed host.docker.internal as the
+    Docker local-model host but never mentioned
+    --add-host=host.docker.internal:host-gateway, which Linux Docker
+    Engine needs for that hostname to resolve."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    readme = (root / "README.md").read_text()
+    env_example = (root / ".env.example").read_text()
+    flag = "--add-host=host.docker.internal:host-gateway"
+    block = readme.split("docker run -d --restart unless-stopped", 1)[1].split(
+        "```", 1
+    )[0]
+    assert flag in block
+    # Both the quick-start note and the Docker topology paragraph call it out.
+    assert readme.count(flag) >= 3
+    assert flag in env_example
+
+
 def test_load_dotenv_multiline_quoted_values_1533(tmp_path, monkeypatch):
     """Regression #1533: multiline quoted .env values must be joined
     through the closing quote (with escapes decoded for double quotes)
