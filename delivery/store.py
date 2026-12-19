@@ -1023,6 +1023,200 @@ def _is_in_memory_sqlite_path(path: str) -> bool:
     return mode == "memory"
 
 
+# #1482: construction must survive a peer holding BEGIN IMMEDIATE past
+# sqlite's per-connection 10s busy timeout (e.g. a worker dead-letter
+# scan on a large backlog). Retry the schema transaction with backoff.
+_INIT_LOCK_TIMEOUT_S = 300.0
+
+
+def _init_schema_transaction(conn: sqlite3.Connection) -> None:
+    """Run the schema/migration block inside BEGIN IMMEDIATE."""
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        _rescue_indexed_columns(conn)
+        _dedupe_pascal_command_sources(conn)
+        _execute_schema(conn, _SCHEMA)
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(spend_caps)")}
+        if "status" not in columns:
+            conn.execute(
+                "ALTER TABLE spend_caps ADD COLUMN status TEXT NOT NULL DEFAULT 'open'"
+            )
+        # #1642: a legacy nullable status column can hold NULL
+        # rows (predate the column); backfill them to 'open' (the
+        # ALTER default's intent) instead of leaving the cap
+        # permanently wedged as closed/invalid.
+        conn.execute("UPDATE spend_caps SET status = 'open' WHERE status IS NULL")
+        # #1747: jobs queued from an explicit @pascal review on
+        # a draft PR carry allow_draft=1 so _current_pr admits
+        # exactly those (webhook ingestion stays draft-blind).
+        # ALTER appends at the end; every read names columns.
+        job_scalar_columns = {
+            row[1] for row in conn.execute("PRAGMA table_info(review_jobs)")
+        }
+        if "allow_draft" not in job_scalar_columns:
+            conn.execute(
+                "ALTER TABLE review_jobs ADD COLUMN "
+                "allow_draft INTEGER NOT NULL DEFAULT 0"
+            )
+        command_columns = {
+            row[1] for row in conn.execute("PRAGMA table_info(pascal_commands)")
+        }
+        if "source_kind" not in command_columns:
+            # Column-order note (#972): ALTER appends source_kind
+            # at the end, while fresh _SCHEMA places it before
+            # created_at. Order is NOT part of the schema contract
+            # — every query uses explicit column lists — so the
+            # two paths intentionally never converge. Do not add
+            # positional (SELECT *) reads against this table.
+            conn.execute("ALTER TABLE pascal_commands ADD COLUMN source_kind TEXT")
+        # #346: the old (repo, source_comment_id) unique index
+        # conflated GitHub's separate issue-comment and
+        # review-comment id sequences. Backfill pre-existing
+        # rows as issue_comment (the dominant @pascal source;
+        # a redelivered legacy review-comment webhook would
+        # simply re-queue, never silently drop) and swap in the
+        # kind-scoped index. This is gated on the stored index
+        # definition, not column presence, so it is re-runnable:
+        # an interrupted init between the ALTER and the swap
+        # (ALTER autocommits; the rest lands at commit) is
+        # repaired by the next init instead of stranding the DB
+        # on the old index, which would break every upsert.
+        source_index_row = conn.execute(
+            "SELECT sql FROM sqlite_master "
+            "WHERE type = 'index' AND name = 'idx_pascal_commands_source'"
+        ).fetchone()
+        source_index_sql = source_index_row[0] if source_index_row else ""
+        if "source_kind" not in source_index_sql:
+            conn.execute(
+                "UPDATE pascal_commands SET source_kind = 'issue_comment' "
+                "WHERE source_comment_id IS NOT NULL "
+                "AND source_kind IS NULL"
+            )
+            conn.execute("DROP INDEX IF EXISTS idx_pascal_commands_source")
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_pascal_commands_source "
+                "ON pascal_commands(repo, source_kind, source_comment_id) "
+                "WHERE source_comment_id IS NOT NULL "
+                "AND source_kind IS NOT NULL"
+            )
+        # #1639: gate on uniqueness structurally, not on the
+        # stored index SQL substring — a legacy index with the
+        # right columns but non-unique passes a substring check
+        # yet leaves record_command's ON CONFLICT arbiter with
+        # no matching unique constraint, killing every command.
+        has_source_unique = False
+        for _idx in conn.execute("PRAGMA index_list(pascal_commands)"):
+            # (seq, name, unique, origin, partial)
+            if not _idx[2]:
+                continue
+            _cols = [r[2] for r in conn.execute(f"PRAGMA index_info({_idx[1]!r})")]
+            if _cols == ["repo", "source_kind", "source_comment_id"]:
+                has_source_unique = True
+                break
+        if not has_source_unique:
+            _dedupe_pascal_command_sources(conn)
+            conn.execute("DROP INDEX IF EXISTS idx_pascal_commands_source")
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_pascal_commands_source "
+                "ON pascal_commands(repo, source_kind, source_comment_id) "
+                "WHERE source_comment_id IS NOT NULL "
+                "AND source_kind IS NOT NULL"
+            )
+        if "claimed_at" not in command_columns:
+            conn.execute("ALTER TABLE pascal_commands ADD COLUMN claimed_at REAL")
+        if "claim_token" not in command_columns:
+            conn.execute("ALTER TABLE pascal_commands ADD COLUMN claim_token TEXT")
+        feedback_columns = {
+            row[1] for row in conn.execute("PRAGMA table_info(comment_feedback)")
+        }
+        for column, ddl in (
+            ("finding_key", "TEXT NOT NULL DEFAULT ''"),
+            ("path", "TEXT NOT NULL DEFAULT ''"),
+            ("finding_title", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            if column not in feedback_columns:
+                conn.execute(f"ALTER TABLE comment_feedback ADD COLUMN {column} {ddl}")
+        # #1640: a legacy comment_feedback table created without
+        # the composite PRIMARY KEY opened fine, but every
+        # record_feedback raised ON CONFLICT arbiter error
+        # (silently swallowed by the worker). Detect the unique
+        # key structurally via index_list/index_info and, when
+        # absent, dedupe (keeping the latest observation per
+        # key) then restore it as an explicit unique index.
+        feedback_key_unique = False
+        for _idx in conn.execute("PRAGMA index_list(comment_feedback)"):
+            # (seq, name, unique, origin, partial)
+            if not _idx[2]:
+                continue
+            _cols = [r[2] for r in conn.execute(f"PRAGMA index_info({_idx[1]!r})")]
+            if _cols == ["repo", "number", "comment_id", "sentiment"]:
+                feedback_key_unique = True
+                break
+        if not feedback_key_unique:
+            conn.execute(
+                "DELETE FROM comment_feedback WHERE rowid IN ("
+                "SELECT rowid FROM ("
+                "SELECT rowid, ROW_NUMBER() OVER ("
+                "PARTITION BY repo, number, comment_id, sentiment "
+                "ORDER BY updated_at DESC, rowid DESC) AS rn "
+                "FROM comment_feedback"
+                ") WHERE rn > 1)"
+            )
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_comment_feedback_key "
+                "ON comment_feedback(repo, number, comment_id, sentiment)"
+            )
+        budget_columns = {
+            row[1] for row in conn.execute("PRAGMA table_info(review_budgets)")
+        }
+        if "benchmark_experiment_id" not in budget_columns:
+            conn.execute(
+                "ALTER TABLE review_budgets ADD COLUMN benchmark_experiment_id TEXT"
+            )
+        # #1641: a legacy worker_heartbeats(worker_id)-only table
+        # opened fine, but heartbeat writes and worker_liveness
+        # both raised no-such-column last_seen, silently killing
+        # liveness. Existing rows read as ancient (alive: false)
+        # until the worker next ticks.
+        worker_columns = {
+            row[1] for row in conn.execute("PRAGMA table_info(worker_heartbeats)")
+        }
+        if worker_columns and "last_seen" not in worker_columns:
+            conn.execute(
+                "ALTER TABLE worker_heartbeats "
+                "ADD COLUMN last_seen REAL NOT NULL DEFAULT 0"
+            )
+        # #1635: a pre-UNIQUE review_results table never regained
+        # marker uniqueness (CREATE TABLE IF NOT EXISTS is a
+        # no-op on legacy DBs), so two jobs could save the same
+        # marker and both claim the single POST. Detect the
+        # unique(marker) constraint structurally (index_list/
+        # index_info, like #971) and restore it as an explicit
+        # unique index — semantically what fresh UNIQUE declares.
+        # Legacy duplicate markers are deduped first (#1977) so a
+        # pre-existing duplicate cannot wedge init with a raw
+        # IntegrityError.
+        marker_unique = False
+        for _idx in conn.execute("PRAGMA index_list(review_results)"):
+            # (seq, name, unique, origin, partial)
+            if not _idx[2]:
+                continue
+            _cols = [r[2] for r in conn.execute(f"PRAGMA index_info({_idx[1]!r})")]
+            if _cols == ["marker"]:
+                marker_unique = True
+                break
+        if not marker_unique:
+            _dedupe_review_result_markers(conn)
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_review_results_marker "
+                "ON review_results(marker)"
+            )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+
 class DeliveryStore:
     """Durable queue with delivery and PR-head idempotency boundaries."""
 
@@ -1049,211 +1243,17 @@ class DeliveryStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self._connect()) as conn:
             _set_wal_mode(conn)
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                _rescue_indexed_columns(conn)
-                _dedupe_pascal_command_sources(conn)
-                _execute_schema(conn, _SCHEMA)
-                columns = {
-                    row[1] for row in conn.execute("PRAGMA table_info(spend_caps)")
-                }
-                if "status" not in columns:
-                    conn.execute(
-                        "ALTER TABLE spend_caps ADD COLUMN status TEXT NOT NULL DEFAULT 'open'"
-                    )
-                # #1642: a legacy nullable status column can hold NULL
-                # rows (predate the column); backfill them to 'open' (the
-                # ALTER default's intent) instead of leaving the cap
-                # permanently wedged as closed/invalid.
-                conn.execute(
-                    "UPDATE spend_caps SET status = 'open' WHERE status IS NULL"
-                )
-                # #1747: jobs queued from an explicit @pascal review on
-                # a draft PR carry allow_draft=1 so _current_pr admits
-                # exactly those (webhook ingestion stays draft-blind).
-                # ALTER appends at the end; every read names columns.
-                job_scalar_columns = {
-                    row[1] for row in conn.execute("PRAGMA table_info(review_jobs)")
-                }
-                if "allow_draft" not in job_scalar_columns:
-                    conn.execute(
-                        "ALTER TABLE review_jobs ADD COLUMN "
-                        "allow_draft INTEGER NOT NULL DEFAULT 0"
-                    )
-                command_columns = {
-                    row[1] for row in conn.execute("PRAGMA table_info(pascal_commands)")
-                }
-                if "source_kind" not in command_columns:
-                    # Column-order note (#972): ALTER appends source_kind
-                    # at the end, while fresh _SCHEMA places it before
-                    # created_at. Order is NOT part of the schema contract
-                    # — every query uses explicit column lists — so the
-                    # two paths intentionally never converge. Do not add
-                    # positional (SELECT *) reads against this table.
-                    conn.execute(
-                        "ALTER TABLE pascal_commands ADD COLUMN source_kind TEXT"
-                    )
-                # #346: the old (repo, source_comment_id) unique index
-                # conflated GitHub's separate issue-comment and
-                # review-comment id sequences. Backfill pre-existing
-                # rows as issue_comment (the dominant @pascal source;
-                # a redelivered legacy review-comment webhook would
-                # simply re-queue, never silently drop) and swap in the
-                # kind-scoped index. This is gated on the stored index
-                # definition, not column presence, so it is re-runnable:
-                # an interrupted init between the ALTER and the swap
-                # (ALTER autocommits; the rest lands at commit) is
-                # repaired by the next init instead of stranding the DB
-                # on the old index, which would break every upsert.
-                source_index_row = conn.execute(
-                    "SELECT sql FROM sqlite_master "
-                    "WHERE type = 'index' AND name = 'idx_pascal_commands_source'"
-                ).fetchone()
-                source_index_sql = source_index_row[0] if source_index_row else ""
-                if "source_kind" not in source_index_sql:
-                    conn.execute(
-                        "UPDATE pascal_commands SET source_kind = 'issue_comment' "
-                        "WHERE source_comment_id IS NOT NULL "
-                        "AND source_kind IS NULL"
-                    )
-                    conn.execute("DROP INDEX IF EXISTS idx_pascal_commands_source")
-                    conn.execute(
-                        "CREATE UNIQUE INDEX IF NOT EXISTS idx_pascal_commands_source "
-                        "ON pascal_commands(repo, source_kind, source_comment_id) "
-                        "WHERE source_comment_id IS NOT NULL "
-                        "AND source_kind IS NOT NULL"
-                    )
-                # #1639: gate on uniqueness structurally, not on the
-                # stored index SQL substring — a legacy index with the
-                # right columns but non-unique passes a substring check
-                # yet leaves record_command's ON CONFLICT arbiter with
-                # no matching unique constraint, killing every command.
-                has_source_unique = False
-                for _idx in conn.execute("PRAGMA index_list(pascal_commands)"):
-                    # (seq, name, unique, origin, partial)
-                    if not _idx[2]:
-                        continue
-                    _cols = [
-                        r[2] for r in conn.execute(f"PRAGMA index_info({_idx[1]!r})")
-                    ]
-                    if _cols == ["repo", "source_kind", "source_comment_id"]:
-                        has_source_unique = True
-                        break
-                if not has_source_unique:
-                    _dedupe_pascal_command_sources(conn)
-                    conn.execute("DROP INDEX IF EXISTS idx_pascal_commands_source")
-                    conn.execute(
-                        "CREATE UNIQUE INDEX IF NOT EXISTS idx_pascal_commands_source "
-                        "ON pascal_commands(repo, source_kind, source_comment_id) "
-                        "WHERE source_comment_id IS NOT NULL "
-                        "AND source_kind IS NOT NULL"
-                    )
-                if "claimed_at" not in command_columns:
-                    conn.execute(
-                        "ALTER TABLE pascal_commands ADD COLUMN claimed_at REAL"
-                    )
-                if "claim_token" not in command_columns:
-                    conn.execute(
-                        "ALTER TABLE pascal_commands ADD COLUMN claim_token TEXT"
-                    )
-                feedback_columns = {
-                    row[1]
-                    for row in conn.execute("PRAGMA table_info(comment_feedback)")
-                }
-                for column, ddl in (
-                    ("finding_key", "TEXT NOT NULL DEFAULT ''"),
-                    ("path", "TEXT NOT NULL DEFAULT ''"),
-                    ("finding_title", "TEXT NOT NULL DEFAULT ''"),
-                ):
-                    if column not in feedback_columns:
-                        conn.execute(
-                            f"ALTER TABLE comment_feedback ADD COLUMN {column} {ddl}"
-                        )
-                # #1640: a legacy comment_feedback table created without
-                # the composite PRIMARY KEY opened fine, but every
-                # record_feedback raised ON CONFLICT arbiter error
-                # (silently swallowed by the worker). Detect the unique
-                # key structurally via index_list/index_info and, when
-                # absent, dedupe (keeping the latest observation per
-                # key) then restore it as an explicit unique index.
-                feedback_key_unique = False
-                for _idx in conn.execute("PRAGMA index_list(comment_feedback)"):
-                    # (seq, name, unique, origin, partial)
-                    if not _idx[2]:
-                        continue
-                    _cols = [
-                        r[2] for r in conn.execute(f"PRAGMA index_info({_idx[1]!r})")
-                    ]
-                    if _cols == ["repo", "number", "comment_id", "sentiment"]:
-                        feedback_key_unique = True
-                        break
-                if not feedback_key_unique:
-                    conn.execute(
-                        "DELETE FROM comment_feedback WHERE rowid IN ("
-                        "SELECT rowid FROM ("
-                        "SELECT rowid, ROW_NUMBER() OVER ("
-                        "PARTITION BY repo, number, comment_id, sentiment "
-                        "ORDER BY updated_at DESC, rowid DESC) AS rn "
-                        "FROM comment_feedback"
-                        ") WHERE rn > 1)"
-                    )
-                    conn.execute(
-                        "CREATE UNIQUE INDEX IF NOT EXISTS uq_comment_feedback_key "
-                        "ON comment_feedback(repo, number, comment_id, sentiment)"
-                    )
-                budget_columns = {
-                    row[1] for row in conn.execute("PRAGMA table_info(review_budgets)")
-                }
-                if "benchmark_experiment_id" not in budget_columns:
-                    conn.execute(
-                        "ALTER TABLE review_budgets "
-                        "ADD COLUMN benchmark_experiment_id TEXT"
-                    )
-                # #1641: a legacy worker_heartbeats(worker_id)-only table
-                # opened fine, but heartbeat writes and worker_liveness
-                # both raised no-such-column last_seen, silently killing
-                # liveness. Existing rows read as ancient (alive: false)
-                # until the worker next ticks.
-                worker_columns = {
-                    row[1]
-                    for row in conn.execute("PRAGMA table_info(worker_heartbeats)")
-                }
-                if worker_columns and "last_seen" not in worker_columns:
-                    conn.execute(
-                        "ALTER TABLE worker_heartbeats "
-                        "ADD COLUMN last_seen REAL NOT NULL DEFAULT 0"
-                    )
-                # #1635: a pre-UNIQUE review_results table never regained
-                # marker uniqueness (CREATE TABLE IF NOT EXISTS is a
-                # no-op on legacy DBs), so two jobs could save the same
-                # marker and both claim the single POST. Detect the
-                # unique(marker) constraint structurally (index_list/
-                # index_info, like #971) and restore it as an explicit
-                # unique index — semantically what fresh UNIQUE declares.
-                # Legacy duplicate markers are deduped first (#1977) so a
-                # pre-existing duplicate cannot wedge init with a raw
-                # IntegrityError.
-                marker_unique = False
-                for _idx in conn.execute("PRAGMA index_list(review_results)"):
-                    # (seq, name, unique, origin, partial)
-                    if not _idx[2]:
-                        continue
-                    _cols = [
-                        r[2] for r in conn.execute(f"PRAGMA index_info({_idx[1]!r})")
-                    ]
-                    if _cols == ["marker"]:
-                        marker_unique = True
-                        break
-                if not marker_unique:
-                    _dedupe_review_result_markers(conn)
-                    conn.execute(
-                        "CREATE UNIQUE INDEX IF NOT EXISTS uq_review_results_marker "
-                        "ON review_results(marker)"
-                    )
-                conn.commit()
-            except Exception:
-                conn.rollback()
-                raise
+            deadline = time.monotonic() + _INIT_LOCK_TIMEOUT_S
+            delay = 0.01
+            while True:
+                try:
+                    _init_schema_transaction(conn)
+                    break
+                except sqlite3.OperationalError as exc:
+                    if "locked" not in str(exc).lower() or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(delay)
+                    delay = min(delay * 2, 0.5)
 
         # Migration: pass_mode column + 5-column uniqueness (#47).
         # Pre-pass_mode DBs carry uniqueness as a 4-column TABLE

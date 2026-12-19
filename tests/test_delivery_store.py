@@ -6607,3 +6607,45 @@ def test_review_metrics_tolerates_text_and_blob_created_at_1464(tmp_path):
         assert metrics["cost_usd_total"] == "0.20"
         assert [d["day"] for d in metrics["daily"]] == ["unknown"]
     conn.close()
+
+
+def test_construction_retries_when_peer_holds_begin_immediate_1482(
+    tmp_path, monkeypatch
+):
+    """Regression #1482: a peer holding BEGIN IMMEDIATE past the
+    per-connection busy timeout made DeliveryStore() construction die
+    with 'database is locked'. Construction must retry the schema
+    transaction with backoff until the peer releases."""
+    import sqlite3
+    import threading
+    import time
+
+    path = tmp_path / "delivery.sqlite3"
+    DeliveryStore(path)  # create the ledger/schema first
+    holder = sqlite3.connect(path, timeout=0.05, check_same_thread=False)
+    holder.execute("BEGIN IMMEDIATE")
+    orig_connect = DeliveryStore._connect
+
+    def fast_connect(self):
+        conn = orig_connect(self)
+        conn.execute("PRAGMA busy_timeout=50")
+        return conn
+
+    monkeypatch.setattr(DeliveryStore, "_connect", fast_connect)
+    # Isolate the schema transaction: PRAGMA journal_mode=WAL already
+    # waits/retries on its own and would mask a missing schema retry.
+    monkeypatch.setattr("delivery.store._set_wal_mode", lambda conn: None)
+
+    def release():
+        time.sleep(0.3)
+        holder.rollback()
+        holder.close()
+
+    releaser = threading.Thread(target=release)
+    releaser.start()
+    try:
+        store = DeliveryStore(path)
+    finally:
+        releaser.join(timeout=5)
+    assert store.path == path
+    assert store.pending_commands() == []
