@@ -22,6 +22,11 @@ from engine.safe_repr import bounded_repr
 
 logger = logging.getLogger(__name__)
 
+# Clean-PR LGTM markers interpolate the full repo path, which GitLab does
+# not length-cap (#1561); 2048 matches the store's other text caps and
+# comfortably holds deeply nested group/project paths.
+_MAX_REVIEW_MARKER_CHARS = 2048
+
 # Terminal review-job states: once here a job is never claimed again,
 # so its dedupe row is the only ledger row that becomes safe to
 # prune once it is also older than the retention window (#455).
@@ -3995,8 +4000,10 @@ class DeliveryStore:
     ) -> bool:
         """Persist an immutable review result before dry-run or any GitHub POST."""
         self._ensure_writable()
-        if not isinstance(marker, str) or not marker or len(marker) > 256:
+        if not isinstance(marker, str) or not marker:
             raise ValueError("review marker is required")
+        if len(marker) > _MAX_REVIEW_MARKER_CHARS:
+            raise ValueError("review marker is too long")
         if not isinstance(result, dict):
             raise ValueError("review result must be a JSON object")
         if not isinstance(state, str) or state not in {"ready", "dry_run", "blocked"}:
@@ -4072,8 +4079,10 @@ class DeliveryStore:
             or not 0 < review_id <= _SQLITE_INT64_MAX
         ):
             raise ValueError("review_id must be a positive integer")
-        if not isinstance(marker, str) or not marker or len(marker) > 256:
+        if not isinstance(marker, str) or not marker:
             raise ValueError("review marker is required")
+        if len(marker) > _MAX_REVIEW_MARKER_CHARS:
+            raise ValueError("review marker is too long")
         if not isinstance(result, dict):
             raise ValueError("review result must be a JSON object")
         if not isinstance(job_id, str):

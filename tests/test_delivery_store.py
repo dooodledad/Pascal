@@ -5343,6 +5343,62 @@ def test_recent_posted_numbers_skips_corrupt_created_at(tmp_path):
     assert store.recent_posted_numbers("owner/repo", limit=4) == [3, 2]
 
 
+def test_long_lgtm_marker_for_gitlab_repo_path_is_accepted_1561(tmp_path):
+    """Regression #1561: a clean-PR LGTM marker over 256 chars (long
+    nested GitLab repo path) hit the old 256-char cap and dead-lettered
+    clean MRs instead of saving APPROVE. Markers up to 2048 save, and
+    an over-cap marker gets its own "too long" error, not "is required"."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    long_repo = "/".join(["group" * 12, "subgroup" * 12, "project" * 12])
+    marker = f"<!-- pascal:lgtm:{long_repo}#17:{'a' * 40} -->"
+    assert 256 < len(marker) <= 2048
+    assert store.save_review_result(job.job_id, marker, {"comments": []}) is True
+    assert store.get_review_result(job.job_id)["marker"] == marker
+
+    other = _enqueue(
+        store,
+        delivery_id="delivery-2",
+        digest="b" * 64,
+        number=18,
+        head_sha="b" * 40,
+    )
+    with pytest.raises(ValueError, match="too long") as exc:
+        store.save_review_result(other.job_id, "x" * 2049, {"comments": []})
+    assert "is required" not in str(exc.value)
+    with pytest.raises(ValueError, match="is required"):
+        store.save_review_result(other.job_id, "", {"comments": []})
+
+    # Same cap/error contract on the posted path (Pascal review).
+    posted_job = _enqueue(
+        store,
+        delivery_id="delivery-3",
+        digest="c" * 64,
+        number=19,
+        head_sha="c" * 40,
+    )
+    posted_marker = f"<!-- pascal:lgtm:{long_repo}#19:{'c' * 40} -->"
+    assert (
+        store.save_posted_review_result(
+            posted_job.job_id, posted_marker, {"comments": []}, 7
+        )
+        is True
+    )
+    assert store.get_review_result(posted_job.job_id)["marker"] == posted_marker
+    other_posted = _enqueue(
+        store,
+        delivery_id="delivery-4",
+        digest="d" * 64,
+        number=20,
+        head_sha="d" * 40,
+    )
+    with pytest.raises(ValueError, match="too long") as exc:
+        store.save_posted_review_result(
+            other_posted.job_id, "x" * 2049, {"comments": []}, 8
+        )
+    assert "is required" not in str(exc.value)
+
+
 def test_recent_posted_numbers_corrupt_window_does_not_poison_fallback(tmp_path):
     """Review follow-up #1969: corrupt TEXT timestamps sort above numeric
     ones, so a window full of them used to consume walk_limit, trigger the
