@@ -1775,8 +1775,30 @@ class DeliveryStore:
         # per-head dedup guarantee moves to idx_review_jobs_head.
         with closing(self._connect()) as conn:
             columns = [row[1] for row in conn.execute("PRAGMA table_info(review_jobs)")]
+            # #2221: do not trust the index name alone — a same-named
+            # index over other columns (or a non-partial one) must not
+            # skip the #2101 rebuild, or received_at is never added and
+            # the 5-col UNIQUE keeps blocking spawned takeover rows.
+            _five_cols = [
+                "repo",
+                "number",
+                "head_sha",
+                "prompt_version",
+                "pass_mode",
+            ]
             index_rows = list(conn.execute("PRAGMA index_list(review_jobs)"))
-            has_partial = any(row[1] == "idx_review_jobs_head" for row in index_rows)
+            has_partial = any(
+                row[1] == "idx_review_jobs_head"
+                and bool(row[4])
+                and [
+                    r[0]
+                    for r in conn.execute(
+                        "SELECT name FROM pragma_index_info(?)", (row[1],)
+                    )
+                ]
+                == _five_cols
+                for row in index_rows
+            )
             # #2272: _SCHEMA creates the partial index before this
             # migration runs, so its presence alone no longer proves the
             # table was rebuilt. A legacy table-level 5-col UNIQUE still
@@ -1789,9 +1811,13 @@ class DeliveryStore:
                         "SELECT name FROM pragma_index_info(?)", (row[1],)
                     )
                 ]
-                == ["repo", "number", "head_sha", "prompt_version", "pass_mode"]
+                == _five_cols
                 for row in index_rows
             )
+            # The rebuild's own ALTER ADD received_at is guarded by
+            # `"received_at" not in columns`, so a ledger that already has
+            # the column but a wrong-shaped index still migrates cleanly
+            # (no duplicate-column boot failure).
             if columns and (not has_partial or has_table_unique):
                 # The 5-col UNIQUE predicates below are replaced by the
                 # partial index, so none of them may be replayed.

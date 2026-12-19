@@ -4671,6 +4671,52 @@ def test_store_json_helpers_huge_int_uses_documented_message(tmp_path):
     assert store.spend_attempts(job.job_id)[0]["state"] == "reserved"
 
 
+def test_2101_migration_ignores_same_named_index_over_wrong_columns_2221(tmp_path):
+    """Regression #2221: the #2101 gate trusted only the index NAME, so a
+    ledger carrying idx_review_jobs_head over other columns skipped the
+    rebuild, never added received_at, and kept the 5-col table UNIQUE."""
+    path = tmp_path / "legacy.sqlite3"
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        "CREATE TABLE review_jobs ("
+        "job_id TEXT PRIMARY KEY, repo TEXT NOT NULL, number INTEGER NOT NULL, "
+        "head_sha TEXT NOT NULL, installation_id INTEGER NOT NULL, "
+        "prompt_version TEXT NOT NULL, pass_mode TEXT NOT NULL DEFAULT 'single', "
+        "state TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL, "
+        "attempt_count INTEGER NOT NULL DEFAULT 0, lease_owner TEXT, "
+        "lease_token TEXT, lease_until REAL, allow_draft INTEGER NOT NULL DEFAULT 0, "
+        "UNIQUE (repo, number, head_sha, prompt_version, pass_mode));"
+        "INSERT INTO review_jobs (job_id, repo, number, head_sha, installation_id, "
+        "prompt_version, state, created_at, updated_at) "
+        "VALUES ('j1', 'owner/repo', 1, '" + "a" * 40 + "', 3, 'v5', "
+        "'queued', 1.0, 2.0);"
+        "CREATE INDEX idx_review_jobs_head ON review_jobs(repo, number);",
+    )
+    conn.commit()
+    conn.close()
+    store = DeliveryStore(path)
+    conn = sqlite3.connect(path)
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(review_jobs)")]
+    idx = next(
+        r
+        for r in conn.execute("PRAGMA index_list(review_jobs)")
+        if r[1] == "idx_review_jobs_head"
+    )
+    idx_cols = [r[2] for r in conn.execute("PRAGMA index_info('idx_review_jobs_head')")]
+    sql = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='index' "
+        "AND name='idx_review_jobs_head'"
+    ).fetchone()[0]
+    row = conn.execute("SELECT job_id FROM review_jobs").fetchall()
+    conn.close()
+    assert "received_at" in cols
+    assert idx[4] == 1
+    assert idx_cols == ["repo", "number", "head_sha", "prompt_version", "pass_mode"]
+    assert "WHERE received_at IS NULL" in sql
+    assert row == [("j1",)]
+    assert store is not None
+
+
 def test_settle_attempt_int_key_details_replay_idempotently(tmp_path):
     """Regression #856 (settle replay trap): settling with
     int-keyed details {7: "seven"} succeeded once (JSON coerces
