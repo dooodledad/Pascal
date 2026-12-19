@@ -749,3 +749,27 @@ def test_non_ascii_signature_is_rejected_with_401(tmp_path):
         401,
         {"status": "invalid_signature"},
     )
+
+
+def test_overlong_command_argument_rejected_not_truncated_1445(tmp_path):
+    """Regression #1445: an over-long argument was truncated to 50 chars
+    before validation, mutating the requested finding number (e.g. a
+    61-char token for #2 became #0). It must be rejected (400) rather
+    than silently altered, while a 50-char argument still queues intact."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+
+    def post(argument, comment_id):
+        payload = _comment_payload(body=f"@pascal explain {argument}", number=17)
+        payload["comment"]["id"] = comment_id
+        headers, raw = _request(
+            payload, delivery=f"arg-{comment_id}", event="issue_comment"
+        )
+        return handle_webhook(headers, raw, SECRET, store)
+
+    assert post("0" * 60 + "2", 901) == (400, {"status": "invalid_payload"})
+    assert post("0" * 60 + "1", 902) == (400, {"status": "invalid_payload"})
+    assert store.pending_commands() == []
+    ok_arg = "0" * 49 + "2"
+    assert post(ok_arg, 903) == (202, {"status": "command_queued"})
+    pending = store.pending_commands()
+    assert [cmd["argument"] for cmd in pending] == [ok_arg]

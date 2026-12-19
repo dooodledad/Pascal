@@ -464,7 +464,11 @@ def _handle_comment_event(
             number=number,
             installation_id=installation_id,
             command=verb,
-            argument=argument[:50] if argument else None,
+            # #1445: never slice the argument — truncating a long token
+            # silently changed its meaning (e.g. a long numeric explain
+            # argument became #0). record_command rejects over-50-char
+            # arguments, answered below as 400 invalid_payload.
+            argument=argument,
             actor=actor if isinstance(actor, str) else None,
             source_comment_id=(
                 source_comment_id
