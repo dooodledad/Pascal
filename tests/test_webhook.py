@@ -776,3 +776,72 @@ def test_truthy_non_boolean_draft_is_rejected_1528(tmp_path):
     payload["pull_request"]["draft"] = False
     headers, raw = _request(payload, delivery="delivery-ready")
     assert handle_webhook(headers, raw, SECRET, store) == (202, {"status": "queued"})
+
+
+def test_webhook_missing_delivery_id_rejected_and_not_queued_430(tmp_path):
+    """Regression #430: a correctly signed delivery with no
+    X-GitHub-Delivery header must be rejected as missing_delivery_id,
+    not queued under 'unknown'."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    headers, body = _request(_payload())
+    headers.pop("X-GitHub-Delivery")
+    assert handle_webhook(headers, body, SECRET, store) == (
+        400,
+        {"status": "missing_delivery_id"},
+    )
+    # Whitespace-only id takes the same rejection (#1565).
+    headers2, body2 = _request(_payload(), delivery="   ")
+    assert handle_webhook(headers2, body2, SECRET, store) == (
+        400,
+        {"status": "missing_delivery_id"},
+    )
+    assert store.claim_next(worker_id="worker") is None
+
+
+def test_webhook_invalid_payload_type_guards_430(tmp_path):
+    """Regression #430: non-dict JSON, missing/non-dict head,
+    non-dict installation/repository and non-bool draft must all return
+    400 invalid_payload instead of queueing or crashing."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+
+    # Non-dict top-level JSON.
+    body = b"[1, 2, 3]"
+    signature = hmac.new(SECRET.encode(), body, hashlib.sha256).hexdigest()
+    headers = {
+        "X-GitHub-Event": "pull_request",
+        "X-GitHub-Delivery": "d-nondict",
+        "X-Hub-Signature-256": f"sha256={signature}",
+    }
+    assert handle_webhook(headers, body, SECRET, store) == (
+        400,
+        {"status": "invalid_payload"},
+    )
+
+    # Missing head.
+    no_head = _payload()
+    del no_head["pull_request"]["head"]
+    headers, body = _request(no_head, delivery="d-nohead")
+    assert handle_webhook(headers, body, SECRET, store) == (
+        400,
+        {"status": "invalid_payload"},
+    )
+
+    # Non-dict installation / repository.
+    for field in ("installation", "repository"):
+        bad = _payload()
+        bad[field] = "junk"
+        headers, body = _request(bad, delivery=f"d-bad-{field}")
+        assert handle_webhook(headers, body, SECRET, store) == (
+            400,
+            {"status": "invalid_payload"},
+        )
+
+    # Non-boolean draft.
+    bad_draft = _payload()
+    bad_draft["pull_request"]["draft"] = "true"
+    headers, body = _request(bad_draft, delivery="d-baddraft")
+    assert handle_webhook(headers, body, SECRET, store) == (
+        400,
+        {"status": "invalid_payload"},
+    )
+    assert store.claim_next(worker_id="worker") is None
