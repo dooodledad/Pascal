@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import re
+import sqlite3
 import sys
 import threading
 import time
@@ -3757,13 +3758,36 @@ class DeliveryWorker:
                 }
             if exc.code == 429:
                 rejected_at = time.time()
-                if self.store.rearm_review_post(
-                    claim.job_id,
-                    marker,
-                    claim.lease_token,
-                    now=rejected_at,
-                    retry_after_s=_retry_after_seconds(exc, rejected_at),
-                ):
+                try:
+                    rearmed = self.store.rearm_review_post(
+                        claim.job_id,
+                        marker,
+                        claim.lease_token,
+                        now=rejected_at,
+                        retry_after_s=_retry_after_seconds(exc, rejected_at),
+                    )
+                except sqlite3.Error as store_exc:
+                    # The 429 is a definite non-post: a transient lock
+                    # during the rearm must not leave the result in
+                    # `posting` (#1564) where a later reclaim would
+                    # falsely block it as an uncertain POST. Revert
+                    # posting -> ready under the same lease token.
+                    logger.warning(
+                        "review POST 429 rearm failed transiently (%s); "
+                        "reverting posting state",
+                        type(store_exc).__name__,
+                    )
+                    try:
+                        self.store.revert_review_post(
+                            claim.job_id, marker, claim.lease_token
+                        )
+                    except Exception as revert_exc:  # noqa: BLE001
+                        logger.error(
+                            "reverting review post state after 429 failed (%s)",
+                            type(revert_exc).__name__,
+                        )
+                    return {"job_id": claim.job_id, "status": "retry_later"}
+                if rearmed:
                     logger.warning("GitHub rate-limited review POST; retry deferred")
                     return {"job_id": claim.job_id, "status": "retry_later"}
             logger.warning("GitHub review POST outcome uncertain (HTTP %s)", exc.code)
