@@ -1686,3 +1686,33 @@ def test_post_transfer_encoding_with_content_length_rejected_1510(tmp_path):
         assert store.recent_jobs(limit=5) == []
     finally:
         server.server_close()
+
+
+def test_post_absolute_form_target_routes_like_origin_form_1512(tmp_path):
+    """Regression #1512: RFC 7230 §5.3.1 absolute-form POST targets hit
+    exact-string comparisons and 404'd; both GET and POST now parse the
+    target path identically, and malformed absolutes answer a clean 404."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+        headers, body = _request()
+        head_lines = [
+            "POST http://127.0.0.1/github/webhook HTTP/1.1",
+            "Host: 127.0.0.1",
+            f"Content-Length: {len(body)}",
+            "Connection: close",
+        ] + [f"{k}: {v}" for k, v in headers.items()]
+        raw = ("\r\n".join(head_lines) + "\r\n\r\n").encode() + body
+        head, _, rbody = _raw_request_1510(server.server_port, raw)
+        assert b" 202 " in head, head
+        assert json.loads(rbody) == {"status": "queued"}
+
+        malformed = (
+            b"POST http://[::1/github/webhook HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        head, _, rbody = _raw_request_1510(server.server_port, malformed)
+        assert b" 404 " in head, head
+        assert json.loads(rbody) == {"status": "not_found"}
+    finally:
+        server.server_close()

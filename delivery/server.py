@@ -750,8 +750,24 @@ def create_server(
             except (UnicodeEncodeError, TypeError):
                 return False
 
+        def _parsed_target(self) -> ParseResult | None:
+            """Normalize the request target for GET and POST (#1512).
+
+            Absolute-form ("POST http://host/path") is proxy-emitted and
+            valid per RFC 7230 §5.3.1; urlparse extracts its path. A
+            malformed absolute (bad IPv6 literal) yields None so the
+            caller answers a clean 404 instead of raising.
+            """
+            try:
+                return urlparse(self.path)
+            except ValueError:
+                return None
+
         def do_GET(self) -> None:
-            parsed = urlparse(self.path)
+            parsed = self._parsed_target()
+            if parsed is None:
+                self._send(404, {"status": "not_found"})
+                return
             if parsed.path == "/healthz":
                 self._send(200, {"status": "ok"})
             elif parsed.path == "/":
@@ -859,12 +875,14 @@ def create_server(
             return False
 
         def do_POST(self) -> None:
-            if self.path == "/api/backup-model":
+            parsed = self._parsed_target()
+            path = parsed.path if parsed is not None else None
+            if path == "/api/backup-model":
                 if self._reject_ambiguous_framing():
                     return
                 self._handle_backup_model()
                 return
-            if self.path != WEBHOOK_PATH:
+            if path != WEBHOOK_PATH:
                 self._send(404, {"status": "not_found"})
                 return
             if self._reject_ambiguous_framing():
