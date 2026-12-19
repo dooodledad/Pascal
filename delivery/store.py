@@ -4203,6 +4203,82 @@ class DeliveryStore:
         finally:
             conn.close()
 
+    def revert_review_post(
+        self,
+        job_id: str,
+        marker: str,
+        lease_token: str,
+        *,
+        now: float | None = None,
+        retry_after_s: float | None = None,
+    ) -> bool:
+        """Return a `posting` result to `ready` when the POST provably did
+        not happen (e.g. a transient lock during a 429 rearm, #1564).
+
+        Lease-token guarded so a worker whose lease was lost cannot rewind
+        a newer attempt's posting state. Returns False when the row or
+        lease no longer matches (nothing changed). ``retry_after_s``
+        defers the lease exactly like ``rearm_review_post`` so the retry
+        honours the rate-limit window instead of reclaiming immediately
+        (Pascal #1564 review)."""
+        if not isinstance(marker, str) or not marker:
+            raise ValueError("review marker is required")
+        if not isinstance(lease_token, str) or not lease_token:
+            raise ValueError("lease_token is required")
+        if not isinstance(job_id, str):
+            raise KeyError("review job or result does not exist")
+        current = time.time() if now is None else _to_float(now)
+        if retry_after_s is not None and (
+            isinstance(retry_after_s, bool)
+            or not isinstance(retry_after_s, (int, float))
+            or not _is_finite(current)
+            or not _is_finite(retry_after_s)
+            or retry_after_s <= 0
+            or not _is_finite(current + retry_after_s)
+        ):
+            raise ValueError("retry time must be finite and positive")
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            result = conn.execute(
+                "SELECT marker, state FROM review_results WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            job = conn.execute(
+                "SELECT state, lease_token FROM review_jobs WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            if result is None or job is None:
+                raise KeyError("review job or result does not exist")
+            if result[0] != marker:
+                raise SpendSettlementConflict("review marker does not match")
+            if (
+                result[1] != "posting"
+                or job[0] != "processing"
+                or job[1] != lease_token
+            ):
+                conn.commit()
+                return False
+            conn.execute(
+                "UPDATE review_results SET state = 'ready', reason = NULL, "
+                "updated_at = ? WHERE job_id = ? AND state = 'posting'",
+                (current, job_id),
+            )
+            if retry_after_s is not None:
+                conn.execute(
+                    "UPDATE review_jobs SET lease_until = ?, updated_at = ? "
+                    "WHERE job_id = ? AND state = 'processing' "
+                    "AND lease_token = ?",
+                    (current + retry_after_s, current, job_id, lease_token),
+                )
+            conn.commit()
+            return True
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
     def block_review_result(self, job_id: str, marker: str, reason: str) -> bool:
         """Permanently prevent a second POST after an unresolved outcome.
 

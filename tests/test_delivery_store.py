@@ -6062,6 +6062,23 @@ def test_already_rescued_legacy_rows_are_repaired_on_reopen(tmp_path):
         conn.close()
 
 
+def test_revert_review_post_requires_matching_lease_token_1564(tmp_path):
+    """Regression #1564: the lease-token-guarded revert returns a
+    `posting` result to `ready` only for the attempt holding the lease."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    marker = "marker-1564"
+    store.save_review_result(job.job_id, marker, {"comments": []})
+    claim = store.claim_next(worker_id="w")
+    assert store.begin_review_post(job.job_id, marker) is True
+    assert store.get_review_result(job.job_id)["state"] == "posting"
+    assert store.revert_review_post(job.job_id, marker, "wrong-token") is False
+    assert store.get_review_result(job.job_id)["state"] == "posting"
+    assert store.revert_review_post(job.job_id, marker, claim.lease_token) is True
+    assert store.get_review_result(job.job_id)["state"] == "ready"
+    assert store.revert_review_post(job.job_id, marker, claim.lease_token) is False
+
+
 def test_spend_attempt_repair_scan_uses_partial_index(tmp_path):
     """Regression #1976 review: the startup repair query for legacy
     'reserved' rows with actual_usd must be index-backed so healthy
