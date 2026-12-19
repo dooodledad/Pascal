@@ -4926,6 +4926,41 @@ def test_settle_attempt_nested_int_key_details_normalize_recursively(tmp_path):
         )
 
 
+def test_2101_rebuild_drops_extra_legacy_columns_2199(tmp_path):
+    """Regression #2199: the #2101 rebuild copied every legacy column
+    verbatim into the fixed 16-column review_jobs_spawn schema, so an
+    extra column (and an index over it) wedged every init."""
+    path = tmp_path / "legacy.sqlite3"
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        "CREATE TABLE review_jobs ("
+        "job_id TEXT PRIMARY KEY, repo TEXT NOT NULL, number INTEGER NOT NULL, "
+        "head_sha TEXT NOT NULL, installation_id INTEGER NOT NULL, "
+        "prompt_version TEXT NOT NULL, pass_mode TEXT NOT NULL DEFAULT 'single', "
+        "state TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL, "
+        "attempt_count INTEGER NOT NULL DEFAULT 0, lease_owner TEXT, "
+        "lease_token TEXT, lease_until REAL, allow_draft INTEGER NOT NULL DEFAULT 0, "
+        "extra_col TEXT, "
+        "UNIQUE (repo, number, head_sha, prompt_version, pass_mode));"
+        "CREATE INDEX idx_legacy_extra ON review_jobs(extra_col);"
+        "INSERT INTO review_jobs (job_id, repo, number, head_sha, installation_id, "
+        "prompt_version, state, created_at, updated_at, extra_col) "
+        "VALUES ('j1', 'owner/repo', 1, '" + "a" * 40 + "', 3, 'v5', "
+        "'queued', 1.0, 2.0, 'x');",
+    )
+    conn.commit()
+    conn.close()
+    store = DeliveryStore(path)
+    conn = sqlite3.connect(path)
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(review_jobs)")]
+    row = conn.execute("SELECT job_id FROM review_jobs").fetchall()
+    conn.close()
+    assert "extra_col" not in cols
+    assert "received_at" in cols
+    assert row == [("j1",)]
+    assert store is not None
+
+
 def test_unhashable_enum_params_and_decimal_lease_take_value_error(tmp_path):
     """#853: `x not in {...}` hashes x, so unhashable enum values raised
     raw TypeError instead of the established ValueError at
