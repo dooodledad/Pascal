@@ -1005,6 +1005,40 @@ def _is_in_memory_sqlite_path(path: str) -> bool:
     return mode == "memory"
 
 
+def _supersede_nonposted_marker(
+    conn: sqlite3.Connection, marker: str, new_job_id: str
+) -> None:
+    """Free a marker held by a never-posted result so a fresh job can save (#2210).
+
+    A blocked/dry_run result never created a GitHub review, but the
+    head-stable LGTM marker it carried made every later clean save for the
+    same head raise SpendSettlementConflict and re-bill forever. Rename the
+    non-posted owner's marker deterministically and leave its row intact;
+    a posted/ready/posting owner still conflicts (there may be a remote
+    review or an in-flight POST to reconcile against).
+    """
+    row = conn.execute(
+        "SELECT job_id, state FROM review_results WHERE marker = ?", (marker,)
+    ).fetchone()
+    if row is None or row[0] == new_job_id or row[1] not in {"blocked", "dry_run"}:
+        return
+    old_job_id, _state = row
+    taken = {
+        _marker_text(r[0]) for r in conn.execute("SELECT marker FROM review_results")
+    }
+    suffix = f"#superseded-by:{new_job_id}"
+    base = _marker_text(marker)[: max(0, 256 - len(suffix))]
+    candidate = base + suffix
+    counter = 1
+    while candidate in taken:
+        candidate = f"{base}#{counter}{suffix}"[:256]
+        counter += 1
+    conn.execute(
+        "UPDATE review_results SET marker = ?, updated_at = ? WHERE job_id = ?",
+        (candidate, time.time(), old_job_id),
+    )
+
+
 class DeliveryStore:
     """Durable queue with delivery and PR-head idempotency boundaries."""
 
@@ -3695,6 +3729,7 @@ class DeliveryStore:
                     conn.commit()
                     return False
                 raise SpendSettlementConflict("review result is immutable")
+            _supersede_nonposted_marker(conn, marker, job_id)
             conn.execute(
                 "INSERT INTO review_results "
                 "(job_id, marker, result_json, state, reason, created_at, updated_at) "
@@ -3762,6 +3797,7 @@ class DeliveryStore:
                     conn.commit()
                     return False
                 raise SpendSettlementConflict("review result is immutable")
+            _supersede_nonposted_marker(conn, marker, job_id)
             conn.execute(
                 "INSERT INTO review_results "
                 "(job_id, marker, result_json, state, review_id, created_at, updated_at) "
