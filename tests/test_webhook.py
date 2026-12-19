@@ -798,3 +798,50 @@ def test_read_only_store_reports_queue_unavailable_not_invalid_payload_1526(tmp_
         503,
         {"status": "queue_unavailable"},
     )
+
+
+def _dup_headers(pairs):
+    """A Mapping whose .items() yields duplicate header names (like an
+    email.message.Message with repeated fields)."""
+    from email.message import Message
+
+    msg = Message()
+    for key, value in pairs:
+        msg[key] = value
+    return msg
+
+
+def test_direct_call_duplicate_singleton_headers_rejected_1411(tmp_path):
+    """Regression #1411: direct-call mappings were last-wins while the
+    server path was first-wins, so a duplicate X-Hub-Signature-256 (valid,
+    wrong) authenticated directly but failed over HTTP. Duplicates must be
+    rejected uniformly with 400 invalid_header."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    headers, body = _request(_payload(), delivery="dup-sig")
+    dup = _dup_headers(
+        [
+            ("X-GitHub-Event", headers["X-GitHub-Event"]),
+            ("X-GitHub-Delivery", headers["X-GitHub-Delivery"]),
+            ("X-Hub-Signature-256", headers["X-Hub-Signature-256"]),
+            ("X-Hub-Signature-256", "sha256=" + "0" * 64),
+        ]
+    )
+    assert handle_webhook(dup, body, SECRET, store) == (
+        400,
+        {"status": "invalid_header"},
+    )
+    # Reversed order still rejected, and a duplicated event header too.
+    dup = _dup_headers(
+        [
+            ("X-GitHub-Event", "ping"),
+            ("X-GitHub-Event", headers["X-GitHub-Event"]),
+            ("X-GitHub-Delivery", headers["X-GitHub-Delivery"]),
+            ("X-Hub-Signature-256", headers["X-Hub-Signature-256"]),
+        ]
+    )
+    assert handle_webhook(dup, body, SECRET, store) == (
+        400,
+        {"status": "invalid_header"},
+    )
+    # A single occurrence still works.
+    assert handle_webhook(headers, body, SECRET, store) == (202, {"status": "queued"})

@@ -1692,3 +1692,72 @@ def test_post_transfer_encoding_with_content_length_rejected_1510(tmp_path):
         assert store.recent_jobs(limit=5) == []
     finally:
         server.server_close()
+
+
+def test_duplicate_singleton_headers_rejected_in_server_path_1411(tmp_path):
+    """Regression #1411: duplicate X-Pascal-Secret authenticated first-wins
+    over HTTP (200 with s3cr3t then wrong, 401 reversed), and a duplicate
+    webhook signature/event was accepted first-wins (202 / 202 ignored)
+    while direct calls were last-wins. All duplicates must be rejected."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET, settings=_dashboard_settings())
+    try:
+
+        def raw(payload):
+            with socket.create_connection(("127.0.0.1", server.server_port)) as sock:
+                sock.sendall(payload)
+                sock.shutdown(socket.SHUT_WR)
+                data = b""
+                while chunk := sock.recv(4096):
+                    data += chunk
+            head, _, body = data.partition(b"\r\n\r\n")
+            return int(head.split(b" ", 2)[1]), json.loads(body)
+
+        # Duplicate dashboard secret: rejected in both orders.
+        for first, second in ((SECRET, "wrong"), ("wrong", SECRET)):
+            status, data = raw(
+                f"GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                f"X-Pascal-Secret: {first}\r\nX-Pascal-Secret: {second}\r\n"
+                f"Connection: close\r\n\r\n".encode()
+            )
+            assert (status, data) == (401, {"status": "unauthorized"})
+
+        def webhook_request(headers, body, extra=()):
+            lines = ["POST /github/webhook HTTP/1.1", "Host: 127.0.0.1"]
+            for key, value in headers.items():
+                lines.append(f"{key}: {value}")
+            lines.extend(extra)
+            lines += [f"Content-Length: {len(body)}", "Connection: close", "", ""]
+            return "\r\n".join(lines).encode() + body
+
+        headers, body = _request()
+        for first, second in (
+            (headers["X-Hub-Signature-256"], "sha256=" + "0" * 64),
+            ("sha256=" + "0" * 64, headers["X-Hub-Signature-256"]),
+        ):
+            request = webhook_request(
+                {
+                    "X-GitHub-Event": headers["X-GitHub-Event"],
+                    "X-GitHub-Delivery": "dup-sig-1411",
+                    "X-Hub-Signature-256": first,
+                },
+                body,
+                extra=[f"X-Hub-Signature-256: {second}"],
+            )
+            status, data = raw(request)
+            assert (status, data) == (400, {"status": "duplicate_header"})
+
+        # Duplicate event header: 400, not a silently ignored 202.
+        request = webhook_request(
+            {
+                "X-GitHub-Event": "ping",
+                "X-GitHub-Delivery": "dup-event-1411",
+                "X-Hub-Signature-256": headers["X-Hub-Signature-256"],
+            },
+            body,
+            extra=[f"X-GitHub-Event: {headers['X-GitHub-Event']}"],
+        )
+        status, data = raw(request)
+        assert (status, data) == (400, {"status": "duplicate_header"})
+    finally:
+        server.server_close()

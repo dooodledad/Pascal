@@ -767,6 +767,11 @@ class GitLabClient:
 _GITLAB_ACTIONS = {"open": "opened", "reopen": "reopened", "update": "synchronize"}
 
 
+_GITLAB_SINGLETON_HEADERS = frozenset(
+    {"x-gitlab-token", "x-gitlab-event-uuid", "x-gitlab-event"}
+)
+
+
 def handle_gitlab_webhook(headers, body: bytes, secret: str, store) -> tuple[int, dict]:
     """Verify and queue one GitLab merge-request event (#23).
 
@@ -787,7 +792,18 @@ def handle_gitlab_webhook(headers, body: bytes, secret: str, store) -> tuple[int
         return 400, {"status": "invalid_body"}
     if len(body) > MAX_BODY_BYTES:
         return 413, {"status": "body_too_large"}
-    normalized = {str(k).lower(): str(v) for k, v in headers.items()}
+    # #1411: duplicate singleton headers are rejected consistently with the
+    # GitHub handler and the server path (no first-wins/last-wins split).
+    normalized: dict[str, str] = {}
+    seen_singletons: set[str] = set()
+    for key, value in headers.items():
+        name = str(key).lower()
+        if name in _GITLAB_SINGLETON_HEADERS:
+            if name in seen_singletons:
+                logger.warning("gitlab webhook rejected: duplicate %s header", name)
+                return 400, {"status": "invalid_header"}
+            seen_singletons.add(name)
+        normalized[name] = str(value)
     provided = normalized.get("x-gitlab-token", "")
     try:
         authorized = hmac.compare_digest(
