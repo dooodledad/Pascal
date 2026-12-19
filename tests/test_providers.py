@@ -2522,3 +2522,21 @@ def test_serialized_prompt_bound_counts_raw_utf8_not_escaped_ascii_2479():
     # Lone surrogates are handled instead of crashing the bound.
     surrogate = [{"role": "user", "content": "a\ud800b"}]
     assert providers._serialized_prompt_bound(surrogate, "test-route") > 0
+
+
+@pytest.mark.parametrize(
+    "base_url, expected",
+    [
+        ("https://openrouter.ai:8443/api/v1", False),
+        ("https://openrouter.ai:443/api/v1", True),
+        ("https://user:pass@openrouter.ai/api/v1", False),
+        ("https://user@openrouter.ai/api/v1", False),
+        ("https://openrouter.ai/api/v1?x=1", False),
+        ("https://openrouter.ai/api/v1#frag", False),
+        ("https://OPENROUTER.AI:443/api/v1", True),
+    ],
+)
+def test_is_openrouter_rejects_non_official_url_components_1408(base_url, expected):
+    """Regression #1408: port, userinfo, query and fragment conjuncts
+    must be pinned; dropping them accepted non-official URLs as official."""
+    assert providers.is_openrouter(base_url) is expected
