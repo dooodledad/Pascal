@@ -152,8 +152,14 @@ def _claim_path(key: str) -> Path:
 
 
 def _read_claim(key: str) -> dict | None:
+    path = _claim_path(key)
+    # #1590: never open a non-regular file (FIFO, device): read_text()
+    # blocks forever on a FIFO at this path, wedging chat() entry
+    # housekeeping. Pruning already guards with is_file().
+    if not path.is_file():
+        return None
     try:
-        return json.loads(_claim_path(key).read_text())
+        return json.loads(path.read_text())
     except (OSError, ValueError):
         return None
 
@@ -554,6 +560,10 @@ def reconcile(base_url: str, api_key: str) -> list[str]:
     filed = []
     LEDGER_DIR.mkdir(parents=True, exist_ok=True)
     for p in sorted(LEDGER_DIR.glob("*.json")):
+        # #1590: skip a non-regular entry (FIFO) instead of blocking
+        # upside-down in read_text(); reconcile runs from chat() entry.
+        if not p.is_file():
+            continue
         try:
             claim = json.loads(p.read_text())
         except (OSError, ValueError):
