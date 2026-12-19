@@ -1632,3 +1632,38 @@ def test_server_sanitizes_unverified_delivery_header_in_handler_error_log(
             assert "\x00" not in m
     finally:
         server.server_close()
+
+
+def test_early_error_responses_survive_large_unread_body_1525(tmp_path):
+    """Regression #1525: early 404/413/401 responses were sent and the
+    socket closed with the large request body still unread, so the kernel
+    sent RST and a sequential send-then-read client got BrokenPipe/
+    ConnectionReset instead of the JSON status. Early exits now shut the
+    write half and drain the declared body under a short deadline."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, thread = _serve(store, SECRET)
+    body = b"x" * 2_000_000
+    cases = [
+        ("/unknown", {}, 404, {"status": "not_found"}),
+        ("/github/webhook", {}, 413, {"status": "body_too_large"}),
+        ("/api/backup-model", {}, 401, {"status": "unauthorized"}),
+    ]
+    try:
+        for path, headers, status, payload in cases:
+            connection = http.client.HTTPConnection(
+                "127.0.0.1", server.server_port, timeout=10
+            )
+            try:
+                try:
+                    connection.request("POST", path, body=body, headers=headers)
+                    response = connection.getresponse()
+                    data = response.read()
+                except (BrokenPipeError, ConnectionResetError) as exc:
+                    raise AssertionError(f"{path}: status lost to {exc!r}") from exc
+                assert response.status == status, (path, response.status)
+                assert json.loads(data) == payload, (path, data)
+            finally:
+                connection.close()
+    finally:
+        server.shutdown()
+        server.server_close()
