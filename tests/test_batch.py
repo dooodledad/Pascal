@@ -79,7 +79,7 @@ def _claim_file(tmp_path, key, batch_id):
     return p
 
 
-KEY = "k" * 40
+KEY = "e" * 40
 BODY = {"messages": [{"role": "user", "content": "hi"}], "temperature": 0}
 
 
@@ -1050,25 +1050,26 @@ def test_batch_call_rejects_string_provider_only(tmp_path, monkeypatch):
     (control). (Mutation-verified: dropping the guard re-fails
     this test with the char-split pin; nothing is submitted.)"""
     monkeypatch.chdir(tmp_path)
-    fake = _install(monkeypatch, [_submitted(), _completed("k1")])
+    key1, key2 = "1" * 40, "2" * 40
+    fake = _install(monkeypatch, [_submitted(), _completed(key1)])
     with pytest.raises(TypeError, match="provider_only"):
         batch.call(
             OR,
             KEY,
             "model-x",
-            "k1",
+            key1,
             {"messages": []},
             provider_only="StreamLake",
             wait_s=1,
         )
     assert fake.calls == []  # nothing submitted
     # Control: a real list pin submits verbatim.
-    fake2 = _install(monkeypatch, [_submitted(), _completed("k2")])
+    fake2 = _install(monkeypatch, [_submitted(), _completed(key2)])
     out = batch.call(
         OR,
         KEY,
         "model-x",
-        "k2",
+        key2,
         {"messages": []},
         provider_only=["StreamLake"],
         wait_s=1,
