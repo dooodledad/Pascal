@@ -2636,6 +2636,83 @@ def test_group_files_docstring_threshold_1817():
     assert "patch + context" in " ".join(doc.split())
 
 
+def _four_file_pr():
+    pr = _pr()
+    pr["files"] = [
+        {"path": "a.py", "patch": "@@ -9 +10 @@\n+x"},
+        {"path": "b.py", "patch": "@@ -19 +20 @@\n+y"},
+        {"path": "c.py", "patch": "@@ -29 +30 @@\n+z"},
+        {"path": "d.py", "patch": "@@ -39 +40 @@\n+w"},
+    ]
+    return pr
+
+
+def test_per_file_one_batch_failure_keeps_earlier_findings_1311(monkeypatch, caplog):
+    """Regression #1311: one batch's provider failure propagated and
+    discarded findings from batches that had already succeeded. The
+    surviving findings must be returned and the failed batch logged."""
+    calls = {"n": 0}
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return json.dumps(
+                [
+                    {
+                        "path": "b.py",
+                        "line": 20,
+                        "severity": "major",
+                        "category": "correctness",
+                        "title": "B-found",
+                        "body": "b",
+                        "confidence": 0.9,
+                    }
+                ]
+            )
+        raise RuntimeError("provider down")
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    pr = _four_file_pr()
+    assert len(reviewer._group_files_for_review(pr["files"])) == 2
+    out = reviewer.review_pr(pr, _settings(pass_mode="per_file"))
+    assert calls["n"] == 2
+    assert [c.title for c in out] == ["B-found"]
+    assert "per-file batch failed" in caplog.text
+    assert "RuntimeError" in caplog.text
+
+
+def test_per_file_all_batches_failed_propagates_first_failure_1311(monkeypatch):
+    """All batches failing must propagate the first failure — never a
+    false-clean empty review."""
+    calls = {"n": 0}
+
+    def fake_chat(*a, **k):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("first down")
+        raise ValueError("second down")
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    with pytest.raises(RuntimeError, match="first down"):
+        reviewer.review_pr(_four_file_pr(), _settings(pass_mode="per_file"))
+    assert calls["n"] == 2
+
+
+def test_per_file_spend_unsettled_propagates_immediately_1311(monkeypatch):
+    """Spend-integrity failures must not be swallowed by batch isolation
+    nor allow later batches to spend."""
+    calls = {"n": 0}
+
+    def fake_chat(*a, **k):
+        calls["n"] += 1
+        raise reviewer.SpendAttemptUnsettled("uncertain spend")
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    with pytest.raises(reviewer.SpendAttemptUnsettled, match="uncertain spend"):
+        reviewer.review_pr(_four_file_pr(), _settings(pass_mode="per_file"))
+    assert calls["n"] == 1
+
+
 def test_parse_versioned_v15_fallback_scopes_v8_to_batch(monkeypatch):
     """Regression #1805: a v15/v16 batch parse whose findings shape is
     unusable runs the v8 fallback over the batch's own files, never the
