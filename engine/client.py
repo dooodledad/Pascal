@@ -2148,7 +2148,16 @@ def chat(
             # is durable via the budget ledger's attested response
             # (_recover_budgeted_response), which never touches this
             # cache; unkeyable messages simply never cache (#1243).
-            write_pin = sweep_pin or _pin_slug(route, model, settings, messages, slug)
+            # #1371: the send used sweep_pin as the pin (including the
+            # deliberately-unpinned ""). Re-resolving after the billed
+            # RPC both risked raising OverBudgetError on an expired
+            # catalog (discarding the paid answer) and filed the answer
+            # under a pin that was never sent. Reuse the send pin.
+            write_pin = (
+                sweep_pin
+                if sweep_pin is not None
+                else _pin_slug(route, model, settings, messages, slug)
+            )
             try:
                 cache.write(
                     cache.cache_key(
