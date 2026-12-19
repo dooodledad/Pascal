@@ -295,10 +295,10 @@ def test_rules_for_files_filters_by_globs_and_keeps_pathless_rules():
 
 
 def _rules_for_files_reference(rules, files):
-    """The pre-#943 implementation, verbatim — except path matching
-    goes through fnmatch directly, not Rule.applies_to, so a
-    mutation in the shared matcher/pre-filter moves only the
-    implementation under test, not this oracle."""
+    """The pre-#943 implementation, verbatim — path matching goes
+    through fnmatch directly, independent of the shared matcher/
+    pre-filter, so a mutation there moves only the implementation
+    under test, not this oracle."""
     import fnmatch
 
     paths = [
@@ -529,8 +529,8 @@ def test_parse_rule_file_capitalized_keys_scope_identically():
     )
     assert rule.paths == ("src/*.py",)
     assert rule.severity == "major"
-    assert rule.applies_to("README.md") is False
-    assert rule.applies_to("src/a.py") is True
+    assert rules_for_files([rule], [{"path": "README.md"}]) == []
+    assert rules_for_files([rule], [{"path": "src/a.py"}]) == [rule]
 
     block = parse_rule_file("r.md", "---\nPATHS:\n- src/*.py\n- lib/*.py\n---\nBody\n")
     assert block.paths == ("src/*.py", "lib/*.py")
@@ -588,8 +588,8 @@ def test_parse_rule_file_caps_frontmatter_paths_at_limit():
     assert rule.paths[-1] == "g99/**"
 
 
-def test_rule_applies_to_matches_fnmatch_semantics():
-    """#749: applies_to must keep fnmatch's exact matching semantics
+def test_rule_matching_matches_fnmatch_semantics():
+    """#749: rule matching must keep fnmatch's exact matching semantics
     (the fan-out fix switches to a combined regex). Corpus covers
     star/question/classes/negation/globstar-literal/newline/literal
     brackets and multi-glob alternation."""
@@ -622,16 +622,22 @@ def test_rule_applies_to_matches_fnmatch_semantics():
         ((r"a\?b",), r"a\xb", True),  # fnmatch: backslash literal
         ((r"a\?b",), "a?b", False),
     ]
+
+    import os as _os
+
+    def matches(rule, path):
+        return rule._matches_normcased(_os.path.normcase(path))
+
     for globs, path, expected in cases:
         rule = Rule(source="r.md", text="t", paths=globs)
-        assert rule.applies_to(path) is expected, (globs, path)
+        assert matches(rule, path) is expected, (globs, path)
         # Corpus itself must agree with fnmatch, or the pin is wrong.
         assert any(fnmatch.fnmatch(path, g) for g in globs) is expected, (globs, path)
     # #749 review: fnmatch.fnmatch normcases (OS-dependent casing);
-    # applies_to must track it on every OS, not just POSIX.
+    # rule matching must track it on every OS, not just POSIX.
     rule = Rule(source="r.md", text="t", paths=("*.PY",))
-    assert rule.applies_to("a.py") is fnmatch.fnmatch("a.py", "*.PY")
-    assert rule.applies_to("A.PY") is fnmatch.fnmatch("A.PY", "*.PY")
+    assert matches(rule, "a.py") is fnmatch.fnmatch("a.py", "*.PY")
+    assert matches(rule, "A.PY") is fnmatch.fnmatch("A.PY", "*.PY")
 
 
 def test_rule_equality_hash_repr_ignore_matcher():
@@ -753,7 +759,8 @@ def test_rule_validation_refuses_unscoped_and_poisoned_fields():
         _Rule(source="s", text="t", severity=123)
     # Valid constructions untouched: tuple paths + in-set severity.
     ok = _Rule(source="s", text="t", paths=("*.py",), severity="major")
-    assert ok.applies_to("x.py") and not ok.applies_to("x.rs")
+    assert [r.source for r in rules_for_files([ok], [{"path": "x.py"}])] == ["s"]
+    assert rules_for_files([ok], [{"path": "x.rs"}]) == []
     assert "severity" not in _Rule(source="s", text="t").as_payload()
     assert _Rule(source="s", text="t", severity="nit").as_payload()["severity"] == "nit"
 
@@ -997,3 +1004,11 @@ def test_parse_repo_config_preserves_glob_and_context_edge_spaces_1531():
         "docs/other.md ",
         "openapi.yaml",
     )
+
+
+def test_rule_has_no_test_only_applies_to_wrapper_1453():
+    """Regression #1453: Rule.applies_to was a test-only wrapper around
+    _matches_normcased; production matches through rules_for_files."""
+    from engine.rules import Rule as _Rule
+
+    assert not hasattr(_Rule, "applies_to")
