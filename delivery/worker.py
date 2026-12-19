@@ -798,6 +798,10 @@ class DeliveryWorker:
         self._follow_up: list[tuple[dict, str]] = []
         self._last_reconcile_at: float | None = None
         self._reconcile_cursor: int = 0
+        # #2178: per-repo open-PR listing cursor so an examined-cap
+        # truncation resumes at the next entry on the following pass
+        # instead of restarting at the head forever.
+        self._reconcile_pull_cursor: dict[tuple[str, int], int] = {}
         self._reconcile_pair_failures: dict[tuple[str, int], int] = {}
         self._reconcile_pair_next_try: dict[tuple[str, int], float] = {}
         self._reconcile_retry: list[tuple[str, int]] = []
@@ -1266,29 +1270,17 @@ class DeliveryWorker:
             : _RECONCILE_MAX_REPOS - len(carried_slot)
         ]
         window = carried_slot + ordered_new
-        if rotated:
-            # #2114: advance the cursor only over the ordered entries
-            # actually consumed in this window. Carried (failed) pairs
-            # occupy window slots but must not consume rotating
-            # positions, or the displaced tail is skipped forever.
-            # Every rotated pass has total > 20 while the window holds
-            # at most 20 entries, so at least one non-carried entry is
-            # left for the next window and last < total - 1; the cursor
-            # therefore always moves forward and never wraps to offset.
-            if ordered_new:
-                positions = {pair: i for i, pair in enumerate(ordered)}
-                advance = max(positions[pair] for pair in ordered_new) + 1
-                # Clamp the advance to a single position should it ever
-                # reach the end of the rotated ordering (which would wrap
-                # the cursor back onto offset and stall the sweep).
-                if advance >= total:
-                    advance = 1
-                self._reconcile_cursor = (offset + advance) % total
-            else:
-                # Every slot was carried; still rotate by one position so
-                # other repos are not starved by permanently failing
-                # pairs, without striding past unscanned ones.
-                self._reconcile_cursor = (offset + 1) % total
+        # #2114: the cursor advances only over ordered entries actually
+        # consumed in this window; carried (failed) pairs occupy window
+        # slots but must not consume rotating positions, or the
+        # displaced tail is skipped forever. #2178: it must also not
+        # advance past ordered entries the examined/enqueue cap cut
+        # off, and a repo whose listing was truncated stays at the
+        # cursor so the next pass resumes it from its saved entry.
+        positions = {pair: i for i, pair in enumerate(ordered)} if rotated else {}
+        ordered_new_set = set(ordered_new)
+        last_processed_pos: int | None = None
+        truncated_repo: tuple[str, int] | None = None
         failed_repos: list[tuple[str, int]] = []
         for repo, installation_id in window:
             # Enqueue or examined budget spent: stop listing further
@@ -1334,14 +1326,34 @@ class DeliveryWorker:
                 continue
             self._reconcile_pair_failures.pop(pair, None)
             self._reconcile_pair_next_try.pop(pair, None)
+            if rotated and pair in ordered_new_set:
+                pos = positions[pair]
+                last_processed_pos = (
+                    pos if last_processed_pos is None else max(last_processed_pos, pos)
+                )
+            # #2178: resume the listing where the previous pass's
+            # examined cap stopped so PRs past the cap are reached.
+            start = self._reconcile_pull_cursor.get(pair, 0)
+            if start >= len(pulls):
+                start = 0
+            ordered_pulls = pulls[start:]
             candidates = []
-            for pull in pulls:
+            examined_here = 0
+            truncated = False
+            for pull in ordered_pulls:
                 if examined >= _RECONCILE_MAX_EXAMINED:
+                    truncated = True
                     break
                 examined += 1
+                examined_here += 1
                 candidate = self._reconcile_candidate(repo, pull)
                 if candidate is not None:
                     candidates.append(candidate)
+            if truncated and start + examined_here < len(pulls):
+                self._reconcile_pull_cursor[pair] = start + examined_here
+                truncated_repo = pair
+            else:
+                self._reconcile_pull_cursor.pop(pair, None)
             if not candidates:
                 continue
             # #1813: one read-only batch lookup per repo keeps the sweep
@@ -1397,6 +1409,27 @@ class DeliveryWorker:
                     repo, installation_id, number, head_sha, delivery_id
                 ):
                     enqueued += 1
+        if rotated:
+            if truncated_repo is not None and truncated_repo in ordered_new_set:
+                # Resume this repo's listing next pass before moving on.
+                self._reconcile_cursor = positions[truncated_repo]
+            elif last_processed_pos is not None:
+                advance = last_processed_pos + 1
+                if advance >= total:
+                    advance = 1
+                self._reconcile_cursor = (offset + advance) % total
+            elif ordered_new:
+                # No ordered entry was reachable this pass (e.g. all
+                # skipped by per-pair backoff): keep the old stride.
+                advance = max(positions[pair] for pair in ordered_new) + 1
+                if advance >= total:
+                    advance = 1
+                self._reconcile_cursor = (offset + advance) % total
+            else:
+                # Every slot was carried; still rotate by one position so
+                # other repos are not starved by permanently failing
+                # pairs, without striding past unscanned ones.
+                self._reconcile_cursor = (offset + 1) % total
         # Cadence on every pass, failure or not (Pascal, PR #1774):
         # a clean pass waits the full interval; a pass with a
         # failing repo waits a bounded retry delay instead of being
