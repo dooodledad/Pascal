@@ -438,3 +438,22 @@ def test_run_check_closes_streams_on_normal_path_1492(tmp_path):
         gc.collect()
     leaked = [w for w in caught if issubclass(w.category, ResourceWarning)]
     assert leaked == []
+
+
+def test_ephemeral_workspace_rejects_nfc_nfd_filename_collision_1438():
+    """Regression #1438: NFC and NFD spellings of the same name were
+    deduped by exact string only and silently merged on APFS — the
+    check ran against wrong content. Canonicalising to NFC must refuse
+    the collision before writing."""
+    import unicodedata
+
+    nfc = unicodedata.normalize("NFC", "caf\u00e9.txt")
+    nfd = unicodedata.normalize("NFD", "caf\u00e9.txt")
+    assert nfc != nfd
+    with pytest.raises(ValueError, match="collides"):
+        with ephemeral_workspace({nfc: "one", nfd: "two"}):
+            pass
+    # Control: distinct names still work and keep their own content.
+    with ephemeral_workspace({"a.txt": "one", "b.txt": "two"}) as root:
+        assert (root / "a.txt").read_text() == "one"
+        assert (root / "b.txt").read_text() == "two"

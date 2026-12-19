@@ -33,6 +33,7 @@ import shlex
 import signal
 import subprocess
 import tempfile
+import unicodedata
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -297,6 +298,13 @@ def ephemeral_workspace(files: dict[str, str]):
             or any(part in ("", ".", "..") for part in relative.split("/"))
         ):
             raise ValueError(f"unsafe workspace path {_describe(relative)}")
+        # #1438: APFS (and other normalization-insensitive filesystems)
+        # map NFC/NFD spellings to the same file; two distinct dict keys
+        # would silently overwrite each other (or check wrong content).
+        # Canonicalize before collision detection so the pair is refused.
+        relative = unicodedata.normalize("NFC", relative)
+        if relative in seen_targets:
+            raise ValueError(f"workspace path {_describe(relative)} collides with file")
         if relative in seen_dirs:
             raise ValueError(
                 f"workspace path {_describe(relative)} collides with file {_describe(seen_dirs[relative])}"
