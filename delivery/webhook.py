@@ -100,8 +100,14 @@ def _command_re(app_slug: object = None) -> re.Pattern[str]:
     mention = rf"{alternatives}(?:\[bot\])?"
     # #1488: same-line Unicode horizontal whitespace (NBSP/em-space) for
     # the argument separator; mention-to-verb may wrap onto the next line.
+    # #2459 (Pascal review): \s also matches the Unicode line separators
+    # NEL (U+0085), LS (U+2028) and PS (U+2029), and the separator class
+    # is also bounded to exclude the other str.splitlines() boundaries
+    # (VT, FF, FS/GS/RS) — an argument on a new line must stay unparsed.
     return re.compile(
-        rf"@{mention}\s+(review|explain)\b(?:[^\S\r\n]+(\S+))?", re.IGNORECASE
+        rf"@{mention}\s+(review|explain)\b"
+        r"(?:[^\S\r\n\v\f\x1c-\x1e\u0085\u2028\u2029]+(\S+))?",
+        re.IGNORECASE,
     )
 
 
