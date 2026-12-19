@@ -925,3 +925,18 @@ def test_ci_smoke_healthz_curls_bypass_proxy():
     assert curls, "expected at least one CI smoke healthz curl"
     for line in curls:
         assert '--noproxy "127.0.0.1"' in line, line
+
+
+def test_ci_docker_smoke_waits_and_asserts_container_running_1616():
+    """Regression #1616: the docker smoke could pass before the
+    entrypoint spawned its worker, so a worker-only startup crash shipped
+    green. The smoke must wait a settle period, assert the container is
+    still Running, and only then make the final health probe."""
+    ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    marker = "Boot image as non-root until healthy"
+    assert marker in ci
+    smoke = ci.split(marker, 1)[1].split("\n  test:", 1)[0]
+    assert "sleep 3" in smoke
+    assert "{{.State.Running}}" in smoke
+    assert smoke.index("sleep 3") < smoke.index("{{.State.Running}}")
+    assert smoke.index("{{.State.Running}}") < smoke.rindex("healthz")
