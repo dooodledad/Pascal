@@ -2178,3 +2178,14 @@ def test_create_review_rejects_blank_inline_comment_body_1577(tmp_path, monkeypa
         comments=[{"path": "src/a.py", "line": 1, "side": "RIGHT", "body": "finding"}],
     )
     assert len(calls) == 1
+
+
+def test_single_no_redirect_handler_definition_1456():
+    """Regression #1456: _NoRedirectHandler was duplicated in delivery.github
+    and engine.providers (and imported by gitlab through delivery.github).
+    Both modules and gitlab must share the engine copy."""
+    from engine import providers
+    from delivery import github, gitlab
+
+    assert github._NoRedirectHandler is providers._NoRedirectHandler
+    assert gitlab._NoRedirectHandler is providers._NoRedirectHandler

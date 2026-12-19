@@ -18,6 +18,7 @@ import jwt
 
 from engine.gate import path_skipped
 from engine.git_path import unquote_git_path
+from engine.providers import _NoRedirectHandler  # noqa: F401 — re-exported for gitlab
 
 from .platform import PageBoundExceeded
 
@@ -116,13 +117,6 @@ def _stripped_copy(exc: BaseException) -> BaseException:
     clone.__cause__ = None
     clone.__suppress_context__ = True
     return clone
-
-
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Never forward an app JWT or installation token through a redirect."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
 
 
 class GitHubApp:

@@ -36,8 +36,9 @@ from urllib.parse import quote, urlencode
 
 from engine.gate import path_skipped
 from engine.prompt import PROMPT_VERSION
+from engine.providers import _NoRedirectHandler
 
-from .github import MAX_CONTENT_BYTES, _NoRedirectHandler, _read_bounded
+from .github import MAX_CONTENT_BYTES, _read_bounded
 from .platform import PageBoundExceeded
 from .store import RESERVED_DELIVERY_PREFIXES, DeliveryConflict
 from .webhook import MAX_BODY_BYTES
