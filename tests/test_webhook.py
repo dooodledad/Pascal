@@ -563,6 +563,35 @@ def test_valid_signature_with_deep_json_or_huge_int_is_bad_request_1288(
     assert body["status"] == "invalid_json"
 
 
+def test_base_branch_edit_queues_fresh_review_1226(tmp_path):
+    """Regression #1226: an edited event changing the base branch must
+    queue a new review for the same head; title-only edits stay ignored."""
+    import sqlite3
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    headers, raw = _request(_payload("opened"), delivery="d-open")
+    assert handle_webhook(headers, raw, SECRET, store) == (202, {"status": "queued"})
+
+    base_payload = _payload("edited")
+    base_payload["changes"] = {"base": {"ref": {"from": "release"}}}
+    headers, raw = _request(base_payload, delivery="d-base")
+    assert handle_webhook(headers, raw, SECRET, store) == (202, {"status": "queued"})
+    with sqlite3.connect(store.path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM review_jobs").fetchone()[0] == 2
+        rows = conn.execute(
+            "SELECT state, received_at FROM review_jobs ORDER BY rowid"
+        ).fetchall()
+    assert rows[1][0] == "queued"
+    assert rows[1][1] is not None
+
+    title_payload = _payload("edited")
+    title_payload["changes"] = {"title": {"from": "old"}}
+    headers, raw = _request(title_payload, delivery="d-title")
+    assert handle_webhook(headers, raw, SECRET, store) == (202, {"status": "ignored"})
+    with sqlite3.connect(store.path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM review_jobs").fetchone()[0] == 2
+
+
 def test_whitespace_delivery_id_is_rejected_1565(tmp_path):
     """Regression #1565: a whitespace-only X-GitHub-Delivery id passed the
     missing-id check and collided on the store dedupe key, dropping distinct
