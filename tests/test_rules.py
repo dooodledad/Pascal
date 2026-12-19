@@ -279,6 +279,24 @@ def test_parse_rule_file_drops_invalid_severity_and_unterminated_frontmatter():
     assert "Body without end." in unterminated.text
 
 
+def test_parse_rule_file_trims_whitespace_inside_quoted_severity():
+    """Regression #2490: padding inside quoted severity scalars must be
+    trimmed after stripping quotes, matching unquoted scalars."""
+    double_quoted = parse_rule_file("r.md", '---\nseverity: " major "\n---\nBody.\n')
+    assert double_quoted.severity == "major"
+
+    single_quoted = parse_rule_file("r.md", "---\nseverity: ' minor '\n---\nBody.\n")
+    assert single_quoted.severity == "minor"
+
+    blank_quoted = parse_rule_file("r.md", '---\nseverity: "   "\n---\nBody.\n')
+    assert blank_quoted.severity is None
+
+    invalid_quoted = parse_rule_file(
+        "r.md", '---\nseverity: " critical "\n---\nBody.\n'
+    )
+    assert invalid_quoted.severity is None
+
+
 def test_rules_for_files_filters_by_globs_and_keeps_pathless_rules():
     from engine.rules import Rule
 
