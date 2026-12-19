@@ -2276,3 +2276,24 @@ def test_parse_findings_v7_rejects_quote_spanning_blob_seam_1506():
     assert seam == []
     real = reviewer.parse_findings_v7(json.dumps(finding("lineA-tail")), pr)
     assert [d["evidence_quote"] for d in real] == ["lineA-tail"]
+
+
+def test_parsers_skip_non_dict_entries_429():
+    """Regression #429: junk entries in the model's findings array must
+    be skipped by parse_findings, parse_findings_v8 and the v15 envelope,
+    not crash with AttributeError on dict.get."""
+    good = {"path": "a.py", "line": 1, "confidence": 0.9}
+    text = '[{"path": "a.py", "line": 1, "confidence": 0.9}, "junk", 42, null, []]'
+    assert reviewer.parse_findings(text) == [good]
+    assert reviewer.parse_findings_v8(text, _pr()) == [good]
+    summary, raw, extras = reviewer.parse_review_v15(
+        '{"summary": "s", "findings": ' + text + "}", _pr()
+    )
+    assert summary == "s"
+    assert raw == [good]
+    assert extras == {}
+    # The v15 fallback path (non-list findings) uses parse_findings_v8.
+    summary, raw, _ = reviewer.parse_review_v15(
+        '{"summary": "s", "findings": "bad"}', _pr()
+    )
+    assert summary == "s" and raw == []
