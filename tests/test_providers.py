@@ -2461,6 +2461,14 @@ def test_endpoint_candidates_rejects_string_allowed_providers():
     assert len(providers._endpoint_candidates(eps, None, None)) == 2
 
 
+def test_fetch_endpoints_non_str_base_url_degrades_to_empty_1357():
+    """Regression #1357: fetch_endpoints promises ANY failure degrades
+    to [] (never abort a run), but a non-str base_url raised raw
+    AttributeError at rstrip before the try block."""
+    assert providers.fetch_endpoints(None, "m/x", "k") == []
+    assert providers.fetch_endpoints(123, "m/x", "k") == []
+
+
 def test_provider_cost_bounds_rejects_string_allowed_providers():
     """Regression #865 (bounds site): provider_cost_bounds built
     its approved set char-by-char from a string allowlist, so a
