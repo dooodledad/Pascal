@@ -834,6 +834,23 @@ def test_canonical_model_slug_none_on_oversized_body(monkeypatch):
     )
 
 
+def test_endpoint_candidates_rejects_malformed_allowed_providers_2497():
+    """Regression #2497: non-iterable and dict allowlists raised raw
+    TypeError / silently used dict keys; both must raise the named error."""
+    eps = [_ep("StreamLake", "0.000001", "0.000001")]
+    for bad in (123, {"StreamLake": 1}):
+        with pytest.raises(TypeError, match="allowed_providers"):
+            providers._endpoint_candidates(eps, None, bad)
+    with pytest.raises(TypeError, match="allowed_providers"):
+        providers.provider_cost_bounds(
+            "https://openrouter.ai/api/v1",
+            "m",
+            "StreamLake",
+            "k",
+            allowed_providers=123,
+        )
+
+
 def test_generation_stats_raises_on_oversized_body(monkeypatch):
     """#146: over-cap generation record raises ValueError (propagates)."""
     oversized = b"x" * (providers.MAX_FETCH_BYTES + 1)
