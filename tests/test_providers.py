@@ -392,6 +392,21 @@ def test_estimate_prompt_tokens_counts_non_ascii_utf8_bytes_1572():
     )
 
 
+def test_estimate_prompt_tokens_structured_content_counts_utf8_bytes_2401():
+    """Regression #2401: the non-string content branch used json.dumps
+    with ensure_ascii=True, so CJK structured content was overcounted
+    ~2x. It must count UTF-8 bytes like the string branch."""
+    text = "中" * 3000
+    parts = [{"type": "text", "text": text}]
+    assert (
+        providers.estimate_prompt_tokens([{"role": "user", "content": parts}])
+        < providers.estimate_prompt_tokens([{"role": "user", "content": text}]) * 1.1
+    )
+    assert providers.estimate_prompt_tokens(
+        [{"role": "user", "content": parts}]
+    ) >= providers.estimate_prompt_tokens([{"role": "user", "content": text}])
+
+
 def test_estimate_prompt_tokens_multimodal_content():
     msgs = [{"role": "user", "content": [{"type": "text", "text": "y" * 90}]}]
     assert providers.estimate_prompt_tokens(msgs) > 0

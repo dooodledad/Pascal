@@ -829,7 +829,11 @@ def estimate_prompt_tokens(messages: list[dict]) -> int:
             chars += len(content.encode("utf-8", "surrogatepass"))
             continue
         try:
-            chars += len(json.dumps(content))
+            # #2401: count UTF-8 bytes of the unserialized JSON (not
+            # ensure_ascii escaped chars), matching the str branch.
+            chars += len(
+                json.dumps(content, ensure_ascii=False).encode("utf-8", "surrogatepass")
+            )
         except (TypeError, ValueError, RecursionError) as exc:
             # #1286: a set or bytes is not JSON, and deeply nested content
             # hits the recursion limit. Refuse with the type the callers
