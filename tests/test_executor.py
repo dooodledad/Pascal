@@ -380,6 +380,26 @@ def test_non_iterable_argv_is_refused(tmp_path):
     assert result.error == "argv must be an iterable of strings"
 
 
+def test_fraction_timeout_is_accepted_1481(tmp_path):
+    """Regression #1481: Fraction timeouts worked pre-whitelist; accept
+    numbers.Rational while keeping the finite/>0/overflow guards."""
+    from fractions import Fraction
+
+    result = run_check(
+        [sys.executable, "-c", "print('ok')"],
+        workspace=tmp_path,
+        timeout_s=Fraction(5, 1),
+    )
+    assert result.returncode == 0 and result.stdout_tail.strip() == "ok"
+    refused = run_check(["true"], workspace=tmp_path, timeout_s=Fraction(0, 1))
+    assert refused.returncode is None
+    assert "finite number above zero" in refused.error
+    huge = run_check(["true"], workspace=tmp_path, timeout_s=Fraction(10**5000, 1))
+    assert huge.returncode is None
+    assert "finite number above zero" in huge.error
+    assert len(huge.error) < 200
+
+
 @pytest.mark.parametrize(
     "timeout_s", ["5", float("nan"), float("inf"), None, 0, -1, True]
 )
