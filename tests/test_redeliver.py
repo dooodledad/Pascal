@@ -171,3 +171,24 @@ def test_main_rejects_args_before_live_redelivery_1554(monkeypatch):
     with pytest.raises(SystemExit) as exc:
         main(["--help"])
     assert exc.value.code == 0
+
+
+def test_redeliver_skips_wrong_typed_rows_and_traversal_ids_1433():
+    """Regression #1433: an unhashable guid crashed the set build before
+    transport, and string/traversal ids were interpolated raw into the
+    POST path. Only positive int ids with non-empty str guids may post."""
+    app = FakeApp(
+        [
+            {"id": 1, "guid": ["x"], "status": "OK"},
+            {"id": 2, "guid": ["x"], "status": "FAIL"},
+            {"id": 3, "guid": {"a": 1}, "status": "FAIL"},
+            {"id": "1/../../app/installations", "guid": "trav", "status": "FAIL"},
+            {"id": 1.5, "guid": "flt", "status": "FAIL"},
+            {"id": True, "guid": "bool", "status": "FAIL"},
+            {"id": 0, "guid": "zero", "status": "FAIL"},
+            {"id": -4, "guid": "neg", "status": "FAIL"},
+            {"id": 7, "guid": "ok", "status": "FAIL"},
+        ]
+    )
+    assert redeliver_failed(app) == 1
+    assert app.posted == ["7"]
