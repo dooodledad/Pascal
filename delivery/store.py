@@ -1660,8 +1660,22 @@ class DeliveryStore:
         # per-head dedup guarantee moves to idx_review_jobs_head.
         with closing(self._connect()) as conn:
             columns = [row[1] for row in conn.execute("PRAGMA table_info(review_jobs)")]
+            # #2221: do not trust the index name alone — a same-named
+            # index over other columns (or a non-partial one) must not
+            # skip the #2101 rebuild, or received_at is never added and
+            # the 5-col UNIQUE keeps blocking spawned takeover rows.
+            _five_cols = [
+                "repo",
+                "number",
+                "head_sha",
+                "prompt_version",
+                "pass_mode",
+            ]
             has_partial = any(
                 row[1] == "idx_review_jobs_head"
+                and bool(row[4])
+                and [r[2] for r in conn.execute(f"PRAGMA index_info({row[1]!r})")]
+                == _five_cols
                 for row in conn.execute("PRAGMA index_list(review_jobs)")
             )
             if columns and not has_partial:
