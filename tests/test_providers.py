@@ -2431,3 +2431,11 @@ def test_estimate_prompt_tokens_parts_count_utf8_bytes_2401():
     assert (
         providers.estimate_prompt_tokens([{"role": "user", "content": parts}]) == 3010
     )
+
+
+def test_fetch_endpoints_non_str_base_url_degrades_to_empty_1357():
+    """Regression #1357: fetch_endpoints promises ANY failure degrades
+    to [] (never abort a run), but a non-str base_url raised raw
+    AttributeError at rstrip before the try block."""
+    assert providers.fetch_endpoints(None, "m/x", "k") == []
+    assert providers.fetch_endpoints(123, "m/x", "k") == []
