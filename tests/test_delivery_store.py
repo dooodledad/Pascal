@@ -4696,6 +4696,54 @@ def test_unbindable_identity_params_take_unknown_id_surface(tmp_path):
     assert store.mark_command_processed("cmd-x", claim_token=None) is False
 
 
+def test_renew_lease_rejects_wrong_token_and_expired_lease_431(tmp_path):
+    """Regression #431: pin renew_lease's lease_token and lease_until
+    predicates — a wrong token must not extend another worker's lease,
+    and renewal at/after expiry must fail."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    claim = store.claim_next(worker_id="worker-a", now=100.0, lease_seconds=10.0)
+    assert claim is not None and claim.job_id == job.job_id
+
+    # Wrong token inside the lease window: rejected, lease unchanged.
+    assert (
+        store.renew_lease(job.job_id, "WRONG-TOKEN", now=105.0, lease_seconds=60.0)
+        is False
+    )
+    # No extension happened: at t=110 (original expiry) another worker
+    # can still reclaim the job.
+    reclaimed = store.claim_next(worker_id="worker-b", now=110.0, lease_seconds=10.0)
+    assert reclaimed is not None and reclaimed.job_id == job.job_id
+    assert reclaimed.lease_token != claim.lease_token
+
+    # Renewal at/after expiry is rejected even with the current token.
+    assert (
+        store.renew_lease(
+            job.job_id, reclaimed.lease_token, now=120.0, lease_seconds=60.0
+        )
+        is False
+    )
+
+    # Control: a live lease renews and extends past the old expiry.
+    store2 = DeliveryStore(tmp_path / "delivery2.sqlite3")
+    job2 = _enqueue(store2, delivery_id="delivery-2")
+    c2 = store2.claim_next(worker_id="worker-c", now=100.0, lease_seconds=10.0)
+    assert c2 is not None and c2.job_id == job2.job_id
+    assert (
+        store2.renew_lease(job2.job_id, c2.lease_token, now=105.0, lease_seconds=60.0)
+        is True
+    )
+    # Extended to 165: reclaiming at the old expiry 110 must see it live.
+    assert (
+        store2.claim_next(worker_id="worker-d", now=110.0, lease_seconds=10.0) is None
+    )
+    # But after the new expiry it is reclaimable.
+    assert (
+        store2.claim_next(worker_id="worker-d", now=165.0, lease_seconds=10.0)
+        is not None
+    )
+
+
 def test_int64_overflow_params_raise_value_error(tmp_path):
     """Regression #855 (follow-up to #266): the positive-int
     validators checked `> 0` with no upper bound, so values
