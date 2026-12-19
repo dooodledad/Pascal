@@ -28,6 +28,8 @@ being run against anything outside the workspace.
 from __future__ import annotations
 
 import contextlib
+import math
+import numbers
 import os
 import shlex
 import signal
@@ -133,7 +135,18 @@ def _usable_timeout(value: object) -> bool:
     from the deadline arithmetic and escapes the never-raises contract (#1284).
     An int too large for a float (`10**400`) is refused by the same guard the
     schema uses, because `math.isfinite` raises `OverflowError` on it.
+    `numbers.Rational` values such as `Fraction` were accepted before the
+    whitelist fix (#1481): convert via float() under the same guards so
+    `proc.wait` gets a numeric bound and absurd magnitudes stay refused.
     """
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, numbers.Rational):
+        try:
+            numeric = float(value)
+        except (TypeError, OverflowError, ValueError):
+            return False
+        return math.isfinite(numeric) and value > 0
     return is_finite_number(value) and value > 0
 
 
