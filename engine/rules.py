@@ -177,11 +177,6 @@ class Rule:
                 self, "_required_suffix", _common_suffix([s for _, s in runs])
             )
 
-    def applies_to(self, path: str) -> bool:
-        if not self.paths:
-            return True
-        return self._matches_normcased(os.path.normcase(path))
-
     def _matches_normcased(self, normcased_path: str) -> bool:
         # Sound pre-filter (#943): every glob's literal run must be a
         # prefix/suffix of any string it matches, so a path missing

@@ -290,7 +290,10 @@ def test_drafted_rule_applies_to_the_file_it_was_drafted_from(path):
         }
     )
 
-    assert parse_rule_file("draft.md", text).applies_to(path)
+    from engine.rules import rules_for_files
+
+    rule = parse_rule_file("draft.md", text)
+    assert rules_for_files([rule], [{"path": path}]) == [rule]
 
 
 def test_reads_the_ledger_named_in_dotenv(tmp_path, monkeypatch, capsys):
