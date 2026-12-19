@@ -1602,3 +1602,49 @@ def test_create_review_changes_lookup_failure_falls_back_to_same_path():
     )
     assert seen[0]["position"]["old_path"] == "same.py"
     assert seen[0]["position"]["new_path"] == "same.py"
+
+
+def test_gitlab_webhook_accepts_subgroup_project_195(tmp_path):
+    """Regression #195: GitLab nested-group projects
+    (path_with_namespace="group/sub/proj") were rejected by the store's
+    2-part repo validation (400 invalid_payload). The webhook must queue
+    them like a 2-part group/proj project."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    payload = {
+        "object_kind": "merge_request",
+        "user": {"id": 1, "username": "dev"},
+        "project": {
+            "id": 42,
+            "path_with_namespace": "group/sub/proj",
+        },
+        "object_attributes": {
+            "iid": 7,
+            "action": "open",
+            "title": "t",
+            "description": "",
+            "draft": False,
+            "state": "opened",
+            "source_branch": "feat",
+            "target_branch": "main",
+            "source_project_id": 42,
+            "target_project_id": 42,
+            "url": "https://gitlab.example/group/sub/proj/-/merge_requests/7",
+            "last_commit": {"id": "a" * 40},
+            "diff_refs": {
+                "base_sha": "b" * 40,
+                "head_sha": "a" * 40,
+                "start_sha": "c" * 40,
+            },
+        },
+    }
+    body = json.dumps(payload).encode()
+    headers = {
+        "X-Gitlab-Token": "tok",
+        "X-Gitlab-Event-UUID": "uuid-1",
+        "X-Gitlab-Event": "Merge Request Hook",
+    }
+    status, value = handle_gitlab_webhook(headers, body, "tok", store)
+    assert status == 202 and value["status"] == "queued", (status, value)
+    # The subgroup path is accepted by command validation too (the
+    # scripts/draft_rules.py --repo surface).
+    DeliveryStore._validate_command("group/sub/proj", 7)

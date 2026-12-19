@@ -318,7 +318,7 @@ def _parse_reconcile_head_key(delivery_id: str):
         return None
     parts = repo.split("/")
     if (
-        len(parts) != 2
+        len(parts) < 2
         or any(p in (".", "..") for p in parts)
         or any(not _REPO_PART_RE.fullmatch(p) for p in parts)
     ):
@@ -1953,11 +1953,11 @@ class DeliveryStore:
             raise ValueError("payload_sha256 must be a lowercase SHA-256 hex digest")
         parts = repo.split("/") if isinstance(repo, str) else []
         if (
-            len(parts) != 2
+            len(parts) < 2
             or any(p in (".", "..") for p in parts)
             or any(not _REPO_PART_RE.fullmatch(p) for p in parts)
         ):
-            raise ValueError("repo must be an owner/name pair")
+            raise ValueError("repo must be an owner/name pair or GitLab subgroup path")
         if (
             isinstance(number, bool)
             or not isinstance(number, int)
@@ -4023,11 +4023,11 @@ class DeliveryStore:
     ) -> None:
         parts = repo.split("/") if isinstance(repo, str) else []
         if (
-            len(parts) != 2
+            len(parts) < 2
             or any(p in (".", "..") for p in parts)
             or any(not _REPO_PART_RE.fullmatch(p) for p in parts)
         ):
-            raise ValueError("repo must be an owner/name pair")
+            raise ValueError("repo must be an owner/name pair or GitLab subgroup path")
         if number is not None and (
             isinstance(number, bool)
             or not isinstance(number, int)
