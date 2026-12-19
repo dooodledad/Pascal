@@ -770,6 +770,39 @@ def test_apply_suggestions_skips_unwritable_file():
             target.chmod(0o644)
 
 
+@pytest.mark.skipif(
+    getattr(os, "geteuid", lambda: -1)() == 0,
+    reason="root ignores read-only file permissions",
+)
+def test_snapshot_working_tree_skips_large_readonly_and_symlinked_2177(
+    tmp_path, monkeypatch
+):
+    """Regression #2177: _snapshot_working_tree read every allowed path
+    with no size cap and without _load's writability/symlink guards, so a
+    huge changed file was read and line-split before the billed review
+    only to be rejected as inapplicable."""
+    monkeypatch.setattr(cli, "MAX_FIX_FILE_BYTES", 16)
+    big = tmp_path / "big.py"
+    big.write_text("first line\nsecond line\n")  # > 16 bytes
+    ok = tmp_path / "ok.py"
+    ok.write_text("hi\n")
+    ro = tmp_path / "ro.py"
+    ro.write_text("ro\n")
+    ro.chmod(0o444)
+    link = tmp_path / "link.py"
+    try:
+        try:
+            link.symlink_to(ok)
+        except OSError:
+            link = None
+        monkeypatch.chdir(tmp_path)
+        paths = {"big.py", "ok.py", "ro.py"} | ({"link.py"} if link else set())
+        snap = cli._snapshot_working_tree(paths)
+        assert snap == {"ok.py": ["hi", ""]}
+    finally:
+        ro.chmod(0o644)
+
+
 def test_apply_suggestions_skips_oversized_file_without_spending_cap(
     tmp_path, monkeypatch
 ):

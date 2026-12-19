@@ -404,13 +404,35 @@ def _snapshot_working_tree(paths) -> dict[str, list[str]]:
     overwriting an unrelated concurrent edit at that line number.
     """
     root = Path.cwd()
+    root_resolved = root.resolve()
     snapshot: dict[str, list[str]] = {}
     for path in paths:
         if not isinstance(path, str):
             continue
         try:
-            target = (root / path).resolve()
-            if not target.is_relative_to(root.resolve()) or not target.is_file():
+            lexical = root / path
+            # Mirror _load's selection guards (#2177): refuse symlinked
+            # components, oversized files, and read-only targets, so the
+            # pre-review snapshot only covers paths apply_suggestions
+            # could actually apply to and never reads/splits a huge file.
+            probe = lexical
+            symlinked = False
+            while True:
+                if probe.is_symlink():
+                    symlinked = True
+                    break
+                if probe == root or root not in probe.parents:
+                    break
+                probe = probe.parent
+            if symlinked:
+                continue
+            target = lexical.resolve()
+            if not target.is_relative_to(root_resolved) or not target.is_file():
+                continue
+            st = target.stat()
+            if st.st_size > MAX_FIX_FILE_BYTES:
+                continue
+            if not (stat.S_IMODE(st.st_mode) & stat.S_IWUSR):
                 continue
             with target.open("r", encoding="utf-8", newline="") as fh:
                 text = fh.read()
