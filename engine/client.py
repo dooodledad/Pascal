@@ -1078,6 +1078,18 @@ def _call_budgeted_route(
         bounds = providers.direct_cost_bounds(
             route.provider, route.base_url, model, messages
         )
+    # #1651: MAX_BLENDED_RATE was checked once per route before the
+    # retry loop. Each retry re-derives bounds from a fresh catalog
+    # snapshot (the TTL can lapse during a long attempt/backoff), so
+    # recheck the cap on the bounds this attempt will actually reserve
+    # and send at — before any reservation or RPC. The metric is the
+    # same worst-row blend selection used (#452): the blend of the
+    # per-field maxima is >= and rejects asymmetric-pricing routes that
+    # selection already approved, even on the first attempt.
+    providers.check_rate(
+        bounds.blended_rate_for_cap(),
+        settings.max_blended_rate / 1_000_000,
+    )
     maximum_charge = bounds.maximum_charge(budget.max_completion_tokens)
     temperature = providers.chat_temperature_for_request(
         route.provider, route.base_url, model, settings.reasoning
