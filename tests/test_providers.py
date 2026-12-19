@@ -2418,3 +2418,16 @@ def test_fetch_endpoints_malformed_ipv6_base_url_degrades_to_empty(base_url, cap
     with caplog.at_level("WARNING"):
         assert providers.fetch_endpoints(base_url, "m/x", "k") == []
     assert "provider catalog fetch failed" in caplog.text
+
+
+def test_estimate_prompt_tokens_parts_count_utf8_bytes_2401():
+    """Regression #2401 (#1572 residual): the non-string content branch
+    still ran json.dumps with ensure_ascii=True, so a structured-parts
+    prompt with CJK text was over-counted ~2x (escaped \\uXXXX chars)
+    instead of counted in UTF-8 bytes like the string branch."""
+    text = "中" * 3000
+    parts = [{"type": "text", "text": text}]
+    assert providers.estimate_prompt_tokens([{"role": "user", "content": text}]) == 3000
+    assert (
+        providers.estimate_prompt_tokens([{"role": "user", "content": parts}]) == 3010
+    )

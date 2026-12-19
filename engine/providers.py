@@ -811,9 +811,9 @@ def _capacity_fits(endpoint: dict, est_prompt_tokens: int) -> bool:
 def estimate_prompt_tokens(messages: list[dict]) -> int:
     """Conservative prompt-size estimate for capacity matching.
 
-    Chars/3 — code is denser than English prose (~4 chars/token), so a
-    smaller divisor overestimates. Overestimating only moves the pin to
-    a roomier provider; it never strands a request on a too-small one.
+    UTF-8 bytes / 3 — code is denser than English prose (~4 bytes/token),
+    so a smaller divisor overestimates. Overestimating only moves the pin
+    to a roomier provider; it never strands a request on a too-small one.
     """
     if not isinstance(messages, list):
         raise UnpriceableRoute("estimate_prompt_tokens requires a list of messages")
@@ -829,7 +829,13 @@ def estimate_prompt_tokens(messages: list[dict]) -> int:
             chars += len(content.encode("utf-8", "surrogatepass"))
             continue
         try:
-            chars += len(json.dumps(content))
+            # #2401 (#1572 residual): count UTF-8 bytes here too — the
+            # default ensure_ascii dump escapes CJK to \uXXXX bytes and
+            # a structured-parts prompt was over-counted ~2x against
+            # provider capacity.
+            chars += len(
+                json.dumps(content, ensure_ascii=False).encode("utf-8", "surrogatepass")
+            )
         except (TypeError, ValueError, RecursionError) as exc:
             # #1286: a set or bytes is not JSON, and deeply nested content
             # hits the recursion limit. Refuse with the type the callers
