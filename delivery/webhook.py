@@ -137,7 +137,7 @@ def allowed_installations() -> frozenset[int] | None:
             logger.warning(
                 "%s: ignoring unusable entry %r (expected a positive integer)",
                 ALLOWED_INSTALLATIONS_ENV,
-                part,
+                part[:50],
             )
             continue
         ids.add(value)
