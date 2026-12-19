@@ -1829,6 +1829,73 @@ def test_main_rejects_args_before_reconciling_1857(monkeypatch, capsys):
     assert "usage" in capsys.readouterr().out.lower()
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "[" * 5000 + "]" * 5000,  # RecursionError on json.loads
+        "1" + "0" * 5000,  # huge int -> ValueError
+        "{not json",
+        "[1, 2, 3]",
+        '"x"',
+        "42",
+        "null",
+    ],
+    ids=["deep", "huge-int", "invalid", "list", "string", "int", "null"],
+)
+def test_read_claim_corrupt_files_degrade_to_none_1292(tmp_path, monkeypatch, raw):
+    """Regression #1292: corrupt claim files (deep nesting, huge ints,
+    non-dict JSON) must read as 'no claim', never raise into call()."""
+    monkeypatch.chdir(tmp_path)
+    key = "a" * 40
+    d = tmp_path / "data" / "batch"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"{key}.json").write_text(raw)
+    assert batch._read_claim(key) is None
+
+
+def test_reconcile_skips_deep_and_non_dict_claim_files_1292(
+    tmp_path, monkeypatch, caplog
+):
+    """Regression #1292: one non-dict or deeply nested claim file must
+    not abort the whole reconcile pass; later valid claims still file."""
+    monkeypatch.chdir(tmp_path)
+    d = tmp_path / "data" / "batch"
+    d.mkdir(parents=True, exist_ok=True)
+    list_path = d / f"{'1' * 40}.json"
+    deep_path = d / f"{'2' * 40}.json"
+    good_key = "b" * 40
+    list_path.write_text("[1, 2, 3]")
+    deep_path.write_text("[" * 5000 + "]" * 5000)
+    good_claim = _claim_file(tmp_path, good_key, "good")
+    _install(monkeypatch, [_completed(good_key, "good answer")])
+    with caplog.at_level("WARNING", logger="engine.batch"):
+        assert batch.reconcile(OR, "k") == [good_key]
+    assert list_path.exists() and deep_path.exists()
+    assert not good_claim.exists()
+    assert cache.read(good_key) == "good answer"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"{not json",
+        ("[" * 5000 + "]" * 5000).encode(),
+        ("1" + "0" * 5000).encode(),
+    ],
+    ids=["invalid", "deep", "huge-int"],
+)
+def test_http_malformed_success_body_returns_status_none_1292(monkeypatch, raw):
+    """Regression #1292: a 2xx body that is invalid JSON, deeply nested or
+    holds a huge int degrades to (status, None) like the error path
+    instead of raising raw JSONDecodeError/RecursionError/ValueError."""
+    monkeypatch.setattr(
+        batch.providers,
+        "open_no_redirect",
+        lambda req, timeout=None: _BoundedResp(raw, status=200),
+    )
+    assert batch._http("GET", OR, "k", "/batches/b-1") == (200, None)
+
+
 @pytest.mark.parametrize("bad_pin", [[None], [1], [True], [{"p": 1}], ("ok", 2)])
 def test_call_rejects_non_str_provider_only_elements(tmp_path, monkeypatch, bad_pin):
     """Regression #2331: non-str elements in provider_only must fail with a

@@ -163,7 +163,20 @@ def _http(
             except ValueError as e:
                 # #1497: a >cap success body is deterministic, not a blip.
                 raise _BodyTooLarge(str(e)) from e
-            return resp.status, json.loads(raw) if raw else None
+            # #1292: an unreadable success body (invalid JSON, deep
+            # nesting, huge int) degrades to (status, None) like the
+            # HTTPError path below instead of raising raw parse errors.
+            try:
+                parsed = json.loads(raw) if raw else None
+            except (ValueError, RecursionError):
+                parsed = None
+            if not isinstance(parsed, dict):
+                # A valid-JSON non-object body (e.g. a deep array that the
+                # C decoder accepted under a raised recursion limit) is
+                # just as unusable as a parse error: callers expect a
+                # dict or None (#1292).
+                parsed = None
+            return resp.status, parsed
     except urllib.error.HTTPError as e:
         try:
             try:
@@ -819,8 +832,11 @@ def reconcile(base_url: str, api_key: str) -> list[str]:
         except (ValueError, RecursionError):
             # #688: one deeply nested claim file used to abort every
             # reconcile pass with RecursionError before later claims ran.
+            logger.warning("batch reconcile: ignoring unreadable claim %s", p.name)
             continue
         if not isinstance(claim, dict):
+            # #1292: a valid-JSON non-dict claim must not abort the pass.
+            logger.warning("batch reconcile: ignoring non-object claim %s", p.name)
             continue
         # #424: the filename stem is the claim's identity (and the cache
         # key). An internal custom_id that disagrees is corrupt — skip it
