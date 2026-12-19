@@ -138,6 +138,15 @@ def _takeover_delivery_id(follow: dict) -> str:
     return f"takeover:{hashlib.sha256(seed.encode('utf-8')).hexdigest()}"
 
 
+# #2254: per-head cap on spawned takeover incarnations. A poison head
+# that keeps failing dead-letters, and each takeover resets attempt_count
+# to 0; without a cap the dead-letter -> takeover -> dead-letter chain is
+# unbounded and defeats max_attempts. Three generations (matching the
+# default max_attempts per incarnation) leaves the head dead-lettered
+# until a new push or explicit @pascal review.
+_MAX_TAKEOVER_GENERATIONS = 3
+
+
 # Floor for the total lease-age cap in _renew_lease_loop: renewal never
 # extends a claim beyond max(4 * lease_seconds, this) total (#67 review).
 _MAX_TOTAL_LEASE_S = 3600.0
@@ -1087,6 +1096,31 @@ class DeliveryWorker:
         so the mark is satisfied), or None when the store call failed
         (the mark must be kept for the next tick) (#2274).
         """
+        try:
+            generations = self.store.takeover_generations(
+                follow["repo"],
+                follow["number"],
+                follow["head_sha"],
+                pass_mode=follow.get("pass_mode") or "single",
+            )
+        except Exception as exc:  # noqa: BLE001 — keep the mark and retry
+            logger.warning(
+                "takeover generation check for %s#%s@%s failed (%s)",
+                follow["repo"],
+                follow["number"],
+                follow["head_sha"][:8],
+                exc,
+            )
+            return None
+        if generations >= _MAX_TAKEOVER_GENERATIONS:
+            logger.warning(
+                "takeover generation cap reached for %s#%s@%s; leaving the head "
+                "dead-lettered until a new push or explicit review",
+                follow["repo"],
+                follow["number"],
+                follow["head_sha"][:8],
+            )
+            return set()
         delivery_id = _takeover_delivery_id(follow)
         try:
             queued = self.store.enqueue_review(
@@ -2276,7 +2310,10 @@ class DeliveryWorker:
         # incarnation is retired. Ordering matters: a takeover claimed
         # the moment the row is blocked could enter the claim scan while
         # this row still holds the tuple and be spawned away instead.
-        self._enqueue_follow_up(_follow_from(claim), "attempt_hold")
+        # Dry-run publishes nothing and must not spawn takeover rows
+        # either (#2254), matching _launch_after_leash.
+        if not self.dry_run:
+            self._enqueue_follow_up(_follow_from(claim), "attempt_hold")
         # The claim scan drops a `processing` row whose lease_until is in
         # the past, and a renewal that was already lost would otherwise
         # race the hold: restamp before retiring. The stamp only extends
@@ -2325,9 +2362,38 @@ class DeliveryWorker:
                 self.store.dead_letter_settlement(dead, reap=True)
             except Exception as exc:  # noqa: BLE001 — the sweep retries later
                 logger.warning("settling dead-letter %s failed (%s)", dead.job_id, exc)
+            # Dry-run must not spawn takeover rows (#2254), matching
+            # _launch_after_leash.
+            if self.dry_run:
+                continue
             # A dead letter always takes a ramp origin: its last
             # attempt may still be billable for one interval.
             follow = _follow_from(dead, first_seen=time.time())
+            try:
+                generations = self.store.takeover_generations(
+                    follow["repo"],
+                    follow["number"],
+                    follow["head_sha"],
+                    pass_mode=follow.get("pass_mode") or "single",
+                )
+            except Exception as exc:  # noqa: BLE001 — sweep retries later
+                logger.warning(
+                    "takeover generation check for %s#%s@%s failed (%s)",
+                    follow["repo"],
+                    follow["number"],
+                    follow["head_sha"][:8],
+                    exc,
+                )
+                continue
+            if generations >= _MAX_TAKEOVER_GENERATIONS:
+                logger.warning(
+                    "takeover generation cap reached for %s#%s@%s; leaving the "
+                    "head dead-lettered until a new push or explicit review",
+                    follow["repo"],
+                    follow["number"],
+                    follow["head_sha"][:8],
+                )
+                continue
             delivery_id = _takeover_delivery_id(follow)
             try:
                 queued = self.store.enqueue_review(
