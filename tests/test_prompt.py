@@ -16,6 +16,7 @@ from engine.prompt import (
     _compute_caps,
     _truncate,
     _utf8_len,
+    _FOLLOWUP_SCOPE_INSTRUCTION,
     build_messages,
     build_messages_v15,
     build_messages_v16,
@@ -1372,10 +1373,17 @@ def test_build_messages_equivalence_and_shared_assembly():
     kw = dict(rules=rules, update_diff=ud)
     a = build_messages("t", "b", files, **kw)
     b = _build_messages_with_system(
-        SYSTEM, "t", "b", files, rules=rules, update_diff=ud
+        SYSTEM,
+        "t",
+        "b",
+        files,
+        rules=rules,
+        update_diff=ud,
+        followup_instruction=_FOLLOWUP_SCOPE_INSTRUCTION,
     )
-    # Same system, same user JSON payload (byte-identical).
-    assert a[0] == b[0] == {"role": "system", "content": SYSTEM}
+    # Same system (base + follow-up scope, #2419), same user JSON payload.
+    assert a[0] == b[0]
+    assert a[0]["content"] == SYSTEM + _FOLLOWUP_SCOPE_INSTRUCTION
     assert a[1]["content"] == b[1]["content"]
     payload = json.loads(a[1]["content"].split("\n", 1)[1])
     assert payload["update_diff"][0]["patch"] == "@@ -1 +1 @@\n+y"
@@ -1385,7 +1393,11 @@ def test_build_messages_equivalence_and_shared_assembly():
 
     for builder in (build_messages_v15, build_messages_v16):
         msgs = builder("t", "b", files, rules=rules, update_diff=ud)
-        assert json.loads(msgs[1]["content"].split("\n", 1)[1]) == payload
+        # v15/v16 have their own followup_instruction; payload differs
+        # in that field but carries the same update_diff array.
+        payload_v = json.loads(msgs[1]["content"].split("\n", 1)[1])
+        assert payload_v["update_diff"] == payload["update_diff"]
+        assert payload_v["review_rules"] == payload["review_rules"]
 
 
 def test_payload_caps_huge_single_line_patch_chars():

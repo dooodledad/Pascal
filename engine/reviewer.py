@@ -867,10 +867,12 @@ def review_pr(pr: dict, settings: Settings, *, budget=None) -> list[Comment]:
         build, kind = build_messages_checklist, "v8"
         chat_version = PROMPT_VERSION_CHECKLIST
 
+    # Every builder accepts update_diff (#2419): forwarding is no longer
+    # gated per version, so a follow-up round cannot pay for the compare
+    # fetch and then drop it (the #810/#830 dead-scoping class). The
+    # shared builder appends the neutral follow-up scope by default.
     extra = {}
-    if chat_version in ("v15", "v16", PROMPT_VERSION_CHECKLIST) and pr.get(
-        "update_diff"
-    ):
+    if pr.get("update_diff"):
         extra["update_diff"] = pr["update_diff"]
     messages = build(
         pr.get("title", ""),

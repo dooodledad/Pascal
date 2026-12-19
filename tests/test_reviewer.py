@@ -2276,3 +2276,26 @@ def test_parse_findings_v7_rejects_quote_spanning_blob_seam_1506():
     assert seam == []
     real = reviewer.parse_findings_v7(json.dumps(finding("lineA-tail")), pr)
     assert [d["evidence_quote"] for d in real] == ["lineA-tail"]
+def test_single_mode_forwards_update_diff_for_every_prompt_version(monkeypatch):
+    """Regression #2419: single-pass review_pr forwarded update_diff only
+    for v15/v16/checklist, and the v7-v14 builders had no parameter for
+    it, so a follow-up round under those versions silently dropped the
+    incremental diff (and the paid compare fetch) while v6 accepted the
+    parameter but never received it."""
+    import json as _json
+
+    seen = []
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        payload = _json.loads(messages[1]["content"].split("\n", 1)[1])
+        seen.append(payload.get("update_diff"))
+        return "[]"
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    pr = _pr()
+    pr["update_diff"] = [{"path": "a.py", "patch": "@@ -9 +10 @@\n+only-in-update"}]
+    for version in ("v6", "v7", "v8", "v9", "v11", "v12", "v14", "v15", "v16"):
+        seen.clear()
+        reviewer.review_pr(pr, _settings(prompt_version=version))
+        assert seen and seen[0], version
+        assert seen[0][0]["patch"] == "@@ -9 +10 @@\n+only-in-update", version
