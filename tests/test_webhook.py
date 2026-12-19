@@ -798,3 +798,44 @@ def test_read_only_store_reports_queue_unavailable_not_invalid_payload_1526(tmp_
         503,
         {"status": "queue_unavailable"},
     )
+
+
+def test_overlong_command_argument_rejected_not_truncated_1445(tmp_path):
+    """Regression #1445: an over-long argument was truncated to 50 chars
+    before validation, mutating the requested finding number (e.g. a
+    61-char token for #2 became #0). It must be rejected (400) rather
+    than silently altered, while a 50-char argument still queues intact."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+
+    def post(argument, comment_id):
+        payload = _comment_payload(body=f"@pascal explain {argument}", number=17)
+        payload["comment"]["id"] = comment_id
+        headers, raw = _request(
+            payload, delivery=f"arg-{comment_id}", event="issue_comment"
+        )
+        return handle_webhook(headers, raw, SECRET, store)
+
+    assert post("0" * 60 + "2", 901) == (400, {"status": "invalid_payload"})
+    assert post("0" * 60 + "1", 902) == (400, {"status": "invalid_payload"})
+    assert store.pending_commands() == []
+    ok_arg = "0" * 49 + "2"
+    assert post(ok_arg, 903) == (202, {"status": "command_queued"})
+    pending = store.pending_commands()
+    assert [cmd["argument"] for cmd in pending] == [ok_arg]
+
+
+def test_empty_command_argument_still_normalized_to_none_1445(tmp_path):
+    """Regression #1445 (Pascal review): dropping the slice must not drop
+    the empty-argument -> None normalization; a bare `@pascal explain`
+    still stores a NULL argument, not ""."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    payload = _comment_payload(body="@pascal explain", number=17)
+    payload["comment"]["id"] = 950
+    headers, raw = _request(payload, delivery="arg-empty", event="issue_comment")
+    assert handle_webhook(headers, raw, SECRET, store) == (
+        202,
+        {"status": "command_queued"},
+    )
+    pending = store.pending_commands()
+    assert len(pending) == 1
+    assert pending[0]["argument"] is None
