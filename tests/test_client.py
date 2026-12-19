@@ -1560,3 +1560,41 @@ def test_spend_details_coerces_float_token_counts_1465():
     assert details["completion_tokens"] is None
     assert details["attestation_valid"] is False
     json.dumps(details)
+
+
+def test_sdk_decode_error_not_retried_1495(tmp_path, monkeypatch):
+    """Regression #1495: a lying Content-Encoding makes the SDK raise
+    APIConnectionError wrapping a decode error; legacy retried it 18x
+    (6 Pascal attempts x 3 SDK retries). It must send once: SDK retries
+    disabled and the decode failure classified non-retryable here."""
+    monkeypatch.chdir(tmp_path)
+    store = {"n": 0, "client_kwargs": []}
+    fake_openai = types.ModuleType("openai")
+
+    class DecodingError(Exception):
+        pass
+
+    DecodingError.__name__ = "DecodingError"
+    DecodingError.__module__ = "httpx2"
+
+    class _Completions:
+        def create(self, **kwargs):
+            store["n"] += 1
+            err = ConnectionError("Connection error.")
+            err.__cause__ = DecodingError("Attempted to decode gzipped body")
+            raise err
+
+    class _FakeClient:
+        def __init__(self, **kwargs):
+            store["client_kwargs"].append(kwargs)
+            self.chat = types.SimpleNamespace(completions=_Completions())
+
+        def close(self):
+            pass
+
+    fake_openai.OpenAI = _FakeClient
+    monkeypatch.setitem(sys.modules, "openai", fake_openai)
+    with pytest.raises(Exception, match="decod"):
+        client_mod.chat([{"role": "user", "content": "hi"}], _settings(), "v1")
+    assert store["n"] == 1
+    assert store["client_kwargs"][0].get("max_retries") == 0

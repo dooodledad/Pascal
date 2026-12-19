@@ -1280,3 +1280,38 @@ def test_poll_oversized_success_body_fails_fast_1497(tmp_path, monkeypatch):
         batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=1800)
     assert reads["n"] == 1  # no re-download loop
     assert sleeps == []
+
+
+def test_http_decodes_gzipped_response_1495(monkeypatch):
+    """Regression #1495: engine.batch._http parsed the raw gzip bytes,
+    raising UnicodeDecodeError instead of returning the JSON body."""
+    import gzip
+
+    from engine import providers
+
+    payload = json.dumps({"id": "batch-1"}).encode()
+    gz = gzip.compress(payload)
+
+    class Resp:
+        status = 200
+        headers = {"Content-Encoding": "gzip"}
+
+        def __init__(self):
+            self._offset = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self, n=-1):
+            out = gz[self._offset : self._offset + n]
+            self._offset += len(out)
+            return out
+
+    monkeypatch.setattr(providers, "open_no_redirect", lambda *a, **kw: Resp())
+    assert batch._http("GET", "https://openrouter.ai/api/v1", "k", "/batches/b") == (
+        200,
+        {"id": "batch-1"},
+    )

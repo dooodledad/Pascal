@@ -13,8 +13,9 @@ from delivery.github import GitHubApp
 
 
 class _Response:
-    def __init__(self, body):
+    def __init__(self, body, headers=None):
         self.body = body if isinstance(body, bytes) else json.dumps(body).encode()
+        self.headers = headers or {}
         self._offset = 0
 
     def __enter__(self):
@@ -2187,3 +2188,21 @@ def test_github_app_directory_key_path_raises_valueerror_1500(tmp_path):
     key_dir.mkdir()
     with pytest.raises(ValueError, match="private key file could not be read"):
         GitHubApp(app_id="12345", private_key_path=key_dir)
+
+
+def test_api_json_decodes_gzipped_response_1495(tmp_path, monkeypatch):
+    """Regression #1495: GitHub _api_json must decode Content-Encoding:
+    gzip rather than failing json.loads with raw UnicodeDecodeError."""
+    import gzip
+
+    path, _ = _key_file(tmp_path)
+    payload = json.dumps({"ok": True}).encode()
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            return _Response(gzip.compress(payload), {"Content-Encoding": "gzip"})
+
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    app._opener = FakeOpener()
+    monkeypatch.setattr(app, "installation_token", lambda _installation_id: "tok")
+    assert app._api_json("GET", "/repos/o/r/pulls/1", 3) == {"ok": True}

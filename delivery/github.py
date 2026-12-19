@@ -18,6 +18,7 @@ import jwt
 
 from engine.gate import path_skipped
 from engine.git_path import unquote_git_path
+from engine.providers import decode_content_encoding
 
 from .platform import PageBoundExceeded
 
@@ -75,7 +76,9 @@ def _read_bounded(
             raise TimeoutError(
                 f"API response exceeded {timeout_s}s total read deadline"
             )
-    return b"".join(chunks)
+    headers = getattr(response, "headers", None)
+    encoding = headers.get("Content-Encoding") if headers is not None else None
+    return decode_content_encoding(b"".join(chunks), encoding, cap=cap, label="API")
 
 
 def _stripped_copy(exc: BaseException) -> BaseException:

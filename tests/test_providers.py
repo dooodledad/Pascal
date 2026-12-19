@@ -694,8 +694,9 @@ def test_full_tie_keeps_catalog_order():
 
 
 class _FakeResp:
-    def __init__(self, body):
+    def __init__(self, body, headers=None):
         self._body = body
+        self.headers = headers or {}
         self._offset = 0
 
     def read(self, size=-1):
@@ -2526,3 +2527,84 @@ def test_serialized_prompt_bound_counts_raw_utf8_not_escaped_ascii_2479():
     # Lone surrogates are handled instead of crashing the bound.
     surrogate = [{"role": "user", "content": "a\ud800b"}]
     assert providers._serialized_prompt_bound(surrogate, "test-route") > 0
+
+
+def test_read_bounded_decodes_gzip_and_typed_rejects_unknown_encoding_1495():
+    """Regression #1495: urllib readers never decoded Content-Encoding:
+    gzip, so a valid gzipped body died as a raw UnicodeDecodeError (and
+    fetch_endpoints silently degraded to []). Decode gzip with a bounded
+    output cap and raise a typed ContentEncodingError for corrupt or
+    unsupported encodings."""
+    import gzip
+
+    payload = json.dumps({"data": {"endpoints": [{"name": "p"}]}}).encode()
+
+    class Resp:
+        def __init__(self, body, headers):
+            self._body, self.headers, self._offset = body, headers, 0
+
+        def read(self, n=-1):
+            if n is None or n < 0:
+                out = self._body[self._offset :]
+                self._offset = len(self._body)
+                return out
+            out = self._body[self._offset : self._offset + n]
+            self._offset += len(out)
+            return out
+
+    gz = gzip.compress(payload)
+    assert providers.read_bounded(Resp(gz, {"Content-Encoding": "gzip"})) == payload
+    assert (
+        providers.read_bounded(Resp(payload, {"Content-Encoding": "identity"}))
+        == payload
+    )
+    # Unsupported encoding is a typed, catchable error (ValueError family).
+    with pytest.raises(providers.ContentEncodingError):
+        providers.read_bounded(Resp(payload, {"Content-Encoding": "br"}))
+    # A body that lies about gzip is rejected, never accepted as identity.
+    with pytest.raises(providers.ContentEncodingError):
+        providers.read_bounded(Resp(payload, {"Content-Encoding": "gzip"}))
+    # A gzip bomb is bounded by the decompressed cap, not held in memory.
+    bomb = gzip.compress(b"x" * 10_000)
+    with pytest.raises(ValueError, match="exceeds"):
+        providers.read_bounded(Resp(bomb, {"Content-Encoding": "gzip"}), cap=1000)
+
+
+def test_fetch_endpoints_decodes_gzipped_catalog_1495(monkeypatch):
+    """Regression #1495: a gzipped catalog used to look like a failed
+    fetch and silently return [] (unpinned/uncapped route)."""
+    import gzip
+
+    payload = json.dumps(
+        {"data": {"endpoints": [{"name": "p", "pricing": {}}]}}
+    ).encode()
+    _patch_catalog_open(
+        monkeypatch,
+        lambda *a, **kw: _FakeResp(
+            gzip.compress(payload), {"Content-Encoding": "gzip"}
+        ),
+    )
+    eps = providers.fetch_endpoints("https://openrouter.ai/api/v1", "m/x", "k")
+    assert eps == [{"name": "p", "pricing": {}}]
+
+
+def test_generation_stats_decodes_gzipped_record_1495(monkeypatch):
+    """Regression #1495: a gzipped generation record must parse, not die
+    with a raw UnicodeDecodeError."""
+    import gzip
+
+    payload = json.dumps({"data": {"id": "gen-abc", "total_cost": 0.5}}).encode()
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            return _FakeResp(gzip.compress(payload), {"Content-Encoding": "gzip"})
+
+    monkeypatch.setattr(
+        providers.urllib.request, "build_opener", lambda *_: FakeOpener()
+    )
+    stats = providers.get_generation_stats(
+        "https://openrouter.ai/api/v1", "k", "gen-abc", wait_s=0
+    )
+    from decimal import Decimal as _Decimal
+
+    assert stats["total_cost"] == _Decimal("0.5")
