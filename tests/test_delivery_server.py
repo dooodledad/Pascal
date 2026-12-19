@@ -1632,3 +1632,22 @@ def test_server_sanitizes_unverified_delivery_header_in_handler_error_log(
             assert "\x00" not in m
     finally:
         server.server_close()
+
+
+def test_dashboard_save_backup_has_sequence_guard_1547(tmp_path):
+    """Regression #1547: the save-backup handler had no ordering guard
+    (unlike load()'s loadSeq), so a slow first save overwrote a newer
+    second save's result text. Pin the saveSeq guard and in-flight
+    button disable, mirroring test_dashboard_load_has_sequence_guard."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+        _response, body = _get(server, "/")
+        html = body.decode() if isinstance(body, (bytes, bytearray)) else str(body)
+        assert "saveSeq" in html
+        assert "seq !== saveSeq" in html or "seq!==saveSeq" in html.replace(" ", "")
+        assert "button.disabled = true" in html
+        assert "button.disabled = false" in html
+    finally:
+        server.shutdown()
+        server.server_close()
