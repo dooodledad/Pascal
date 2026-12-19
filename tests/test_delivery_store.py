@@ -7645,6 +7645,35 @@ def test_known_repos_aggregation_uses_covering_indexes(tmp_path):
     )
 
 
+@pytest.mark.parametrize("literal", ["Infinity", "-Infinity", "NaN"])
+def test_recent_jobs_rejects_nonstandard_result_json_constants_1392(tmp_path, literal):
+    """Regression #1392: legacy result_json with bare Infinity/-Infinity/
+    NaN literals passed _loads_result_json and emitted invalid JSON from
+    recent_jobs. The row must read as corrupt (None) and the payload must
+    serialize strictly."""
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    job = _enqueue(store)
+    store.save_review_result(job.job_id, "marker-1", {"comments": []})
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "UPDATE review_results SET result_json = ? WHERE job_id = ?",
+            (
+                '{"comments":[{"path":"a.py","line":1,"body":"x","score":'
+                + literal
+                + "}]}",
+                job.job_id,
+            ),
+        )
+        conn.commit()
+
+    rows = store.recent_jobs(limit=1)
+    assert len(rows) == 1
+    assert rows[0]["comments"] == []
+    json.dumps(rows, allow_nan=False)
+    assert store.get_review_result(job.job_id)["result"] is None
+
+
 def test_known_repos_dedupes_across_tables_and_orders_by_newest_activity(tmp_path):
     """Regression #1810: known_repos promises distinct (repo,
     installation_id) pairs, most-recently-active first. Pin both: a pair
