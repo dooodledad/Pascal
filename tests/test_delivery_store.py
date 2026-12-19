@@ -4510,6 +4510,32 @@ def test_claim_next_rejects_non_list_dead_lettered_up_front(tmp_path):
     assert [d.job_id for d in out] == [job.job_id]
 
 
+def test_finish_rejected_after_same_token_lease_expiry_1409(tmp_path):
+    """Regression #1409: the finish() lease_until > now conjunct had no
+    coverage with the SAME token after expiry (nobody reclaimed yet).
+    An expired-lease worker must not terminate the job."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    claim = store.claim_next(worker_id="worker-a", now=100.0, lease_seconds=10.0)
+    assert claim is not None and claim.job_id == job.job_id
+
+    # Lease is now 110.0; the same token past expiry is rejected.
+    assert store.finish(job.job_id, claim.lease_token, now=110.0) is False
+    assert store.finish(job.job_id, claim.lease_token, now=120.0) is False
+    # The job is still processing and reclaimable by another worker.
+    assert (
+        store.claim_next(worker_id="worker-b", now=111.0, lease_seconds=60.0)
+        is not None
+    )
+
+    # Control: a live lease (same token, before expiry) finishes normally.
+    store2 = DeliveryStore(tmp_path / "delivery2.sqlite3")
+    job2 = _enqueue(store2, delivery_id="delivery-2")
+    c2 = store2.claim_next(worker_id="worker-c", now=100.0, lease_seconds=10.0)
+    assert c2 is not None and c2.job_id == job2.job_id
+    assert store2.finish(job2.job_id, c2.lease_token, now=105.0) is True
+
+
 def test_nonposted_result_marker_is_superseded_by_fresh_clean_save_2210(tmp_path):
     """Regression #2210: a clean review saved 'blocked' (invalid spend
     attestation) claimed the head-stable LGTM marker; the handed-on
