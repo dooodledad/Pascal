@@ -776,3 +776,25 @@ def test_truthy_non_boolean_draft_is_rejected_1528(tmp_path):
     payload["pull_request"]["draft"] = False
     headers, raw = _request(payload, delivery="delivery-ready")
     assert handle_webhook(headers, raw, SECRET, store) == (202, {"status": "queued"})
+
+
+def test_read_only_store_reports_queue_unavailable_not_invalid_payload_1526(tmp_path):
+    """Regression #1526: a read-only store makes every valid signed
+    delivery fail at enqueue/record_command with ValueError; that is a
+    server-side queue outage (503 queue_unavailable), not a malformed
+    client payload (400)."""
+    path = tmp_path / "delivery.sqlite3"
+    DeliveryStore(path)  # create the schema writable
+    store = DeliveryStore(path, read_only=True)
+    headers, raw = _request(_payload())
+    assert handle_webhook(headers, raw, SECRET, store) == (
+        503,
+        {"status": "queue_unavailable"},
+    )
+    headers, raw = _request(
+        _comment_payload(), event="issue_comment", delivery="delivery-cmd"
+    )
+    assert handle_webhook(headers, raw, SECRET, store) == (
+        503,
+        {"status": "queue_unavailable"},
+    )

@@ -343,6 +343,9 @@ def handle_webhook(
         logger.warning("webhook %s delivery_conflict", delivery_id)
         return _response(409, "delivery_conflict")
     except ValueError:
+        if getattr(store, "read_only", False):
+            logger.error("webhook %s queue_unavailable (read-only store)", delivery_id)
+            return _response(503, "queue_unavailable")
         logger.warning("webhook %s rejected: invalid_payload (enqueue)", delivery_id)
         return _response(400, "invalid_payload")
     except sqlite3.Error:
@@ -485,6 +488,9 @@ def _handle_comment_event(
             source_kind=event,
         )
     except ValueError:
+        if getattr(store, "read_only", False):
+            logger.error("webhook %s queue_unavailable (read-only store)", delivery_id)
+            return _response(503, "queue_unavailable")
         return _response(400, "invalid_payload")
     except sqlite3.Error:
         logger.error("webhook %s queue_unavailable", delivery_id, exc_info=True)
