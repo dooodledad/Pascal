@@ -1692,3 +1692,48 @@ def test_post_transfer_encoding_with_content_length_rejected_1510(tmp_path):
         assert store.recent_jobs(limit=5) == []
     finally:
         server.server_close()
+
+
+def test_get_routing_rejects_lenient_wire_paths_1413(tmp_path):
+    """Regression #1413: GET routing via urlparse accepted `;params`,
+    `#fragment`, absolute-form, and stdlib-collapsed `//` paths for the
+    same endpoint (POST already 404s those). Non-canonical wire paths
+    must 404; canonical ones (with a query string) still work."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+
+        def raw_get(target, path="/api/status"):
+            lines = [
+                f"GET {target} HTTP/1.1",
+                "Host: 127.0.0.1",
+                f"X-Pascal-Secret: {SECRET}",
+                "Connection: close",
+                "",
+                "",
+            ]
+            with socket.create_connection(("127.0.0.1", server.server_port)) as sock:
+                sock.sendall("\r\n".join(lines).encode())
+                response = b""
+                while chunk := sock.recv(4096):
+                    response += chunk
+            head, _, body = response.partition(b"\r\n\r\n")
+            return head.split(b" ", 2)[1], body
+
+        for target in (
+            "/api/status;.js",
+            "/api/status#frag",
+            "//api/status",
+            f"http://127.0.0.1:{server.server_port}/api/status",
+            "/healthz;foo",
+        ):
+            status, _body = raw_get(target)
+            assert status == b"404", (target, status)
+        status, body = raw_get("/api/status")
+        assert status == b"200" and b"routes" in body
+        status, body = raw_get("/api/history?limit=1")
+        assert status == b"200" and b"jobs" in body
+        status, _body = raw_get("/healthz?probe=1")
+        assert status == b"200"
+    finally:
+        server.server_close()

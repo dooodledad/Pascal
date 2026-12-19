@@ -750,13 +750,33 @@ def create_server(
             except (UnicodeEncodeError, TypeError):
                 return False
 
+        def _strict_request_path(self) -> str:
+            """Raw request-target path before '?' — strict GET routing (#1413).
+
+            ``urlparse`` silently drops ``;params``/``#fragment`` and
+            accepts absolute-form targets, and stdlib ``parse_request``
+            collapses a leading ``//`` — so the same GET endpoint was
+            reachable under several distinct wire paths while POST
+            compared the raw target. Anything that is not a plain
+            origin-form path normalises to "" (answered 404).
+            """
+            parts = self.requestline.split()
+            target = parts[1] if len(parts) >= 2 else ""
+            if not target.startswith("/") or target.startswith("//"):
+                return ""
+            path = target.split("?", 1)[0]
+            if ";" in path or "#" in path:
+                return ""
+            return path
+
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
-            if parsed.path == "/healthz":
+            strict_path = self._strict_request_path()
+            if strict_path == "/healthz":
                 self._send(200, {"status": "ok"})
-            elif parsed.path == "/":
+            elif strict_path == "/":
                 self._send_html(200, DASHBOARD_HTML)
-            elif parsed.path in ("/api/status", "/api/history"):
+            elif strict_path in ("/api/status", "/api/history"):
                 if not self._authorized():
                     self._send(401, {"status": "unauthorized"})
                     return
