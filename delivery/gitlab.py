@@ -40,7 +40,7 @@ from engine.prompt import PROMPT_VERSION
 from .github import MAX_CONTENT_BYTES, _NoRedirectHandler, _read_bounded
 from .platform import PageBoundExceeded
 from .store import RESERVED_DELIVERY_PREFIXES, DeliveryConflict
-from .webhook import MAX_BODY_BYTES
+from .webhook import MAX_BODY_BYTES, allowed_installations, installation_authorized
 
 logger = logging.getLogger(__name__)
 
@@ -857,6 +857,17 @@ def handle_gitlab_webhook(headers, body: bytes, secret: str, store) -> tuple[int
         or project_id <= 0
     ):
         return 400, {"status": "invalid_payload"}
+    # #1351: enforce the same deployment allowlist as the GitHub
+    # handler before any project's MR is queued/billed. The GitLab
+    # tenancy key is the project id, consistent with enqueue_review.
+    allowed = allowed_installations()
+    if not installation_authorized(allowed, project_id):
+        logger.warning(
+            "gitlab webhook %s rejected: installation_not_allowed id=%r",
+            delivery_id,
+            project_id,
+        )
+        return 403, {"status": "installation_not_allowed"}
     try:
         result = store.enqueue_review(
             delivery_id=delivery_id,
