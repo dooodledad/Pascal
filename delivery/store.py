@@ -5197,6 +5197,50 @@ class DeliveryStore:
             return []
         return [c for c in comments if isinstance(c, dict)]
 
+    def polled_review_comments(self, repo: str, number: int) -> list[dict]:
+        """Inline comments of the newest non-empty POSTED reviews (#1306).
+
+        Reaction feedback polling must match against findings from earlier
+        rounds too: a later clean APPROVE review has no comments and used
+        to shadow the PR's earlier findings. Walks the newest posted rows
+        (bounded scan) and collects the last 5 non-empty results. Explain
+        still uses latest_review_comments (single newest review).
+        """
+        self._validate_command(repo, number)
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT r.result_json FROM review_results r "
+                "JOIN review_jobs j ON j.job_id = r.job_id "
+                "WHERE j.repo = ? AND j.number = ? AND r.state = 'posted' "
+                "AND typeof(r.created_at) IN ('integer', 'real') "
+                "AND r.created_at > -9e999 AND r.created_at < 9e999 "
+                "ORDER BY r.created_at DESC LIMIT 50",
+                (repo, number),
+            ).fetchall()
+        comments: list[dict] = []
+        seen: list[dict] = []
+        non_empty = 0
+        for (raw,) in rows:
+            result = _loads_result_json(raw)
+            items = result.get("comments") if isinstance(result, dict) else None
+            if not isinstance(items, list):
+                continue
+            found = [c for c in items if isinstance(c, dict)]
+            if not found:
+                continue
+            # #2714 review: a finding that persists across rounds appears
+            # in each round's stored result — skip comments already
+            # collected (rows are newest-first, so the newest copy wins)
+            # instead of returning the same finding up to 5 times.
+            for c in found:
+                if c not in seen:
+                    seen.append(c)
+                    comments.append(c)
+            non_empty += 1
+            if non_empty >= 5:
+                break
+        return comments
+
     def known_repos(self) -> list[tuple[str, int]]:
         """Distinct (repo, installation_id) pairs ever delivered (#1772).
 
