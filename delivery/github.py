@@ -194,11 +194,20 @@ class GitHubApp:
 
     def _make_jwt(self) -> str:
         now = int(time.time())
-        return jwt.encode(
-            {"iat": now - 60, "exp": now + _JWT_TTL_S, "iss": self.app_id},
-            self._private_key,
-            algorithm="RS256",
-        )
+        try:
+            return jwt.encode(
+                {"iat": now - 60, "exp": now + _JWT_TTL_S, "iss": self.app_id},
+                self._private_key,
+                algorithm="RS256",
+            )
+        except ValueError:
+            raise
+        except (TypeError, AttributeError, jwt.exceptions.InvalidKeyError) as exc:
+            # #1498: jwt.encode raises InvalidKeyError/TypeError/AttributeError
+            # for bad keys; normalize to ValueError so the worker's terminal
+            # blocked path fires instead of burning attempts to dead-letter.
+            # Anything else keeps its existing retry semantics.
+            raise ValueError(f"GitHub App private key is not usable: {exc}") from exc
 
     def installation_token(self, installation_id: int) -> str:
         if (
