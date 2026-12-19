@@ -1127,6 +1127,24 @@ def test_payload_canonical_path_malformed_filename_defers_to_path():
     assert out[0]["path"] == file_path_key(f) == "a.py"
 
 
+def test_payload_drops_overlong_paths_and_bounds_path_chars_1661():
+    """Regression #1661: every file path was emitted verbatim with no
+    length cap, so long paths alone could dwarf the patch budget."""
+    at_cap = "a" * 497 + ".py"  # 500 bytes: kept
+    over_cap = "a" * 498 + ".py"  # 501 bytes: dropped
+    payload = build_payload_files(
+        [
+            {"path": "ok.py", "patch": "+x"},
+            {"path": at_cap, "patch": "+y"},
+            {"path": over_cap, "patch": "+z"},
+        ]
+    )
+    assert [f["path"] for f in payload] == ["ok.py", at_cap]
+    # Non-ASCII measured in UTF-8 bytes: 251 x 2-byte chars > 500.
+    cjk = "中" * 251
+    assert build_payload_files([{"path": cjk, "patch": "+x"}]) == []
+
+
 def test_payload_pathless_patched_file_dropped():
     """#152 arm: patched files with neither usable path nor filename
     are dropped from the payload (they consumed caps and could

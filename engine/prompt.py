@@ -1486,6 +1486,15 @@ Output ONLY a JSON array — no prose, no markdown fences:
 
 # ── Prompt builders ───────────────────────────────────────────────────────────
 
+# Prompt-boundary cap for the per-file `path` identity string (#1661):
+# siblings (memory path, contract source, rule paths) all cap identity
+# strings at 500 bytes, but the file path was emitted verbatim for every
+# file — at the 3000-file bound, path length alone could dwarf the whole
+# patch budget. An over-cap path is dropped (not truncated: truncation
+# breaks finding anchoring), mirroring _contracts_payload's drop-invalid
+# validation.
+MAX_PAYLOAD_PATH_CHARS = 500
+
 
 def _payload_entry(file: object) -> dict | None:
     """One file as the payload holds it, or None when it is not usable.
@@ -1512,6 +1521,10 @@ def _payload_entry(file: object) -> dict | None:
 
     path = file_path_key(file)
     if path is None:
+        return None
+    if _utf8_len(path) > MAX_PAYLOAD_PATH_CHARS:
+        # #1661: drop over-cap paths instead of letting them blow the
+        # prompt budget (truncating would break finding anchoring).
         return None
     return {
         "path": path,
