@@ -324,3 +324,30 @@ def test_draft_rules_survive_lone_surrogates(tmp_path):
     text = target.read_text(encoding="utf-8")
     assert "\ud800" not in text
     assert "bad" in text and "a" in text
+
+
+def test_draft_rules_cli_unicode_output_under_ascii_stdout_1487(tmp_path, monkeypatch):
+    """Regression #1487: printing a Unicode --out-dir path crashed
+    UnicodeEncodeError mid-run under an ascii stdout locale."""
+    import io
+    import sys
+
+    db_path = _seed(tmp_path)
+    out_dir = tmp_path / "café-drafts"
+    buf = io.BytesIO()
+    fake = io.TextIOWrapper(buf, encoding="ascii", errors="strict")
+    monkeypatch.setattr(sys, "stdout", fake)
+    rc = draft_rules.main(
+        [
+            "--db",
+            str(db_path),
+            "--repo",
+            "owner/repo",
+            "--out-dir",
+            str(out_dir),
+        ]
+    )
+    fake.flush()
+    assert rc == 0
+    assert len(list(out_dir.glob("*.md"))) == 1
+    assert "café-drafts" in buf.getvalue().decode("utf-8")
