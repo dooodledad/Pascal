@@ -1598,6 +1598,47 @@ def test_index_html_does_not_claim_dry_run_default_197():
     assert "REVIEW_DRY_RUN=true" in text
 
 
+def test_load_dotenv_export_prefix_and_inline_comments_181(tmp_path, monkeypatch):
+    """Regression #181: shell-style `export KEY=VALUE` and unquoted
+    inline ` # comment` suffixes must load cleanly; quoted values keep
+    inner # and a URL fragment's # is not a comment."""
+    monkeypatch.chdir(tmp_path)
+    for var in (
+        "FUZZ_EXPORT_MODEL",
+        "FUZZ_EXPORT_TAB",
+        "FUZZ_KEY",
+        "FUZZ_PLAIN",
+        "FUZZ_URL",
+        "FUZZ_QUOTED",
+        "FUZZ_QUOTED_COMMENT",
+        "FUZZ_NESTED_DOUBLE",
+        "FUZZ_NESTED_SINGLE",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    (tmp_path / ".env").write_text(
+        "export FUZZ_EXPORT_MODEL=export-model # laptop\n"
+        "export\tFUZZ_EXPORT_TAB=t\n"
+        "FUZZ_KEY=abc123 # laptop key\n"
+        "FUZZ_PLAIN=value#notcomment\n"
+        "FUZZ_URL=https://x.test/#frag\n"
+        'FUZZ_QUOTED="has # inside"\n'
+        "FUZZ_QUOTED_COMMENT='q' # trailing\n"
+        "FUZZ_NESTED_DOUBLE=\"'abc'\"\n"
+        "FUZZ_NESTED_SINGLE='\"abc\"'\n"
+    )
+    load_dotenv()
+    assert os.environ["FUZZ_EXPORT_MODEL"] == "export-model"
+    assert os.environ["FUZZ_EXPORT_TAB"] == "t"
+    assert os.environ["FUZZ_KEY"] == "abc123"
+    assert os.environ["FUZZ_PLAIN"] == "value#notcomment"
+    assert os.environ["FUZZ_URL"] == "https://x.test/#frag"
+    assert os.environ["FUZZ_QUOTED"] == "has # inside"
+    assert os.environ["FUZZ_QUOTED_COMMENT"] == "q"
+    # #2658 review: only the outer quote layer is removed.
+    assert os.environ["FUZZ_NESTED_DOUBLE"] == "'abc'"
+    assert os.environ["FUZZ_NESTED_SINGLE"] == '"abc"'
+
+
 def test_readme_webhook_table_lists_comment_created_and_edited():
     """Regression #2059: the webhook table documented comment commands as
     action `created` only, but delivery/webhook.py accepts `edited` too
