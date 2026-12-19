@@ -537,6 +537,14 @@ CREATE INDEX IF NOT EXISTS idx_review_jobs_claim
 -- without scanning the whole ledger or building a temp B-tree.
 CREATE INDEX IF NOT EXISTS idx_review_jobs_repo_install_updated
     ON review_jobs(repo, installation_id, updated_at);
+-- #2213: plain (non-partial) tuple lookup index for the per-head probes
+-- (enqueue_review existing-head lookup, head_leftover,
+-- has_other_prompt_version_jobs). idx_review_jobs_head is partial
+-- (WHERE received_at IS NULL), so queries that must also see spawned
+-- takeover rows cannot use it and fell back to scanning the repo's
+-- whole review_jobs history.
+CREATE INDEX IF NOT EXISTS idx_review_jobs_head_lookup
+    ON review_jobs(repo, number, head_sha, prompt_version, pass_mode);
 CREATE TABLE IF NOT EXISTS review_budgets (
     job_id                   TEXT PRIMARY KEY REFERENCES review_jobs(job_id),
     limit_usd                TEXT NOT NULL,
