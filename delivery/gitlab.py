@@ -61,7 +61,10 @@ class GitLabClient:
     ):
         if not isinstance(token, str) or not token.strip():
             raise ValueError("GitLab token is required")
-        self._token = token
+        # #2233: validation stripped surrounding whitespace but the raw
+        # token was stored, sending `PRIVATE-TOKEN: <tok>\n` in the
+        # request headers (InvalidHeader / 401). Store the trimmed form.
+        self._token = token.strip()
         self._base = base_url.rstrip("/")
         self._timeout_s = float(timeout_s)
         self._opener = urllib.request.build_opener(_NoRedirectHandler())

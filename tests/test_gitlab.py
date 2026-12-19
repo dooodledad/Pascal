@@ -59,6 +59,20 @@ def _client(routes):
     return client
 
 
+def test_gitlab_client_strips_token_before_storing_and_sending():
+    """Regression #2233: __init__ validated token.strip() but stored
+    the unstripped token, so a trailing newline (mounted secret/.env)
+    produced an invalid PRIVATE-TOKEN header."""
+    client = GitLabClient("  glpat-abc\n")
+    assert client._token == "glpat-abc"
+    opener = FakeOpener([("/user", {"ok": True})])
+    client._opener = opener
+    client._api_json("GET", "/user")
+    header = opener.requests[0].get_header("Private-token")
+    assert header == "glpat-abc"
+    assert "\n" not in header
+
+
 MR = {
     "iid": 7,
     "title": "Add thing",
