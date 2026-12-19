@@ -749,3 +749,26 @@ def test_non_ascii_signature_is_rejected_with_401(tmp_path):
         401,
         {"status": "invalid_signature"},
     )
+
+
+def test_source_comment_id_over_int64_is_nulled_and_queued_1446(tmp_path):
+    """Regression #1446: a comment id above SQLite's signed 64-bit max
+    reached record_command and raised, so the webhook returned 400 on
+    every redelivery and dropped the command forever. Overflow ids must
+    take the same NULL-and-queue path as every other invalid id."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+
+    def post(cid, delivery):
+        payload = _comment_payload()
+        payload["comment"]["id"] = cid
+        headers, raw = _request(payload, delivery=delivery, event="issue_comment")
+        return handle_webhook(headers, raw, SECRET, store)
+
+    assert post(2**63, "overflow-id") == (202, {"status": "command_queued"})
+    pending = store.pending_commands()
+    assert len(pending) == 1
+    assert pending[0]["source_comment_id"] is None
+    # Control: the largest representable id is still stored verbatim.
+    assert post(2**63 - 1, "max-id") == (202, {"status": "command_queued"})
+    pending = store.pending_commands()
+    assert any(cmd["source_comment_id"] == 2**63 - 1 for cmd in pending)

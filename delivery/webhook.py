@@ -470,7 +470,7 @@ def _handle_comment_event(
                 source_comment_id
                 if isinstance(source_comment_id, int)
                 and not isinstance(source_comment_id, bool)
-                and source_comment_id > 0
+                and 0 < source_comment_id <= 2**63 - 1
                 else None
             ),
             # #346: GitHub allocates issue-comment and review-comment ids
