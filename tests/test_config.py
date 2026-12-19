@@ -1986,3 +1986,51 @@ def test_malformed_category_thresholds_json_warns_1532(monkeypatch, caplog):
         monkeypatch.setenv("REVIEW_CATEGORY_THRESHOLDS", '{"style": 0.3}')
         assert _parse_category_thresholds() == {"style": 0.3}
         assert caplog.records == []
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "http://203.0.113.10/v1",
+        "http://example.com/v1",
+        "http://10.0.0.5:8080/v1",
+        "http://0.0.0.0:8080/v1",
+    ],
+)
+def test_review_base_url_refuses_non_loopback_http(tmp_path, monkeypatch, bad_url):
+    """Regression #1502: http:// to a non-loopback host sent the API key
+    and prompt in plaintext on the legacy SDK path; validation now
+    refuses it naming the variable while keeping loopback and
+    host.docker.internal usable over http."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("REVIEW_BASE_URL", bad_url)
+    monkeypatch.setenv("REVIEW_API_KEY", "k")
+    with pytest.raises(ValueError, match=r"REVIEW_BASE_URL must use https"):
+        Settings.from_env()
+
+    monkeypatch.delenv("REVIEW_BASE_URL", raising=False)
+    monkeypatch.delenv("REVIEW_API_KEY", raising=False)
+    monkeypatch.setenv("LOCAL_API_KEY", "local-key")
+    monkeypatch.setenv("REVIEW_MODEL", "auto")
+    monkeypatch.setenv("REVIEW_LOCAL_BASE_URL", bad_url)
+    with pytest.raises(ValueError, match=r"REVIEW_LOCAL_BASE_URL must use https"):
+        Settings.from_env()
+
+
+def test_loopback_http_base_urls_still_resolve(tmp_path, monkeypatch):
+    """Guards for #1502: loopback and the documented Docker gateway stay
+    valid over http, and https stays valid anywhere."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    for good in (
+        "http://localhost:8080/v1",
+        "http://127.0.0.1:8080/v1",
+        "http://[::1]:8080/v1",
+        "http://host.docker.internal:8080/v1",
+        "https://example.invalid/v1",
+    ):
+        monkeypatch.setenv("REVIEW_BASE_URL", good)
+        monkeypatch.setenv("REVIEW_API_KEY", "k")
+        s = Settings.from_env(model="m")
+        assert s.base_url == good

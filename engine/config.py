@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import logging.handlers
+import ipaddress
 import math
 import os
 from dataclasses import dataclass
@@ -282,7 +283,29 @@ def _validate_base_url(value: str, env_name: str) -> str:
         raise ValueError(
             f"{env_name} must be an http(s) URL with a host, got {value!r}"
         )
+    # #1502: plain http to a non-loopback host sends the API key and the
+    # prompt in cleartext on the legacy SDK path. The budgeted path already
+    # refuses such routes; refuse them here too, allowing loopback and the
+    # documented Docker host gateway (host.docker.internal).
+    if parts.scheme == "http" and not _is_loopback_host(parts.hostname):
+        raise ValueError(
+            f"{env_name} must use https for non-loopback hosts "
+            f"(plain http leaks the API key and prompt), got {value!r}"
+        )
     return value
+
+
+def _is_loopback_host(hostname: str | None) -> bool:
+    """True for localhost/loopback and the documented Docker host gateway."""
+    if not hostname:
+        return False
+    host = hostname.lower()
+    if host in ("localhost", "host.docker.internal"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 # Cost guardrail: a route whose known cheapest blended rate exceeds this is
