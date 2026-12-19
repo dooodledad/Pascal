@@ -44,6 +44,9 @@ _HEADER_DEADLINE_S = 10.0
 # half so the blocked recv unwinds and the handler can still answer
 # the existing structured 400 truncated_body.
 _BODY_DEADLINE_S = 10.0
+# Short total deadline for draining an unread request body after an
+# early error response (#1525), so close() does not send RST.
+_EARLY_DRAIN_DEADLINE_S = 0.5
 # Bounded shutdown drain for in-flight handler threads (#1665).
 # daemon_threads=True keeps stdlib block_on_close from tracking
 # handlers, so server_close() alone returns while a handler is still
@@ -791,6 +794,45 @@ def create_server(
             finally:
                 watchdog.cancel()
 
+        def _send_early(self, status: int, value: dict) -> None:
+            """Answer an early-exit path, then drain the unread body (#1525).
+
+            Closing a socket that still has unread received bytes makes
+            the kernel send RST, so a sequential send-then-read client
+            loses the generated JSON status to BrokenPipe/Reset. Shut the
+            write half so the client can read, then discard the declared
+            Content-Length under a short total deadline before the
+            handler returns. Only call this where the body was not read.
+            """
+            self._send(status, value)
+            try:
+                self.wfile.flush()
+            except OSError:
+                return
+            try:
+                self.connection.shutdown(socket.SHUT_WR)
+            except OSError:
+                return
+            raw_length = self.headers.get("Content-Length")
+            if raw_length is None or not raw_length.isdecimal() or len(raw_length) > 10:
+                return
+            remaining = int(raw_length)
+            if remaining <= 0:
+                return
+            deadline = time.monotonic() + _EARLY_DRAIN_DEADLINE_S
+            try:
+                while remaining > 0:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        break
+                    self.connection.settimeout(left)
+                    chunk = self.rfile.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+            except OSError:
+                pass
+
         def _send(self, status: int, value: dict, *, head_only: bool = False) -> None:
             try:
                 raw = json.dumps(value, separators=(",", ":")).encode("utf-8")
@@ -928,20 +970,20 @@ def create_server(
 
         def _handle_backup_model(self) -> None:
             if not self._authorized():
-                self._send(401, {"status": "unauthorized"})
+                self._send_early(401, {"status": "unauthorized"})
                 return
             # Mirror the webhook route's three-way Content-Length
             # split (#870): missing -> 411, non-decimal -> 400,
             # oversize -> 413 (this route's own 65536 limit).
             raw_length = self.headers.get("Content-Length")
             if raw_length is None:
-                self._send(411, {"status": "content_length_required"})
+                self._send_early(411, {"status": "content_length_required"})
                 return
             if not raw_length.isdecimal():
-                self._send(400, {"status": "invalid_content_length"})
+                self._send_early(400, {"status": "invalid_content_length"})
                 return
             if len(raw_length) > 10 or int(raw_length) > 65536:
-                self._send(413, {"status": "body_too_large"})
+                self._send_early(413, {"status": "body_too_large"})
                 return
             length = int(raw_length)
             body = self._read_body(length)
@@ -1020,23 +1062,23 @@ def create_server(
                 self._handle_backup_model()
                 return
             if path != WEBHOOK_PATH:
-                self._send(404, {"status": "not_found"})
+                self._send_early(404, {"status": "not_found"})
                 return
             if self._reject_ambiguous_framing():
                 return
             raw_length = self.headers.get("Content-Length")
             if raw_length is None:
-                self._send(411, {"status": "content_length_required"})
+                self._send_early(411, {"status": "content_length_required"})
                 return
             if not raw_length.isdecimal():
-                self._send(400, {"status": "invalid_content_length"})
+                self._send_early(400, {"status": "invalid_content_length"})
                 return
             if len(raw_length) > 10:
-                self._send(413, {"status": "body_too_large"})
+                self._send_early(413, {"status": "body_too_large"})
                 return
             length = int(raw_length)
             if length > MAX_BODY_BYTES:
-                self._send(413, {"status": "body_too_large"})
+                self._send_early(413, {"status": "body_too_large"})
                 return
             body = self._read_body(length)
             # Stalled sender (#453), body-deadline expiry (#1933), and
