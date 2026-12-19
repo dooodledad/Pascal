@@ -3914,6 +3914,70 @@ def test_usage_token_count_rejects_bool_negative_and_nonint():
     )
 
 
+@pytest.mark.parametrize(
+    "row",
+    [
+        {},
+        {"state": "settled"},
+        {"details": {}},
+        {"state": None, "details": {}},
+        {"state": 123, "details": {}},
+        None,
+        "garbage",
+        42,
+        {"state": "unknown", "details": {}},
+        {"state": "nonsense", "details": {}},
+    ],
+    ids=[
+        "empty-dict",
+        "missing-details",
+        "missing-state",
+        "none-state",
+        "int-state",
+        "none-row",
+        "str-row",
+        "int-row",
+        "unknown-state",
+        "nonsense-state",
+    ],
+)
+def test_cached_response_fails_closed_on_malformed_attempt_rows_1283(row):
+    """Regression #1283: non-dict/missing-key/unknown-state attempt rows
+    must fail closed with SpendAttemptUnsettled(recoverable=False),
+    never KeyError/TypeError or a fail-open None."""
+    budget = ReviewBudget(
+        ledger=_TwoAttemptLedger([row]),
+        job_id="job-1",
+        max_completion_tokens=100,
+    )
+    with pytest.raises(SpendAttemptUnsettled) as excinfo:
+        budget.cached_response()
+    assert excinfo.value.recoverable is False
+
+
+def test_cached_response_not_sent_row_continues_to_older_answer_1283():
+    """A well-formed not_sent attempt is provably unbilled: skip it and
+    recover an older valid settled answer (or None if none exists)."""
+    older = {
+        "state": "settled",
+        "details": {"attestation_valid": True, "response_content": "ok-answer"},
+    }
+    ledger = _TwoAttemptLedger(
+        [
+            older,
+            {"state": "not_sent", "details": {}},
+        ]
+    )
+    budget = ReviewBudget(ledger=ledger, job_id="job-1", max_completion_tokens=100)
+    assert budget.cached_response() == "ok-answer"
+    only_not_sent = ReviewBudget(
+        ledger=_TwoAttemptLedger([{"state": "not_sent", "details": {}}]),
+        job_id="job-1",
+        max_completion_tokens=100,
+    )
+    assert only_not_sent.cached_response() is None
+
+
 def test_budgeted_openai_http_payload_omits_temperature_for_reasoning(
     tmp_path, monkeypatch
 ):
