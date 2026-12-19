@@ -83,6 +83,31 @@ def _estimate_tokens(text: str) -> int:
 PROMPT_OVERHEAD_TOKENS = 2000
 
 
+def _normalized_patch_files(pr: object) -> list[dict]:
+    """Files with a usable string patch, or [] for any malformed shape (#1459).
+
+    review_pr_experts and review_pr_per_file both previously iterated
+    ``pr.get("files") or []`` and trusted each entry's patch/context to
+    be strings; malformed inputs crashed before the tolerant prompt
+    builder could drop them (unlike single-pass mode).
+    """
+    if not isinstance(pr, dict):
+        return []
+    raw = pr.get("files")
+    out: list[dict] = []
+    for f in raw if isinstance(raw, (list, tuple)) else []:
+        if not isinstance(f, dict):
+            continue
+        patch = f.get("patch")
+        if not isinstance(patch, str) or not patch:
+            continue
+        context = f.get("context")
+        if context is not None and not isinstance(context, str):
+            f = {**f, "context": ""}
+        out.append(f)
+    return out
+
+
 def _group_files_for_review(
     files: list[dict], max_files_per_call: int = 2, max_tokens_per_call: int = 8000
 ) -> list[list[dict]]:
@@ -98,16 +123,32 @@ def _group_files_for_review(
       reserve (never negative: a giant single file still batches
       alone rather than vanishing).
     """
-    files_with_patch = [
-        f for f in files or [] if isinstance(f, dict) and f.get("patch")
-    ]  # None tolerated (#163)
+    # #1459: malformed entries (non-dict, non-str patch/context) must be
+    # dropped here too, not only by the callers — this helper is also
+    # called directly and by tests.
+    files_with_patch = []
+    for f in files if isinstance(files, (list, tuple)) else []:
+        if not isinstance(f, dict):
+            continue
+        patch = f.get("patch")
+        if not isinstance(patch, str) or not patch:
+            continue
+        context = f.get("context")
+        if context is not None and not isinstance(context, str):
+            f = {**f, "context": ""}
+        files_with_patch.append(f)
     if not files_with_patch:
         return []
 
     content_budget = max(max_tokens_per_call - PROMPT_OVERHEAD_TOKENS, 0)
 
     def estimate_tokens(f):
-        return _estimate_tokens(f.get("patch", "") + f.get("context", ""))
+        patch = f.get("patch")
+        context = f.get("context")
+        return _estimate_tokens(
+            (patch if isinstance(patch, str) else "")
+            + (context if isinstance(context, str) else "")
+        )
 
     batches = []
     current_batch = []
@@ -924,7 +965,7 @@ def review_pr_experts(pr: dict, settings: Settings, *, budget=None) -> list[Comm
     agreement quorum, the first failure propagates instead of
     silently returning a false-clean empty review.
     """
-    files = [f for f in pr.get("files") or [] if isinstance(f, dict) and f.get("patch")]
+    files = _normalized_patch_files(pr)
     if not files:
         return []
     categories = _expert_categories(settings)
@@ -1005,9 +1046,7 @@ def review_pr_experts(pr: dict, settings: Settings, *, budget=None) -> list[Comm
 
 def review_pr_per_file(pr: dict, settings: Settings, *, budget=None) -> list[Comment]:
     """Review PR by processing files in focused batches, then union + dedupe."""
-    all_files = [
-        f for f in pr.get("files") or [] if isinstance(f, dict) and f.get("patch")
-    ]
+    all_files = _normalized_patch_files(pr)
     if not all_files:
         return []
 

@@ -2256,3 +2256,39 @@ def test_duplicate_json_keys_are_first_wins():
         }
     ]
     assert reviewer.parse_findings_v7(dup_finding, _pr()) == []
+
+
+def test_per_file_and_experts_tolerate_malformed_files_1459(monkeypatch):
+    """Regression #1459: review_pr_per_file / review_pr_experts crashed
+    raw on non-iterable files, None entries, and non-str patch/context,
+    while single-pass tolerated them. Malformed shapes must normalise to
+    no files (or valid entries only) and never raise."""
+    settings = _settings()
+    monkeypatch.setattr(reviewer, "chat", lambda *a, **k: "[]")
+    malformed_only = [
+        None,
+        "abc",
+        5,
+        [None, "x", 3],
+        [{"patch": 123}],
+        [{"patch": "@@ -1 +1 @@\n-x\n+y", "context": 5, "path": "a.py"}],
+    ]
+    for files in malformed_only:
+        pr = {"number": 1, "title": "t", "body": "", "files": files}
+        assert reviewer.review_pr_per_file(pr, settings) == [], files
+        if files is not None and not isinstance(files, int):
+            assert reviewer.review_pr_experts(pr, settings) == [], files
+    # The helper normalises a non-str context to "" and drops bad rows.
+    assert reviewer._normalized_patch_files(
+        {
+            "files": [
+                None,
+                {"patch": 123},
+                {"path": "a.py", "patch": "@@ -1 +1 @@\n-x\n+y", "context": 5},
+            ]
+        }
+    ) == [{"path": "a.py", "patch": "@@ -1 +1 @@\n-x\n+y", "context": ""}]
+    batches = reviewer._group_files_for_review(
+        [{"path": "a.py", "patch": "@@ -1 +1 @@\n-x\n+y", "context": 5}]
+    )
+    assert len(batches) == 1 and batches[0][0]["context"] == ""
