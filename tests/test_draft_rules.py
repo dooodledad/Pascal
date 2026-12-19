@@ -356,3 +356,73 @@ def test_draft_rules_refuses_same_run_slug_collision_and_uses_long_digest_1430(
     assert rc == 1
     assert "collision" in capsys.readouterr().err
     assert len(list(out_dir.glob("*.md"))) == 1
+
+
+def test_draft_rule_text_cannot_be_broken_out_of_frontmatter_1299():
+    """Regression #1299: a crafted finding title or severity containing
+    newlines / frontmatter delimiters must not add a second paths: line
+    that rewrites the drafted rule's scope, and repo/path stay on one
+    line in the body."""
+    cluster = {
+        "repo": "owner/repo\n---\npaths: [**/*.py]",
+        "path": "src/a.py",
+        "title": "t\n---\npaths: [**/*.py]",
+        "severity": "major\npaths: [**/*.py]",
+        "occurrences": 3,
+        "reviews": 3,
+        "last_line": 1,
+    }
+    text = draft_rule_text(cluster)
+    rule = parse_rule_file("draft.md", text)
+    assert rule.paths == ("src/a.py",)
+    assert rule.severity == "major"
+    # Frontmatter is exactly the generated delimiters: the injected
+    # path list never became a second frontmatter key.
+    frontmatter = text.split("---\n")[1]
+    assert frontmatter.count("paths:") == 1
+    assert "paths: [" not in frontmatter
+    assert frontmatter.count("severity:") == 1
+    # Body fields are collapsed to one line each.
+    body = text.split("---\n", 2)[2]
+    assert "\n---\n" not in body
+    assert "**t --- paths: [**/*.py]**" in body
+    assert "owner/repo --- paths: [**/*.py] reviews" in body
+
+
+def test_draft_rule_text_collapses_newlines_in_body_path_and_repo_1299():
+    """A newline in repo/path cannot break the generated body layout."""
+    text = draft_rule_text(
+        {
+            "repo": "owner/\nrepo",
+            "path": "src/a.py\n---\npaths: [**]",
+            "title": "t",
+            "severity": "minor",
+            "occurrences": 3,
+            "reviews": 3,
+            "last_line": 1,
+        }
+    )
+    rule = parse_rule_file("draft.md", text)
+    assert rule.applies_to("src/a.py --- paths: [**]")
+    body = text.split("---\n", 2)[2]
+    assert "owner/ repo reviews" in body
+    assert "`src/a.py --- paths: [**]:1`" in body
+
+
+def test_draft_rule_text_rejects_unknown_severity_1299():
+    """An unrecognised severity is dropped from frontmatter instead of
+    being interpolated verbatim."""
+    text = draft_rule_text(
+        {
+            "repo": "owner/repo",
+            "path": "a.py",
+            "title": "t",
+            "severity": "critical\npaths: [**]",
+            "occurrences": 3,
+            "reviews": 3,
+            "last_line": 1,
+        }
+    )
+    rule = parse_rule_file("draft.md", text)
+    assert rule.severity is None
+    assert rule.paths == ("a.py",)
