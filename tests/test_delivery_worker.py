@@ -2455,6 +2455,43 @@ def test_attempt_hold_blocks_the_incarnation_and_offers_the_head(tmp_path, monke
     assert attempt == "reserved"
 
 
+def test_run_held_blocks_on_done_event_without_polling_2231(tmp_path, monkeypatch):
+    """Regression #2231: _run_held polled renewed.wait(0.02) at 50 Hz.
+    It must block on a shared done event and wake as soon as the review
+    returns instead of spinning on time.monotonic()."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    claim = store.claim_next(worker_id="test", lease_seconds=1800)
+    assert claim is not None
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=True,
+        attempt_hold_s=60.0,
+    )
+
+    def slow_review(_claim, _now):
+        time.sleep(0.05)
+        return {"status": "dry_run"}
+
+    real_monotonic = time.monotonic
+    monotonic_calls = 0
+
+    def counting_monotonic():
+        nonlocal monotonic_calls
+        monotonic_calls += 1
+        return real_monotonic()
+
+    monkeypatch.setattr(worker, "_review", slow_review)
+    monkeypatch.setattr(worker_module.time, "monotonic", counting_monotonic)
+    result = worker._run_held(claim, time.time())
+    assert result == {"status": "dry_run"}
+    assert monotonic_calls < 2, monotonic_calls
+
+
 def test_run_once_recognizes_expired_handle_claim_after_budget_replace_2273(
     tmp_path, monkeypatch
 ):

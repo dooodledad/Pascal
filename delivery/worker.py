@@ -2088,13 +2088,13 @@ class DeliveryWorker:
         self._gate_claim = claim
         self._gate_lease_token = claim.lease_token
         stop_gate = threading.Event()
-        renewed = threading.Event()
+        done = threading.Event()
         # The review's own result, shared with this thread's answer so a
         # review that returned just inside the hold is never dropped.
         outcome: dict = {}
         gate = threading.Thread(
             target=self._hold_loop,
-            args=(claim, hold, stop_gate, renewed),
+            args=(claim, hold, stop_gate, done),
             daemon=True,
         )
         gate.start()
@@ -2112,17 +2112,15 @@ class DeliveryWorker:
                 # back, never swallow it or report itself as an uncaught
                 # thread exception.
                 outcome["error"] = exc
+            finally:
+                done.set()
 
         runner = threading.Thread(target=run_review, daemon=True)
         runner.start()
         # Whichever comes first: the review returns, or the hold retires
-        # the incarnation. Waiting on the hold's own event (not a join)
-        # keeps the bound even if a backend call inside it blocks.
-        deadline = time.monotonic() + hold + 60.0
-        while not outcome and not renewed.is_set():
-            if time.monotonic() >= deadline:
-                break
-            renewed.wait(0.02)
+        # the incarnation. Waiting on the shared done event avoids the
+        # old 50 Hz polling loop (#2231) and wakes immediately.
+        done.wait(timeout=hold + 60.0)
         stop_gate.set()
         if "result" in outcome or "error" in outcome:
             gate.join(timeout=1)
@@ -2184,21 +2182,21 @@ class DeliveryWorker:
         claim: JobClaim,
         hold: float,
         stop: threading.Event,
-        renewed: threading.Event,
+        done: threading.Event,
     ) -> None:
         """Enforce ATTEMPT_HOLD_S: block the incarnation and offer the head."""
-        if stop.wait(hold):
-            return
-        with self._handle_lock:
-            if self._handle_expired:
-                return
-            self._handle_expired = True
-        # Everything below can block on the store; the review thread is
-        # waiting on `renewed`, so nothing may raise past this point.
         try:
+            if stop.wait(hold):
+                return
+            with self._handle_lock:
+                if self._handle_expired:
+                    return
+                self._handle_expired = True
+            # Everything below can block on the store; the review thread is
+            # waiting on `done`, so nothing may raise past this point.
             self._retire_on_hold(claim, hold)
         finally:
-            renewed.set()
+            done.set()
 
     def _retire_on_hold(self, claim: JobClaim, hold: float) -> None:
         """Hand the head on, then retire the incarnation that ran past its hold."""
