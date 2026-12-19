@@ -798,3 +798,22 @@ def test_read_only_store_reports_queue_unavailable_not_invalid_payload_1526(tmp_
         503,
         {"status": "queue_unavailable"},
     )
+
+
+def test_ready_for_review_requeues_blocked_same_head_job_1304(tmp_path):
+    """Regression #1304: a PR queued while draft (or before it was
+    closed) and blocked when the worker reached it must be reviewable
+    again when GitHub delivers ready_for_review/reopened for the same
+    head — no new commit is needed."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    headers, raw = _request(_payload("opened"), delivery="delivery-open")
+    assert handle_webhook(headers, raw, SECRET, store) == (202, {"status": "queued"})
+    claim = store.claim_next(worker_id="w")
+    assert claim is not None
+    assert store.finish(claim.job_id, claim.lease_token, state="blocked") is True
+
+    headers, raw = _request(_payload("ready_for_review"), delivery="delivery-ready")
+    assert handle_webhook(headers, raw, SECRET, store) == (202, {"status": "duplicate"})
+    claim2 = store.claim_next(worker_id="w")
+    assert claim2 is not None and claim2.job_id == claim.job_id
+    assert claim2.attempt == 1

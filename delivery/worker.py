@@ -186,7 +186,15 @@ class _StalePullRequest(ValueError):
     blocked jobs on a transient API failure instead of preserving
     retry_later. Subclassing ValueError keeps existing handlers that
     catch the guard's old type working.
+
+    ``suppress_failure_status`` is True when the PR is simply closed or
+    draft right now (#1304): that is not a review failure, so the worker
+    must not mark the commit failed.
     """
+
+    def __init__(self, message: str, *, suppress_failure_status: bool = False):
+        super().__init__(message)
+        self.suppress_failure_status = suppress_failure_status
 
 
 def _validate_stored_limit(stored_limit) -> Decimal:
@@ -829,6 +837,9 @@ class DeliveryWorker:
         # so a timed-out join cannot let an in-flight renewal overwrite it
         # (#2228).
         self._lease_write_lock = threading.Lock()
+        # #1304: job ids blocked because the PR is closed/draft this tick
+        # must not post a failure commit status; reset per tick below.
+        self._silent_block_jobs: set[str] = set()
 
     @staticmethod
     def _validate_budget(budget_usd) -> Decimal:
@@ -2461,7 +2472,16 @@ class DeliveryWorker:
             or not isinstance(head, dict)
             or head.get("sha") != claim.head_sha
         ):
-            raise _StalePullRequest("pull request is no longer the queued open head")
+            # #1304: closed or still-draft PRs are not review failures;
+            # suppress the failure commit status for those states (an
+            # open PR whose head moved still reports a stale-head block).
+            closed_or_draft = isinstance(pull, dict) and (
+                pull.get("state") != "open" or not draft_ok
+            )
+            raise _StalePullRequest(
+                "pull request is no longer the queued open head",
+                suppress_failure_status=closed_or_draft,
+            )
         return pull
 
     def _post_review_status(
@@ -2495,7 +2515,12 @@ class DeliveryWorker:
         (retry_later, post_uncertain) leave the pending status standing.
         """
         status = result.get("status")
+        silent = claim.job_id in self._silent_block_jobs
+        self._silent_block_jobs.discard(claim.job_id)
         if status == "blocked":
+            if silent:
+                # #1304: a closed/draft PR is not a review failure.
+                return
             reason = result.get("reason")
             detail = f": {reason}" if isinstance(reason, str) and reason else ""
             self._post_review_status(claim, "failure", f"Pascal review blocked{detail}")
@@ -2579,7 +2604,9 @@ class DeliveryWorker:
             }
         try:
             pull = self._current_pr(claim)
-        except _StalePullRequest:
+        except _StalePullRequest as exc:
+            if exc.suppress_failure_status:
+                self._silent_block_jobs.add(claim.job_id)
             if not self._finish(claim, now=now, state="blocked"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {
@@ -3655,7 +3682,7 @@ class DeliveryWorker:
             }
         try:
             pull = self._current_pr(claim)
-        except _StalePullRequest:
+        except _StalePullRequest as exc:
             # A PR that is no longer the queued open head (closed, merged,
             # drafted, or the head moved) can never accept this POST: it is
             # a permanent condition, not a transient API failure. Retrying
@@ -3665,6 +3692,8 @@ class DeliveryWorker:
             self.store.block_review_result(
                 claim.job_id, marker, "PR head changed or no longer open"
             )
+            if exc.suppress_failure_status:
+                self._silent_block_jobs.add(claim.job_id)
             if not self._finish(claim, now=now, state="blocked"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {

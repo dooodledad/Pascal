@@ -9938,3 +9938,79 @@ def test_lease_seconds_and_run_once_now_huge_int_are_valueerror_1471(tmp_path):
     for bad_now in (10**400, float("inf"), "not-a-number"):
         with pytest.raises(ValueError, match="now must be a finite epoch timestamp"):
             worker.run_once(now=bad_now)
+
+
+class _StateGitHub(StatusGitHub):
+    """StatusGitHub whose PR can be closed or made draft (or ready)."""
+
+    def __init__(self, *, state="open", draft=False):
+        super().__init__()
+        self._state = state
+        self._draft = draft
+
+    def get_pull_request(self, repo, number, installation_id):
+        pull = super().get_pull_request(repo, number, installation_id)
+        pull["state"] = self._state
+        pull["draft"] = self._draft
+        return pull
+
+
+def test_worker_draft_block_posts_no_failure_and_ready_requeues_1304(
+    tmp_path, monkeypatch
+):
+    """Regression #1304: a draft PR that was queued and then blocked when
+    the worker reached it gets no failure status; the ready_for_review
+    delivery for the same head requeues it and the review then runs."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    github = _StateGitHub(draft=True)
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+    )
+
+    first = worker.run_once(worker_id="test", now=time.time())
+    assert first is not None and first["status"] == "blocked"
+    assert first["reason"] == "PR head changed or no longer open"
+    assert not any(state == "failure" for _r, _s, _i, state, _d in github.statuses)
+    assert store.claim_next(worker_id="next") is None
+
+    github._draft = False  # ready_for_review at the same head
+    ready = store.enqueue_review(
+        delivery_id="ready-for-review-1",
+        payload_sha256="b" * 64,
+        repo="owner/repo",
+        number=17,
+        head_sha="a" * 40,
+        installation_id=3,
+        prompt_version=PROMPT_VERSION,
+        requeue_blocked=True,
+    )
+    assert ready.created is False
+    second = worker.run_once(worker_id="test2", now=time.time())
+    assert second is not None and second["status"] == "posted"
+
+
+def test_worker_closed_pr_block_posts_no_failure_status_1304(tmp_path, monkeypatch):
+    """Regression #1304: a PR closed/merged before the worker reached it
+    is blocked without posting a misleading failure commit status."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    github = _StateGitHub(state="closed")
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "blocked"
+    assert not any(state == "failure" for _r, _s, _i, state, _d in github.statuses)
