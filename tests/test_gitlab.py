@@ -1619,3 +1619,21 @@ def test_gitlab_webhook_whitespace_secret_rejected_and_padded_stripped_1363(tmp_
         202,
         {"status": "queued"},
     )
+
+
+def test_gitlab_trailing_ows_token_trimmed_and_obs_fold_rejected_1412(tmp_path):
+    """Regression #1412: GitLab twin — trailing OWS on X-Gitlab-Token is
+    legal and must authenticate; an obs-folded token/event is a 400."""
+    store = DeliveryStore(tmp_path / "s.sqlite3")
+    headers, body = _gitlab_request(_mr_payload())
+    headers["X-Gitlab-Token"] = "secret "
+    assert handle_gitlab_webhook(headers, body, "secret", store) == (
+        202,
+        {"status": "queued"},
+    )
+    headers, body = _gitlab_request(_mr_payload())
+    headers["X-Gitlab-Token"] = "secret\r\n evil"
+    assert handle_gitlab_webhook(headers, body, "secret", store) == (
+        400,
+        {"status": "invalid_header"},
+    )
