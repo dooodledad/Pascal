@@ -176,8 +176,8 @@ def _normalize_placeholders(s: str) -> str:
     return re.sub(r"\{[^}]*\}", "{}", s)
 
 
-def _post_call_sites(tree: ast.AST) -> list[tuple[int, str]]:
-    """(lineno, url-head) for every POST call site in the tree.
+def _post_call_sites(tree: ast.AST) -> list[tuple[int, str, str | None]]:
+    """(lineno, url-head, write-method-or-None) for every POST call site in the tree.
 
     Structural, not textual: a Call with a "POST" literal argument
     (the codebase's `_api_json("POST", url)` / `_http("POST", ...)`
@@ -187,10 +187,11 @@ def _post_call_sites(tree: ast.AST) -> list[tuple[int, str]]:
     neither false-alarm nor hide a real site.
 
     Write sites (`_WRITE_METHODS` literals + `.put/.patch/.delete`
-    attribute calls) are reported too, tagged with their method, so
-    the write-method guardrail sees attribute-style writes — the
-    very style this scan exists to anticipate — not just literals."""
-    sites: list[tuple[int, str]] = []
+    attribute calls) are reported too, tagged with their method (the
+    third tuple element; None for plain posts), so the write-method
+    guardrail sees attribute-style writes — the very style this scan
+    exists to anticipate — not just literals."""
+    sites: list[tuple[int, str, str | None]] = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
@@ -199,6 +200,33 @@ def _post_call_sites(tree: ast.AST) -> list[tuple[int, str]]:
             for a in list(node.args) + [kw.value for kw in node.keywords]
         )
         is_post_attr = isinstance(node.func, ast.Attribute) and node.func.attr == "post"
+        # urllib implicit POST (#1654): Request(url, data=...) and
+        # urlopen(url, data=...) with NO explicit `method=` default to
+        # POST whenever data is not None, with no "POST" literal to
+        # match. A call that passes `method=` (literal or the dynamic
+        # method of an `_api_json(method, ...)` wrapper) is classified
+        # by that method: literal POST is caught by is_post_literal
+        # above, literal GET is a read, and dynamic method wrappers
+        # expose their literal method at the caller.
+        func_name = (
+            node.func.id
+            if isinstance(node.func, ast.Name)
+            else node.func.attr
+            if isinstance(node.func, ast.Attribute)
+            else None
+        )
+        is_urllib = func_name in ("Request", "urlopen")
+        post_data = False
+        if is_urllib and not any(kw.arg == "method" for kw in node.keywords):
+            for kw in node.keywords:
+                if kw.arg == "data" and not (
+                    isinstance(kw.value, ast.Constant) and kw.value.value is None
+                ):
+                    post_data = True
+            if len(node.args) >= 2 and not (
+                isinstance(node.args[1], ast.Constant) and node.args[1].value is None
+            ):
+                post_data = True
         # Sibling write shapes: .put/.patch/.delete attribute calls
         # carry no method literal, so without this they would pass
         # every guardrail (contents write, session.delete, ...).
@@ -208,14 +236,14 @@ def _post_call_sites(tree: ast.AST) -> list[tuple[int, str]]:
             and node.func.attr.upper() in _WRITE_METHODS
         ):
             write_attr = node.func.attr.upper()
-        if not (is_post_literal or is_post_attr or write_attr):
+        if not (is_post_literal or is_post_attr or write_attr or post_data):
             continue
         # The URL argument: for the method-literal shape it is the
         # first string-ish arg after the "POST" literal; for .post()
         # it is the first arg. Fail closed ("<<dynamic>>") when the
         # URL is built dynamically — an unallowlisted surprise.
         url = "<<dynamic>>"
-        if (is_post_attr or write_attr) and node.args:
+        if (is_post_attr or write_attr or post_data) and node.args:
             head = _literal_head(node.args[0])
             if head is not None:
                 url = head.split("?")[0]
@@ -927,3 +955,50 @@ def test_ci_smoke_healthz_curls_bypass_proxy():
     assert curls, "expected at least one CI smoke healthz curl"
     for line in curls:
         assert '--noproxy "127.0.0.1"' in line, line
+
+
+def test_post_scanner_catches_urllib_implicit_posts_1654():
+    """Regression #1654: Request(url, data=...) and urlopen(url, data=...)
+    default to POST with no "POST" literal; the scanner missed both."""
+    import ast as _ast
+
+    caught = _ast.parse(
+        """
+import urllib.request
+urllib.request.Request("https://x.test/items", data=b"x")
+urllib.request.Request("https://x.test/items", b"x")
+urllib.request.urlopen("https://x.test/items", data=b"x")
+Request("/a", data=b"y")
+urlopen("/b", b"y")
+"""
+    )
+    sites = _post_call_sites(caught)
+    assert len(sites) == 5, sites
+    assert all(
+        url.startswith(("https://x.test/items", "/a", "/b")) for _, url, _ in sites
+    )
+
+    # GET controls stay out of the POST set.
+    get_only = _ast.parse(
+        """
+import urllib.request
+urllib.request.Request("https://x.test/items")
+urllib.request.Request("https://x.test/items", data=None)
+urllib.request.Request("https://x.test/items", data=None, b=None)
+urllib.request.Request("https://x.test/items", data=b"x", method="GET")
+urllib.request.urlopen("https://x.test/items")
+"""
+    )
+    assert _post_call_sites(get_only) == []
+
+    # An explicit literal POST method is still caught (already by the
+    # "POST" literal arm) and dynamic-method wrappers are caller-checked.
+    with_method = _ast.parse(
+        """
+import urllib.request
+urllib.request.Request("https://x.test/items", data=b"x", method="POST")
+urllib.request.Request("/dynamic", data=payload, method=method)
+"""
+    )
+    sites2 = _post_call_sites(with_method)
+    assert [u for _, u, _ in sites2] == ["https://x.test/items"], sites2
