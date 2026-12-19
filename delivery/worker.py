@@ -914,6 +914,12 @@ class DeliveryWorker:
         # another job or this pass cannot reclaim. Only the immediate
         # recursive claim below is gated on claim is None and reclaim.
         ready = self._requeue_dead_letters(dead_lettered) if dead_lettered else set()
+        # #2485: retry wedged follow-up marks every tick, like
+        # _requeue_dead_letters, instead of only inside the unclaimed
+        # branch: a busy queue that kept returning claims otherwise
+        # stranded a head whose takeover enqueue had failed, and
+        # once=True exited without ever retrying it.
+        follow_ready = self._retry_follow_ups()
         if claim is None:
             if not reclaim:
                 return None
@@ -923,7 +929,7 @@ class DeliveryWorker:
             # again as a takeover. A head whose last attempt may still be
             # billed is held for one ramp; the others are claimed by this
             # very tick (reclaim=True), so the PR is not left waiting.
-            ready.update(self._retry_follow_ups())
+            ready.update(follow_ready)
             if ready:
                 # The head is queued again: claim it now, with the ramp
                 # left to the scan that would otherwise be behind it.
