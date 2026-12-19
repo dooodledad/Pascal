@@ -1662,3 +1662,17 @@ def test_apply_suggestions_skips_huge_int_confidence(tmp_path):
     applied = cli.apply_suggestions([huge], tmp_path, allowed_paths={"a.py"})
     assert applied == []
     assert (tmp_path / "a.py").read_text() == "x = 1\ny = 2\n"
+
+
+def test_main_fix_rejects_empty_check_command_at_parse_time_1432(monkeypatch, capsys):
+    """Regression #1432: --check-command "" was falsy in _run_fix_loop,
+    so the verification gate was silently skipped and the loop could
+    exit 0. An explicit empty command must be a parse error (exit 2)
+    before any review/apply work."""
+    called = []
+    monkeypatch.setattr(cli, "_run_fix_loop", lambda args: called.append(args) or 0)
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["--fix", "--check-command", ""])
+    assert excinfo.value.code == 2
+    assert "non-empty" in capsys.readouterr().err
+    assert called == []
