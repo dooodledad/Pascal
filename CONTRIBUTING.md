@@ -46,6 +46,10 @@ Run the full suite:
 unset PYTHONPATH && .venv/bin/python -m pytest -q
 ```
 
+Coverage is reported for `engine/` and `delivery/` (dependencies from
+`requirements-dev.txt`): add `--cov=engine --cov=delivery --cov-report=term-missing`
+to the command. CI runs the same report-only (no threshold gate yet).
+
 Key test modules:
 - `tests/test_delivery_*.py` — webhook, worker, GitHub API, payload, store
 - `tests/test_reviewer.py` — parse robustness, gate integration

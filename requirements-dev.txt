@@ -1,6 +1,8 @@
 # Development-only dependencies (tests + lint), not needed at runtime.
 -r requirements.txt
 pytest>=9.2.0
+# Coverage measurement (#1319): report-only, no threshold gate yet.
+pytest-cov>=6.0.0
 ruff==0.17.7
 # Test-only HTTP fakes (MockTransport); production uses classic httpx
 # transitively via openai (#112).

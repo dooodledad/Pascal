@@ -927,3 +927,16 @@ def test_ci_smoke_healthz_curls_bypass_proxy():
     assert curls, "expected at least one CI smoke healthz curl"
     for line in curls:
         assert '--noproxy "127.0.0.1"' in line, line
+
+
+def test_coverage_tooling_and_ci_report_1319():
+    """Regression #1319: nothing measured code coverage, so uncovered
+    lines were only found by manual mutation audits. Dev deps must
+    include pytest-cov and CI must run pytest with coverage scoped to
+    engine/ and delivery/."""
+    reqs = (ROOT / "requirements-dev.txt").read_text(encoding="utf-8")
+    assert "pytest-cov" in reqs
+    ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    test_job = ci.split("\n  test:\n", 1)[1]
+    assert "--cov=engine" in test_job
+    assert "--cov=delivery" in test_job
