@@ -1151,19 +1151,19 @@ def test_extract_refuses_a_malformed_response_object():
         batch._extract(body, "b-1", KEY)
 
 
-def test_extract_still_returns_text_and_an_empty_string():
+def test_extract_returns_text_and_rejects_an_empty_string_1536():
     assert (
         batch._extract(
             _completed_body({"choices": [{"message": {"content": "hi"}}]}), "b-1", KEY
         )
         == "hi"
     )
-    assert (
+    with pytest.raises(batch.BatchError) as exc:
         batch._extract(
             _completed_body({"choices": [{"message": {"content": ""}}]}), "b-1", KEY
         )
-        == ""
-    )
+    assert not isinstance(exc.value, batch.BatchRequestError)
+    assert "empty content" in str(exc.value)
 
 
 @pytest.mark.parametrize("results", [123, True, "wrong", {"custom_id": KEY}])
@@ -1278,3 +1278,48 @@ def test_poll_oversized_success_body_fails_fast_1497(tmp_path, monkeypatch):
         batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=1800)
     assert reads["n"] == 1  # no re-download loop
     assert sleeps == []
+
+
+def test_extract_content_filter_not_cached_claim_kept_1536(tmp_path, monkeypatch):
+    """Regression #1536: a content_filter (or other empty) answer was
+    cached as successful "", pinning false-clean [] to the key forever.
+    _extract now raises plain BatchError (claim kept), matching length."""
+    body = {
+        "choices": [
+            {
+                "finish_reason": "content_filter",
+                "message": {"content": "", "refusal": "blocked"},
+            }
+        ]
+    }
+    with pytest.raises(batch.BatchError) as exc:
+        batch._extract(_completed_body(body), "b-1", KEY)
+    assert not isinstance(exc.value, batch.BatchRequestError)
+    assert "content_filter" in str(exc.value)
+    monkeypatch.chdir(tmp_path)
+    # End-to-end: call() raises and nothing is written to the cache; claim stays.
+    _install(
+        monkeypatch,
+        [
+            _submitted("b-filter"),
+            (
+                200,
+                {
+                    "data": {
+                        "status": "completed",
+                        "results": [
+                            {
+                                "custom_id": KEY,
+                                "error": None,
+                                "response": {"status_code": 200, "body": body},
+                            }
+                        ],
+                    }
+                },
+            ),
+        ],
+    )
+    with pytest.raises(batch.BatchError, match="content_filter"):
+        batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
+    assert cache.read(KEY) is None
+    assert (tmp_path / "data" / "batch" / f"{KEY}.json").exists()
