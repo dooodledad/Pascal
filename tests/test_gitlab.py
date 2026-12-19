@@ -1545,3 +1545,25 @@ def test_create_review_changes_lookup_failure_falls_back_to_same_path():
     )
     assert seen[0]["position"]["old_path"] == "same.py"
     assert seen[0]["position"]["new_path"] == "same.py"
+
+
+def test_list_pull_files_keeps_octopus_combined_diff_hunks_1490():
+    """Regression #1490: octopus (3+-parent) combined hunks begin with
+    @@@@; the adapter only matched '@@ '/'@@@ ', erasing the patch."""
+    octopus = (
+        "diff --cc a.py\nindex 1,2,3..4\n--- a/a.py\n+++ b/a.py\n"
+        "@@@@ -1,3 -1,3 -1,3 +1,3 @@@@\n+++x\n +++x\n  y\n"
+    )
+    client = _client(
+        [
+            (
+                "/diffs",
+                [
+                    {"new_path": "a.py", "old_path": "a.py", "diff": octopus},
+                ],
+            )
+        ]
+    )
+    files = client.list_pull_files("g/p", 7, 1)
+    expected_patch = "@@@@ -1,3 -1,3 -1,3 +1,3 @@@@\n+++x\n +++x\n  y\n"
+    assert files == [{"filename": "a.py", "patch": expected_patch}]
