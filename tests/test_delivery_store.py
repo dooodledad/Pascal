@@ -6542,3 +6542,35 @@ def test_loads_spend_details_rejects_exponent_overflow_float(tmp_path):
             (job.job_id,),
         ).fetchone()[0]
     assert "Infinity" not in details and "generation_id" in details
+
+
+def test_required_number_callers_reject_none_with_value_error_1381(tmp_path):
+    """Regression #1381: _validate_command's optional parameters let
+    None leak into required-number callers — record_command raised a raw
+    sqlite3.IntegrityError and the readers silently returned empty."""
+    import pytest
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    with pytest.raises(ValueError, match="PR number must be a positive integer"):
+        store.record_command(
+            repo="o/r", number=None, installation_id=1, command="review"
+        )
+    with pytest.raises(ValueError, match="installation_id must be a positive integer"):
+        store.record_command(
+            repo="o/r", number=1, installation_id=None, command="review"
+        )
+    with pytest.raises(ValueError, match="PR number must be a positive integer"):
+        store.latest_review_comments("o/r", None)
+    with pytest.raises(ValueError, match="PR number must be a positive integer"):
+        store.previous_review_result("o/r", None, exclude_head_sha="a" * 40)
+    with pytest.raises(ValueError, match="PR number must be a positive integer"):
+        store.record_feedback(
+            repo="o/r",
+            number=None,
+            comment_id=1,
+            sentiment="positive",
+            reaction_count=1,
+        )
+    # Repo-only readers keep accepting the omitted number.
+    assert store.recent_posted_numbers("o/r", limit=5) == []
+    assert store.feedback_memory("o/r") == []
