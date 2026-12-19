@@ -57,12 +57,20 @@ def path_skipped(file, globs) -> bool:
     guard (#968/#1331): a file the repo excluded is never reviewed, so a
     diff GitHub/GitLab withheld for it must not fail the whole fetch.
     """
-    if isinstance(globs, (str, bytes, bytearray)):
+    if isinstance(globs, (str, bytes, bytearray, dict)):
         raise TypeError("globs must be a sequence of glob strings, not a string")
     if not globs or not isinstance(file, dict):
         return False
+    try:
+        items = tuple(globs)
+    except TypeError as exc:
+        # #2503: a truthy non-iterable globs (e.g. 123) escaped as a raw
+        # "'int' object is not iterable" TypeError.
+        raise TypeError("globs must be a sequence of glob strings") from exc
+    if any(not isinstance(g, str) for g in items):
+        raise TypeError("globs must be a sequence of glob strings")
     path = file_path_key(file)
-    return path is not None and any(fnmatch.fnmatch(path, g) for g in globs)
+    return path is not None and any(fnmatch.fnmatch(path, g) for g in items)
 
 
 _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
