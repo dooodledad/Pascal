@@ -2708,9 +2708,6 @@ class DeliveryWorker:
             if not self._finish(claim, now=now, state="complete"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "skipped"}
-        repo_rules, repo_contracts = self._repo_rules_and_contracts(
-            claim, pull, repo_config
-        )
         self._poll_reaction_feedback(claim)
         try:
             files = self.github.list_pull_files(
@@ -2793,6 +2790,12 @@ class DeliveryWorker:
             if not self._finish(claim, now=now, state="complete"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "skipped"}
+        # #1543: all paths were skipped, so no rules/contracts fetch was
+        # paid; for reviewed PRs fetch them here (after the skip gate)
+        # instead of before list_pull_files.
+        repo_rules, repo_contracts = self._repo_rules_and_contracts(
+            claim, pull, repo_config
+        )
         # #1218: adapters mark (never raise on) a counted file whose
         # patch the platform withheld. That state is permanent for
         # this head — block at once naming the file instead of
