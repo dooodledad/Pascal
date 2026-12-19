@@ -1911,6 +1911,85 @@ def test_early_error_responses_survive_large_unread_body_1525(tmp_path):
         server.server_close()
 
 
+def test_dashboard_auth_throttles_wrong_secret_and_recovers_after_lockout(
+    tmp_path, monkeypatch
+):
+    """Regression #1594: wrong X-Pascal-Secret guesses were unlimited at
+    line rate. After 5 consecutive failures the peer gets 429 with
+    Retry-After, exponential lockout applies, and a good secret clears
+    the counter once the lockout has expired."""
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(server_module.time, "monotonic", lambda: clock["t"])
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    env_path = tmp_path / ".env"
+    env_path.write_text("REVIEW_MODEL=model-a\n")
+    server, _thread = _serve(
+        store,
+        SECRET,
+        settings=_dashboard_settings(),
+        env_path=env_path,
+    )
+    try:
+        for _ in range(4):
+            assert _get(server, "/api/status", "wrong")[0].status == 401
+        # 5th consecutive failure crosses the threshold -> 429.
+        response, body = _get(server, "/api/status", "wrong")
+        assert response.status == 429
+        assert response.getheader("Retry-After") == "1"
+        assert json.loads(body)["status"] == "too_many_attempts"
+        # Correct secret stays locked out until the cooldown expires, and
+        # the backup-model POST is gated by the same per-peer lockout.
+        assert _get(server, "/api/status", SECRET)[0].status == 429
+        connection = http.client.HTTPConnection("127.0.0.1", server.server_port)
+        connection.request(
+            "POST",
+            "/api/backup-model",
+            json.dumps({"model": "model-b"}),
+            headers={
+                "X-Pascal-Secret": SECRET,
+                "Content-Type": "application/json",
+            },
+        )
+        post_response = connection.getresponse()
+        post_response.read()
+        connection.close()
+        assert post_response.status == 429
+        assert env_path.read_text() == "REVIEW_MODEL=model-a\n"
+
+        # After the 1s lockout, a correct secret succeeds and clears state.
+        clock["t"] += 1.01
+        assert _get(server, "/api/history", SECRET)[0].status == 200
+        assert _get(server, "/api/status", "wrong")[0].status == 401
+        # Failures 2-4 stay 401; failure 5 crosses the threshold again.
+        for _ in range(3):
+            assert _get(server, "/api/status", "wrong")[0].status == 401
+        assert _get(server, "/api/status", "wrong")[0].status == 429
+        clock["t"] += 1.01
+        # Sixth consecutive failure doubles the lockout to 2s.
+        assert _get(server, "/api/status", "wrong")[0].status == 429
+        clock["t"] += 1.5
+        assert _get(server, "/api/status", SECRET)[0].status == 429
+        clock["t"] += 0.6
+        assert _get(server, "/api/status", SECRET)[0].status == 200
+    finally:
+        server.server_close()
+
+
+def test_dashboard_auth_success_clears_failure_count(tmp_path):
+    """A successful auth resets the per-peer failure counter so unrelated
+    later typos do not accumulate into a lockout."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET, settings=_dashboard_settings())
+    try:
+        for _ in range(4):
+            assert _get(server, "/api/status", "wrong")[0].status == 401
+        assert _get(server, "/api/status", SECRET)[0].status == 200
+        for _ in range(4):
+            assert _get(server, "/api/status", "wrong")[0].status == 401
+    finally:
+        server.server_close()
+
+
 def test_pre_request_log_methods_do_not_crash_without_requestline(tmp_path, caplog):
     """Regression #816: log_error/log_message/log_request dereferenced
     self.requestline, which is unset when a socket times out before the
@@ -2137,12 +2216,18 @@ def test_dashboard_authorized_non_latin1_header_returns_false_1410(tmp_path):
     server = create_server(store=store, secret=SECRET, port=0)
     try:
         handler_cls = server.RequestHandlerClass
-        bad = types.SimpleNamespace(headers={"X-Pascal-Secret": "\u0100"})
+        # #1594: _authorized also consults the per-peer throttle.
+        throttle = {
+            "_auth_remaining": lambda: 0.0,
+            "_clear_auth_failures": lambda: None,
+            "_record_auth_failure": lambda: None,
+        }
+        bad = types.SimpleNamespace(headers={"X-Pascal-Secret": "\u0100"}, **throttle)
         assert handler_cls._authorized(bad) is False
         # Control: the real secret still authenticates.
-        good = types.SimpleNamespace(headers={"X-Pascal-Secret": SECRET})
+        good = types.SimpleNamespace(headers={"X-Pascal-Secret": SECRET}, **throttle)
         assert handler_cls._authorized(good) is True
-        missing = types.SimpleNamespace(headers={})
+        missing = types.SimpleNamespace(headers={}, **throttle)
         assert handler_cls._authorized(missing) is False
     finally:
         server.server_close()
