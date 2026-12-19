@@ -5501,6 +5501,12 @@ class DeliveryStore:
                 # check rejected it.
                 if amount.adjusted() < -1000 or _money_text(amount) != actual:
                     continue
+                # #1390: a finite but exponent-huge amount (1e10000000)
+                # passed the #992 shape checks then overflowed the
+                # accumulation (decimal.Overflow / TypeError) and killed
+                # the whole metrics read. Bound the magnitude.
+                if amount != 0 and amount.adjusted() > 308:
+                    continue
                 total_cost += amount
                 # #1463: non-str repo rows still count toward the global
                 # and per-day totals; only per-repo attribution skips.
