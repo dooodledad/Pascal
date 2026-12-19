@@ -1692,3 +1692,31 @@ def test_post_transfer_encoding_with_content_length_rejected_1510(tmp_path):
         assert store.recent_jobs(limit=5) == []
     finally:
         server.server_close()
+
+
+def test_main_startup_error_paths_exit_cleanly_naming_variable_438(
+    tmp_path, monkeypatch
+):
+    """Regression #438: missing secret, non-integer port and bad platform
+    must raise SystemExit with operator-facing messages, not tracebacks."""
+    import pytest
+
+    from delivery import server as server_mod
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("GITHUB_WEBHOOK_SECRET", raising=False)
+    monkeypatch.delenv("GITHUB_WEBHOOK_PORT", raising=False)
+    monkeypatch.delenv("PASCAL_PLATFORM", raising=False)
+
+    with pytest.raises(SystemExit, match="GITHUB_WEBHOOK_SECRET is required"):
+        server_mod.main([])
+
+    monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", "s")
+    monkeypatch.setenv("GITHUB_WEBHOOK_PORT", "abc")
+    with pytest.raises(SystemExit, match="GITHUB_WEBHOOK_PORT must be an integer"):
+        server_mod.main([])
+
+    monkeypatch.setenv("GITHUB_WEBHOOK_PORT", "9999")
+    monkeypatch.setenv("PASCAL_PLATFORM", "bitbucket")
+    with pytest.raises(SystemExit, match="PASCAL_PLATFORM must be"):
+        server_mod.main([])
