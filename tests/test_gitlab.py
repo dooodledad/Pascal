@@ -1602,3 +1602,26 @@ def test_create_review_changes_lookup_failure_falls_back_to_same_path():
     )
     assert seen[0]["position"]["old_path"] == "same.py"
     assert seen[0]["position"]["new_path"] == "same.py"
+
+
+def test_get_pull_request_draft_fallback_and_precedence_436():
+    """Regression #436: an old-shape MR payload with no `draft` key but
+    `work_in_progress: true` must normalize as draft; any truthy draft
+    signal wins (fail-safe, mirrors #1630)."""
+    mr = dict(MR)
+    mr.pop("draft", None)
+    mr["work_in_progress"] = True
+    client = _client([("/merge_requests/7", mr)])
+    assert client.get_pull_request("group/sub/proj", 7, 99)["draft"] is True
+
+    explicit = dict(MR)
+    explicit["draft"] = False
+    explicit["work_in_progress"] = True
+    client2 = _client([("/merge_requests/7", explicit)])
+    assert client2.get_pull_request("group/sub/proj", 7, 99)["draft"] is True
+
+    neither = dict(MR)
+    neither.pop("draft", None)
+    neither["work_in_progress"] = False
+    client3 = _client([("/merge_requests/7", neither)])
+    assert client3.get_pull_request("group/sub/proj", 7, 99)["draft"] is False
