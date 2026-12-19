@@ -1803,6 +1803,32 @@ def test_retry_backoff_clamps_a_stale_now_to_the_wall_clock(tmp_path):
     assert store.claim_next(worker_id="next", now=time.time() + 61) is not None
 
 
+@pytest.mark.parametrize("bad_attempt", [2.0, -10])
+def test_shorten_lease_handles_corrupt_attempt_without_raising(tmp_path, bad_attempt):
+    """Regression #2238: a REAL or negative claim.attempt made the step
+    lookup raise TypeError/IndexError outside the guarded block, which
+    escaped the worker's error handler and killed the loop. It must
+    swallow the bad shape and still schedule the retry backoff."""
+    from dataclasses import replace
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    claim = replace(
+        store.claim_next(worker_id="test", lease_seconds=1800), attempt=bad_attempt
+    )
+    now = time.time()
+    worker._shorten_lease(claim, now=now)
+    assert store.claim_next(worker_id="next", now=now + 30) is None
+    assert store.claim_next(worker_id="next", now=now + 61) is not None
+
+
 def test_worker_applies_repo_config_and_rules_from_base_sha(tmp_path, monkeypatch):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     _job(store)

@@ -1713,9 +1713,17 @@ class DeliveryWorker:
         of the whole lease. A renewal failure is logged and the full
         lease still applies (the claim scan recovers it eventually).
         """
-        step = min(claim.attempt, len(_RETRY_DELAYS_S)) - 1
-        delay = min(_RETRY_DELAYS_S[step], self.lease_seconds)
         try:
+            # #2238: claim.attempt comes from the raw SQLite
+            # attempt_count cell and may be a REAL or negative value;
+            # normalize it inside the guarded block so a corrupt row
+            # leaves the full lease in place instead of raising out of
+            # the worker's error handler and killing the loop.
+            attempt = claim.attempt
+            if not isinstance(attempt, int) or isinstance(attempt, bool):
+                attempt = 1
+            step = max(0, min(attempt, len(_RETRY_DELAYS_S)) - 1)
+            delay = min(_RETRY_DELAYS_S[step], self.lease_seconds)
             self.store.renew_lease(
                 claim.job_id,
                 claim.lease_token,
