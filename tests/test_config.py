@@ -2036,3 +2036,13 @@ def test_settings_str_and_bool_fields_are_typed_and_stripped_1472(
     monkeypatch.delenv("NVIDIA_API_KEY", raising=False)
     kilo = Settings.from_env(model="muse-ember-1.1:free")
     assert kilo.api_key == ""
+
+
+def test_env_positive_int_oversized_digits_raises_named_error_2504(monkeypatch):
+    """Regression #2504: >4300 digits escaped as CPython's digit-limit
+    ValueError naming no variable; it must be the documented named error."""
+    from engine.config import _env_positive_int
+
+    monkeypatch.setenv("X_LIMIT", "9" * 4301)
+    with pytest.raises(ValueError, match="X_LIMIT must be a positive integer"):
+        _env_positive_int("X_LIMIT", 5)

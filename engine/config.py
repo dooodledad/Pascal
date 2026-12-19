@@ -251,7 +251,12 @@ def _env_positive_int(name: str, default: int) -> int:
     # configured count.
     if not (stripped.isascii() and stripped.isdecimal()):
         raise ValueError(f"{name} must be a positive integer, got {raw!r}")
-    value = int(stripped)
+    try:
+        value = int(stripped)
+    except ValueError as exc:
+        # #2504: CPython's 4300-digit int() limit raised its raw
+        # interpreter error instead of the named validation error.
+        raise ValueError(f"{name} must be a positive integer, got {raw!r}") from exc
     if value <= 0:
         raise ValueError(f"{name} must be a positive integer, got {raw!r}")
     return value
