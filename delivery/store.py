@@ -257,12 +257,28 @@ def _loads_spend_details(raw) -> dict:
         # merge re-dump with allow_nan=False then raises on every
         # attempt — the row could never self-heal (#2400).
         parsed = json.loads(raw, parse_float=_finite_json_float)
+        # #1375: json.loads still accepts literal Infinity/-Infinity/NaN
+        # at any nesting depth; sanitize the whole tree so the worker's
+        # attestation copy and the settle/record merge re-dump can never
+        # crash on a nested non-finite float. Over-deep input degrades
+        # to {} like any other corrupt row.
+        return _sanitize_spend_value(parsed) if isinstance(parsed, dict) else {}
     except (TypeError, ValueError, RecursionError):
         # RecursionError (#1245): json.loads on deeply-nested JSON
         # raises it (a RuntimeError, not a ValueError) — same tolerant
         # {} here so one pathological row cannot wedge spend reads.
         return {}
-    return parsed if isinstance(parsed, dict) else {}
+
+
+def _sanitize_spend_value(value):
+    """Depth-safe copy with non-finite floats replaced by None (#1375)."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {key: _sanitize_spend_value(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_spend_value(item) for item in value]
+    return value
 
 
 def _finite_json_float(text: str) -> float:
