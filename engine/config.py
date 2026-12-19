@@ -12,6 +12,7 @@ import logging
 import logging.handlers
 import math
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
@@ -672,6 +673,9 @@ def load_dotenv(path: str | Path = ".env", *, install_dir: bool = False) -> None
             continue
         key, _, value = line.partition("=")
         key = key.strip()
+        # #181: accept shell-style `export KEY=VALUE` lines.
+        if key.startswith("export") and len(key) > 6 and key[6].isspace():
+            key = key[6:].strip()
         if not key:
             # Empty-key junk (`=orphan`): same class as the blank/
             # comment lines skipped above. setdefault("", ...) would
@@ -679,6 +683,23 @@ def load_dotenv(path: str | Path = ".env", *, install_dir: bool = False) -> None
             # file (#451).
             continue
         value = value.strip()
+        # #181: strip an inline ` # comment` from unquoted values (the
+        # comment marker must follow whitespace, so a URL fragment or
+        # value like `a#b` is untouched). Quoted values keep their
+        # content and may also carry a trailing comment.
+        quoted = False
+        if value[:1] in ('"', "'"):
+            quote_char = value[0]
+            close = value.find(quote_char, 1)
+            if close != -1:
+                rest = value[close + 1 :].strip()
+                if rest == "" or rest.startswith("#"):
+                    value = value[1:close]
+                    quoted = True
+        if not quoted:
+            comment = re.search(r"\s+#", value)
+            if comment is not None:
+                value = value[: comment.start()].rstrip()
         # Strip only a matched pair of surrounding quotes (#984):
         # .strip('"').strip("'") independently ate trailing/leading
         # quotes of partially-quoted values like
