@@ -111,11 +111,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.format == "csv":
         # #1578: an ASCII stdout (PYTHONIOENCODING=ascii / LC_ALL=C)
         # crashed with UnicodeEncodeError mid-CSV on a non-ASCII repo
-        # name. Escape unencodable characters like the JSON arm does.
+        # name. Escape unencodable characters like the JSON arm does —
+        # and restore the process-wide handler afterwards (#2418): the
+        # swap must not leak into later stdout writes of this process.
+        prev_errors = getattr(sys.stdout, "errors", None)
         try:
             sys.stdout.reconfigure(errors="backslashreplace")
         except (AttributeError, ValueError):
-            pass
+            prev_errors = None
         writer = csv.DictWriter(
             sys.stdout,
             fieldnames=[
@@ -132,8 +135,15 @@ def main(argv: list[str] | None = None) -> int:
                 "cost_usd",
             ],
         )
-        writer.writeheader()
-        writer.writerows(_csv_rows(metrics))
+        try:
+            writer.writeheader()
+            writer.writerows(_csv_rows(metrics))
+        finally:
+            if prev_errors is not None:
+                try:
+                    sys.stdout.reconfigure(errors=prev_errors)
+                except (AttributeError, ValueError):
+                    pass
     else:
         metrics["generated_at"] = time.time()
         if since is not None:
