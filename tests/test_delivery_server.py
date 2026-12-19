@@ -1632,3 +1632,37 @@ def test_server_sanitizes_unverified_delivery_header_in_handler_error_log(
             assert "\x00" not in m
     finally:
         server.server_close()
+
+
+def test_send_handlers_swallow_write_timeout_error_1383(tmp_path):
+    """Regression #1383: _send/_send_html caught only ConnectionError,
+    so a socket-write TimeoutError (OSError sibling, not a
+    ConnectionError subclass) on a stalled peer escaped raw."""
+    from types import SimpleNamespace
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+        handler_cls = server.RequestHandlerClass
+        for method, args in (
+            ("_send", (200, {"status": "ok"})),
+            ("_send_html", (200, "<html></html>")),
+        ):
+            for attr in ("send_response", "send_header", "end_headers"):
+                setattr(
+                    handler_cls,
+                    attr if attr == "_orig" else attr,
+                    getattr(handler_cls, attr),
+                )
+            handler = object.__new__(handler_cls)
+
+            def raise_timeout(*_a, **_k):
+                raise TimeoutError("write timed out")
+
+            handler.send_response = raise_timeout
+            handler.send_header = lambda *a, **k: None
+            handler.end_headers = lambda *a, **k: None
+            handler.wfile = SimpleNamespace(write=raise_timeout)
+            getattr(handler, method)(*args)  # must not raise
+    finally:
+        server.server_close()
