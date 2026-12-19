@@ -1128,6 +1128,12 @@ def select_target(
     cached answer must never be discarded because today's price is high
     — the cap gates the actual RPC (``check_rate``) in client._call_route.
     """
+    # #1355: a bare-string models argument used to iterate char-by-char
+    # (one catalog fetch per character, then a silent unpinned fallback);
+    # None crashed raw instead of returning the documented None.
+    if models is None:
+        return None
+    _check_provider_sequence(models, "models")
     refs = list(dict.fromkeys(str(m).strip() for m in models if str(m or "").strip()))
     if not refs:
         return None
