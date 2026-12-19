@@ -74,7 +74,10 @@ def _serialize_comments(comments: list[Comment]) -> str:
         row["line"] = _bounded_number(row.get("line"))
         row["confidence"] = _bounded_number(row.get("confidence"))
         rows.append(row)
-    return json.dumps(rows, ensure_ascii=False, indent=2, allow_nan=False)
+    # #1367: ensure_ascii=False emitted raw lone surrogates (legitimate
+    # JSON \ud800 escapes from model output), and print() then crashed
+    # with UnicodeEncodeError. Escaped ASCII is always encodable.
+    return json.dumps(rows, indent=2, allow_nan=False)
 
 
 @quiet_broken_pipe
