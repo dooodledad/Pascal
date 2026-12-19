@@ -16,6 +16,7 @@ from engine.prompt import (
     _compute_caps,
     _truncate,
     _utf8_len,
+    _FOLLOWUP_SCOPE_INSTRUCTION,
     build_messages,
     build_messages_v15,
     build_messages_v16,
@@ -1580,20 +1581,50 @@ def test_build_messages_equivalence_and_shared_assembly():
     kw = dict(rules=rules, update_diff=ud)
     a = build_messages("t", "b", files, **kw)
     b = _build_messages_with_system(
-        SYSTEM, "t", "b", files, rules=rules, update_diff=ud
+        SYSTEM,
+        "t",
+        "b",
+        files,
+        rules=rules,
+        update_diff=ud,
+        followup_instruction=_FOLLOWUP_SCOPE_INSTRUCTION,
     )
-    # Same system, same user JSON payload (byte-identical).
-    assert a[0] == b[0] == {"role": "system", "content": SYSTEM}
+    # Same system (base + follow-up scope, #2419), same user JSON payload.
+    assert a[0] == b[0]
+    assert a[0]["content"] == SYSTEM + _FOLLOWUP_SCOPE_INSTRUCTION
     assert a[1]["content"] == b[1]["content"]
     payload = json.loads(a[1]["content"].split("\n", 1)[1])
     assert payload["update_diff"][0]["patch"] == "@@ -1 +1 @@\n+y"
     assert payload["review_rules"] == [{"source": "r.md", "text": "be nice"}]
-    # v15/v16 still route through the same payload (system swapped).
-    from engine.prompt import build_messages_v15, build_messages_v16
+    # #2419: no update_diff must leave the base system prompt unchanged.
+    base = build_messages("t", "b", files, rules=rules)
+    assert base[0] == {"role": "system", "content": SYSTEM}
+    # v15/v16 still route through the same payload (system swapped);
+    # compare the whole payload, not just two keys, so drift in files/
+    # memory/contracts/caps is still detected.
+    from engine.prompt import (
+        SYSTEM_V15,
+        SYSTEM_V16,
+        _FOLLOWUP_INTENT_INSTRUCTION,
+        _FOLLOWUP_SUMMARY_INSTRUCTION,
+        build_messages_v15,
+        build_messages_v16,
+    )
 
-    for builder in (build_messages_v15, build_messages_v16):
+    cases = (
+        (build_messages_v15, SYSTEM_V15, _FOLLOWUP_SUMMARY_INSTRUCTION),
+        (build_messages_v16, SYSTEM_V16, _FOLLOWUP_INTENT_INSTRUCTION),
+    )
+    for builder, base_system, instruction in cases:
         msgs = builder("t", "b", files, rules=rules, update_diff=ud)
-        assert json.loads(msgs[1]["content"].split("\n", 1)[1]) == payload
+        payload_v = json.loads(msgs[1]["content"].split("\n", 1)[1])
+        assert payload_v == payload, builder
+        assert msgs[0]["content"] == base_system + instruction, builder
+        # No update_diff: the base system prompt is unchanged, exactly as
+        # before #2419. The shared builder appends the instruction only
+        # when an update_diff entry actually reaches the payload.
+        no_diff = builder("t", "b", files, rules=rules)
+        assert no_diff[0] == {"role": "system", "content": base_system}, builder
 
 
 def test_payload_caps_huge_single_line_patch_chars():
