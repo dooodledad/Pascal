@@ -6432,3 +6432,43 @@ def test_recent_posted_numbers_skips_corrupt_text_number(tmp_path):
     # The fallback (SQL) path (limit >= walk_limit) filters the corrupt
     # number IN the query and returns the same int-only contract.
     assert store.recent_posted_numbers("owner/repo", limit=300) == [3, 1]
+
+
+def test_loads_spend_details_rejects_exponent_overflow_float(tmp_path):
+    """Regression #2400: 1e999 parsed to inf, and the settle/record merge
+    re-dumps with allow_nan=False, raising ValueError on every attempt so
+    the row could never self-heal."""
+    from decimal import Decimal
+
+    from delivery.store import _loads_spend_details
+
+    assert _loads_spend_details('{"cost": 1e999}') == {}
+    assert _loads_spend_details('{"cost": 1.5, "gen": "g1"}') == {
+        "cost": 1.5,
+        "gen": "g1",
+    }
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    job = _enqueue(store)
+    store.set_review_budget(job.job_id, "0.50")
+    assert store.reserve_attempt(job.job_id, "a1", "0.01") is True
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "UPDATE spend_attempts SET details_json = '{\"cost\": 1e999}' "
+            "WHERE job_id = ? AND attempt_id = 'a1'",
+            (job.job_id,),
+        )
+        conn.commit()
+    assert (
+        store.settle_attempt(
+            job.job_id, "a1", Decimal("0.01"), details={"generation_id": "g1"}
+        )
+        is True
+    )
+    with sqlite3.connect(path) as conn:
+        details = conn.execute(
+            "SELECT details_json FROM spend_attempts WHERE job_id = ? "
+            "AND attempt_id = 'a1'",
+            (job.job_id,),
+        ).fetchone()[0]
+    assert "Infinity" not in details and "generation_id" in details
