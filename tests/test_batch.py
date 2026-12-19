@@ -1184,3 +1184,33 @@ def test_call_rejects_non_str_provider_only_elements(tmp_path, monkeypatch, bad_
     with pytest.raises(TypeError, match="provider_only elements must be strings"):
         batch.call(OR, "test-key", "m/x", KEY, BODY, provider_only=bad_pin)
     assert not (tmp_path / "data" / "batch" / f"{KEY}.json").exists()
+
+
+def test_reconcile_skips_claim_with_non_string_owner_1352(tmp_path, monkeypatch):
+    """Regression #1352: a shallow claim with a non-str owner raised raw
+    AttributeError on owner.split and aborted the entire reconcile pass,
+    leaving later completed batches unfiled forever."""
+    monkeypatch.chdir(tmp_path)
+    ledger = tmp_path / "data" / "batch"
+    ledger.mkdir(parents=True)
+    (ledger / "aaa.json").write_text(
+        json.dumps({"custom_id": "aaa", "batch_id": "b-bad", "owner": 123})
+    )
+    (ledger / "bbb.json").write_text(
+        json.dumps({"custom_id": "bbb", "batch_id": "b-good", "owner": f"{OR}|m"})
+    )
+    calls = []
+
+    def fake_http(method, base_url, api_key, path, body=None):
+        calls.append(path)
+        if path == "/batches/b-good":
+            return 200, {"status": "completed", "output": []}
+        raise AssertionError(f"unexpected call for poison claim: {path}")
+
+    monkeypatch.setattr(batch, "_http", fake_http)
+    monkeypatch.setattr(batch, "_extract", lambda body, bid, key: "answer")
+    monkeypatch.setattr(batch, "_clear", lambda key: (ledger / f"{key}.json").unlink())
+    assert batch.reconcile(OR, "k") == ["bbb"]
+    assert calls == ["/batches/b-good"]
+    assert cache.read("bbb") == "answer"
+    assert (ledger / "aaa.json").exists()
