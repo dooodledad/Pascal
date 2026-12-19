@@ -2349,3 +2349,36 @@ def test_bool_env_switches_strip_and_reject_unrecognised_288(
     monkeypatch.setenv(name, "tru")
     with pytest.raises(ValueError, match=name):
         Settings.from_env()
+
+
+def test_review_category_thresholds_env_reaches_settings_and_gate_432(monkeypatch):
+    """Regression #432: pin REVIEW_CATEGORY_THRESHOLDS parsing through
+    Settings.from_env into the gate so a raised per-category bar applies."""
+    from engine.gate import passes_gate
+    from engine.schema import Comment
+
+    monkeypatch.setenv("REVIEW_CATEGORY_THRESHOLDS", '{"correctness": 0.99}')
+    settings = Settings.from_env()
+    assert settings.category_thresholds == {"correctness": 0.99}
+
+    comment = Comment(
+        path="a.py",
+        line=1,
+        severity="major",
+        category="correctness",
+        title="t",
+        body="b",
+        confidence=0.8,
+    )
+    assert (
+        passes_gate(
+            comment,
+            min_confidence=0.1,
+            allow_nits=True,
+            category_thresholds=settings.category_thresholds,
+        )
+        is False
+    )
+    # Without the env var no category bar is configured.
+    monkeypatch.delenv("REVIEW_CATEGORY_THRESHOLDS", raising=False)
+    assert Settings.from_env().category_thresholds is None
