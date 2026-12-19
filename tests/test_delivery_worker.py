@@ -9450,3 +9450,73 @@ def test_takeover_delivery_id_falls_back_to_digest_when_too_long(tmp_path):
         ]
     assert max(map(len, ids)) <= 128
     assert any(d.startswith("takeover:") for d in ids)
+
+
+def test_429_rearm_transient_store_error_reverts_posting_not_false_block_1564(
+    tmp_path, monkeypatch
+):
+    """Regression #1564: a transient sqlite3 lock during the 429 rearm
+    escaped into retry_later with the result still `posting`, so a later
+    reclaim falsely blocked the definitively-unposted review. The worker
+    must revert posting -> ready and return retry_later."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    reverts = []
+
+    class FlakyRearmStore(DeliveryStore):
+        def rearm_review_post(self, *args, **kwargs):
+            raise sqlite3.OperationalError("database is locked")
+
+        def revert_review_post(self, job_id, marker, lease_token):
+            reverts.append((job_id, marker, lease_token))
+            return super().revert_review_post(job_id, marker, lease_token)
+
+    store = FlakyRearmStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+
+    class RateLimitedGitHub(FakeGitHub):
+        def create_review(
+            self,
+            repo,
+            number,
+            installation_id,
+            *,
+            commit_id,
+            body,
+            comments,
+            event="COMMENT",
+        ) -> int:
+            self.create_count += 1
+            headers = Message()
+            headers["Retry-After"] = "1"
+            raise HTTPError(
+                "https://api.github.com/reviews",
+                429,
+                "rate limited",
+                headers,
+                None,
+            )
+
+    github = RateLimitedGitHub()
+    monkeypatch.setattr(
+        "delivery.worker.review_pr", lambda *a, **k: _fake_review(store)(*a, **k)
+    )
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+        lease_seconds=10,
+    )
+    now = time.time()
+    result = worker.run_once(worker_id="first", now=now)
+    assert result == {"job_id": job.job_id, "status": "retry_later"}
+    assert len(reverts) == 1 and reverts[0][0] == job.job_id
+    assert store.get_review_result(job.job_id)["state"] == "ready"
+    # A later reclaim (lease expired) resumes the ready result instead of
+    # being blocked as an uncertain POST.
+    second = worker.run_once(worker_id="second", now=now + 11)
+    assert second is not None and second["status"] == "retry_later"
+    assert store.get_review_result(job.job_id)["state"] == "ready"
