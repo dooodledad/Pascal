@@ -2431,3 +2431,21 @@ def test_estimate_prompt_tokens_parts_count_utf8_bytes_2401():
     assert (
         providers.estimate_prompt_tokens([{"role": "user", "content": parts}]) == 3010
     )
+
+
+def test_select_target_rejects_string_models_and_handles_none_1355(monkeypatch):
+    """Regression #1355: models as a bare string was iterated
+    char-by-char (burning one catalog fetch per character, then failing
+    open to unpinned); None crashed raw instead of returning None."""
+    import pytest
+
+    fetches = []
+    monkeypatch.setattr(
+        providers,
+        "fetch_endpoints",
+        lambda base, model, key: (fetches.append(model), [])[1],
+    )
+    with pytest.raises(TypeError, match="models must be a sequence"):
+        providers.select_target("https://openrouter.ai/api/v1", "m/x", "k")
+    assert fetches == []
+    assert providers.select_target("https://openrouter.ai/api/v1", None, "k") is None
