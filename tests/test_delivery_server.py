@@ -1692,3 +1692,53 @@ def test_post_transfer_encoding_with_content_length_rejected_1510(tmp_path):
         assert store.recent_jobs(limit=5) == []
     finally:
         server.server_close()
+
+
+def test_create_server_normalizes_and_validates_platform_1361(tmp_path):
+    """Regression #1361: create_server(platform=...) silently routed any
+    non-exact-'gitlab' value (e.g. 'GitLab', ' gitlab ') to the GitHub
+    handler. Normalize str values like main() and reject anything not
+    github/gitlab with ValueError."""
+    import pytest
+
+    from delivery.server import create_server
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    for bad in ("bitbucket", "", "  ", None, 3):
+        with pytest.raises(ValueError, match="platform"):
+            create_server(store=store, secret=SECRET, port=0, platform=bad)
+
+    server, _thread = _serve(store, SECRET, platform=" GitLab ")
+    try:
+        payload = {
+            "object_kind": "merge_request",
+            "project": {"id": 42, "path_with_namespace": "group/proj"},
+            "object_attributes": {
+                "iid": 7,
+                "action": "open",
+                "draft": False,
+                "diff_refs": {"head_sha": "a" * 40, "base_sha": "b" * 40},
+            },
+        }
+        body = json.dumps(payload).encode()
+        request = (
+            "POST /github/webhook HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            "X-Gitlab-Token: webhook-secret-for-tests\r\n"
+            "X-Gitlab-Event-UUID: evt-1361\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+        ).encode() + body
+        with socket.create_connection(("127.0.0.1", server.server_port)) as sock:
+            sock.settimeout(5)
+            sock.sendall(request)
+            sock.shutdown(socket.SHUT_WR)
+            data = b""
+            while chunk := sock.recv(4096):
+                data += chunk
+        head, _, resp_body = data.partition(b"\r\n\r\n")
+        assert b" 202 " in head
+        assert json.loads(resp_body) == {"status": "queued"}
+    finally:
+        server.server_close()
