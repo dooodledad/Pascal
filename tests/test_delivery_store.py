@@ -6178,6 +6178,46 @@ def test_reconcile_replay_with_pruned_job_row_does_not_crash(tmp_path):
     assert res.duplicate_delivery is True
 
 
+def test_fresh_store_schema_skips_2101_rebuild_2272(tmp_path, monkeypatch):
+    """Regression #2272: _SCHEMA still declared the old table-level
+    5-col UNIQUE and no partial head index, so every fresh DeliveryStore
+    init opened an extra connection and ran the #2101 table rebuild."""
+    statements = []
+    real_connect = sqlite3.connect
+
+    def tracing_connect(*args, **kwargs):
+        conn = real_connect(*args, **kwargs)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(_store_module.sqlite3, "connect", tracing_connect)
+    store = DeliveryStore(tmp_path / "fresh.sqlite3")
+    monkeypatch.setattr(_store_module.sqlite3, "connect", real_connect)
+    joined = "\n".join(statements).lower()
+    assert "review_jobs_spawn" not in joined
+    assert "review_jobs_new" not in joined
+    # The partial index still enforces delivery-row dedup while
+    # allowing a spawn row for the same head beside it.
+    _enqueue(store, delivery_id="d1", digest="a" * 64, head_sha="a" * 40)
+    conn = sqlite3.connect(tmp_path / "fresh.sqlite3")
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "INSERT INTO review_jobs (job_id, repo, number, head_sha, "
+            "installation_id, prompt_version, pass_mode, state, created_at, "
+            "updated_at) VALUES ('dupe', 'owner/repo', 17, ?, 3, 'v5', "
+            "'single', 'queued', 1, 1)",
+            ("a" * 40,),
+        )
+    conn.execute(
+        "INSERT INTO review_jobs (job_id, repo, number, head_sha, "
+        "installation_id, prompt_version, pass_mode, state, created_at, "
+        "updated_at, received_at) VALUES ('spawn', 'owner/repo', 17, ?, 3, "
+        "'v5', 'single', 'queued', 1, 1, 5.0)",
+        ("a" * 40,),
+    )
+    conn.close()
+
+
 def test_partial_head_index_survives_reinit_and_convergence(tmp_path):
     """#2101 (Pascal review): the partial per-head index is not a
     duplicate of itself — re-init keeps it, and convergence beside a
