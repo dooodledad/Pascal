@@ -261,6 +261,13 @@ def test_build_inline_comments_sanitises_markdown_in_category():
         files,
     )
     assert valid[0]["body"].startswith("**[minor/x] t**")
+    # #2232: `\w` includes `_`, so underscores survived the #2053
+    # sanitizer despite the comment promising to strip them.
+    valid, _ = build_inline_comments(
+        [replace(_comment(line=1, title="t"), severity="minor", category="a_b")],
+        files[:1],
+    )
+    assert valid[0]["body"].startswith("**[minor/ab] t**")
 
 
 def test_non_string_body_emits_title_only_comment():

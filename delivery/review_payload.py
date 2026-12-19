@@ -41,7 +41,11 @@ def build_inline_comments(
         # prefix and skews finding identity/metrics). Keep only
         # header-safe characters; an empty result falls back to the
         # producer's default so the canonical pattern still matches.
-        category = re.sub(r"[^\w. /-]", "", category).strip() or "correctness"
+        # #2232: `\w` includes `_` in Python, so strip underscores
+        # explicitly as well; otherwise `a_b` kept the markdown-active
+        # underscore the comment above promises to remove.
+        category = re.sub(r"[^\w. /-]", "", category).replace("_", "")
+        category = category.strip() or "correctness"
         title_line = f"**[{comment.severity}/{category}] {comment.title}**"
         body_text = comment.body.strip() if isinstance(comment.body, str) else ""
         body = f"{title_line}\n\n{body_text}" if body_text else title_line
