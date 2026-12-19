@@ -831,6 +831,12 @@ def load_dotenv(path: str | Path = ".env", *, install_dir: bool = False) -> None
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
+        # #1350: accept the common shell spelling `export KEY=value` —
+        # the parser used to store it under the literal key
+        # "export KEY", silently ignoring the operator's setting. Only
+        # the `export` keyword followed by whitespace is stripped.
+        if line.startswith("export ") or line.startswith("export\t"):
+            line = line[len("export") :].lstrip()
         key, _, value = line.partition("=")
         key = key.strip()
         if not key:

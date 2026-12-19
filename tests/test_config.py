@@ -943,6 +943,28 @@ def test_batch_wait_s_default_env_and_arg(tmp_path, monkeypatch):
     assert Settings.from_env(batch_wait_s=5).batch_wait_s == 5.0  # arg wins
 
 
+def test_load_dotenv_reads_export_prefixed_lines_1350(tmp_path, monkeypatch):
+    """Regression #1350: `export KEY=value` lines were stored under the
+    literal key "export KEY", silently ignoring the real setting."""
+    monkeypatch.chdir(tmp_path)
+    for var in ("PROBE_EXPORT_A", "PROBE_EXPORT_B", "export PROBE_EXPORT_A"):
+        monkeypatch.delenv(var, raising=False)
+    (tmp_path / ".env").write_text(
+        "export PROBE_EXPORT_A=some-model\n"
+        "export\tPROBE_EXPORT_B='quoted'\n"
+        "exportish=keep\n"
+    )
+    monkeypatch.delenv("exportish", raising=False)
+    load_dotenv()
+    assert os.environ["PROBE_EXPORT_A"] == "some-model"
+    assert os.environ["PROBE_EXPORT_B"] == "quoted"
+    assert os.environ["exportish"] == "keep"
+    assert "export PROBE_EXPORT_A" not in os.environ
+    monkeypatch.delenv("PROBE_EXPORT_A", raising=False)
+    monkeypatch.delenv("PROBE_EXPORT_B", raising=False)
+    monkeypatch.delenv("exportish", raising=False)
+
+
 @pytest.mark.parametrize(
     "field", ["min_confidence", "timeout_s", "max_blended_rate", "batch_wait_s"]
 )
