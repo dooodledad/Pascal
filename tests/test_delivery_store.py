@@ -4202,6 +4202,44 @@ def test_release_attempt_refuses_settled_attempt(tmp_path):
     assert store.release_attempt(job.job_id, "attempt-2", proof="never sent") is True
 
 
+def test_required_number_callers_reject_none_with_value_error_1381(tmp_path):
+    """Regression #1381: _validate_command's optional parameters let
+    None leak into required-number callers — record_command raised a raw
+    sqlite3.IntegrityError and the readers silently returned empty."""
+    import pytest
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    with pytest.raises(ValueError, match="PR number must be a positive integer"):
+        store.record_command(
+            repo="o/r", number=None, installation_id=1, command="review"
+        )
+    with pytest.raises(ValueError, match="installation_id must be a positive integer"):
+        store.record_command(
+            repo="o/r", number=1, installation_id=None, command="review"
+        )
+    with pytest.raises(ValueError, match="PR number must be a positive integer"):
+        store.latest_review_comments("o/r", None)
+    with pytest.raises(ValueError, match="PR number must be a positive integer"):
+        store.previous_review_result("o/r", None, exclude_head_sha="a" * 40)
+    with pytest.raises(ValueError, match="PR number must be a positive integer"):
+        store.record_feedback(
+            repo="o/r",
+            number=None,
+            comment_id=1,
+            sentiment="positive",
+            reaction_count=1,
+        )
+    with pytest.raises(ValueError, match="PR number must be a positive integer"):
+        store.head_leftover("o/r", None, head_sha="a" * 40, pass_mode="single")
+    with pytest.raises(ValueError, match="PR number must be a positive integer"):
+        store.has_other_prompt_version_jobs(
+            "o/r", None, head_sha="a" * 40, prompt_version="v7"
+        )
+    # Repo-only readers keep accepting the omitted number.
+    assert store.recent_posted_numbers("o/r", limit=5) == []
+    assert store.feedback_memory("o/r") == []
+
+
 def test_reserve_attempt_refused_under_closed_benchmark_experiment(tmp_path):
     """#910: reserve_attempt re-checks the bound benchmark experiment
     at reserve time — closing the experiment after binding refuses

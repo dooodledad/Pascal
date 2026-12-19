@@ -2962,7 +2962,7 @@ class DeliveryStore:
         rather than holding back a head whose attempts are all
         provably-not-sent history (#2224).
         """
-        self._validate_command(repo, number)
+        self._validate_command(repo, number, require_number=True)
         if not isinstance(head_sha, str) or not _SHA_RE.fullmatch(head_sha):
             raise ValueError("head_sha must be a 40- or 64-character hex SHA")
         head_sha = head_sha.lower()
@@ -4526,7 +4526,12 @@ class DeliveryStore:
 
     @staticmethod
     def _validate_command(
-        repo: object, number: object = None, installation_id: object = None
+        repo: object,
+        number: object = None,
+        installation_id: object = None,
+        *,
+        require_number: bool = False,
+        require_installation: bool = False,
     ) -> None:
         parts = repo.split("/") if isinstance(repo, str) else []
         if (
@@ -4535,13 +4540,16 @@ class DeliveryStore:
             or any(not _REPO_PART_RE.fullmatch(p) for p in parts)
         ):
             raise ValueError("repo must be an owner/name pair or GitLab subgroup path")
-        if number is not None and (
+        # #1381: optional parameters on the repo-only readers must not
+        # leak None into required-number callers (raw IntegrityError on
+        # writes, silent empty reads from `number = ?` never matching).
+        if (require_number or number is not None) and (
             isinstance(number, bool)
             or not isinstance(number, int)
             or not 0 < number <= _SQLITE_INT64_MAX
         ):
             raise ValueError("PR number must be a positive integer")
-        if installation_id is not None and (
+        if (require_installation or installation_id is not None) and (
             isinstance(installation_id, bool)
             or not isinstance(installation_id, int)
             or not 0 < installation_id <= _SQLITE_INT64_MAX
@@ -4562,7 +4570,13 @@ class DeliveryStore:
     ) -> str:
         """Durably queue one @pascal command for the worker to drain."""
         self._ensure_writable()
-        self._validate_command(repo, number, installation_id)
+        self._validate_command(
+            repo,
+            number,
+            installation_id,
+            require_number=True,
+            require_installation=True,
+        )
         if command not in {"review", "explain"}:
             raise ValueError("unknown pascal command")
         if argument is not None and (
@@ -4844,7 +4858,7 @@ class DeliveryStore:
         against them would shadow the last review users actually saw
         (#91).
         """
-        self._validate_command(repo, number)
+        self._validate_command(repo, number, require_number=True)
         with closing(self._connect()) as conn:
             row = conn.execute(
                 "SELECT r.result_json FROM review_results r "
@@ -5041,7 +5055,7 @@ class DeliveryStore:
         used to bind silently (SQLite maps True to PR #1) or raise a raw
         OverflowError instead of the store's ValueError contract.
         """
-        self._validate_command(repo, number)
+        self._validate_command(repo, number, require_number=True)
         if not isinstance(head_sha, str) or not _SHA_RE.fullmatch(head_sha):
             raise ValueError("head_sha must be a full SHA")
         head_sha = head_sha.lower()
@@ -5155,7 +5169,7 @@ class DeliveryStore:
         phantom "addressed" findings for reviews nobody saw (#79) —
         and would shadow the last review that actually posted.
         """
-        self._validate_command(repo, number)
+        self._validate_command(repo, number, require_number=True)
         if not isinstance(exclude_head_sha, str) or not _SHA_RE.fullmatch(
             exclude_head_sha
         ):
@@ -5203,7 +5217,7 @@ class DeliveryStore:
         just per GitHub comment.
         """
         self._ensure_writable()
-        self._validate_command(repo, number)
+        self._validate_command(repo, number, require_number=True)
         if sentiment not in {"positive", "negative"}:
             raise ValueError("sentiment must be positive or negative")
         if (
