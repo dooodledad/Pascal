@@ -6607,3 +6607,17 @@ def test_review_metrics_tolerates_text_and_blob_created_at_1464(tmp_path):
         assert metrics["cost_usd_total"] == "0.20"
         assert [d["day"] for d in metrics["daily"]] == ["unknown"]
     conn.close()
+
+
+def test_huge_int_float_message_avoids_digit_limit_1489(tmp_path):
+    """Regression #1489: _to_float's OverflowError handler repr'd the
+    offending int, so 10**5000 raised the 4300-digit ValueError instead
+    of the documented message. delivery/store.py already imports
+    bounded_repr at module top (from engine.safe_repr import bounded_repr)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    with pytest.raises(ValueError) as excinfo:
+        store.record_worker_heartbeat("w", now=10**5000)
+    msg = str(excinfo.value)
+    assert "value must be finite" in msg
+    assert "Exceeds the limit" not in msg
+    assert len(msg) < 200

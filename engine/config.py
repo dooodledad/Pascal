@@ -814,7 +814,8 @@ class Settings:
                 if not finite or not 0.0 <= thresh <= 1.0:
                     raise ValueError(
                         f"category_thresholds[{bounded_repr(cat)}] must be a finite "
-                        f"number in [0, 1], got {thresh!r}"
+                        f"number in [0, 1], got "
+                        f"{bounded_repr(thresh, limit=40, fallback='<unrepresentable value>')}"
                     )
                 try:
                     key = str(cat).strip().lower()
