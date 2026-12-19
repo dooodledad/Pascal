@@ -6585,3 +6585,27 @@ def test_recent_jobs_surfaces_verify_skipped_1775(tmp_path):
     )
     rows = {r["number"]: r for r in store.recent_jobs(limit=2)}
     assert rows[18]["verify_skipped"] is False
+
+
+def test_bool_timestamps_rejected_1460(tmp_path):
+    """Regression #1460: bool is an int subclass, so _to_float/_is_finite
+    accepted True as 1.0 — epoch-1.0 rows and born-expired leases. Bools
+    are now rejected everywhere the timestamp funnel is used."""
+    from delivery.store import _is_finite
+
+    assert _is_finite(True) is False
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    with pytest.raises(ValueError):
+        _enqueue(store)
+        store.enqueue_review(
+            delivery_id="d-bool",
+            payload_sha256="c" * 64,
+            repo="owner/repo",
+            number=18,
+            head_sha="b" * 40,
+            installation_id=3,
+            prompt_version="v5",
+            received_at=True,
+        )
+    with pytest.raises(ValueError):
+        store.claim_next(worker_id="test", now=True)

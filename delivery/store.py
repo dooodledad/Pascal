@@ -80,6 +80,10 @@ def _to_float(value) -> float:
     surfaces as the documented ValueError like prune_retention
     already did (#477). Non-numeric types raise TypeError from
     float() itself, unchanged."""
+    if isinstance(value, bool):
+        # #1460: bool is an int subclass; accepting True as 1.0 made
+        # born-expired leases (lease_until=1801) and epoch-1.0 rows.
+        raise ValueError("value must be a finite number, not a bool")
     try:
         return float(value)
     except OverflowError as exc:
@@ -89,7 +93,10 @@ def _to_float(value) -> float:
 def _is_finite(value) -> bool:
     """math.isfinite that returns False instead of raising
     OverflowError on huge ints (#608) or TypeError on non-numeric
-    stored values (#1871: TEXT/BLOB created_at rows)."""
+    stored values (#1871: TEXT/BLOB created_at rows). Bools are not
+    timestamps (#1460)."""
+    if isinstance(value, bool):
+        return False
     try:
         return math.isfinite(value)
     except (OverflowError, TypeError):
