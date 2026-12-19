@@ -395,3 +395,17 @@ def test_cache_key_rejects_non_string_dict_keys_1520():
     a = cache.cache_key("m", "p", None, [{"1": "x"}])
     b = cache.cache_key("m", "p", None, [{"2": "x"}])
     assert a != b
+
+
+def test_write_rejects_non_str_content_1523(tmp_path, monkeypatch):
+    """Regression #1523: cache.write must not file entries read() can
+    never return (int/list/dict) nor crash raw on bytes; it returns
+    False, writes no file, and read() stays a miss."""
+    directory = tmp_path / "cache"
+    monkeypatch.setattr(cache, "cache_dir", lambda: directory)
+    for value in (123, ["x"], {"a": 1}, b"x", None):
+        assert cache.write("k", value) is False
+        assert not (directory / "k.json").exists()
+        assert cache.read("k") is None
+    assert cache.write("k", "ok") is True
+    assert cache.read("k") == "ok"

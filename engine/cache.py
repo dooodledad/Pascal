@@ -287,6 +287,16 @@ def write(key: str, content: str) -> bool:
     Callers that delete a recovery claim after writing (batch call/
     reconcile) must only clear it when this returns True.
     """
+    if not isinstance(content, str):
+        # read() only ever returns str content; filing a non-str entry
+        # creates a permanently unreadable cache entry (and bytes crash
+        # json.dumps on the billed path). Symmetric miss semantics (#1523).
+        logger.warning(
+            "cache write skipped for %s: content is %s, not str",
+            key,
+            type(content).__name__,
+        )
+        return False
     directory = cache_dir()
     cache_file = directory / f"{key}.json"
     try:
