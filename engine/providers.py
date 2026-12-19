@@ -631,6 +631,11 @@ def fetch_endpoints(base_url: str, model: str, api_key: str) -> list[dict]:
     price refusing the route — is raised anywhere in this module, and it
     never originates here.
     """
+    # #1357: the never-abort contract includes malformed arguments;
+    # a non-str base_url used to raise AttributeError at rstrip before
+    # the try block instead of degrading to unpinned.
+    if not isinstance(base_url, str):
+        return []
     url = f"{base_url.rstrip('/')}/models/{model}/endpoints"
     try:
         req = urllib.request.Request(

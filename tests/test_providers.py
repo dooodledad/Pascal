@@ -2571,3 +2571,11 @@ def test_is_openrouter_rejects_non_official_url_components_1408(base_url, expect
     """Regression #1408: port, userinfo, query and fragment conjuncts
     must be pinned; dropping them accepted non-official URLs as official."""
     assert providers.is_openrouter(base_url) is expected
+
+
+def test_fetch_endpoints_non_str_base_url_degrades_to_empty_1357():
+    """Regression #1357: fetch_endpoints promises ANY failure degrades
+    to [] (never abort a run), but a non-str base_url raised raw
+    AttributeError at rstrip before the try block."""
+    assert providers.fetch_endpoints(None, "m/x", "k") == []
+    assert providers.fetch_endpoints(123, "m/x", "k") == []
