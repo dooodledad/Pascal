@@ -606,6 +606,43 @@ def _install_dotenv_path() -> Path:
     return Path(__file__).resolve().parent.parent / ".env"
 
 
+def _dotenv_unescape_double_quoted(value: str) -> str:
+    """Decode the backslash escapes dotenv allows in double-quoted values."""
+    escapes = {
+        "n": "\n",
+        "t": "\t",
+        "r": "\r",
+        "\\": "\\",
+        '"': '"',
+        "'": "'",
+    }
+    out: list[str] = []
+    i = 0
+    while i < len(value):
+        ch = value[i]
+        if ch == "\\" and i + 1 < len(value) and value[i + 1] in escapes:
+            out.append(escapes[value[i + 1]])
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _dotenv_ends_with_quote(text: str, quote: str) -> bool:
+    """True when `text` ends with an unescaped closing `quote`."""
+    if not text.endswith(quote):
+        return False
+    if quote != '"':
+        return True
+    backslashes = 0
+    i = len(text) - 2
+    while i >= 0 and text[i] == "\\":
+        backslashes += 1
+        i -= 1
+    return backslashes % 2 == 0
+
+
 def load_dotenv(path: str | Path = ".env", *, install_dir: bool = False) -> None:
     """Load KEY=VALUE lines from .env into os.environ.
 
@@ -651,13 +688,22 @@ def load_dotenv(path: str | Path = ".env", *, install_dir: bool = False) -> None
     # replaced (#727 review). utf-8-sig strips a leading BOM (#345) from
     # the first line.
     normalized = raw_bytes.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    decoded_lines: list[tuple[int, str | None]] = []
     for lineno, raw_line in enumerate(normalized.split(b"\n"), start=1):
         try:
-            raw = raw_line.decode("utf-8-sig" if lineno == 1 else "utf-8")
+            decoded_lines.append(
+                (lineno, raw_line.decode("utf-8-sig" if lineno == 1 else "utf-8"))
+            )
         except UnicodeDecodeError:
             logging.getLogger(__name__).warning(
                 "could not read .env line %d at %s; skipping it", lineno, p
             )
+            decoded_lines.append((lineno, None))
+    idx = 0
+    while idx < len(decoded_lines):
+        lineno, raw = decoded_lines[idx]
+        idx += 1
+        if raw is None:
             continue
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
@@ -675,8 +721,38 @@ def load_dotenv(path: str | Path = ".env", *, install_dir: bool = False) -> None
         # .strip('"').strip("'") independently ate trailing/leading
         # quotes of partially-quoted values like
         # REVIEW_VERIFY_EXEC_CMD="pytest -k 'slow'" -> unbalanced.
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        # An opening quote with no closing quote on the same line starts
+        # a multiline quoted value (#1533): keep consuming lines until the
+        # matching close, joining with newlines instead of silently
+        # truncating at the first newline and keeping the stray quote.
+        if value[:1] in ('"', "'") and not (len(value) >= 2 and value[-1] == value[0]):
+            quote = value[0]
+            extra: list[str] = []
+            closed = False
+            while idx < len(decoded_lines):
+                _, next_raw = decoded_lines[idx]
+                idx += 1
+                if next_raw is None:
+                    continue
+                next_stripped = next_raw.strip()
+                if _dotenv_ends_with_quote(next_stripped, quote):
+                    extra.append(next_stripped[:-1])
+                    closed = True
+                    break
+                extra.append(next_raw)
+            if not closed:
+                logging.getLogger(__name__).warning(
+                    "unterminated quoted .env value for %s at line %d; skipping it",
+                    key,
+                    lineno,
+                )
+                continue
+            inner = "\n".join([value[1:]] + extra)
+            value = _dotenv_unescape_double_quoted(inner) if quote == '"' else inner
+        elif len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
             value = value[1:-1]
+            if value and line.partition("=")[2].lstrip()[:1] == '"':
+                value = _dotenv_unescape_double_quoted(value)
         if "\x00" in key or "\x00" in value:
             # os.environ cannot hold NUL (#727): skip the corrupt line
             # instead of letting putenv raise ValueError and lose every
