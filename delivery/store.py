@@ -2558,6 +2558,32 @@ class DeliveryStore:
         )
         return cursor.rowcount
 
+    def takeover_generations(
+        self,
+        repo: str,
+        number: int,
+        head_sha: str,
+        *,
+        pass_mode: str = "single",
+    ) -> int:
+        """Count worker-spawned takeover incarnations for one head (#2254).
+
+        Takeover deliveries carry the ``takeover:`` prefix (readable or
+        digested, both start with it), so joining webhook_deliveries to
+        review_jobs scopes the count to this (repo, number, head_sha,
+        pass_mode) without counting webhook deliveries or explicit
+        command spawns.
+        """
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM webhook_deliveries d "
+                "JOIN review_jobs j ON j.job_id = d.job_id "
+                "WHERE d.delivery_id LIKE 'takeover:%' AND j.repo = ? "
+                "AND j.number = ? AND j.head_sha = ? AND j.pass_mode = ?",
+                (repo, number, head_sha, pass_mode),
+            ).fetchone()
+        return int(row[0]) if row is not None else 0
+
     def head_leftover(
         self, repo: str, number: int, head_sha: str, *, pass_mode: str = "single"
     ) -> dict | None:

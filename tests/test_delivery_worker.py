@@ -9450,3 +9450,141 @@ def test_takeover_delivery_id_falls_back_to_digest_when_too_long(tmp_path):
         ]
     assert max(map(len, ids)) <= 128
     assert any(d.startswith("takeover:") for d in ids)
+
+
+def test_takeover_generations_are_bounded_per_head_2254(tmp_path):
+    """Regression #2254: each dead-lettered poison job spawned a fresh
+    takeover with attempt_count=0 forever, defeating max_attempts. The
+    per-head takeover generation cap must stop the chain."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    head_sha = "a" * 40
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, StatusGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+        takeover_ramp_s=0,
+    )
+    base = {
+        "repo": "owner/repo",
+        "number": 17,
+        "head_sha": head_sha,
+        "installation_id": 3,
+        "pass_mode": "single",
+        "allow_draft": False,
+        "first_seen": 1.0,
+    }
+    created = []
+    for generation in range(worker_module._MAX_TAKEOVER_GENERATIONS):
+        ready = worker._enqueue_follow_up({**base, "nonce": f"g{generation}"}, "leash")
+        assert ready
+        created.extend(ready)
+    # The next generation is refused: no row and no new delivery.
+    assert worker._enqueue_follow_up({**base, "nonce": "beyond"}, "leash") == set()
+    with sqlite3.connect(store.path) as conn:
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM webhook_deliveries "
+                "WHERE delivery_id LIKE 'takeover:%'"
+            ).fetchone()[0]
+            == worker_module._MAX_TAKEOVER_GENERATIONS
+        )
+    assert (
+        store.takeover_generations("owner/repo", 17, head_sha, pass_mode="single")
+        == worker_module._MAX_TAKEOVER_GENERATIONS
+    )
+    # An explicit review/other head is unaffected by the head's cap.
+    assert worker._enqueue_follow_up(
+        {**base, "head_sha": "b" * 40, "nonce": "other-head"}, "leash"
+    )
+
+
+def test_requeue_dead_letters_respects_cap_and_dry_run_2254(tmp_path):
+    """Regression #2254: dead-letter requeue must honor the generation
+    cap and a dry-run worker must spawn no takeover rows at all."""
+    from delivery.store import DeadLetter
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    with sqlite3.connect(store.path) as conn:
+        conn.execute("UPDATE review_jobs SET state = 'failed', attempt_count = 5")
+        conn.commit()
+    dead = DeadLetter(job.job_id, "owner/repo", 17, "a" * 40, 3)
+
+    dry_worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, StatusGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=True,
+        takeover_ramp_s=0,
+    )
+    assert dry_worker._requeue_dead_letters([dead]) == set()
+    with sqlite3.connect(store.path) as conn:
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM webhook_deliveries "
+                "WHERE delivery_id LIKE 'takeover:%'"
+            ).fetchone()[0]
+            == 0
+        )
+
+    live_worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, StatusGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+        takeover_ramp_s=0,
+    )
+    # Seed the cap for this head via follow-ups, then dead-letter requeue
+    # of the same head is refused.
+    base = {
+        "repo": "owner/repo",
+        "number": 17,
+        "head_sha": "a" * 40,
+        "installation_id": 3,
+        "pass_mode": "single",
+        "allow_draft": False,
+        "first_seen": 1.0,
+    }
+    for generation in range(worker_module._MAX_TAKEOVER_GENERATIONS):
+        assert live_worker._enqueue_follow_up(
+            {**base, "nonce": f"cap{generation}"}, "leash"
+        )
+    assert live_worker._requeue_dead_letters([dead]) == set()
+
+
+def test_retire_on_hold_spawns_no_takeover_in_dry_run_2254(tmp_path):
+    """Regression #2254: _retire_on_hold lacked the dry_run guard, so a
+    dry-run worker spawned takeover rows on an attempt-hold timeout."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, StatusGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=True,
+        takeover_ramp_s=0,
+    )
+    claim = store.claim_next(worker_id="w", now=time.time(), lease_seconds=1800)
+    assert claim is not None
+    worker._gate_claim = claim
+    worker._gate_lease_token = claim.lease_token
+    worker._handle_lock = __import__("threading").Lock()
+    worker._handle_expired = False
+    worker._retire_on_hold(claim, 1.0)
+    with sqlite3.connect(store.path) as conn:
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM webhook_deliveries "
+                "WHERE delivery_id LIKE 'takeover:%'"
+            ).fetchone()[0]
+            == 0
+        )
