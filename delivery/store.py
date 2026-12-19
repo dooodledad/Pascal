@@ -1687,15 +1687,48 @@ class DeliveryStore:
                         row[1] for row in conn.execute("PRAGMA table_info(review_jobs)")
                     ]
                     column_list = ", ".join(columns)
-                    # Legacy rows written before the state CHECK was
-                    # tightened can carry a token outside the new set;
-                    # projecting them to 'failed' keeps the copy from
-                    # rolling back and wedging init on every start.
+                    # #2220: project every constrained column to a valid
+                    # value, mirroring the #2126 rebuild — a stale
+                    # allow_draft/number/installation_id otherwise failed
+                    # review_jobs_spawn's CHECK and wedged every boot.
+                    # Renumber invalid numbers above valid ones first so
+                    # the 5-col head uniqueness cannot collide.
+                    if "number" in columns:
+                        bad_numbers = conn.execute(
+                            "SELECT rowid FROM review_jobs "
+                            "WHERE typeof(number) NOT IN ('integer','real') "
+                            "OR number <= 0"
+                        ).fetchall()
+                        if bad_numbers:
+                            max_row = conn.execute(
+                                "SELECT MAX(number) FROM review_jobs "
+                                "WHERE typeof(number) = 'integer' AND number > 0"
+                            ).fetchone()
+                            base = (
+                                int(max_row[0])
+                                if max_row and max_row[0] is not None
+                                else 0
+                            )
+                            for offset, (rowid,) in enumerate(bad_numbers, start=1):
+                                conn.execute(
+                                    "UPDATE review_jobs SET number = ? WHERE rowid = ?",
+                                    (base + offset, rowid),
+                                )
                     select_list = ", ".join(
                         "CASE WHEN state IN ('queued', 'processing', "
                         "'complete', 'blocked', 'failed') THEN state "
                         "ELSE 'failed' END AS state"
                         if column == "state"
+                        else "CASE WHEN allow_draft IN (0, 1) THEN allow_draft "
+                        "ELSE 0 END AS allow_draft"
+                        if column == "allow_draft"
+                        else "CASE WHEN typeof(installation_id) = 'integer' "
+                        "AND installation_id > 0 THEN installation_id "
+                        "ELSE 1 END AS installation_id"
+                        if column == "installation_id"
+                        else "CASE WHEN typeof(number) IN ('integer', 'real') "
+                        "AND number > 0 THEN number ELSE 1 END AS number"
+                        if column == "number"
                         else column
                         for column in columns
                     )
