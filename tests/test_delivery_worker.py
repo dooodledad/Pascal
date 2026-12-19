@@ -9872,3 +9872,35 @@ def test_worker_records_verify_skipped_in_result_1775(tmp_path, monkeypatch):
     result = worker.run_once(worker_id="test", now=time.time())
     assert result is not None and result["status"] == "dry_run"
     assert store.get_review_result(job.job_id)["result"]["verify_skipped"] is True
+
+
+def test_reconcile_version_check_uses_configured_prompt_version_2462(tmp_path):
+    """Regression #2462: the sweep compared against the code constant
+    PROMPT_VERSION instead of the worker's configured REVIEW_PROMPT_VERSION,
+    inverting the old-version skip for non-default deployments."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    sha = "c" * 40
+    store.enqueue_review(
+        delivery_id="seed-config-version",
+        payload_sha256="a" * 64,
+        repo="owner/repo",
+        number=3,
+        head_sha=sha,
+        installation_id=3,
+        prompt_version=PROMPT_VERSION,
+    )
+    seen = []
+    store.has_other_prompt_version_jobs = lambda repo, num, head, version: (
+        seen.append(version),
+        True,
+    )[1]
+    github = ReconcilingGitHub([_open_pull(3, sha)])
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(prompt_version="v15"),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    worker._maybe_reconcile(time.time())
+    assert seen == ["v15"]
