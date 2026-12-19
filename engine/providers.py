@@ -77,6 +77,7 @@ API costs one timeout window, not one per candidate.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import math
@@ -1336,6 +1337,36 @@ def openai_cost_bounds(
     )
 
 
+def _is_local_endpoint(base_url: str) -> bool:
+    """True for plain HTTP to this machine, a private address, or a
+    dot-less service name (#1230).
+
+    Parses the URL instead of comparing string prefixes: a crafted
+    ``http://localhost:8080@evil.example/v1`` has host ``evil.example``
+    and is rejected (the old prefix check let it through, #178).
+    """
+    if not isinstance(base_url, str):
+        return False
+    try:
+        parts = urlsplit(base_url)
+        host = parts.hostname or ""
+    except ValueError:
+        return False
+    if (
+        parts.scheme != "http"
+        or parts.username is not None
+        or parts.password is not None
+        or not host
+    ):
+        return False
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        # "localhost" and Docker service names have no dot.
+        return host == "host.docker.internal" or "." not in host
+    return address.is_loopback or address.is_private
+
+
 def direct_cost_bounds(
     provider: str, base_url: str, model: str, messages: list[dict]
 ) -> ProviderCostBounds:
@@ -1382,10 +1413,7 @@ def direct_cost_bounds(
             # same as direct OpenAI and NIM.
             quantization="not-reported",
         )
-    if provider == "local" and (
-        base_url.startswith("http://localhost:")
-        or base_url.startswith("http://host.docker.internal:")
-    ):
+    if provider == "local" and _is_local_endpoint(base_url):
         return ProviderCostBounds(
             prompt_rate=Decimal("0"),
             completion_rate=Decimal("0"),
