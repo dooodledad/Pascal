@@ -2935,6 +2935,42 @@ def test_worker_heartbeat_upserts_latest_and_validates(tmp_path):
         store.record_worker_heartbeat("worker-1", now=float("nan"))
 
 
+def test_claim_next_after_lock_wait_returns_fresh_lease_1376(tmp_path):
+    """Regression #1376: now sampled before BEGIN IMMEDIATE meant a lock
+    wait longer than lease_seconds returned an already-expired lease and
+    a second worker could immediately claim the same job."""
+    import sqlite3
+    import threading
+    import time
+
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    job = _enqueue(store, number=1376, head_sha="f" * 40, delivery_id="d-1376")
+    # Construct the claiming store before taking the lock so the lock
+    # wait happens inside claim_next's BEGIN IMMEDIATE (not in __init__).
+    claimer = DeliveryStore(path)
+    lock = sqlite3.connect(path)
+    lock.execute("BEGIN IMMEDIATE")
+    result = {}
+
+    def claim():
+        result["claim"] = claimer.claim_next(worker_id="w1", lease_seconds=2.0)
+
+    thread = threading.Thread(target=claim)
+    thread.start()
+    time.sleep(3.0)
+    lock.rollback()
+    lock.close()
+    thread.join(timeout=10)
+
+    claim = result.get("claim")
+    assert claim is not None and claim.job_id == job.job_id
+    # Lease must still be live at return time, and a rival worker must
+    # not immediately reclaim the same job.
+    assert claim.lease_until > time.time()
+    assert claimer.claim_next(worker_id="w2", lease_seconds=30) is None
+
+
 def test_worker_liveness_skips_corrupt_and_non_finite_rows_1389(tmp_path):
     """Regression #1389: non-numeric last_seen crashed worker_liveness
     with raw ValueError, and inf read alive-forever with invalid JSON.
