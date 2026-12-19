@@ -9450,3 +9450,64 @@ def test_takeover_delivery_id_falls_back_to_digest_when_too_long(tmp_path):
         ]
     assert max(map(len, ids)) <= 128
     assert any(d.startswith("takeover:") for d in ids)
+
+
+@pytest.mark.parametrize(
+    "bad_comments",
+    [
+        "bogus",
+        123,
+        {},
+        [123],
+        [{"bad": 1}],
+        [{"path": "/abs.py", "line": 1, "body": "x", "side": "RIGHT"}],
+        [{"path": "a.py", "line": -1, "body": "x", "side": "RIGHT"}],
+        [{"path": "a.py", "line": True, "body": "x", "side": "RIGHT"}],
+        [{"path": "a.py", "line": 1, "body": 5, "side": "RIGHT"}],
+        [{"path": "a.py", "line": 1, "body": "x", "side": "MIDDLE"}],
+    ],
+)
+def test_worker_resume_blocks_malformed_inline_comment_entries_1386(
+    tmp_path, bad_comments
+):
+    """Regression #1386: a stored comments list whose entries had an
+    invalid shape passed the #1566 list-of-dicts guard, reached the
+    adapter's pre-send ValueError after begin_review_post, and stranded
+    the job in `posting` -> false unresolved block on reclaim. It must
+    terminal-block as a corrupt result with nothing sent."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _seed_ready_result(store, comments=[], rejected=[])
+    conn = store._connect()
+    try:
+        row = conn.execute(
+            "SELECT result_json FROM review_results WHERE job_id = ?", (job.job_id,)
+        ).fetchone()
+        stored = json.loads(row[0])
+        stored["comments"] = bad_comments
+        conn.execute(
+            "UPDATE review_results SET result_json = ? WHERE job_id = ?",
+            (json.dumps(stored), job.job_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    github = ConversationalGitHub()
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "blocked"
+    assert github.create_count == 0
+    conn = store._connect()
+    try:
+        state = conn.execute(
+            "SELECT state FROM review_results WHERE job_id = ?", (job.job_id,)
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    assert state == "blocked"
