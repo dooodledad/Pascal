@@ -6,6 +6,7 @@ import pytest
 
 from engine import reviewer
 from engine.config import Settings
+from engine.schema import Comment
 
 
 def _settings(**kw):
@@ -2548,6 +2549,40 @@ def test_estimate_tokens_lone_surrogate_never_raises_1799():
     assert _estimate_tokens(bad) >= 0
     files = [{"filename": "a.py", "patch": bad}]
     assert _group_files_for_review(files) == [files]
+
+
+def test_verify_prompt_build_failure_fails_open_1312(monkeypatch, caplog):
+    """Regression #1312: a failure while building the verify prompt
+    (TypeError/RecursionError from json.dumps) sat outside the fail-open
+    try and crashed the whole review. It must flag verify_failed and
+    return the unverified findings without calling chat."""
+
+    def chat_must_not_run(*a, **k):
+        raise AssertionError("chat must not be called when prompt build fails")
+
+    monkeypatch.setattr(reviewer, "chat", chat_must_not_run)
+    comment = Comment(
+        path="a.py",
+        line=1,
+        severity="major",
+        category="correctness",
+        title="t",
+        body="b",
+        confidence=0.9,
+    )
+    for error in (TypeError("unserializable"), RecursionError("too deep")):
+
+        def boom(*a, _error=error, **k):
+            raise _error
+
+        monkeypatch.setattr(reviewer, "build_verify_messages", boom)
+        pr = {"title": "t", "files": []}
+        out = reviewer._apply_verification(
+            [comment], pr, _settings(verify=True), object()
+        )
+        assert out == [comment]
+        assert pr["verify_failed"] is True
+    assert "verify prompt build failed" in caplog.text
 
 
 def test_files_none_tolerated_everywhere(monkeypatch):
