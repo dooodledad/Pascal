@@ -806,6 +806,18 @@ def test_settings_rejects_bool_numeric_knobs(tmp_path, monkeypatch, field, bad):
         replace(settings, **{field: bad})
 
 
+def test_env_example_prompt_version_matches_engine_2240():
+    """Regression #2240: .env.example still documented the queued prompt
+    version as v15 while engine.prompt.PROMPT_VERSION moved to v16."""
+    from pathlib import Path
+
+    from engine.prompt import PROMPT_VERSION
+
+    text = (Path(__file__).resolve().parent.parent / ".env.example").read_text()
+    assert f"currently {PROMPT_VERSION})" in text
+    assert "currently v15" not in text
+
+
 def test_env_example_documents_gitlab_delivery_settings():
     """Regression #2060: README documented PASCAL_PLATFORM,
     GITLAB_TOKEN and GITLAB_API_URL (GitLab delivery is implemented),
