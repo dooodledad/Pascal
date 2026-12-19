@@ -70,6 +70,9 @@ def _boot_env(tmp_path):
             "REVIEW_DRY_RUN": "true",
             # keep PYTHONPATH to the repo so `-m delivery.*` resolves
             "PYTHONPATH": str(REPO_ROOT) + os.pathsep + env.get("PYTHONPATH", ""),
+            # #1648: 0.1s poll granularity instead of 1s so these boot
+            # tests do not burn whole seconds per supervision poll.
+            "POLL_S": "0.1",
         }
     )
     return env, port
@@ -90,6 +93,19 @@ def _wait_healthz(port: int, timeout_s: float = 30.0) -> bool:
             pass
         time.sleep(0.5)
     return False
+
+
+def _healthz_answering(port: int) -> bool:
+    """One-shot /healthz probe (no retry wait) — #1648."""
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+        conn.request("GET", "/healthz")
+        resp = conn.getresponse()
+        ok = resp.status == 200
+        conn.close()
+        return ok
+    except (ConnectionRefusedError, OSError):
+        return False
 
 
 def _child_pids(parent: int) -> set[int]:
@@ -270,7 +286,7 @@ def test_entrypoint_exits_when_server_dies_mid_run(_boot_env):
         os.kill(server_pid, signal.SIGKILL)
         rc = proc.wait(timeout=15)
         assert rc != 0, "entrypoint exited 0 after the server was SIGKILLed"
-        time.sleep(1.0)
+        # _wait_until already polls: no fixed settle sleep (#1648).
         assert _wait_until(lambda: not _pid_alive(worker_pid)), (
             "worker survived the server's death"
         )
@@ -304,11 +320,13 @@ def test_entrypoint_boots_and_reaps_children(_boot_env):
         assert rc == 0, f"entrypoint exited {rc}, want 0"
 
         # none of the entrypoint's children survive as orphans
-        time.sleep(1.0)
+        # (#1648: _wait_until polls; no fixed settle sleep).
         assert _wait_until(lambda: not any(_pid_alive(p) for p in child_pids)), (
             "an entrypoint child survived SIGTERM"
         )
-        assert not _wait_healthz(port, timeout_s=2.0), "healthz still answering"
+        # A single refused-connect probe proves the server is down (#1648):
+        # polling to a 2s timeout only burned 2s proving the negative.
+        assert not _healthz_answering(port), "healthz still answering"
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -334,7 +352,7 @@ def test_entrypoint_kills_term_ignoring_sibling(tmp_path):
     fake_python.write_text(
         "#!/bin/sh\n"
         'case "$2" in\n'
-        "  delivery.server) sleep 2; exit 42 ;;\n"
+        "  delivery.server) sleep 0.5; exit 42 ;;\n"
         "  delivery.worker) trap '' TERM; while :; do sleep 1; done ;;\n"
         "esac\n"
     )
@@ -369,12 +387,11 @@ def test_entrypoint_kills_term_ignoring_sibling(tmp_path):
         assert rc == 42, f"expected server's 42, got {rc}"
         # The worker ignores TERM, so exit is impossible before the
         # grace expires and the KILL lands — and must not hang past it.
-        # Server child sleeps 2s before dying and the 1s grace then
-        # runs out before the KILL (measured ~4.2s total). The lower
-        # bound must exceed the server's own 2s delay: at >= 2 a
-        # deleted grace loop (immediate KILL, the exact #588 harm)
-        # finishes in ~2.1s and still passed (#1615, mutation-verified).
-        assert elapsed >= 3, f"teardown finished in {elapsed:.1f}s, before the grace"
+        # #1648: server child sleeps 0.5s before dying, then the 1s
+        # grace runs out before the KILL (~1.5s total). The lower bound
+        # must exceed the server delay + grace, so a deleted grace loop
+        # (immediate KILL, the exact #588 harm) still fails (#1615).
+        assert elapsed >= 1.4, f"teardown finished in {elapsed:.1f}s, before the grace"
         assert elapsed < 10, f"teardown took {elapsed:.1f}s"
         err = proc.stderr.read()
         assert "webhook server exited mid-run (exit 42)" in err
@@ -566,7 +583,7 @@ def test_entrypoint_midrun_child_sigterm_is_failure_not_graceful(tmp_path):
     fake_python.write_text(
         "#!/bin/sh\n"
         'case "$2" in\n'
-        "  delivery.server) sleep 2; kill -TERM $$ ;;\n"
+        "  delivery.server) sleep 0.5; kill -TERM $$ ;;\n"
         "  delivery.worker) trap '' TERM; while :; do sleep 1; done ;;\n"
         "esac\n"
     )
@@ -695,7 +712,7 @@ def test_entrypoint_huge_term_grace_falls_back_to_default(tmp_path, grace):
     clamp; without it, deleting the clamp kept these tests green.
     All must fall back to the 10s default: teardown of a TERM-ignoring
     sibling still completes in bounded time with the grace intact
-    (elapsed >= the server's 2s delay, < the 10s default + margin),
+    (elapsed >= the server's 0.5s delay, < the 10s default + margin),
     and no 'integer expression expected' leaks to stderr."""
     bindir = tmp_path / "bin"
     bindir.mkdir()
@@ -706,7 +723,7 @@ def test_entrypoint_huge_term_grace_falls_back_to_default(tmp_path, grace):
     fake_python.write_text(
         "#!/bin/sh\n"
         'case "$2" in\n'
-        "  delivery.server) sleep 2; exit 42 ;;\n"
+        "  delivery.server) sleep 0.5; exit 42 ;;\n"
         "  delivery.worker) trap '' TERM; while :; do sleep 1; done ;;\n"
         "esac\n"
     )
@@ -737,11 +754,10 @@ def test_entrypoint_huge_term_grace_falls_back_to_default(tmp_path, grace):
         elapsed = time.time() - started
         assert rc == 42, f"expected server's 42, got {rc}"
         # Grace fell back to the 10s default: the TERM-ignoring worker
-        # can only exit via KILL after the grace, and the server's 2s
+        # can only exit via KILL after the grace, and the server's 0.5s
         # delay must have elapsed first. A zeroed grace (overflow arm)
         # would finish in ~2s; an unbounded grace would still be running.
-        # Lower bound must exceed the server's own 2s delay, else a
-        # zeroed grace still passes (#1615, mutation-verified).
+        # Lower bound exceeds the grace; a zeroed grace finishes in ~0.6s and fails (#1648) (#1615, mutation-verified).
         assert elapsed >= 10, f"teardown finished in {elapsed:.1f}s, before the grace"
         assert elapsed < 20, f"teardown took {elapsed:.1f}s (grace not bounded)"
         err = proc.stderr.read()
@@ -862,3 +878,38 @@ def test_entrypoint_sigterm_during_reap_preserves_child_failure_code(tmp_path):
         except (ProcessLookupError, PermissionError):
             pass
         proc.wait(timeout=5)
+
+
+@pytest.mark.parametrize(
+    ("given", "want"),
+    [
+        ("0.1", "0.1"),
+        ("0.05", "0.05"),
+        ("0.99", "0.99"),
+        ("1", "1"),
+        ("", "1"),  # empty -> default
+        ("0", "1"),  # zero poll would busy-spin
+        ("0.0", "1"),
+        ("abc", "1"),
+        ("1; rm -rf /", "1"),
+        ("100", "1"),  # stretch the poll interval -> default
+    ],
+)
+def test_entrypoint_poll_s_validation(given, want):
+    """Regression #1648: POLL_S is the supervision/health/reap poll
+    granularity. Only 1 or 0.01-0.99 may pass; anything else falls back
+    to 1 so a typo can never busy-spin or stretch the poll interval."""
+    src = ENTRYPOINT.read_text()
+    start = src.index('case "${POLL_S:-1}" in')
+    end = src.index("esac", start) + len("esac")
+    snippet = src[start:end]
+    env = dict(os.environ)
+    env["POLL_S"] = given
+    out = subprocess.run(
+        ["sh", "-c", snippet + '\nprintf %s "$POLL_S"'],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert out.returncode == 0, out.stderr
+    assert out.stdout == want

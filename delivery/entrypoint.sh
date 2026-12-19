@@ -124,13 +124,23 @@ esac
 if [ "$HEALTH_WAIT_TRIES" -lt 1 ] || [ "$HEALTH_WAIT_TRIES" -gt 3600 ]; then
     HEALTH_WAIT_TRIES=30
 fi
+# POLL_S is the supervision/health/reap poll granularity in seconds.
+# Production default 1; env-overridable (0.01-0.99) so the entrypoint
+# tests do not burn whole seconds per poll (#1648). Anything else —
+# typos, zero, multi-digit junk — falls back to 1: a bad value must
+# never zero the sleep (busy-spin) or stretch the poll interval.
+case "${POLL_S:-1}" in
+    1) POLL_S=1 ;;
+    0.[1-9]|0.[1-9][0-9]|0.0[1-9]) POLL_S="${POLL_S}" ;;
+    *) POLL_S=1 ;;
+esac
 _reap() {
     # _reap PID — TERM, bounded grace (zombie counts as exited), KILL, reap.
     kill "$1" 2>/dev/null || true
     _i=0
     while [ "$_i" -lt "$TERM_GRACE_S" ]; do
         _pid_exited "$1" && break
-        sleep 1
+        sleep "$POLL_S"
         _i=$((_i + 1))
     done
     kill -9 "$1" 2>/dev/null || true
@@ -172,7 +182,7 @@ while ! curl -fsS --noproxy "*" "http://${_PROBE_HOST}:${GITHUB_WEBHOOK_PORT:-87
         _reap "$SERVER_PID"
         exit 1
     fi
-    sleep 1
+    sleep "$POLL_S"
 done
 
 _SPAWNING=1
@@ -199,7 +209,7 @@ while [ -z "$DEAD" ]; do
         DEAD=worker
         _TEARING_DOWN=1
     else
-        sleep 1
+        sleep "$POLL_S"
         continue
     fi
 done
