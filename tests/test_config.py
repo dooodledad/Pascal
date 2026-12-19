@@ -1986,3 +1986,18 @@ def test_malformed_category_thresholds_json_warns_1532(monkeypatch, caplog):
         monkeypatch.setenv("REVIEW_CATEGORY_THRESHOLDS", '{"style": 0.3}')
         assert _parse_category_thresholds() == {"style": 0.3}
         assert caplog.records == []
+
+
+def test_category_thresholds_exact_duplicate_key_uses_higher_threshold_2514(
+    monkeypatch,
+):
+    """Regression #2514: bare json.loads collapsed exact duplicate keys
+    last-wins, so {"style": 0.5, "style": 0.3} weakened the gate to 0.3
+    instead of the documented higher threshold."""
+    from engine.config import _parse_category_thresholds
+
+    monkeypatch.setenv(
+        "REVIEW_CATEGORY_THRESHOLDS", '{"style": 0.5, "style": 0.3, "nit": 0.2}'
+    )
+    result = _parse_category_thresholds()
+    assert result == {"style": 0.5, "nit": 0.2}
