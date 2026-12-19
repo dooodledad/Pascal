@@ -63,6 +63,9 @@ MAX_CONTENT_BYTES = 65536
 # response. The token fetch uses the same cap (its body is a few
 # hundred bytes; the cap is a transport bound, not a size estimate).
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+# #1499: real RSA/EC private-key PEMs are ~1-3 KiB; cap the startup read
+# so an accidentally huge/wrong file is refused cleanly, never buffered.
+MAX_PRIVATE_KEY_BYTES = 64 * 1024
 
 
 def _read_bounded(
@@ -186,14 +189,20 @@ class GitHubApp:
             raise ValueError("timeout_s must be positive")
         # expanduser (#583): the README suggests saving the key under
         # ~/.config/... — a leading ~/ must resolve, not crash startup.
+        # #1499: bounded read; real PEM keys are a few KiB.
         try:
-            key = Path(private_key_path).expanduser().read_bytes()
+            with Path(private_key_path).expanduser().open("rb") as key_file:
+                key = key_file.read(MAX_PRIVATE_KEY_BYTES + 1)
         except OSError as exc:
             # #1500: a directory or unreadable key path is a config error;
             # map the OSError to the documented ValueError cleanly.
             raise ValueError(
                 f"GitHub App private key file could not be read: {exc}"
             ) from exc
+        if len(key) > MAX_PRIVATE_KEY_BYTES:
+            raise ValueError(
+                f"GitHub App private key file exceeds {MAX_PRIVATE_KEY_BYTES} byte cap"
+            )
         if not key:
             raise ValueError("GitHub App private key file is empty")
         self.app_id = app_id

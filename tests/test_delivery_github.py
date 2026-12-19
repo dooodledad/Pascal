@@ -2615,6 +2615,21 @@ def test_single_no_redirect_handler_definition_1456():
     assert gitlab._NoRedirectHandler is providers._NoRedirectHandler
 
 
+def test_github_app_private_key_read_is_capped_1499(tmp_path):
+    """Regression #1499: the startup key read had no bound, buffering a
+    32MiB file and retaining it for process life; it is now capped at
+    64 KiB with a named ValueError (exact cap still accepted)."""
+    cap = github.MAX_PRIVATE_KEY_BYTES
+    ok = tmp_path / "ok.pem"
+    ok.write_bytes(b"k" * cap)
+    app = GitHubApp(app_id="123", private_key_path=ok)
+    assert len(app._private_key) == cap
+    huge = tmp_path / "huge.pem"
+    huge.write_bytes(b"k" * (cap + 1))
+    with pytest.raises(ValueError, match="exceeds"):
+        GitHubApp(app_id="123", private_key_path=huge)
+
+
 def test_installation_token_cache_expires_on_monotonic_clock_after_backward_step_492(
     tmp_path, monkeypatch
 ):
