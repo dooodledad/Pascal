@@ -2276,6 +2276,8 @@ def test_parse_findings_v7_rejects_quote_spanning_blob_seam_1506():
     assert seam == []
     real = reviewer.parse_findings_v7(json.dumps(finding("lineA-tail")), pr)
     assert [d["evidence_quote"] for d in real] == ["lineA-tail"]
+
+
 def test_single_mode_forwards_update_diff_for_every_prompt_version(monkeypatch):
     """Regression #2419: single-pass review_pr forwarded update_diff only
     for v15/v16/checklist, and the v7-v14 builders had no parameter for
@@ -2285,10 +2287,12 @@ def test_single_mode_forwards_update_diff_for_every_prompt_version(monkeypatch):
     import json as _json
 
     seen = []
+    systems = []
 
     def fake_chat(messages, settings, prompt_version, **kwargs):
         payload = _json.loads(messages[1]["content"].split("\n", 1)[1])
         seen.append(payload.get("update_diff"))
+        systems.append(messages[0]["content"])
         return "[]"
 
     monkeypatch.setattr(reviewer, "chat", fake_chat)
@@ -2296,6 +2300,26 @@ def test_single_mode_forwards_update_diff_for_every_prompt_version(monkeypatch):
     pr["update_diff"] = [{"path": "a.py", "patch": "@@ -9 +10 @@\n+only-in-update"}]
     for version in ("v6", "v7", "v8", "v9", "v11", "v12", "v14", "v15", "v16"):
         seen.clear()
+        systems.clear()
         reviewer.review_pr(pr, _settings(prompt_version=version))
         assert seen and seen[0], version
         assert seen[0][0]["patch"] == "@@ -9 +10 @@\n+only-in-update", version
+        # The follow-up scoping sentence must actually reach the model.
+        assert systems and "This is a follow-up review" in systems[0], version
+        if version not in ("v15", "v16"):
+            assert "Focus your review on update_diff" in systems[0], version
+    # Checklist pass mode also forwards update_diff + the scope instruction.
+    from engine.prompt import _FOLLOWUP_SCOPE_INSTRUCTION
+
+    seen.clear()
+    systems.clear()
+    reviewer.review_pr(pr, _settings(pass_mode="checklist"))
+    assert seen and seen[0][0]["patch"] == "@@ -9 +10 @@\n+only-in-update"
+    assert systems[0].endswith(_FOLLOWUP_SCOPE_INSTRUCTION)
+    # No update_diff: no follow-up scoping sentence is injected.
+    pr.pop("update_diff")
+    seen.clear()
+    systems.clear()
+    reviewer.review_pr(pr, _settings(prompt_version="v6"))
+    assert seen == [None]
+    assert "This is a follow-up review" not in systems[0]

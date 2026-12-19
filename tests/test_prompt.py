@@ -1388,16 +1388,32 @@ def test_build_messages_equivalence_and_shared_assembly():
     payload = json.loads(a[1]["content"].split("\n", 1)[1])
     assert payload["update_diff"][0]["patch"] == "@@ -1 +1 @@\n+y"
     assert payload["review_rules"] == [{"source": "r.md", "text": "be nice"}]
-    # v15/v16 still route through the same payload (system swapped).
-    from engine.prompt import build_messages_v15, build_messages_v16
+    # #2419: no update_diff must leave the base system prompt unchanged.
+    base = build_messages("t", "b", files, rules=rules)
+    assert base[0] == {"role": "system", "content": SYSTEM}
+    # v15/v16 still route through the same payload (system swapped);
+    # compare the whole payload, not just two keys, so drift in files/
+    # memory/contracts/caps is still detected.
+    from engine.prompt import (
+        SYSTEM_V15,
+        SYSTEM_V16,
+        _FOLLOWUP_INTENT_INSTRUCTION,
+        _FOLLOWUP_SUMMARY_INSTRUCTION,
+        build_messages_v15,
+        build_messages_v16,
+    )
 
-    for builder in (build_messages_v15, build_messages_v16):
+    cases = (
+        (build_messages_v15, SYSTEM_V15, _FOLLOWUP_SUMMARY_INSTRUCTION),
+        (build_messages_v16, SYSTEM_V16, _FOLLOWUP_INTENT_INSTRUCTION),
+    )
+    for builder, base_system, instruction in cases:
         msgs = builder("t", "b", files, rules=rules, update_diff=ud)
-        # v15/v16 have their own followup_instruction; payload differs
-        # in that field but carries the same update_diff array.
         payload_v = json.loads(msgs[1]["content"].split("\n", 1)[1])
-        assert payload_v["update_diff"] == payload["update_diff"]
-        assert payload_v["review_rules"] == payload["review_rules"]
+        assert payload_v == payload, builder
+        assert msgs[0]["content"] == base_system + instruction, builder
+        no_diff = builder("t", "b", files, rules=rules)
+        assert no_diff[0] == {"role": "system", "content": base_system}, builder
 
 
 def test_payload_caps_huge_single_line_patch_chars():

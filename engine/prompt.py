@@ -1605,7 +1605,7 @@ def build_messages(
         memory=memory,
         contracts=contracts,
         update_diff=update_diff,
-        followup_instruction=_FOLLOWUP_SCOPE_INSTRUCTION,
+        followup_instruction=_FOLLOWUP_SCOPE_INSTRUCTION if update_diff else "",
     )
 
 
@@ -1630,7 +1630,7 @@ def build_messages_v7(
         memory=memory,
         contracts=contracts,
         update_diff=update_diff,
-        followup_instruction=_FOLLOWUP_SCOPE_INSTRUCTION,
+        followup_instruction=_FOLLOWUP_SCOPE_INSTRUCTION if update_diff else "",
     )
 
 
@@ -1655,7 +1655,7 @@ def build_messages_v8(
         memory=memory,
         contracts=contracts,
         update_diff=update_diff,
-        followup_instruction=_FOLLOWUP_SCOPE_INSTRUCTION,
+        followup_instruction=_FOLLOWUP_SCOPE_INSTRUCTION if update_diff else "",
     )
 
 
@@ -1680,7 +1680,7 @@ def build_messages_v9(
         memory=memory,
         contracts=contracts,
         update_diff=update_diff,
-        followup_instruction=_FOLLOWUP_SCOPE_INSTRUCTION,
+        followup_instruction=_FOLLOWUP_SCOPE_INSTRUCTION if update_diff else "",
     )
 
 
@@ -1705,7 +1705,7 @@ def build_messages_v11(
         memory=memory,
         contracts=contracts,
         update_diff=update_diff,
-        followup_instruction=_FOLLOWUP_SCOPE_INSTRUCTION,
+        followup_instruction=_FOLLOWUP_SCOPE_INSTRUCTION if update_diff else "",
     )
 
 
@@ -1730,7 +1730,7 @@ def build_messages_v14(
         memory=memory,
         contracts=contracts,
         update_diff=update_diff,
-        followup_instruction=_FOLLOWUP_SCOPE_INSTRUCTION,
+        followup_instruction=_FOLLOWUP_SCOPE_INSTRUCTION if update_diff else "",
     )
 
 
@@ -1792,7 +1792,7 @@ def build_messages_v15(
         memory=memory,
         contracts=contracts,
         update_diff=update_diff,
-        followup_instruction=_FOLLOWUP_SUMMARY_INSTRUCTION,
+        followup_instruction=_FOLLOWUP_SUMMARY_INSTRUCTION if update_diff else "",
     )
 
 
@@ -1823,7 +1823,7 @@ def build_messages_v16(
         memory=memory,
         contracts=contracts,
         update_diff=update_diff,
-        followup_instruction=_FOLLOWUP_INTENT_INSTRUCTION,
+        followup_instruction=_FOLLOWUP_INTENT_INSTRUCTION if update_diff else "",
     )
 
 
@@ -2213,5 +2213,5 @@ def build_messages_v12(
         memory=memory,
         contracts=contracts,
         update_diff=update_diff,
-        followup_instruction=_FOLLOWUP_SCOPE_INSTRUCTION,
+        followup_instruction=_FOLLOWUP_SCOPE_INSTRUCTION if update_diff else "",
     )
