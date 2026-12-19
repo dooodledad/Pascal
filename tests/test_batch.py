@@ -1184,3 +1184,20 @@ def test_call_rejects_non_str_provider_only_elements(tmp_path, monkeypatch, bad_
     with pytest.raises(TypeError, match="provider_only elements must be strings"):
         batch.call(OR, "test-key", "m/x", KEY, BODY, provider_only=bad_pin)
     assert not (tmp_path / "data" / "batch" / f"{KEY}.json").exists()
+
+
+def test_call_validates_wait_s_before_any_submit_1354(tmp_path, monkeypatch):
+    """Regression #1354: an unvalidated wait_s ("30", 10**400, True)
+    crashed after _record persisted a billed batch_id. It must fail at
+    call() entry, before any HTTP call or claim is written."""
+    monkeypatch.chdir(tmp_path)
+    fake = _install(monkeypatch, [])
+    for bad, exc_type in (
+        ("30", TypeError),
+        (True, TypeError),
+        (float("nan"), ValueError),
+    ):
+        with pytest.raises(exc_type):
+            batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=bad)
+    assert fake.calls == []
+    assert not (tmp_path / "data" / "batch").exists()
