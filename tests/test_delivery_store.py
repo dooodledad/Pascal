@@ -4637,6 +4637,135 @@ def test_int64_overflow_params_raise_value_error(tmp_path):
         store.review_metrics(since=10**400)
 
 
+def test_claim_next_reclaims_processing_jobs_with_null_or_text_lease_1545(tmp_path):
+    """Regression #1545: NULL/non-numeric lease_until rows were invisible
+    to the reclaim predicate (`lease_until <= ?` is false/NULL for them),
+    so they were never reclaimed or dead-lettered. They now count as
+    expired and are claimed (or dead-lettered when attempts exhausted)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    future = time.time() + 10_000
+    ids = []
+    for index, lease in enumerate((None, "garbage")):
+        job = _enqueue(
+            store,
+            delivery_id=f"delivery-{lease}",
+            digest=("c" if lease is None else "d") * 64,
+            number=17 + index,
+            head_sha=("a" if lease is None else "f") * 40,
+        )
+        ids.append(job.job_id)
+    conn = sqlite3.connect(store.path)
+    conn.execute(
+        "UPDATE review_jobs SET state = 'processing', lease_owner = 'dead', "
+        "lease_token = 'tok', lease_until = NULL WHERE job_id = ?",
+        (ids[0],),
+    )
+    conn.execute(
+        "UPDATE review_jobs SET state = 'processing', lease_owner = 'dead', "
+        "lease_token = 'tok', lease_until = 'garbage' WHERE job_id = ?",
+        (ids[1],),
+    )
+    conn.commit()
+    conn.close()
+    claimed = []
+    for _ in ids:
+        claim = store.claim_next(worker_id="w", now=future)
+        assert claim is not None, "stranded processing row was not reclaimed"
+        claimed.append(claim.job_id)
+    assert set(claimed) == set(ids)
+
+    # Attempts-exhausted stranded rows now go through the dead-letter
+    # branch instead of staying processing forever.
+    exhausted = _enqueue(
+        store,
+        delivery_id="delivery-exhausted",
+        digest="e" * 64,
+        head_sha="b" * 40,
+        number=18,
+    )
+    conn = sqlite3.connect(store.path)
+    conn.execute(
+        "UPDATE review_jobs SET state = 'processing', attempt_count = 3, "
+        "lease_owner = 'dead', lease_token = 'tok', lease_until = NULL "
+        "WHERE job_id = ?",
+        (exhausted.job_id,),
+    )
+    conn.commit()
+    conn.close()
+    dead = []
+    assert (
+        store.claim_next(worker_id="w", now=future, max_attempts=3, dead_lettered=dead)
+        is None
+    )
+    assert [d.job_id for d in dead] == [exhausted.job_id]
+    conn = sqlite3.connect(store.path)
+    held = conn.execute(
+        "SELECT state FROM review_jobs WHERE job_id = ?", (exhausted.job_id,)
+    ).fetchone()
+    conn.close()
+    assert held == ("failed",)
+
+
+def test_claim_next_reclaims_bad_lease_through_both_query_variants_1545(tmp_path):
+    """Regression #1545 (Pascal review): claim_next has two reclaim
+    predicates (the unfiltered ignore_takeover_ramp query and the default
+    filtered query with received_at/json_each filters). Drive both so a
+    parenthesization or parameter-order mistake in either is caught."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    future = time.time() + 10_000
+
+    def stranded(number, lease, *, ramp=False):
+        job = _enqueue(
+            store,
+            delivery_id=f"variant-{number}",
+            digest=f"{number:064d}",
+            number=number,
+            head_sha="a" * 40,
+        )
+        if ramp:
+            # A spawned takeover row whose received_at is after the ramp
+            # cutoff: only the explicit ignore_takeover_ramp_rows allows it.
+            conn = sqlite3.connect(store.path)
+            conn.execute(
+                "UPDATE review_jobs SET received_at = ?, state = 'processing', "
+                "lease_owner = 'dead', lease_token = 'tok', lease_until = ? "
+                "WHERE job_id = ?",
+                (future + 100, lease, job.job_id),
+            )
+            conn.commit()
+            conn.close()
+        else:
+            conn = sqlite3.connect(store.path)
+            conn.execute(
+                "UPDATE review_jobs SET state = 'processing', "
+                "lease_owner = 'dead', lease_token = 'tok', lease_until = ? "
+                "WHERE job_id = ?",
+                (lease, job.job_id),
+            )
+            conn.commit()
+            conn.close()
+        return job
+
+    # Unfiltered query (ignore_takeover_ramp=True) with a NULL lease.
+    null_job = stranded(31, None)
+    claim = store.claim_next(worker_id="w", now=future, ignore_takeover_ramp=True)
+    assert claim is not None and claim.job_id == null_job.job_id
+
+    # Default filtered query with a non-numeric lease, a received_at past
+    # the cutoff that only the ignore_takeover_ramp_rows allowlist admits.
+    text_job = stranded(32, "garbage", ramp=True)
+    assert (
+        store.claim_next(worker_id="w", now=future, takeover_not_before=future) is None
+    )
+    claim = store.claim_next(
+        worker_id="w",
+        now=future,
+        takeover_not_before=future,
+        ignore_takeover_ramp_rows={text_job.job_id},
+    )
+    assert claim is not None and claim.job_id == text_job.job_id
+
+
 def test_save_review_result_wraps_serialization_errors_as_value_error(tmp_path):
     """Regression #856: save_review_result validated only the
     top-level dict, then let json.dumps leak raw TypeError
