@@ -1868,8 +1868,21 @@ class DeliveryWorker:
         mark_command_processed remain the guard.
         """
         interval = max(0.05, self.store._COMMAND_LEASE_S / 3)
+        # #1404: mirror _renew_lease_loop's total-age cap — a hung
+        # handler must eventually stop renewing so the command's claim
+        # expires and another worker can re-offer it.
+        deadline = time.monotonic() + max(
+            4 * self.store._COMMAND_LEASE_S, _MAX_TOTAL_LEASE_S
+        )
         consecutive_failures = 0
         while not stop.wait(interval):
+            if time.monotonic() >= deadline:
+                logger.warning(
+                    "command claim renewal for %s hit the total age cap; "
+                    "letting the claim expire",
+                    command_id,
+                )
+                return
             try:
                 renewed = self.store.renew_command_claim(command_id, claim_token)
             except Exception as exc:  # noqa: BLE001 — retry next tick

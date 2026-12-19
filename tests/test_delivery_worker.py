@@ -5181,6 +5181,35 @@ def test_worker_retries_command_after_transient_failure(tmp_path, monkeypatch):
     assert store.pending_commands() == []
 
 
+def test_renew_command_loop_stops_at_total_age_cap(tmp_path, monkeypatch):
+    """Regression #1404: _renew_command_loop renewed forever with no
+    deadline; it must stop at the total-age cap like _renew_lease_loop."""
+    import threading as _threading
+
+    from delivery.worker import DeliveryWorker as _DW
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    store._COMMAND_LEASE_S = 0.03
+    # The hardcoded floor is max(4*lease, cap); drive it down with a tiny cap.
+    monkeypatch.setattr("delivery.worker._MAX_TOTAL_LEASE_S", 0.05)
+    renewals = []
+    monkeypatch.setattr(
+        store,
+        "renew_command_claim",
+        lambda *a, **k: renewals.append(a) or True,
+    )
+    worker = object.__new__(_DW)
+    worker.store = store
+    stop = _threading.Event()
+    thread = _threading.Thread(
+        target=worker._renew_command_loop, args=("cmd-1", "tok", stop)
+    )
+    thread.start()
+    thread.join(timeout=2.0)
+    assert not thread.is_alive(), "renewal loop ignored the total age cap"
+    stop.set()
+
+
 def test_command_mark_processed_failure_logs_error_and_reapply(
     tmp_path, monkeypatch, caplog
 ):
@@ -7899,8 +7928,19 @@ def test_slow_explain_handler_renews_claim_no_duplicate_reply(tmp_path, monkeypa
     )
     monkeypatch.setattr(store, "_COMMAND_LEASE_S", 0.6)
     clock = {"now": 1000.0}
-    monkeypatch.setattr("delivery.store.time.time", lambda: clock["now"])
-    monkeypatch.setattr("delivery.worker.time.time", lambda: clock["now"])
+    # #1404: an expired claim can no longer be renewed. Advance the fake
+    # clock continuously with real time (2.2x) so the renewal tick fires
+    # *before* expiry and extends the claim; a handler that outruns the
+    # lease without renewal still expires (now=1000.66 vs claimed 1000.0).
+    started = time.monotonic()
+    monkeypatch.setattr(
+        "delivery.store.time.time",
+        lambda: clock["now"] + 2.2 * (time.monotonic() - started),
+    )
+    monkeypatch.setattr(
+        "delivery.worker.time.time",
+        lambda: clock["now"] + 2.2 * (time.monotonic() - started),
+    )
 
     class SlowGitHub(ConversationalGitHub):
         def __init__(self):
@@ -7911,8 +7951,7 @@ def test_slow_explain_handler_renews_claim_no_duplicate_reply(tmp_path, monkeypa
             if self.other_worker is not None:
                 other = self.other_worker
                 self.other_worker = None
-                clock["now"] += 1.0  # handler runs past the 0.6s lease
-                time.sleep(0.3)  # renewal thread tick (0.2s cadence)
+                time.sleep(0.3)  # renewal ticks (0.2s cadence), clock reaches +0.75s
                 other._drain_commands()  # B must find the claim live
             return super().create_issue_comment(repo, number, installation_id, body)
 

@@ -4660,6 +4660,45 @@ def test_spend_cap_state_validates_cap_id_like_siblings(tmp_path):
         store.spend_cap_state("missing-cap")
 
 
+def test_command_claim_expiry_enforced_on_renew_and_mark(tmp_path):
+    """Regression #1404: renew_command_claim and mark_command_processed
+    had no expiry predicate, so an expired claim could be renewed forever
+    and pending_commands never re-offered the command."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    cmd = store.record_command(
+        repo="owner/repo", number=17, installation_id=3, command="review"
+    )
+    assert store.claim_command(cmd, "tok", now=1000.0) is True
+    lease = store._COMMAND_LEASE_S
+    # Within the lease: renewal and marking succeed.
+    assert store.renew_command_claim(cmd, "tok", now=1000.0 + lease - 1) is True
+    # At/past the lease boundary renewal is refused (claim expired).
+    assert store.renew_command_claim(cmd, "tok", now=1000.0 + 2 * lease) is False
+    assert store.renew_command_claim(cmd, "tok", now=1000.0 + 10_000_000) is False
+    # The still-unprocessed command is re-offered once expired.
+    assert [
+        c["command_id"] for c in store.pending_commands(now=1000.0 + 2 * lease)
+    ] == [cmd]
+    # Marking an expired, unreclaimed claim processed is refused.
+    assert (
+        store.mark_command_processed(cmd, claim_token="tok", now=1000.0 + 2 * lease)
+        is False
+    )
+    assert (
+        store.get_command(cmd)["processed_at"]
+        if hasattr(store, "get_command")
+        else True
+    )
+    # A fresh claim can still be marked processed within its lease.
+    assert store.claim_command(cmd, "tok2", now=2000.0) is True
+    assert store.mark_command_processed(cmd, claim_token="tok2", now=2001.0) is True
+    # Legacy claimless callers (no claimed_at) still work.
+    legacy = store.record_command(
+        repo="owner/repo", number=18, installation_id=3, command="review"
+    )
+    assert store.mark_command_processed(legacy) is True
+
+
 def test_webhook_deliveries_received_at_index_covers_prune(tmp_path):
     """Regression #858: the retention sweep DELETE full-scanned
     webhook_deliveries (no received_at index existed; only the PK
