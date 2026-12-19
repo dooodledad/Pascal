@@ -1686,3 +1686,44 @@ def test_main_stderr_note_when_verification_skipped_1775(monkeypatch, capsys):
     monkeypatch.setattr(cli, "review_pr", lambda pr, settings: [_comment()])
     assert cli.main([]) == 0
     assert "skipped" not in capsys.readouterr().err
+
+
+def test_git_output_is_decoded_as_utf8_under_ascii_parent_locale(tmp_path):
+    """Regression #1485: git diff and check-command subprocess output was
+    decoded with the parent locale; under LC_ALL=C valid UTF-8 became
+    replacement-char soup. Both sites now pin encoding='utf-8'."""
+    import sys
+    from pathlib import Path
+
+    child = tmp_path / "emit.py"
+    child.write_text("import sys\nsys.stdout.buffer.write(b'caf\\xc3\\xa9')")
+    probe = tmp_path / "probe.py"
+    probe.write_text(
+        "import shlex, subprocess, sys\n"
+        "from scripts import review as cli\n"
+        "child, cwd = sys.argv[1], sys.argv[2]\n"
+        "diff = cli._run_git_diff(\n"
+        "    [sys.executable, child], cwd=cwd, runner=subprocess.run\n"
+        ")\n"
+        "rc, out = cli._run_check_command(shlex.join([sys.executable, child]))\n"
+        "assert rc == 0, (rc, out)\n"
+        "sys.stdout.buffer.write(\n"
+        "    ('diff=' + diff + '|check=' + out).encode('utf-8')\n"
+        ")\n"
+    )
+    env = dict(
+        os.environ,
+        LC_ALL="C",
+        LANG="C",
+        PYTHONCOERCECLOCALE="0",
+        PYTHONUTF8="0",
+        PYTHONPATH=str(Path(__file__).resolve().parents[1]),
+    )
+    proc = subprocess.run(
+        [sys.executable, str(probe), str(child), str(tmp_path)],
+        capture_output=True,
+        env=env,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")
+    assert proc.stdout.decode("utf-8") == "diff=café|check=café"
