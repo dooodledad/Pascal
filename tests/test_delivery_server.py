@@ -601,6 +601,25 @@ def test_dashboard_load_has_sequence_guard(tmp_path):
         server.server_close()
 
 
+def test_dashboard_api_handles_non_json_error_responses(tmp_path):
+    """Regression #2241: api() called r.json() unconditionally, so a
+    non-JSON proxy/server error (502 HTML, plain-text 404) surfaced a
+    raw SyntaxError instead of HTTP <status>. Pin the defensive text +
+    JSON.parse parse with an HTTP-status fallback."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+        _response, body = _get(server, "/")
+        html = body.decode() if isinstance(body, (bytes, bytearray)) else str(body)
+        assert "r.text()" in html
+        assert "JSON.parse(text)" in html
+        assert "(data && data.status) || ('HTTP ' + r.status)" in html
+        assert "r.json()" not in html
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_status_surfaces_worker_liveness(tmp_path):
     """Regression #568: /api/status reports worker liveness so a dead
     worker is a first-class, alertable signal instead of silence."""

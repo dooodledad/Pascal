@@ -508,8 +508,10 @@ tr:hover td{background:rgba(34,211,238,.05)}
       {'X-Pascal-Secret': secretInput.value}, (options && options.headers) || {});
     return fetch(path, Object.assign({}, options, {headers: headers}))
       .then(function (r) {
-        return r.json().then(function (data) {
-          if (!r.ok) throw new Error(data.status || ('HTTP ' + r.status));
+        return r.text().then(function (text) {
+          var data = null;
+          try { data = JSON.parse(text); } catch (e) { data = null; }
+          if (!r.ok) throw new Error((data && data.status) || ('HTTP ' + r.status));
           return data;
         });
       });
