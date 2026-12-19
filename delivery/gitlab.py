@@ -32,7 +32,7 @@ import re
 import sqlite3
 import urllib.error
 import urllib.request
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 
 from engine.gate import path_skipped
 from engine.prompt import PROMPT_VERSION
@@ -66,6 +66,18 @@ class GitLabClient:
         # request headers (InvalidHeader / 401). Store the trimmed form.
         self._token = token.strip()
         self._base = base_url.rstrip("/")
+        # #1501: never send the instance-wide PRIVATE-TOKEN in plaintext to
+        # a non-loopback http host. Loopback http stays for local dev.
+        parts = urlsplit(self._base)
+        if parts.scheme.lower() == "http" and parts.hostname not in (
+            "localhost",
+            "127.0.0.1",
+            "::1",
+        ):
+            raise ValueError(
+                "GitLab base_url refuses plaintext http on a non-loopback host; "
+                "use https (or http on localhost/loopback for local dev)"
+            )
         self._timeout_s = float(timeout_s)
         self._opener = urllib.request.build_opener(_NoRedirectHandler())
 

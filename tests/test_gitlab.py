@@ -1602,3 +1602,26 @@ def test_create_review_changes_lookup_failure_falls_back_to_same_path():
     )
     assert seen[0]["position"]["old_path"] == "same.py"
     assert seen[0]["position"]["new_path"] == "same.py"
+
+
+def test_gitlab_client_refuses_non_loopback_plaintext_http_1501():
+    """Regression #1501: a non-loopback http:// base_url sent the
+    instance-wide PRIVATE-TOKEN in plaintext with no warning."""
+    import pytest
+
+    with pytest.raises(ValueError, match="plaintext http"):
+        GitLabClient("tokSECRET", base_url="http://203.0.113.10/api/v4")
+    with pytest.raises(ValueError, match="plaintext http"):
+        GitLabClient("tokSECRET", base_url="http://gitlab.example/api/v4")
+
+
+def test_gitlab_client_allows_https_and_loopback_http_1501():
+    assert GitLabClient("tok", base_url="https://gitlab.example/api/v4")._base == (
+        "https://gitlab.example/api/v4"
+    )
+    for url in (
+        "http://localhost:8080/api/v4",
+        "http://127.0.0.1:8080/api/v4",
+        "http://[::1]:8080/api/v4",
+    ):
+        assert GitLabClient("tok", base_url=url)._base == url
