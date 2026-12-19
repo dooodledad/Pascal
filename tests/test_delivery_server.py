@@ -614,6 +614,7 @@ def test_dashboard_api_handles_non_json_error_responses(tmp_path):
         assert "r.text()" in html
         assert "JSON.parse(text)" in html
         assert "(data && data.status) || ('HTTP ' + r.status)" in html
+        assert "if (r.ok) throw e" in html
         assert "r.json()" not in html
     finally:
         server.shutdown()

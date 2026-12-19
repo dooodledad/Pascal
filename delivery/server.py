@@ -510,7 +510,7 @@ tr:hover td{background:rgba(34,211,238,.05)}
       .then(function (r) {
         return r.text().then(function (text) {
           var data = null;
-          try { data = JSON.parse(text); } catch (e) { data = null; }
+          try { data = JSON.parse(text); } catch (e) { if (r.ok) throw e; data = null; }
           if (!r.ok) throw new Error((data && data.status) || ('HTTP ' + r.status));
           return data;
         });
