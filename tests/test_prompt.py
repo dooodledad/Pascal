@@ -832,9 +832,9 @@ def test_truncation_marker_counts_toward_total_budget():
 def test_v16_prompt_instructs_intent_and_proof():
     """Regression #659: v16 is the default; its system instructs
     extract-never-invent proof and names the envelope fields."""
-    from engine.prompt import PROMPT_VERSION_V16, SYSTEM_V16, build_messages_v16
+    from engine.prompt import SYSTEM_V16, build_messages_v16
 
-    assert PROMPT_VERSION == "v16" == PROMPT_VERSION_V16
+    assert PROMPT_VERSION == "v16"
     msgs = build_messages_v16("t", "b", [{"path": "a.py", "patch": "+x"}])
     content = msgs[0]["content"]
     assert content is SYSTEM_V16 or content.startswith(SYSTEM_V16)

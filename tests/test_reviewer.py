@@ -399,14 +399,16 @@ def test_every_versioned_builder_is_reachable_via_dispatch():
         if name.startswith("build_messages_") and name != "build_messages_expert"
     }
     assert versioned <= reachable
+    # #1455: PROMPT_VERSION_V11/V16 were test-only constants; dispatch uses
+    # the literals, so no PROMPT_VERSION_V* constants may reappear.
+    assert not [name for name in dir(prompt_mod) if name.startswith("PROMPT_VERSION_V")]
     assert reviewer._builder_parser("v12")[0] is prompt_mod.build_messages_v12
 
 
 def test_prompt_version_v11_constant_matches_dispatch(monkeypatch):
-    """Regression #52: the constant must equal the dispatch key it names."""
-    from engine.prompt import PROMPT_VERSION_V11, SYSTEM_V11
+    """Regression #52: the v11 dispatch key selects the v11 system prompt."""
+    from engine.prompt import SYSTEM_V11
 
-    assert PROMPT_VERSION_V11 == "v11"
     seen = {}
 
     def fake_chat(messages, settings, prompt_version, **kwargs):
@@ -415,7 +417,7 @@ def test_prompt_version_v11_constant_matches_dispatch(monkeypatch):
         return "[]"
 
     monkeypatch.setattr(reviewer, "chat", fake_chat)
-    reviewer.review_pr(_pr(), _settings(prompt_version=PROMPT_VERSION_V11))
+    reviewer.review_pr(_pr(), _settings(prompt_version="v11"))
     assert seen == {"system": SYSTEM_V11, "version": "v11"}
 
 
