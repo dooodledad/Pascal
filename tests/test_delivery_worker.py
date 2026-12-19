@@ -9872,3 +9872,31 @@ def test_worker_records_verify_skipped_in_result_1775(tmp_path, monkeypatch):
     result = worker.run_once(worker_id="test", now=time.time())
     assert result is not None and result["status"] == "dry_run"
     assert store.get_review_result(job.job_id)["result"]["verify_skipped"] is True
+
+
+def test_lease_seconds_and_run_once_now_huge_int_are_valueerror_1471(tmp_path):
+    """Regression #1471: unguarded math.isfinite(lease_seconds) and
+    float(now) let 10**400 escape as raw OverflowError; both sites now
+    raise their documented ValueError."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    with pytest.raises(
+        ValueError, match="lease_seconds must be a finite positive number"
+    ):
+        DeliveryWorker(
+            store,
+            cast(GitHubApp, FakeGitHub()),
+            _settings(),
+            budget_usd="0.01",
+            max_completion_tokens=100,
+            lease_seconds=10**400,
+        )
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    for bad_now in (10**400, float("inf"), "not-a-number"):
+        with pytest.raises(ValueError, match="now must be a finite epoch timestamp"):
+            worker.run_once(now=bad_now)

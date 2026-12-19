@@ -745,7 +745,9 @@ class DeliveryWorker:
         if (
             isinstance(lease_seconds, bool)
             or not isinstance(lease_seconds, (int, float))
-            or not math.isfinite(lease_seconds)
+            # #1471: math.isfinite(10**400) raises OverflowError; use the
+            # guarded helper so the ctor reports its documented ValueError.
+            or not _isfinite_number(lease_seconds)
             or lease_seconds <= 0
         ):
             raise ValueError("lease_seconds must be a finite positive number")
@@ -863,7 +865,17 @@ class DeliveryWorker:
         by the pass that runs the takeover a dead letter or a lapped hold
         just offered, with the ramp left to a later scan.
         """
-        current = time.time() if now is None else float(now)
+        if now is None:
+            current = time.time()
+        else:
+            # #1471: float(10**400) raises OverflowError before any store
+            # call; surface the documented ValueError naming `now` instead.
+            try:
+                current = float(now)
+            except (TypeError, ValueError, OverflowError):
+                raise ValueError("now must be a finite epoch timestamp") from None
+            if not math.isfinite(current):
+                raise ValueError("now must be a finite epoch timestamp")
         self._record_heartbeat(worker_id, current)
         self._maybe_prune_retention(current)
         # #2101: a follow-up left by the previous tick means the
