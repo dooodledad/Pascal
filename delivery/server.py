@@ -960,6 +960,10 @@ def main(argv=None) -> int:
     try:
         port = _env_port()
     except ValueError as exc:
+        # #1310: keep _env_port's accurate out-of-range message instead
+        # of overwriting every ValueError with the integer text.
+        if "must be in 1..65535" in str(exc):
+            raise SystemExit(str(exc)) from exc
         raise SystemExit("GITHUB_WEBHOOK_PORT must be an integer") from exc
     platform = os.environ.get("PASCAL_PLATFORM", "github").lower()
     if platform not in ("github", "gitlab"):
