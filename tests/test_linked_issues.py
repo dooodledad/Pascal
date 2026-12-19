@@ -612,6 +612,70 @@ def test_fetch_linked_issues_multibyte_shrink_terminates_2094():
             assert _utf8_len(json.dumps(entry, ensure_ascii=False)) <= total_chars
 
 
+def test_fetch_linked_issues_deadline_threads_are_daemon(monkeypatch):
+    """Regression #1436: deadline-expired fetches stranded non-daemon
+    ThreadPoolExecutor workers that accumulated per call and blocked
+    interpreter exit. Workers must be daemon threads."""
+    import threading
+    import time
+
+    import engine.linked_issues as linked_mod
+
+    monkeypatch.setattr(linked_mod, "_FETCH_DEADLINE_S", 0.2)
+    release = threading.Event()
+    entered = threading.Event()
+
+    class HungGitHub:
+        def get_issue(self, repo, number, installation_id):
+            entered.set()
+            release.wait(2.0)
+            return {"number": number, "title": "t", "body": "b"}
+
+    started = time.time()
+    try:
+        fetched = fetch_linked_issues(HungGitHub(), "o/r", [1, 2, 3], 3)
+        elapsed = time.time() - started
+        assert fetched == []
+        assert elapsed < 1.0
+        workers = [
+            t for t in threading.enumerate() if t.name.startswith("linked-issue-")
+        ]
+        assert workers, "expected an in-flight fetch after the deadline"
+        assert all(t.daemon for t in workers), "fetch workers must be daemon"
+    finally:
+        release.set()
+
+
+def test_fetch_linked_issues_caps_concurrent_workers_and_late_results(monkeypatch):
+    """Regression #2683: raising max_issues must not spawn one thread per
+    number — at most MAX_LINKED_ISSUES fetches run concurrently — and a
+    worker that finishes after the caller returned must not mutate the
+    returned snapshot."""
+    import threading
+
+    import engine.linked_issues as linked_mod
+
+    class SlowGitHub:
+        def __init__(self):
+            self.active = 0
+            self.peak = 0
+            self.guard = threading.Lock()
+
+        def get_issue(self, repo, number, installation_id):
+            with self.guard:
+                self.active += 1
+                self.peak = max(self.peak, self.active)
+            threading.Event().wait(0.05)
+            with self.guard:
+                self.active -= 1
+            return {"number": number, "title": "t", "body": "b"}
+
+    gh = SlowGitHub()
+    fetched = fetch_linked_issues(gh, "o/r", list(range(1, 13)), 3, max_issues=12)
+    assert [i["number"] for i in fetched] == list(range(1, 13))
+    assert gh.peak <= linked_mod.MAX_LINKED_ISSUES
+
+
 def test_parse_linked_issue_numbers_ignores_html_comments_1418():
     """Regression #1418: Closes #N inside an HTML comment (PR-template
     boilerplate, non-rendered) was parsed, fetched, and injected into
