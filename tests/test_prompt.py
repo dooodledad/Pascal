@@ -2453,3 +2453,91 @@ def test_build_payload_files_non_iterable_container_returns_empty():
     assert build_payload_files(None) == []
     # Strings are iterable but not a file list; treat like the siblings.
     assert build_payload_files("abc") == []
+
+
+def test_source_context_windows_around_changed_hunk_and_marks_truncation_1550():
+    """Regression #1550: source_context was sliced from line 0 with no
+    marker, cutting the changed hunk out of the window. It must center
+    on the added line, stay within the line cap, and signal both cuts."""
+    context = "\n".join(f"line {i}" for i in range(2000))
+    # Hunk adds line 1500 (1-based) of the new file.
+    patch = "@@ -1499,2 +1500,3 @@\n context\n+changed here\n+more"
+    out = build_payload_files([{"path": "big.py", "patch": patch, "context": context}])
+    ctx = out[0]["source_context"]
+    lines = ctx.split("\n")
+    assert len(lines) <= MAX_CONTEXT_LINES
+    assert "line 1500" in ctx
+    assert "line 0" not in ctx
+    # Window is centered on the changed line (1500 zero-based) and the
+    # two marker lines count inside the 600-line cap: 598 content lines.
+    assert lines[0] == "... [truncated 1202 earlier lines]"
+    assert lines[-1] == "... [truncated 200 more lines]"
+    assert len(lines) == MAX_CONTEXT_LINES
+
+
+def test_source_context_deletion_only_hunk_anchors_on_header_1550():
+    """A deletion-only patch has no added lines; its hunk header start
+    still anchors the context window on the change."""
+    context = "\n".join(f"line {i}" for i in range(2000))
+    patch = "@@ -1200,2 +1200,1 @@\n-old line\n context"
+    out = build_payload_files([{"path": "big.py", "patch": patch, "context": context}])
+    ctx = out[0]["source_context"]
+    assert "line 1200" in ctx
+    assert "line 0" not in ctx
+
+
+def test_deletion_only_hunk_header_regex_non_greedy_1550():
+    """Regression #1550 (Pascal review): a greedy hunk-header regex could
+    match a +<digits> inside the trailing function signature (e.g.
+    \"def f(a=1+2)\") instead of the new-side range, anchoring the
+    context window on the wrong line."""
+    from engine.prompt import _context_anchor_line
+
+    patch = "@@ -1200,2 +1200,1 @@ def f(a=1+2)\n-old line\n context"
+    assert _context_anchor_line(patch) == 1200
+    context = "\n".join(f"line {i}" for i in range(2000))
+    out = build_payload_files([{"path": "big.py", "patch": patch, "context": context}])
+    ctx = out[0]["source_context"]
+    assert "line 1199" in ctx  # zero-based anchor for new-side line 1200
+    assert "line 0" not in ctx
+
+
+def test_source_context_short_file_is_unchanged_and_unmarked_1550():
+    context = "\n".join(f"line {i}" for i in range(50))
+    out = build_payload_files(
+        [{"path": "a.py", "patch": "@@ -1 +1 @@\n+x", "context": context}]
+    )
+    assert out[0]["source_context"] == context
+    assert "truncated" not in out[0]["source_context"]
+
+
+def test_context_window_cap_one_keeps_anchor_line_1550():
+    """Regression #1550 (Pascal review): at cap 1 the window must keep
+    the anchor line, not spend the only slot on a marker (and with an
+    over-counted truncation number)."""
+    from engine.prompt import _context_window
+
+    context = "\n".join(f"line {i}" for i in range(50))
+    patch = "@@ -20,1 +20,2 @@\n+changed"
+    out = _context_window(context, patch, 1)
+    assert out == "line 19"
+
+
+def test_context_window_cap_two_keeps_anchor_within_cap_1550():
+    """Regression #1550 (Pascal review): cap 2 must stay within two
+    lines, keep the anchor line, and report dropped lines accurately
+    when cuts exist on both sides (the old combined marker emitted two
+    lines and misreported the trailing count)."""
+    from engine.prompt import _context_window
+
+    context = "\n".join(f"line {i}" for i in range(50))
+    patch = "@@ -20,1 +20,2 @@\n+changed"
+    for cap in (2, 3, 4):
+        out = _context_window(context, patch, cap)
+        lines = out.split("\n")
+        assert len(lines) <= cap, (cap, lines)
+        assert "line 19" in out, (cap, lines)
+        assert any("truncated" in line for line in lines)
+    # Anchor at the very start: one trailing marker plus anchor fits in 2.
+    out = _context_window(context, "@@ -1,1 +1,2 @@\n+changed", 2)
+    assert out == "line 0\n... [truncated 49 more lines]"
