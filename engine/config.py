@@ -31,16 +31,20 @@ def _parse_category_thresholds() -> dict | None:
     raw = os.environ.get("REVIEW_CATEGORY_THRESHOLDS")
     if not raw or not raw.strip():
         return None
+
+    class _ObjectPairs(list):
+        pass
+
     try:
-        parsed = json.loads(raw)
-        if not isinstance(parsed, dict):
+        parsed = json.loads(raw, object_pairs_hook=_ObjectPairs)
+        if not isinstance(parsed, _ObjectPairs):
             logging.getLogger(__name__).warning(
                 "REVIEW_CATEGORY_THRESHOLDS: ignoring non-object JSON value "
                 "(expected a mapping of category -> threshold)"
             )
             return None
         thresholds: dict[str, float] = {}
-        for k, v in parsed.items():
+        for k, v in parsed:
             # Skip (loudly) any entry that is not a real number in
             # [0, 1] — booleans (#370), strings, out-of-range numbers —
             # rather than discarding the whole mapping (#948).
@@ -56,7 +60,13 @@ def _parse_category_thresholds() -> dict | None:
                     v,
                 )
                 continue
-            thresholds[str(k)] = float(v)
+            key = str(k)
+            val = float(v)
+            # Follow the same higher-threshold rule as case/whitespace
+            # variants in Settings.__post_init__ instead of json.loads's
+            # last-wins duplicate-key default (#2514).
+            if key not in thresholds or val > thresholds[key]:
+                thresholds[key] = val
         return thresholds or None
     except (json.JSONDecodeError, ValueError, RecursionError) as exc:
         # Deeply nested JSON raises RecursionError (a RuntimeError, not

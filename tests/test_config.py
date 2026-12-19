@@ -1986,3 +1986,28 @@ def test_malformed_category_thresholds_json_warns_1532(monkeypatch, caplog):
         monkeypatch.setenv("REVIEW_CATEGORY_THRESHOLDS", '{"style": 0.3}')
         assert _parse_category_thresholds() == {"style": 0.3}
         assert caplog.records == []
+
+
+def test_parse_category_thresholds_duplicate_keys_take_higher_value(
+    monkeypatch, caplog
+):
+    """Regression #2514: exact duplicate JSON keys must take the higher
+    threshold rather than json.loads's last-wins default."""
+    import logging
+
+    from engine.config import _parse_category_thresholds
+
+    monkeypatch.setenv("REVIEW_CATEGORY_THRESHOLDS", '{"style": 0.5, "style": 0.3}')
+    assert _parse_category_thresholds() == {"style": 0.5}
+
+    monkeypatch.setenv("REVIEW_CATEGORY_THRESHOLDS", '{"style": 0.3, "style": 0.5}')
+    assert _parse_category_thresholds() == {"style": 0.5}
+
+    with caplog.at_level(logging.WARNING, logger="engine.config"):
+        monkeypatch.setenv(
+            "REVIEW_CATEGORY_THRESHOLDS", '{"style": 0.5, "style": "bad"}'
+        )
+        assert _parse_category_thresholds() == {"style": 0.5}
+
+    monkeypatch.setenv("REVIEW_CATEGORY_THRESHOLDS", '{"style": {"nested": 0.5}}')
+    assert _parse_category_thresholds() is None
