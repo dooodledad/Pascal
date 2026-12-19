@@ -1854,12 +1854,14 @@ def test_term_grace_docs_state_process_env_and_3600_range_1579():
     assert "process-env only" in row
     assert "docker run -e TERM_GRACE_S" in row
     assert "0–3600" in row
+    assert "5+-digit" in row
     env_block = env.split("# --- Container entrypoint (Docker only) ---", 1)[1].split(
         "TERM_GRACE_S=10", 1
     )[0]
     assert "Process-env only" in env_block
     assert "docker run -e TERM_GRACE_S" in env_block
     assert "3600" in env_block
+    assert "5+-digit" in env_block
 
 
 def test_python_entrypoint_var_documented_as_process_env_only_1581():

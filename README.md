@@ -311,7 +311,7 @@ Pascal uses a **route chain** — each entry in `engine/config.py:ROUTES` define
 | `PASCAL_PLATFORM` | github | Delivery platform: `github` \| `gitlab` (must match on server and worker) |
 | `GITLAB_TOKEN` | — | GitLab API token (required when `PASCAL_PLATFORM=gitlab`) |
 | `GITLAB_API_URL` | https://gitlab.com/api/v4 | GitLab API base URL |
-| `TERM_GRACE_S` | 10 | Container entrypoint SIGTERM→SIGKILL grace in seconds (Docker only, process-env only: pass `docker run -e TERM_GRACE_S=...` — the entrypoint never reads `.env`; valid range 0–3600, invalid or above-3600 values fall back to 10) |
+| `TERM_GRACE_S` | 10 | Container entrypoint SIGTERM→SIGKILL grace in seconds (Docker only, process-env only: pass `docker run -e TERM_GRACE_S=...` — the entrypoint never reads `.env`; valid range 0–3600, invalid, above-3600, or 5+-digit values such as `00060` fall back to 10) |
 | `PYTHON` | python | Interpreter binary the container entrypoint uses for both server and worker (Docker only, process-env only: pass `docker run -e PYTHON=...` — the entrypoint never reads `.env`) |
 | `REVIEW_DRY_RUN` | false | `true` = review and store but never post; unset/false posts live (fail-closed parse) |
 
