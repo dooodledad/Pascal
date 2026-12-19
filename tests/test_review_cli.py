@@ -1808,3 +1808,16 @@ def test_fetch_diff_pins_submodule_short_against_diff_submodule_config(tmp_path)
     assert "sub/s.py" not in diff
     files = cli.parse_unified_diff(diff)
     assert all(f["filename"] == "sub" for f in files), files
+
+
+def test_apply_suggestions_skips_whitespace_only_suggestion_2625(tmp_path):
+    """Regression #2625: a whitespace-only suggestion must not count as
+    an applied --fix edit or blank the target line (emitter #1522 twin)."""
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    applied = cli.apply_suggestions(
+        [_comment(path="a.py", line=1, title="T", suggestion="   \t ")],
+        tmp_path,
+        allowed_paths={"a.py"},
+    )
+    assert applied == []
+    assert (tmp_path / "a.py").read_text(encoding="utf-8") == "x = 1\n"
