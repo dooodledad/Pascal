@@ -340,6 +340,7 @@ Pascal uses a **route chain** — each entry in `engine/config.py:ROUTES` define
 | `REVIEW_REVIEW_BODY` | Pascal approves this change 🐶 | Message on the APPROVE (LGTM) review Pascal posts when a PR has no findings |
 | `REVIEW_COMMENT_BODY` | Pascal at your service 🐶 | Message on COMMENT reviews Pascal posts when it finds issues |
 | `REVIEW_RETENTION_DAYS` | — | Ledger retention age in days for the hourly sweep; unset or non-positive disables, invalid or non-finite values abort at worker start |
+| `REVIEW_RECONCILE_INTERVAL_S` | 300 | Seconds between missed-webhook reconciliation sweeps; `0` disables the sweep (strict webhook-only behavior), negative/invalid/non-finite values abort at worker start |
 
 ### Dashboard UI
 

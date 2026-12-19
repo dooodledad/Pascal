@@ -6869,6 +6869,8 @@ def test_main_whitespace_gitlab_token_exits_cleanly_without_creating_ledger(
     [
         ("REVIEW_DRY_RUN", "maybe", "REVIEW_DRY_RUN"),
         ("REVIEW_RETENTION_DAYS", "abc", "REVIEW_RETENTION_DAYS"),
+        ("REVIEW_RECONCILE_INTERVAL_S", "soon", "REVIEW_RECONCILE_INTERVAL_S"),
+        ("REVIEW_RECONCILE_INTERVAL_S", "-1", "REVIEW_RECONCILE_INTERVAL_S"),
     ],
 )
 def test_main_bad_safety_switch_exits_without_creating_ledger(
@@ -10156,6 +10158,82 @@ def test_reconcile_noop_precheck_keeps_resurrection_and_conflicts(tmp_path):
         now=time.time(),
     )
     assert failed_with_result == {done_id}
+
+
+def test_reconcile_interval_env_parse_1789(monkeypatch):
+    """Regression #1789: reconciliation cadence must be operator-tunable
+    with a fail-closed env parse (0 disables)."""
+    for raw, expected in (
+        (None, None),
+        ("", None),
+        ("0", 0.0),
+        ("45", 45.0),
+        (" 2.5 ", 2.5),
+    ):
+        if raw is None:
+            monkeypatch.delenv("REVIEW_RECONCILE_INTERVAL_S", raising=False)
+        else:
+            monkeypatch.setenv("REVIEW_RECONCILE_INTERVAL_S", raw)
+        assert worker_module._parse_reconcile_interval_env() == expected
+    for raw in ("soon", "inf", "nan", "-1"):
+        monkeypatch.setenv("REVIEW_RECONCILE_INTERVAL_S", raw)
+        with pytest.raises(SystemExit, match="REVIEW_RECONCILE_INTERVAL_S"):
+            worker_module._parse_reconcile_interval_env()
+
+
+def test_reconcile_interval_zero_disables_sweep_1789(tmp_path):
+    """Regression #1789: setting the interval to 0 must fully disable
+    the reconciliation sweep (strict webhook-only behavior)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    github = ReconcilingGitHub([_open_pull(99, "c" * 40)])
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        reconcile_interval_s=0,
+    )
+    worker._maybe_reconcile(time.time())
+    worker._maybe_reconcile(time.time() + 1000)
+    assert github.list_calls == []
+
+
+def test_reconcile_interval_cadence_is_configurable_1789(tmp_path):
+    """Regression #1789: the configured interval governs the sweep
+    cadence instead of the hardcoded module constant."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    github = ReconcilingGitHub([])
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        reconcile_interval_s=10.0,
+    )
+    worker._maybe_reconcile(1000.0)
+    assert len(github.list_calls) == 1
+    worker._maybe_reconcile(1005.0)
+    assert len(github.list_calls) == 1
+    worker._maybe_reconcile(1010.0)
+    assert len(github.list_calls) == 2
+
+
+def test_reconcile_interval_ctor_rejects_invalid_1789(tmp_path):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    for bad in (-1, float("nan"), float("inf"), True, "10"):
+        with pytest.raises(ValueError, match="reconcile_interval_s"):
+            DeliveryWorker(
+                store,
+                cast(GitHubApp, FakeGitHub()),
+                _settings(),
+                budget_usd="0.01",
+                max_completion_tokens=100,
+                reconcile_interval_s=bad,
+            )
 
 
 def test_reconcile_examined_cap_bounds_heads_per_pass(tmp_path):
