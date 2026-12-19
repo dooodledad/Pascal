@@ -183,13 +183,20 @@ class GitLabClient:
     def get_pull_request(self, repo: str, number: int, installation_id: int) -> dict:
         return self._mr_to_pr(self._get_mr(repo, number))
 
-    def list_open_pull_requests(self, repo: str, installation_id: int) -> list[dict]:
+    def list_open_pull_requests(
+        self,
+        repo: str,
+        installation_id: int,
+        *,
+        on_page=None,
+    ) -> list[dict]:
         """Fetch every opened MR (#1772 reconciliation), protocol-shaped.
 
         Paging is inline rather than via `_paged_dicts` so the query
         rides in the same literal as the path: a bare .../merge_requests
         literal is the MR-creation shape the capability boundary bans
-        (#1772 review).
+        (#1772 review). ``on_page`` runs before each page fetch so the
+        worker can enforce its pass deadline mid-listing (#1782).
         """
         project = self._project_path(repo)
         mrs: list[dict] = []
@@ -206,6 +213,8 @@ class GitLabClient:
             return result
 
         for page in range(1, _MAX_PAGES + 1):
+            if on_page is not None:
+                on_page()
             result = fetch(page)
             mrs.extend(result)
             if len(result) < 100:
@@ -213,6 +222,8 @@ class GitLabClient:
         # Exactly _MAX_PAGES full pages: only an EMPTY probe page confirms
         # "exactly at the bound"; a partial probe page means >3000 records
         # and must raise instead of overshooting (#1806).
+        if on_page is not None:
+            on_page()
         if fetch(_MAX_PAGES + 1):
             raise PageBoundExceeded("GitLab response exceeds the supported page bound")
         return [self._mr_to_pr(mr) for mr in mrs]
