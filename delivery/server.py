@@ -583,17 +583,29 @@ tr:hover td{background:rgba(34,211,238,.05)}
     });
   }
   document.getElementById('reload').addEventListener('click', load);
+  var saveSeq = 0;
   document.getElementById('save-backup').addEventListener('click', function () {
+    // Sequence guard (#1547, mirroring loadSeq/#996): a slow first
+    // save must not overwrite a newer second save's result when the
+    // POSTs resolve out of order. Disable the button while in flight
+    // so a second click cannot send a stale POST at all.
+    var seq = ++saveSeq;
+    var button = document.getElementById('save-backup');
     var model = document.getElementById('backup-model').value;
+    button.disabled = true;
     api('/api/backup-model', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({model: model})
     }).then(function () {
+      if (seq !== saveSeq) return;
       document.getElementById('backup-result').textContent =
         'Saved ' + model + ' (restart server/worker to apply).';
+      button.disabled = false;
     }).catch(function (err) {
+      if (seq !== saveSeq) return;
       document.getElementById('backup-result').textContent = 'Failed: ' + err.message;
+      button.disabled = false;
     });
   });
   if (secretInput.value) load();
