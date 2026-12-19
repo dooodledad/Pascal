@@ -1115,3 +1115,28 @@ def test_fetch_repo_rules_stops_fetching_after_budget_exhausted_295():
     assert [r.source for r in rules] == [f"{RULES_DIR}/a.md"]
     assert github.paths == [f"{RULES_DIR}/a.md"]
     assert not any(auto in github.paths for auto in AUTO_RULE_FILES)
+
+
+def test_bracket_heavy_rule_glob_parses_in_linear_time_1364():
+    """Regression #1364: a bracket-heavy paths glob stalled
+    parse_rule_file super-quadratically (the suffix scan called
+    _class_start for every trailing "]"). A 1000-char glob now parses
+    in well under the old >8s."""
+    import time
+
+    from engine.rules import _glob_literal_runs, parse_rule_file
+
+    for depth in (100, 250, 500):
+        glob = "[" * depth + "]" * depth
+        # Semantics preserved: the leading `[` opens a complete class
+        # (scanning to the first `]`), so the prefix stops there, while
+        # the last `]]` are literals (no `[` can close at the very end).
+        prefix, suffix = _glob_literal_runs(glob)
+        assert prefix == ""  # starts with a class
+        assert suffix == "]" * (depth - 2)
+    started = time.perf_counter()
+    rule_text = "---\npaths: [" + "[" * 1000 + "]" * 1000 + "]\n---\nbody\n"
+    rule = parse_rule_file("s", rule_text)
+    elapsed = time.perf_counter() - started
+    assert rule.paths
+    assert elapsed < 1.0
