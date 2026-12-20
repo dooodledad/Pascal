@@ -1124,10 +1124,12 @@ class DeliveryStore:
             if not self.path.is_file():
                 raise FileNotFoundError(f"read-only store does not exist: {self.path}")
             return
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         # #1516: an invalid -wal header is silently discarded by SQLite —
-        # surface it before opening (which may reset the sidecar).
+        # surface it before opening (which may reset the sidecar) and
+        # before creating the ledger directory (a rejected open must not
+        # leave filesystem side effects).
         _validate_wal_header(self.path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self._connect()) as conn:
             _set_wal_mode(conn)
             try:
