@@ -39,6 +39,7 @@ from urllib.parse import quote, urlencode, urlsplit
 from engine.gate import path_skipped
 from engine.prompt import PROMPT_VERSION
 from engine.providers import _NoRedirectHandler
+from engine.safe_repr import log_safe
 
 from .github import MAX_CONTENT_BYTES, _read_bounded
 from .platform import PageBoundExceeded
@@ -960,7 +961,9 @@ def handle_gitlab_webhook(headers, body: bytes, secret: str, store) -> tuple[int
         # A signed/token-valid non-object body is malformed, not an
         # ignorable event kind (#872, mirroring the GitHub twin at
         # delivery/webhook.py): 400 invalid_payload, not 202 ignored.
-        logger.warning("gitlab webhook %s rejected: invalid_payload", delivery_id)
+        logger.warning(
+            "gitlab webhook %s rejected: invalid_payload", log_safe(delivery_id)
+        )
         return 400, {"status": "invalid_payload"}
     if payload.get("object_kind") != "merge_request":
         return 202, {"status": "ignored"}
@@ -994,7 +997,9 @@ def handle_gitlab_webhook(headers, body: bytes, secret: str, store) -> tuple[int
     if delivery_id.startswith(RESERVED_DELIVERY_PREFIXES):
         # #2234: the UUID header is caller-controlled; never let it
         # impersonate internal reconcile:/command:/takeover: deliveries.
-        logger.warning("gitlab webhook %s rejected: invalid_delivery_id", delivery_id)
+        logger.warning(
+            "gitlab webhook %s rejected: invalid_delivery_id", log_safe(delivery_id)
+        )
         return 400, {"status": "invalid_delivery_id"}
     project = payload.get("project")
     diff_refs = (

@@ -97,6 +97,7 @@ from email.utils import parsedate_to_datetime
 from . import batch, cache, providers
 from .budget import ReviewBudget, SpendAttemptUnsettled, SpendBreachError
 from .config import Route, Settings
+from .safe_repr import log_safe
 
 logger = logging.getLogger(__name__)
 
@@ -292,7 +293,7 @@ def _resolve_target(
         logger.warning(
             "route group on %s failed to rank (%s) — running %s unpinned",
             route.base_url,
-            e,
+            log_safe(e),
             route.model,
         )
         return route.model, None, None
@@ -532,7 +533,7 @@ def _call_route(
             try:
                 batch.reconcile(or_route.base_url, or_route.api_key)
             except Exception as e:  # noqa: BLE001 — ledger housekeeping never blocks
-                logger.warning("batch reconcile failed (%s) — continuing", e)
+                logger.warning("batch reconcile failed (%s) — continuing", log_safe(e))
 
         # chat() owns cross-route fallback iteration for budgeted calls
         # (#2264): this helper executes only the single route it was
@@ -1319,7 +1320,7 @@ def _call_budgeted_route(
                     "generation record not yet visible for %s (%s); using the "
                     "completion response's own cost and identity",
                     generation_id,
-                    type(exc).__name__,
+                    log_safe(type(exc).__name__),
                 )
             actual_cost, details = _openrouter_spend_attestation(
                 inline_facts=inline,
@@ -1538,7 +1539,7 @@ def _call_budgeted_route(
         try:
             client.close()
         except Exception as e:  # noqa: BLE001 — closing cannot undo a settled response
-            logger.warning("budgeted model client close failed (%s)", e)
+            logger.warning("budgeted model client close failed (%s)", log_safe(e))
 
 
 def _journalled_inline_spend_facts(identity: dict) -> dict:
@@ -1684,7 +1685,7 @@ def _recover_budgeted_response(
                         "generation record not yet visible for %s (%s); settling "
                         "from the journalled response facts",
                         generation_id,
-                        type(exc).__name__,
+                        log_safe(type(exc).__name__),
                     )
                 price_policy_id, quantization = (
                     providers.openrouter_attestation_identity()
@@ -2047,7 +2048,7 @@ def chat(
         try:
             batch.reconcile(or_route.base_url, or_route.api_key)
         except Exception as e:  # noqa: BLE001 — ledger housekeeping never blocks
-            logger.warning("batch reconcile failed (%s) — continuing", e)
+            logger.warning("batch reconcile failed (%s) — continuing", log_safe(e))
     last_err: Exception | None = None
     # #2098: the chain's transient failure (a route that proved NOT
     # SENT — nothing billed) outranks a later route's deterministic
@@ -2071,7 +2072,7 @@ def chat(
                     route, messages, None
                 )
             except Exception as e:  # noqa: BLE001 — degrade, send path decides
-                logger.debug("pre-sweep target resolution failed (%s)", e)
+                logger.debug("pre-sweep target resolution failed (%s)", log_safe(e))
             # Sweep every member: the winner under its resolved pin,
             # other members under their own would-be pin (unpinned ""
             # when the catalog cannot price them). A flipped pin thus
@@ -2166,8 +2167,8 @@ def chat(
                     "route %s@%s provably-not-sent %s (%s) — trying next route",
                     route.model,
                     route.provider,
-                    exc.status_code,
-                    exc.not_sent_proof,
+                    log_safe(exc.status_code),
+                    log_safe(exc.not_sent_proof),
                 )
                 last_err = exc
                 not_sent_err = exc
@@ -2184,7 +2185,7 @@ def chat(
                 "route %s@%s failed (%s) — trying next route",
                 route.model,
                 route.provider,
-                e,
+                log_safe(e),
             )
             continue
         if budget is None:
