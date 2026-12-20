@@ -8194,6 +8194,28 @@ def test_has_other_prompt_version_jobs_validates_arguments(tmp_path):
     assert store.has_other_prompt_version_jobs("o/r", 1, head, "v15") is False
 
 
+def test_mark_command_processed_none_token_cannot_steal_claimed_command_716(tmp_path):
+    """Regression #716: claim_token=None made the ownership guard vacuous
+    and consumed a command another worker had claimed. None may only
+    match an unclaimed (NULL token) row; claimed rows need the exact token."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    claimed = store.record_command(
+        repo="owner/repo", number=17, installation_id=3, command="explain"
+    )
+    assert store.claim_command(claimed, "tokAAA") is True
+    assert store.mark_command_processed(claimed, claim_token=None) is False
+    assert store.mark_command_processed(claimed) is False
+    # Still leased to tokAAA, not consumed by the NULL-token call.
+    assert store.pending_commands() == []
+    assert store.mark_command_processed(claimed, claim_token="tokAAA") is True
+
+    # The legitimate never-claimed case still works with no token.
+    unclaimed = store.record_command(
+        repo="owner/repo", number=18, installation_id=3, command="review"
+    )
+    assert store.mark_command_processed(unclaimed) is True
+
+
 def test_parse_reconcile_head_key_rejects_int64_overflow_number(tmp_path):
     """Regression #2355: a stored reconcile: id with a 20-digit #N passed
     the parser and was bound into a SQLite query, raising a raw

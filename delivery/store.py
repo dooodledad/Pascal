@@ -5090,7 +5090,7 @@ class DeliveryStore:
             cursor = conn.execute(
                 "UPDATE pascal_commands SET processed_at = ? "
                 "WHERE command_id = ? AND processed_at IS NULL "
-                "AND (? IS NULL OR claim_token = ?) "
+                "AND ((claim_token IS NULL AND ? IS NULL) OR claim_token = ?) "
                 # #1404: an expired claim cannot mark the command processed
                 # unless it was never claimed (legacy claimless callers).
                 "AND (claimed_at IS NULL OR claimed_at > ?)",
