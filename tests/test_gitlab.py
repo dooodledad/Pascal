@@ -1681,6 +1681,36 @@ def test_create_review_rejects_blank_inline_comment_bodies(blank_body):
     assert seen == []  # nothing posted: no marker note, no discussions
 
 
+def test_create_status_rejects_empty_or_non_string_context_551():
+    """Regression #551: empty/non-string `context` must fail pre-flight
+    with the same ValueError the GitHub twin raises, never posting a
+    malformed statuses payload with a blank/wrong-typed name."""
+    import pytest
+
+    seen = []
+
+    def record(request):
+        seen.append(json.loads(request.data))
+        return {}
+
+    client = _client([("/statuses/", record)])
+    for bad_context in ("", None, 123, ["x"]):
+        with pytest.raises(ValueError, match="status context is required"):
+            client.create_status(
+                "g/p", "a" * 40, 1, "success", "d", context=bad_context
+            )
+    assert seen == []  # nothing was posted
+    client.create_status("g/p", "a" * 40, 1, "success", "d", context="pascal/review")
+    assert seen == [
+        {
+            "state": "success",
+            "name": "pascal/review",
+            "context": "pascal/review",
+            "description": "d",
+        }
+    ]
+
+
 def test_list_open_pull_requests_maps_opened_mrs():
     """Regression #1772: GitLab adapter lists opened MRs in the
     protocol shape (state=open, draft bool, head sha) for the

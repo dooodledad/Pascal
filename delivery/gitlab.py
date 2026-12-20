@@ -884,6 +884,13 @@ class GitLabClient:
         # TypeError from the dict lookup below.
         if state not in ("pending", "success", "error", "failure"):
             raise ValueError("status state must be pending, success, error, or failure")
+        # #551: mirror the GitHub twin's pre-flight validation. Without
+        # it an empty/non-string context goes verbatim into `name` /
+        # `context` and the API rejects it (or records an empty name),
+        # so the best-effort status wrapper swallows a malformed POST
+        # instead of the caller getting a local ValueError.
+        if not isinstance(context, str) or not context:
+            raise ValueError("status context is required")
         if not isinstance(description, str):
             raise ValueError("status description must be a string")
         if target_url is not None and not isinstance(target_url, str):
