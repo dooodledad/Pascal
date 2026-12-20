@@ -7268,16 +7268,20 @@ def test_nonunique_pascal_commands_source_index_is_recreated_unique(tmp_path):
     conn = sqlite3.connect(path)
     try:
         unique = False
+        names = set()
         for idx in conn.execute("PRAGMA index_list(pascal_commands)"):
-            if idx[1] == "idx_pascal_commands_source" and idx[2]:
+            names.add(idx[1])
+            if idx[1] == "idx_pascal_commands_source_kind" and idx[2]:
                 cols = [
                     r[2]
                     for r in conn.execute(
-                        "PRAGMA index_info(idx_pascal_commands_source)"
+                        "PRAGMA index_info(idx_pascal_commands_source_kind)"
                     )
                 ]
                 unique = cols == ["repo", "source_kind", "source_comment_id"]
         assert unique
+        # #494: the legacy name is freed for a downgraded binary.
+        assert "idx_pascal_commands_source" not in names
     finally:
         conn.close()
 
@@ -8284,6 +8288,79 @@ def test_claim_next_dead_lettered_out_param_only_after_commit_401(
         is None
     )
     assert [dl.job_id for dl in out2] == [job.job_id]
+
+
+def test_downgrade_pre346_record_command_upsert_works_on_head_db_494(tmp_path):
+    """Regression #494: HEAD's kind-scoped unique index reused the
+    pre-#346 name idx_pascal_commands_source, so a downgraded old
+    binary's `CREATE UNIQUE INDEX IF NOT EXISTS idx_pascal_commands_source
+    ON pascal_commands(repo, source_comment_id) WHERE source_comment_id
+    IS NOT NULL` was a silent no-op and every pre-#346 record_command
+    `ON CONFLICT(repo, source_comment_id) ... DO NOTHING` failed with
+    "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE
+    constraint" — killing all @pascal commands after a rollback. HEAD
+    must leave the legacy name unused and keep its kind-scoped index
+    under idx_pascal_commands_source_kind."""
+    path = tmp_path / "head.sqlite3"
+    store = DeliveryStore(path)
+    assert (
+        store.record_command(
+            repo="owner/repo",
+            number=17,
+            installation_id=3,
+            command="review",
+            source_comment_id=555,
+            source_kind="issue_comment",
+        )
+        is not None
+    )
+    with sqlite3.connect(path) as conn:
+        indexes = {
+            row[1]: row[2] for row in conn.execute("PRAGMA index_list(pascal_commands)")
+        }
+        assert "idx_pascal_commands_source" not in indexes
+        assert "idx_pascal_commands_source_kind" in indexes
+        cols = [
+            r[2]
+            for r in conn.execute("PRAGMA index_info(idx_pascal_commands_source_kind)")
+        ]
+        assert cols == ["repo", "source_kind", "source_comment_id"]
+
+        # The downgraded pre-#346 binary's init statement: this must
+        # actually create its index (not be shadowed by a same-named
+        # kind-scoped one).
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_pascal_commands_source "
+            "ON pascal_commands(repo, source_comment_id) "
+            "WHERE source_comment_id IS NOT NULL"
+        )
+        legacy_cols = [
+            r[2] for r in conn.execute("PRAGMA index_info(idx_pascal_commands_source)")
+        ]
+        assert legacy_cols == ["repo", "source_comment_id"]
+        # ...and its pre-#346 @pascal record_command upsert must work.
+        cur = conn.execute(
+            "INSERT INTO pascal_commands "
+            "(command_id, repo, number, installation_id, command, "
+            "argument, actor, source_comment_id, source_kind, created_at) "
+            "VALUES ('old-1', 'owner/repo', 18, 3, 'review', NULL, "
+            "'alice', 556, NULL, 1.0) "
+            "ON CONFLICT(repo, source_comment_id) "
+            "WHERE source_comment_id IS NOT NULL DO NOTHING"
+        )
+        assert cur.rowcount == 1
+        # Replaying the same old command dedupes instead of raising.
+        cur = conn.execute(
+            "INSERT INTO pascal_commands "
+            "(command_id, repo, number, installation_id, command, "
+            "argument, actor, source_comment_id, source_kind, created_at) "
+            "VALUES ('old-2', 'owner/repo', 18, 3, 'review', NULL, "
+            "'alice', 556, NULL, 2.0) "
+            "ON CONFLICT(repo, source_comment_id) "
+            "WHERE source_comment_id IS NOT NULL DO NOTHING"
+        )
+        assert cur.rowcount == 0
+        conn.commit()
 
 
 def test_parse_reconcile_head_key_rejects_non_ascii_digits(tmp_path):
