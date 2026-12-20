@@ -40,9 +40,10 @@ _FETCH_DEADLINE_S = 15.0
 
 _KEYWORD_RE = re.compile(
     # GitHub's full closing-keyword list (close/closed, fix/fixed,
-    # resolve/resolved) plus refs/references — singular and past-tense
-    # forms link issues on GitHub too, so they count here.
-    r"\b(?:clos(?:e|es|ed)|fix(?:es|ed)?|resolv(?:e|es|ed)|refs?|references?)\b",
+    # resolve/resolved) plus ref/refs/reference/references/referenced —
+    # singular and past-tense forms link issues on GitHub too, so they
+    # count here (#297).
+    r"\b(?:clos(?:e|es|ed)|fix(?:es|ed)?|resolv(?:e|es|ed)|ref(?:s|erenc(?:e|es|ed))?)\b",
     re.IGNORECASE,
 )
 # Same-line only: horizontal Unicode whitespace (not \s) so a bare #N
@@ -53,12 +54,13 @@ _KEYWORD_RE = re.compile(
 # a line boundary (\r, \n, \v, \f, \x1c-\x1e, \x85, U+2028, U+2029)
 # so "Closes #1<sep>#2" keeps the same-line-only invariant for all
 # separators splitlines() recognizes (#1417 Pascal review).
-# Separators between numbers: an optional comma, optional `and`, or
-# `, and` (Oxford comma, #231) — plus the plain whitespace continuation
-# `#12 #34`.
+# Separators (#231, #297): plain whitespace, comma, semicolon, ampersand,
+# `and`, and the `, and` (Oxford comma) form; a keyword may also be
+# followed by an optional ':' ('Closes: #12').
 _HWS = r"[^\S\r\n\u2028\u2029\x0b\x0c\x1c-\x1e\x85]"
 _NUMBER_LIST_RE = re.compile(
-    rf"(?:{_HWS}*#(\d+){_HWS}*(?:,(?:{_HWS}*\band\b)?|\band\b)?)+", re.IGNORECASE
+    rf"(?:{_HWS}*(?:[,;&]{_HWS}*(?:and\b)?|\band\b)?{_HWS}*#(\d+))+",
+    re.IGNORECASE,
 )
 
 # Markdown code constructs (#1039): a keyword+#N inside a code span,
@@ -509,7 +511,10 @@ def parse_linked_issue_numbers(text: str) -> list[int]:
     numbers: list[int] = []
     seen: set[int] = set()
     for keyword in _KEYWORD_RE.finditer(text):
-        tail = _NUMBER_LIST_RE.match(text, keyword.end())
+        tail_start = keyword.end()
+        if text.startswith(":", tail_start):
+            tail_start += 1
+        tail = _NUMBER_LIST_RE.match(text, tail_start)
         if tail is None:
             continue
         for digits in re.findall(r"#(\d+)", tail.group(0)):
