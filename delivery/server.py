@@ -827,6 +827,10 @@ def create_server(
             if raw_length is None:
                 self._send(411, {"status": "content_length_required"})
                 return
+            # #734: RFC 9110 §8.6 permits OWS around the field value;
+            # strip it the way http.client strips leading OWS so a
+            # padded legal value is not a 400.
+            raw_length = raw_length.strip(" \t")
             if not raw_length.isdecimal():
                 self._send(400, {"status": "invalid_content_length"})
                 return
@@ -877,9 +881,14 @@ def create_server(
             #1510: an intermediary honoring TE and this origin honoring CL
             disagree on the body boundary (request-smuggling desync).
             """
+            # #734: duplicate Content-Length headers are equally
+            # ambiguous (first-wins lets two recipients disagree on the
+            # body boundary, even when the values currently agree).
+            content_lengths = self.headers.get_all("Content-Length") or []
             if (
-                self.headers.get("Transfer-Encoding") is not None
-                and self.headers.get("Content-Length") is not None
+                (self.headers.get("Transfer-Encoding") is not None and content_lengths)
+                or len(content_lengths) > 1
+                or any("," in v for v in content_lengths)
             ):
                 self.close_connection = True
                 self._send(400, {"status": "ambiguous_framing"})
@@ -901,6 +910,8 @@ def create_server(
             if raw_length is None:
                 self._send(411, {"status": "content_length_required"})
                 return
+            # #734: strip legal trailing OWS before validation.
+            raw_length = raw_length.strip(" \t")
             if not raw_length.isdecimal():
                 self._send(400, {"status": "invalid_content_length"})
                 return
