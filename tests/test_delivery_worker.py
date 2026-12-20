@@ -11990,6 +11990,101 @@ def test_reconcile_examined_cap_does_not_skip_later_repos_2178(tmp_path):
         )
 
 
+def test_worker_blocks_on_definitive_404_from_get_pull_request_440(
+    tmp_path, monkeypatch
+):
+    """Regression #440: a definitive adapter 404 (PR deleted, repo gone,
+    app uninstalled) blocks immediately like a closed PR instead of
+    retrying for the full lease/attempt budget."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+
+    class GoneGitHub(FakeGitHub):
+        def get_pull_request(self, repo, number, installation_id):
+            raise HTTPError(
+                "https://api.github.com/repos/o/r/pulls/1",
+                404,
+                "not found",
+                Message(),
+                None,
+            )
+
+    github = GoneGitHub()
+    review_calls = []
+
+    def fake_review(*args, **kwargs):
+        review_calls.append(1)
+        return _fake_review(store)(*args, **kwargs)
+
+    monkeypatch.setattr("delivery.worker.review_pr", fake_review)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+        lease_seconds=10,
+    )
+
+    result = worker.run_once(worker_id="test", now=time.time())
+
+    assert result is not None
+    assert result["status"] == "blocked"
+    assert result.get("reason") == "PR head changed or no longer open"
+    with sqlite3.connect(store.path) as conn:
+        state = conn.execute(
+            "SELECT state FROM review_jobs WHERE job_id = ?", (job.job_id,)
+        ).fetchone()[0]
+    assert state == "blocked"
+    assert review_calls == []
+
+
+def test_worker_retries_non_404_http_error_from_get_pull_request_440(
+    tmp_path, monkeypatch
+):
+    """A transient 5xx/429 from get_pull_request must stay retryable."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+
+    class FlakyGitHub(FakeGitHub):
+        calls = 0
+
+        def get_pull_request(self, repo, number, installation_id):
+            FlakyGitHub.calls += 1
+            if FlakyGitHub.calls == 1:
+                raise HTTPError(
+                    "https://api.github.com/repos/o/r/pulls/1",
+                    503,
+                    "unavailable",
+                    Message(),
+                    None,
+                )
+            return super().get_pull_request(repo, number, installation_id)
+
+    github = FlakyGitHub()
+    monkeypatch.setattr(
+        "delivery.worker.review_pr", lambda *a, **k: _fake_review(store)(*a, **k)
+    )
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+        lease_seconds=10,
+    )
+    now = time.time()
+    first = worker.run_once(worker_id="test", now=now)
+    assert first is not None and first["status"] == "retry_later"
+    with sqlite3.connect(store.path) as conn:
+        state = conn.execute(
+            "SELECT state FROM review_jobs WHERE job_id = ?", (job.job_id,)
+        ).fetchone()[0]
+    assert state == "processing"
+
+
 def test_reconcile_examined_cap_cursor_stays_absolute_with_offset_2178(tmp_path):
     """Regression #2178: when the repo rotation offset is non-zero, the
     truncated repo's cursor must be converted from rotated-list position
