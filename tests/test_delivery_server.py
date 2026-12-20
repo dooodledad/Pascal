@@ -1394,6 +1394,37 @@ def test_backup_model_malformed_json_depth_and_bigint_return_400_272(tmp_path):
         server.server_close()
 
 
+def test_error_pages_and_json_responses_carry_hardening_headers_535(tmp_path):
+    """Regression #535: default send_error HTML (e.g. 501 for an
+    unsupported method) lacked nosniff/frame-denial, and authenticated
+    dashboard JSON lacked Cache-Control: no-store."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET, settings=_dashboard_settings())
+    try:
+        # JSON path: /healthz and the authenticated dashboard status.
+        response, _ = _get(server, "/healthz")
+        assert response.getheader("X-Content-Type-Options") == "nosniff"
+        assert response.getheader("Cache-Control") == "no-store"
+        response, _ = _get(server, "/api/status", secret_header=SECRET)
+        assert response.status == 200
+        assert response.getheader("Cache-Control") == "no-store"
+        assert response.getheader("X-Content-Type-Options") == "nosniff"
+
+        # send_error path (TRACE unsupported -> 501 HTML).
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_port)
+        conn.request("TRACE", "/healthz")
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        assert resp.status == 501
+        assert resp.getheader("X-Content-Type-Options") == "nosniff"
+        assert resp.getheader("X-Frame-Options") == "DENY"
+        assert resp.getheader("Content-Security-Policy") == "frame-ancestors 'none'"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_slow_drip_headers_are_closed_at_total_deadline(tmp_path, monkeypatch):
     """Regression #869: the 10s socket timeout is per-recv, so a
     client dripping bytes inside an unfinished request line /
