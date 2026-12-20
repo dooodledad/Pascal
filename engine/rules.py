@@ -686,13 +686,28 @@ def fetch_repo_rules(
         nonlocal budget
         if budget <= 0 or not text:
             return
-        rule = parse_rule_file(
-            source, _utf8_prefix(text, budget), truncated=_utf8_len(text) > budget
-        )
+        # #408: parse the full text BEFORE applying the budget. Slicing
+        # raw text first could cut off the closing frontmatter delimiter,
+        # silently turning a scoped rule global and leaking raw
+        # frontmatter into the rule body.
+        rule = parse_rule_file(source, text)
         if not rule.text:
             return
-        budget -= _utf8_len(rule.text)
-        rules.append(rule)
+        # #408: charge the serialized frontmatter (source/paths/severity,
+        # as they ship in the prompt payload) in addition to the body, so
+        # a tiny body cannot smuggle huge path lists past the budget.
+        payload = rule.as_payload()
+        payload["text"] = ""
+        frontmatter_bytes = _utf8_len(json.dumps(payload, ensure_ascii=False))
+        if frontmatter_bytes >= budget:
+            # The frontmatter alone does not fit the remaining budget:
+            # skip the rule rather than emitting a corrupted/global one.
+            return
+        body = _utf8_prefix(rule.text, budget - frontmatter_bytes)
+        if not body:
+            return
+        budget -= frontmatter_bytes + _utf8_len(body)
+        rules.append(replace(rule, text=body, truncated=body != rule.text))
 
     try:
         names = github.list_directory(repo, RULES_DIR, ref, installation_id)
