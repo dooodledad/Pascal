@@ -345,6 +345,16 @@ class GitLabClient:
             raise ValueError("GitLab compare result incomplete (compare_timeout)")
         if any(not isinstance(d, dict) for d in result["diffs"]):
             raise ValueError("GitLab returned an invalid compare record")
+        # #745: compare(prev, head) after a force-push rewind has no
+        # commits reachable from head that are not in prev, yet returns
+        # the reversed tree diff. Treat a non-empty diffs list with an
+        # empty commits list as non-forward so the worker degrades to
+        # full-PR scope instead of narrating removed code as new work.
+        commits = result.get("commits")
+        if isinstance(commits, list) and not commits and result["diffs"]:
+            raise ValueError(
+                "GitLab compare is not forward (no commits from prior head)"
+            )
         return self._diffs_to_files(result["diffs"], mark_omitted=False)
 
     def get_file_contents(

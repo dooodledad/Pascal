@@ -667,6 +667,21 @@ class GitHubApp:
         )
         if not isinstance(result, dict) or not isinstance(result.get("files"), list):
             raise ValueError("GitHub returned an invalid compare record")
+        # #745: compare(prev, head) can run backwards after a force-push
+        # rewind — status=behind/diverged/identical returns the reverse
+        # diff, which the follow-up summary would present as new work.
+        # Only a forward comparison (head ahead of prev, merge base at
+        # prev) is a valid "changes since last review" increment.
+        status = result.get("status")
+        if status is not None and status != "ahead":
+            raise ValueError(f"GitHub compare is not forward (status={status!r})")
+        merge_base = result.get("merge_base_commit")
+        if isinstance(merge_base, dict):
+            base_sha = merge_base.get("sha")
+            if isinstance(base_sha, str) and base_sha and base_sha != prev_head_sha:
+                raise ValueError(
+                    "GitHub compare is not forward (merge base is not the prior head)"
+                )
         files = []
         for f in result["files"]:
             if not isinstance(f, dict):

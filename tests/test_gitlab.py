@@ -955,6 +955,31 @@ def test_compare_pull_files_maps_diffs_between_refs():
         assert raised, bad
 
 
+def test_compare_pull_files_refuses_non_forward_compare_745():
+    """Regression #745: GitLab compare with diffs but no commits between
+    the prior head and the current head is a backward/rewind compare
+    whose diffs are reversed; refuse it like other incomplete compares."""
+    diff = {
+        "new_path": "src/a.py",
+        "old_path": "src/a.py",
+        "diff": "--- a/src/a.py\n+++ b/src/a.py\n@@ -1 +1 @@\n+x\n",
+    }
+    backward = _client([("/repository/compare", {"commits": [], "diffs": [diff]})])
+    with pytest.raises(ValueError, match="not forward"):
+        backward.compare_pull_files("g/p", 7, 1, "b" * 40, "a" * 40)
+    forward = _client(
+        [
+            (
+                "/repository/compare",
+                {"commits": [{"id": "a" * 40}], "diffs": [diff]},
+            )
+        ]
+    )
+    assert forward.compare_pull_files("g/p", 7, 1, "b" * 40, "a" * 40) == [
+        {"filename": "src/a.py", "patch": "@@ -1 +1 @@\n+x\n"}
+    ]
+
+
 def test_compare_pull_files_refuses_incomplete_timeout_result():
     """Regression #804: GitLab flags timed-out compares with
     compare_timeout; the diffs array may then be incomplete (files
