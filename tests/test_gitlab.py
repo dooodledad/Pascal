@@ -1552,6 +1552,32 @@ def test_get_pull_request_draft_fallback_and_precedence_436():
     assert client3.get_pull_request("group/sub/proj", 7, 99)["draft"] is False
 
 
+@pytest.mark.parametrize("action", ["open", "update", "reopen"])
+@pytest.mark.parametrize("state", ["closed", "merged", "locked"])
+def test_gitlab_webhook_ignores_closed_merged_mrs_414(tmp_path, action, state):
+    """Regression #414: update events on closed/merged MRs must not queue."""
+    store = DeliveryStore(tmp_path / "s.sqlite3")
+    payload = _mr_payload(action=action)
+    payload["object_attributes"]["state"] = state
+    headers, body = _gitlab_request(payload)
+    assert handle_gitlab_webhook(headers, body, "secret", store) == (
+        202,
+        {"status": "ignored"},
+    )
+    assert store.claim_next(worker_id="w") is None
+
+
+def test_gitlab_webhook_queues_opened_mr_414(tmp_path):
+    store = DeliveryStore(tmp_path / "s.sqlite3")
+    payload = _mr_payload(action="update")
+    payload["object_attributes"]["state"] = "opened"
+    headers, body = _gitlab_request(payload)
+    assert handle_gitlab_webhook(headers, body, "secret", store) == (
+        202,
+        {"status": "queued"},
+    )
+
+
 def test_get_pull_request_draft_precedence_honors_work_in_progress():
     """Regression #1672: draft=False + work_in_progress=True must
     normalize to draft=True (webhook twin at :654 semantics).
