@@ -784,8 +784,16 @@ def test_main_fix_applies_suggestions_and_rereviews(monkeypatch, tmp_path, capsy
 
 
 def test_main_fix_respects_iteration_cap(monkeypatch, tmp_path, capsys):
+    # Each round must change the line: a repeat of the already-applied
+    # value is a no-op the loop skips (#572).
+    suggestions = iter(["v1", "v2", "v3"])
+
     def always_fixable():
-        return [_comment(path="src/a.py", line=1, title="again", suggestion="v")]
+        return [
+            _comment(
+                path="src/a.py", line=1, title="again", suggestion=next(suggestions)
+            )
+        ]
 
     calls = _fix_main_setup(
         monkeypatch, tmp_path, [always_fixable(), always_fixable(), always_fixable()]
@@ -825,6 +833,39 @@ def test_apply_suggestions_dedupes_same_path_line_by_confidence_646(tmp_path):
         assert len(applied) == 1
         assert (applied[0]["path"], applied[0]["line"]) == ("a.py", 1)
         assert (tmp_path / "a.py").read_text() == "HIGH\ny = 2\n"
+
+
+def test_apply_suggestions_skips_noop_suggestion_572(tmp_path, monkeypatch):
+    """Regression #572: a suggestion identical to the line it replaces
+    (after indent adjustment) is a no-op — not reported as applied, file
+    not rewritten, and it must not consume the per-iteration cap."""
+    a = tmp_path / "a.py"
+    a.write_text("x = 1\ny = 2\n")
+    echo = _comment(path="a.py", line=1, title="echo", suggestion="x = 1")
+    assert cli.apply_suggestions([echo], tmp_path, allowed_paths={"a.py"}) == []
+    assert a.read_text() == "x = 1\ny = 2\n"
+
+    # Indent-adjusted equality is a no-op too (multi-line file so the
+    # write path would otherwise be exercised).
+    b = tmp_path / "b.py"
+    b.write_text("def f():\n    x = 1\n")
+    indented = _comment(path="b.py", line=2, title="indent", suggestion="x = 1")
+    assert cli.apply_suggestions([indented], tmp_path, allowed_paths={"b.py"}) == []
+    assert b.read_text() == "def f():\n    x = 1\n"
+
+    # A no-op does not spend the cap: with cap=1 the real edit still applies.
+    monkeypatch.setattr(cli, "MAX_FIX_SUGGESTIONS_PER_ITERATION", 1)
+    c = tmp_path / "c.py"
+    c.write_text("keep = 1\nchange = 0\n")
+    noop = _comment(
+        path="c.py", line=1, title="noop", suggestion="keep = 1", confidence=0.99
+    )
+    real = _comment(
+        path="c.py", line=2, title="real", suggestion="change = 2", confidence=0.71
+    )
+    applied = cli.apply_suggestions([noop, real], tmp_path, allowed_paths={"c.py"})
+    assert [(x["path"], x["line"]) for x in applied] == [("c.py", 2)]
+    assert c.read_text() == "keep = 1\nchange = 2\n"
 
 
 def test_apply_suggestions_never_writes_outside_reviewed_diff():
