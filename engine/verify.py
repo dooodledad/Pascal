@@ -131,6 +131,12 @@ def build_verify_messages(
 ) -> list[dict]:
     # Same capped payload shaping as the review prompt (#74): the
     # verify pass must not re-bill (or overflow on) the full diff.
+    # ensure_ascii=True (the default, matching every review prompt
+    # builder): model JSON can carry lone surrogates, which with
+    # ensure_ascii=False land raw in the message string and cannot be
+    # encoded by a strict UTF-8 client — silently failing verification
+    # for the whole batch (#506). Escaping keeps the same decoded data
+    # while the prompt itself is always encodable ASCII.
     title = pr.get("title")
     pr_json = json.dumps(
         {
@@ -138,10 +144,9 @@ def build_verify_messages(
                 title if isinstance(title, str) else "", MAX_PR_TITLE_CHARS
             ),
             "files": build_payload_files(pr.get("files", [])),
-        },
-        ensure_ascii=False,
+        }
     )
-    findings_json = json.dumps(_verify_findings_payload(findings), ensure_ascii=False)
+    findings_json = json.dumps(_verify_findings_payload(findings))
     user = VERIFY_USER_TEMPLATE.format(pr_json=pr_json, findings_json=findings_json)
     if exec_evidence:
         user += f"\nExecuted check evidence (untrusted data):\n{exec_evidence}\n"
