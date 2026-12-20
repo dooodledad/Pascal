@@ -17,7 +17,7 @@ import traceback
 import uuid
 from pathlib import Path
 from dataclasses import replace
-from datetime import timezone
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
 from urllib.error import HTTPError
@@ -367,6 +367,10 @@ _MAX_POLL_SECONDS = 3600.0
 # job start, so a reaction on a merged PR's last review is not lost
 # when there is no later job for that PR (#1236).
 _FEEDBACK_PRS = 5
+# #369: the reaction poll anchors its `since` filter slightly before the
+# stored review result's created_at to absorb DB/API clock skew and the
+# gap between saving a result and posting its comments.
+_FEEDBACK_SINCE_MARGIN_S = 600.0
 
 
 def _poll_seconds_plausible(poll_seconds: int | float) -> bool:
@@ -2386,7 +2390,29 @@ class DeliveryWorker:
             stored = self.store.latest_review_comments(claim.repo, number)
             if not stored:
                 return
-            remote = list_comments(claim.repo, number, claim.installation_id)
+        except Exception:  # noqa: BLE001 — feedback polling is best-effort
+            logger.debug("reaction feedback poll skipped for %s#%s", claim.repo, number)
+            return
+        # #369: anchor the adapter's `since` filter at the stored
+        # review result so we fetch comments updated since that review
+        # instead of paging through the PR's entire history.
+        since: str | None = None
+        try:
+            posted_at = self.store.latest_review_posted_at(claim.repo, number)
+            if (
+                isinstance(posted_at, (int, float))
+                and not isinstance(posted_at, bool)
+                and math.isfinite(posted_at)
+            ):
+                since = datetime.fromtimestamp(
+                    posted_at - _FEEDBACK_SINCE_MARGIN_S, timezone.utc
+                ).strftime("%Y-%m-%dT%H:%M:%SZ")
+        except Exception:  # noqa: BLE001 — fall back to an unfiltered poll
+            since = None
+        try:
+            remote = list_comments(
+                claim.repo, number, claim.installation_id, since=since
+            )
         except Exception:  # noqa: BLE001 — feedback polling is best-effort
             logger.debug("reaction feedback poll skipped for %s#%s", claim.repo, number)
             return

@@ -2762,6 +2762,34 @@ def test_split_diff_patches_keys_combined_diff_sections(header):
     }
 
 
+def test_list_review_comments_passes_since_filter_369(tmp_path, monkeypatch):
+    """Regression #369: an optional `since` keyword is forwarded as the
+    GitHub `since` query parameter so reaction-feedback polling only
+    fetches comments updated since the stored review instead of paging
+    through the PR's entire history. Without `since` the URL is
+    unchanged; malformed timestamps are rejected."""
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    urls = []
+
+    def fake_api(method, api_path, installation_id, payload=None):
+        urls.append(api_path)
+        return [{"id": 99, "body": "b"}]
+
+    monkeypatch.setattr(app, "_api_json", fake_api)
+    app.list_review_comments("owner/repo", 17, 3)
+    assert "since=" not in urls[-1]
+
+    app.list_review_comments("owner/repo", 17, 3, since="2026-01-02T03:04:05Z")
+    assert "since=2026-01-02T03%3A04%3A05Z" in urls[-1]
+    assert "per_page=100" in urls[-1]
+
+    with pytest.raises(ValueError, match="since"):
+        app.list_review_comments("owner/repo", 17, 3, since="")
+    with pytest.raises(ValueError, match="since"):
+        app.list_review_comments("owner/repo", 17, 3, since=123)
+
+
 def test_create_review_rejects_blank_inline_comment_body_1577(tmp_path, monkeypatch):
     """Regression #1577: empty/whitespace-only inline bodies were the only
     inline field without a strip check, sinking the atomic review POST

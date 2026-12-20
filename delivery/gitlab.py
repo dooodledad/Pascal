@@ -34,6 +34,7 @@ import sqlite3
 import urllib.error
 import urllib.request
 import ipaddress
+from datetime import datetime, timezone
 from urllib.parse import quote, urlencode, urlsplit
 
 from engine.gate import path_skipped
@@ -814,9 +815,28 @@ class GitLabClient:
         return result["id"]
 
     def list_review_comments(
-        self, repo: str, number: int, installation_id: int
+        self,
+        repo: str,
+        number: int,
+        installation_id: int,
+        *,
+        since: str | None = None,
     ) -> list[dict]:
         self._validate_number(number)
+        # #369: the discussions endpoint has no server-side filter, so
+        # apply `since` to each note's updated_at locally (notes without
+        # a parseable updated_at are kept: fail-open, never drop valid
+        # feedback context because a field was missing).
+        cutoff: datetime | None = None
+        if since is not None:
+            if not isinstance(since, str) or not since.strip():
+                raise ValueError("since must be a non-empty ISO-8601 timestamp")
+            try:
+                cutoff = datetime.fromisoformat(since.strip().replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise ValueError("since must be an ISO-8601 timestamp") from exc
+            if cutoff.tzinfo is None:
+                cutoff = cutoff.replace(tzinfo=timezone.utc)
         discussions = self._paged_dicts(
             f"/projects/{self._project_path(repo)}/merge_requests/{number}/discussions",
             {},
@@ -831,6 +851,20 @@ class GitLabClient:
             for note in notes:
                 if not isinstance(note, dict) or note.get("system"):
                     continue
+                if cutoff is not None:
+                    updated = note.get("updated_at")
+                    if isinstance(updated, str):
+                        try:
+                            when = datetime.fromisoformat(
+                                updated.replace("Z", "+00:00")
+                            )
+                        except ValueError:
+                            when = None
+                        if when is not None:
+                            if when.tzinfo is None:
+                                when = when.replace(tzinfo=timezone.utc)
+                            if when < cutoff:
+                                continue
                 position = note.get("position")
                 if not isinstance(position, dict):
                     continue
