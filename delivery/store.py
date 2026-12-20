@@ -3382,8 +3382,16 @@ class DeliveryStore:
                 raise ValueError(
                     "renewal time and lease must be finite; lease must be positive"
                 )
+            # #493: never shorten lease_until. After a backward clock
+            # step every stored expiry is > current, so an unconditional
+            # `lease_until = current + lease_seconds` wrote an expiry
+            # earlier than the existing one; when the clock was restored
+            # the healthy in-flight lease expired instantly and another
+            # worker could reclaim mid-review. MAX keeps the later of
+            # the two (lease_until is non-null thanks to the predicate).
             cursor = conn.execute(
-                "UPDATE review_jobs SET updated_at = ?, lease_until = ? "
+                "UPDATE review_jobs SET updated_at = ?, "
+                "lease_until = MAX(lease_until, ?) "
                 "WHERE job_id = ? AND state = 'processing' AND lease_token = ? "
                 "AND typeof(lease_until) IN ('integer', 'real') "
                 "AND lease_until > ?",

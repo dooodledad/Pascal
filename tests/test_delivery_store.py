@@ -8230,6 +8230,54 @@ def test_case_insensitive_lookups_and_commands_736(tmp_path):
     assert len(memory) == 1 and memory[0]["finding_key"] == "k"
 
 
+def test_renew_lease_does_not_shorten_lease_after_backward_clock_step_493(tmp_path):
+    """Regression #493: renew_lease unconditionally wrote
+    lease_until = current + lease_seconds. After a backward clock step
+    that wrote an expiry EARLIER than the existing one, so once the clock
+    was restored the healthy in-flight lease expired instantly and
+    another worker reclaimed mid-review. Renewal must never shorten the
+    stored deadline, while still extending it normally."""
+    import sqlite3
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    claimed_at = 1_700_000_000.0
+    claim = store.claim_next(worker_id="worker-a", now=claimed_at, lease_seconds=1800.0)
+    assert claim is not None
+
+    def _lease_until(job_id=job.job_id):
+        with sqlite3.connect(store.path) as conn:
+            return conn.execute(
+                "SELECT lease_until FROM review_jobs WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()[0]
+
+    original_until = claimed_at + 1800.0
+    assert _lease_until() == original_until
+
+    # Backward clock step: renewal at -1 day used to write claimed_at -
+    # 86400 + 1800, 86,400s earlier than the existing deadline.
+    assert store.renew_lease(
+        job.job_id, claim.lease_token, now=claimed_at - 86400.0, lease_seconds=1800.0
+    )
+    assert _lease_until() == original_until
+    # Clock restored to +10s: worker B must NOT be able to reclaim, and
+    # worker A's finish still owns the lease.
+    assert store.claim_next(worker_id="worker-b", now=claimed_at + 10.0) is None
+    assert store.finish(job.job_id, claim.lease_token, now=claimed_at + 10.0)
+
+    # Control: a normal forward renewal still extends the lease.
+    job2 = _enqueue(store, number=493, head_sha="c" * 40, delivery_id="delivery-493")
+    claim2 = store.claim_next(
+        worker_id="worker-a", now=claimed_at, lease_seconds=1800.0
+    )
+    assert claim2 is not None and claim2.job_id == job2.job_id
+    assert store.renew_lease(
+        job2.job_id, claim2.lease_token, now=claimed_at + 100.0, lease_seconds=1800.0
+    )
+    assert _lease_until(job2.job_id) == claimed_at + 1900.0
+
+
 def test_claim_next_dead_lettered_out_param_only_after_commit_401(
     tmp_path, monkeypatch
 ):
