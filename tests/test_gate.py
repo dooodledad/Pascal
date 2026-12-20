@@ -1079,7 +1079,12 @@ def test_path_skipped_combined_matcher_matches_fnmatch_semantics_774():
         "README.md",
     ]
     for path in paths:
-        expected = any(fnmatch_mod.fnmatch(path, g) for g in globs)
+        # #651: `**/` also matches zero directories.
+        expected = any(
+            fnmatch_mod.fnmatch(path, g)
+            or ("**/" in g and fnmatch_mod.fnmatch(path, g.replace("**/", "")))
+            for g in globs
+        )
         assert path_skipped({"filename": path}, globs) is expected, path
 
 
@@ -1093,6 +1098,21 @@ def test_path_skipped_rejects_bare_string_globs():
 
     assert path_skipped({"filename": "readme.md"}, ("*.txt",)) is False
     assert path_skipped({"filename": "a.py"}, ("*.py",)) is True
+
+
+def test_path_skipped_globstar_matches_root_level_files():
+    """Regression #651: fnmatch requires a `/` for `**/`, so the
+    conventional globstar skip pattern matched nested files but not
+    root-level ones ("a.py" escaped "**/*.py"). The zero-directory
+    variant must match files at the repo root too."""
+    from engine.gate import path_skipped
+
+    assert path_skipped({"filename": "a.py"}, ("**/*.py",)) is True
+    assert path_skipped({"filename": "docs/a.py"}, ("**/*.py",)) is True
+    assert path_skipped({"filename": "a.md"}, ("**/*.py",)) is False
+    assert path_skipped({"filename": "root.test.py"}, ("**/*.test.py",)) is True
+    assert path_skipped({"filename": "generated/x.py"}, ("**/generated/**",)) is True
+    assert path_skipped({"filename": "docs/readme.md"}, ("*.md",)) is True
 
 
 def test_path_skipped_rejects_non_iterable_dict_and_non_str_elements():

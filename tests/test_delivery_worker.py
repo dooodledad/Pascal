@@ -6290,6 +6290,18 @@ def test_worker_finish_helper_true_for_current_owner(tmp_path):
     assert worker._finish(claim, now=1001.0, state="complete") is True
 
 
+def test_worker_path_skipped_delegates_to_gate_globstar_651():
+    """Regression #651 review: the operator-visible skip_paths filtering
+    runs through worker._path_skipped. Pin that it delegates to
+    gate.path_skipped (so the zero-directory globstar fallback actually
+    reaches the worker callsite) for a root-level file."""
+    from delivery import worker as worker_module
+
+    assert worker_module._path_skipped({"filename": "a.py"}, ("**/*.py",)) is True
+    assert worker_module._path_skipped({"filename": "sub/a.py"}, ("**/*.py",)) is True
+    assert worker_module._path_skipped({"filename": "a.py"}, ("**/*.md",)) is False
+
+
 def test_worker_records_verify_failed_in_result(tmp_path, monkeypatch):
     """Regression #69: the saved result carries the verify flag for audit."""
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
