@@ -2348,3 +2348,41 @@ def test_parsers_skip_non_dict_entries_429():
         '{"summary": "s", "findings": "bad"}', _pr()
     )
     assert summary == "s" and raw == []
+
+
+def test_exec_evidence_excludes_context_truncated_files_443(monkeypatch):
+    """Regression #443: the executor requires full head content, so a
+    budget-truncated context file must not be materialized in the
+    workspace for the operator check command."""
+    seen = {}
+
+    class FakeResult:
+        def evidence_text(self):
+            return "evidence"
+
+    def fake_run(argv, workspace):
+        import os
+
+        seen["files"] = sorted(os.listdir(workspace))
+        return FakeResult()
+
+    monkeypatch.setattr(reviewer, "run_check", fake_run)
+    from engine.gate import file_path_key
+
+    pr = _pr()
+    pr["files"] = [
+        {
+            "path": "full.py",
+            "patch": "@@ -1 +1 @@\n+x",
+            "context": "x = 1\n",
+        },
+        {
+            "path": "cut.py",
+            "patch": "@@ -1 +1 @@\n+y",
+            "context": "def f():\n    return (1 +",
+            "context_truncated": True,
+        },
+    ]
+    out = reviewer._exec_evidence(pr, _settings(verify_exec_cmd="/bin/true"))
+    assert out == "evidence"
+    assert seen["files"] == [file_path_key(pr["files"][0])] == ["full.py"]

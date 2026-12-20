@@ -3278,6 +3278,11 @@ class DeliveryWorker:
             # so the summed context across files stays under the documented cap.
             kept = text[:budget]
             f["context"] = kept
+            if len(kept) < len(text):
+                # #443: a partial file cannot be materialized for the
+                # operator check command (which requires full head
+                # content) — mark it so verify-exec excludes it.
+                f["context_truncated"] = True
             budget -= len(kept)
 
     def _update_scope(
