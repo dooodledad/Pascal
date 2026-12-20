@@ -643,6 +643,51 @@ def test_main_empty_diff_skips_model(monkeypatch, capsys):
     assert capsys.readouterr().out.strip() == "[]"
 
 
+def test_main_empty_diff_names_untracked_files_559(tmp_path, monkeypatch, capsys):
+    """Regression #559: a brand-new untracked file made `git diff HEAD`
+    empty, so the pre-push gate printed 'No changes to review.' and exited
+    0 without hinting the new code was skipped."""
+
+    def git(*args):
+        subprocess.run(
+            ["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True
+        )
+
+    git("init", "-q")
+    git("config", "user.email", "t@example.com")
+    git("config", "user.name", "T")
+    (tmp_path / "tracked.py").write_text("x = 1\n")
+    git("add", "tracked.py")
+    git("commit", "-qm", "init")
+    (tmp_path / "brand_new.py").write_text("y = 2\n")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        cli,
+        "review_pr",
+        lambda pr, settings: (_ for _ in ()).throw(
+            AssertionError("empty diff must not call the model")
+        ),
+    )
+    assert cli.main([]) == 0
+    captured = capsys.readouterr()
+    assert "No changes to review." in captured.out
+    assert "untracked" in captured.err.lower()
+    assert "brand_new.py" in captured.err
+    # --prompt-only keeps stdout machine-readable; the note goes to stderr.
+    assert cli.main(["--prompt-only"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out.strip() == "[]"
+    assert "brand_new.py" in captured.err
+    # Ignored files are not flagged.
+    (tmp_path / ".gitignore").write_text("ignored.py\n")
+    (tmp_path / "ignored.py").write_text("z = 3\n")
+    git("add", ".gitignore")
+    git("commit", "-qm", "ignore")
+    (tmp_path / "brand_new.py").unlink()
+    assert cli.main([]) == 0
+    assert "ignored.py" not in capsys.readouterr().err
+
+
 def test_main_staged_and_base_are_mutually_exclusive(monkeypatch):
     _stub_main(monkeypatch, [])
     with pytest.raises(SystemExit) as excinfo:

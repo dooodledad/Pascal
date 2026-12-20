@@ -499,6 +499,42 @@ def fetch_diff(
     return _run_git_diff(args, cwd=cwd, runner=runner)
 
 
+def untracked_files(*, cwd: str | None = None, runner=subprocess.run) -> list[str]:
+    """List untracked, non-ignored files (#559). Best-effort: [] on failure."""
+    try:
+        result = runner(
+            ["git", "ls-files", "--others", "--exclude-standard", "-z"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            cwd=cwd,
+            check=False,
+            timeout=_FETCH_DIFF_TIMEOUT_S,
+            stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if result.returncode != 0 or not result.stdout:
+        return []
+    return sorted(p for p in result.stdout.split("\0") if p)
+
+
+def _print_untracked_notice() -> None:
+    """Tell the operator when an empty diff hides untracked files (#559)."""
+    paths = untracked_files()
+    if not paths:
+        return
+    print(
+        "Note: untracked files are not reviewed (stage them with `git add`):",
+        file=sys.stderr,
+    )
+    for path in paths[:50]:
+        print(f"  {path}", file=sys.stderr)
+    if len(paths) > 50:
+        print(f"  ... and {len(paths) - 50} more", file=sys.stderr)
+
+
 def _bounded_number(value):
     # #1738: a huge-int line/confidence (10**5000) crashes both
     # output arms with the raw 4300-digit ValueError after the
@@ -1277,6 +1313,9 @@ def main(argv: list[str] | None = None) -> int:
 
     pr = build_pr_from_diff(diff, title=args.title)
     if not any(f["patch"] for f in pr["files"]):
+        # An empty diff with only untracked new code used to look like a
+        # clean pass (#559); point at the files `git diff` cannot see.
+        _print_untracked_notice()
         print("[]" if args.prompt_only else "No changes to review.")
         return 0
 
@@ -1347,6 +1386,8 @@ def _run_fix_loop(args) -> int:
             # reverts the tree to HEAD).
             if applied_total > 0:
                 comments = []
+            elif iteration == 0:
+                _print_untracked_notice()
             break
         allowed_paths = {f["filename"] for f in pr["files"] if f.get("patch")}
         # Snapshot BEFORE the (billed, multi-second) review call (#1618):
