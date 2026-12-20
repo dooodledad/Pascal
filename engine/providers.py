@@ -91,7 +91,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, Overflow, ROUND_CEILING
 from typing import NamedTuple
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 
 logger = logging.getLogger(__name__)
 
@@ -692,6 +692,29 @@ def is_openrouter(base_url: str) -> bool:
         return False
 
 
+def _endpoint_model_path(model: str) -> str | None:
+    """Safe path form of a model id for the endpoints catalog URL (#333).
+
+    Model ids are ``author/name[:variant]``, so slashes are structural and
+    preserved. Traversal segments (``..``/``.``/empty), whitespace, control
+    chars, query/fragment delimiters and backslashes are refused outright;
+    every remaining segment is percent-encoded so reserved characters can
+    never escape the segment.
+    """
+    if not isinstance(model, str) or not model:
+        return None
+    for ch in model:
+        code = ord(ch)
+        if ch.isspace() or code < 0x20 or code == 0x7F:
+            return None
+    if "?" in model or "#" in model or "\\" in model:
+        return None
+    segments = model.split("/")
+    if any(seg in ("", ".", "..") for seg in segments):
+        return None
+    return "/".join(quote(seg, safe=":") for seg in segments)
+
+
 def fetch_endpoints(base_url: str, model: str, api_key: str) -> list[dict]:
     """Every OpenRouter provider serving ``model``, or [] if unknown.
 
@@ -713,7 +736,14 @@ def fetch_endpoints(base_url: str, model: str, api_key: str) -> list[dict]:
     # the try block instead of degrading to unpinned.
     if not isinstance(base_url, str):
         return []
-    url = f"{base_url.rstrip('/')}/models/{model}/endpoints"
+    model_path = _endpoint_model_path(model)
+    if model_path is None:
+        logger.warning(
+            "provider catalog fetch refused for invalid model id %r — routing unpinned",
+            model,
+        )
+        return []
+    url = f"{base_url.rstrip('/')}/models/{model_path}/endpoints"
     try:
         req = urllib.request.Request(
             url, headers={"Authorization": f"Bearer {api_key}"}

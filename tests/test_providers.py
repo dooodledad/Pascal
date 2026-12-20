@@ -2258,6 +2258,66 @@ def test_serialized_prompt_bound_refuses_deeply_nested_messages():
         )
 
 
+def test_fetch_endpoints_rejects_traversal_and_quotes_segments_333(monkeypatch):
+    """Regression #333: fetch_endpoints interpolated the model id into
+    the URL unquoted, so crafted ids escaped the /models/<model>/endpoints
+    path (traversal, query/fragment injection) or emitted whitespace and
+    control characters. Traversal/invalid ids must never reach the
+    transport, and reserved chars in valid ids must be percent-encoded
+    per segment while keeping author/model slashes and the :variant."""
+    seen = []
+
+    class _Resp:
+        def __init__(self):
+            self._sent = False
+
+        def read(self, n=-1):
+            if self._sent:
+                return b""
+            self._sent = True
+            return b'{"data": {"endpoints": []}}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def fake_open(req, timeout=None):
+        seen.append(req.full_url)
+        return _Resp()
+
+    _patch_catalog_open(monkeypatch, fake_open)
+    for bad in (
+        "../../generation?id=gen-secret",
+        "a/../b",
+        "..",
+        "a b",
+        "m\nBad: 1",
+        "m?x=1",
+        "m#frag",
+        "m\x00x",
+        "",
+        "a//b",
+        ".",
+        "a/./b",
+    ):
+        assert (
+            providers.fetch_endpoints("https://openrouter.ai/api/v1", bad, "k") == []
+        ), bad
+    assert seen == []
+
+    providers.fetch_endpoints("https://openrouter.ai/api/v1", "author/m:free", "k")
+    assert seen[-1] == "https://openrouter.ai/api/v1/models/author/m:free/endpoints"
+
+    # Reserved chars inside a segment are percent-encoded; slashes and the
+    # :variant suffix stay structural.
+    providers.fetch_endpoints("https://openrouter.ai/api/v1", "author/m%2f:free", "k")
+    assert seen[-1] == (
+        "https://openrouter.ai/api/v1/models/author/m%252f:free/endpoints"
+    )
+
+
 def test_delayed_catalog_miss_does_not_overwrite_fresh_entry(monkeypatch):
     """Regression #1038: a caller paused between its cache read and
     leader registration must honor the entry a completed fetch
