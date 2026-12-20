@@ -6675,6 +6675,8 @@ def test_mark_review_posted_rejects_review_id_beyond_int64(tmp_path):
     assert store.get_review_result(job.job_id)["state"] == "ready"
     # The int64 ceiling itself remains accepted.
     assert store.mark_review_posted(job.job_id, "marker-x", 2**63 - 1) is True
+
+
 def test_review_metrics_skips_non_str_repo_values_1463(tmp_path):
     """Regression #1463: a BLOB-typed repo crashed JSON serialization /
     mixed sorting and corrupted CSV with literal b'...'; metrics now
