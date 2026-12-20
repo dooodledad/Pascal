@@ -1448,6 +1448,27 @@ def test_local_fallback_opt_out_removes_trailing_local_route(tmp_path, monkeypat
     assert s.routes[0].provider == "local"
 
 
+def test_nous_key_not_advertised_as_active_while_route_disabled_466():
+    """Regression #466: NOUS_API_KEY was listed as a live provider key in
+    .env.example and README while the Nous RouteSpec is commented out, so
+    a Nous-only config failed startup with a message omitting that key.
+    While the route is disabled, docs must not show it active."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    active_keys = {spec.key_env for spec in config.ROUTES if spec.key_env}
+    if "NOUS_API_KEY" in active_keys:
+        return
+    env_example = (root / ".env.example").read_text().splitlines()
+    assert not any(line.strip().startswith("NOUS_API_KEY=") for line in env_example), (
+        ".env.example shows NOUS_API_KEY= as an active route key"
+    )
+    readme = (root / "README.md").read_text().splitlines()
+    assert not any(line.strip().startswith("NOUS_API_KEY=") for line in readme), (
+        "README setup snippet shows NOUS_API_KEY= as an active route key"
+    )
+
+
 def test_local_fallback_absent_without_local_key(tmp_path, monkeypatch):
     """No LOCAL_API_KEY -> no trailing local route (chain is cloud only),
     and the no-key refusal message is unchanged."""

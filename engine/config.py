@@ -203,6 +203,9 @@ class RouteSpec(NamedTuple):
 # defined to optimize over.
 ROUTES: list[RouteSpec] = [
     # RouteSpec(provider, base_url, model(s), key_env, allowed_providers=())
+    # NOTE: the nous and nvidia entries below are disabled — their keys are
+    # NOT active provider keys; do not advertise them as usable in docs
+    # (.env.example / README) until the RouteSpec is re-enabled (#466).
     # RouteSpec(
     #     "nous",
     #     "https://inference-api.nousresearch.com/v1",
