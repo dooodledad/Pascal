@@ -583,7 +583,12 @@ def _finding_identity(comment: dict) -> tuple[str, str, str]:
     """
     path = comment.get("path") if isinstance(comment.get("path"), str) else ""
     title = _parsed_title(comment)
-    key = hashlib.sha256(f"{path}\n{title}".encode("utf-8")).hexdigest()[:16]
+    # #362: stored findings can carry lone surrogates (valid JSON text
+    # decoded as surrogate str); surrogatepass keeps the digest total and
+    # stable instead of crashing the feedback/addressed/draft paths forever.
+    key = hashlib.sha256(
+        f"{path}\n{title}".encode("utf-8", "surrogatepass")
+    ).hexdigest()[:16]
     return key, path[:500], title[:300]
 
 
@@ -3958,7 +3963,11 @@ class DeliveryWorker:
         prior_comments = prior["result"].get("comments")
         if not isinstance(prior_comments, list):
             return []
-        return find_addressed(prior_comments, inline, claim.head_sha)
+        try:
+            return find_addressed(prior_comments, inline, claim.head_sha)
+        except Exception as exc:  # noqa: BLE001 — best-effort annotation
+            logger.warning("addressed-findings lookup skipped (%s)", type(exc).__name__)
+            return []
 
     def _review_body(self, result: dict, event: str) -> str:
         # Readable sectioned layout (#635): headings with bullet

@@ -10341,6 +10341,71 @@ def test_main_concurrency_env_builds_worker_pool(monkeypatch, tmp_path):
     assert seen["poll_seconds"] == 5.0
 
 
+def test_finding_identity_and_addressed_tolerate_lone_surrogates_362():
+    """Regression #362: JSON can carry lone surrogates (e.g. "\\ud800").
+    _finding_identity's SHA-256 encode crashed with UnicodeEncodeError on
+    a stored finding title carrying one, poisoning every later job that
+    touched the PR's history; find_addressed hit the same on either side.
+    The identity must stay stable (surrogatepass) and matching/title
+    comparisons must not raise."""
+    from delivery.worker import _finding_identity, find_addressed
+
+    bad_body = "**[major/correctness] bad \ud800 title**\n\nx"
+    comment = {"path": "a.py", "line": 1, "body": bad_body}
+    key1, path1, title1 = _finding_identity(comment)
+    key2, path2, title2 = _finding_identity(dict(comment))
+    assert (key1, path1, title1) == (key2, path2, title2)
+    assert len(key1) == 16
+    assert title1 == "bad \ud800 title"
+    # Distinct title still distinct.
+    other = {"path": "a.py", "line": 1, "body": "**[major/correctness] ok**\n\nx"}
+    assert _finding_identity(other)[0] != key1
+
+    # Prior side carries the surrogate, new side too: no crash, and an
+    # unmatched prior malformed title is reported addressed by path/line.
+    prior = [{"path": "a.py", "line": 1, "body": bad_body}]
+    new = [{"path": "a.py", "line": 1, "body": "**[major/correctness] ok**\n\nx"}]
+    assert find_addressed(prior, new, "a" * 40) == []
+    new_far = [{"path": "b.py", "line": 99, "body": bad_body}]
+    out = find_addressed(prior, new_far, "a" * 40)
+    assert out == [
+        {"path": "a.py", "line": 1, "title": "bad \ud800 title", "head_sha": "a" * 40}
+    ]
+
+
+def test_addressed_findings_compute_failure_degrades_to_empty_362(
+    tmp_path, monkeypatch, caplog
+):
+    """Regression #362: _addressed_findings promises best-effort
+    annotation, but find_addressed ran outside the try — an identity or
+    matching failure aborted the whole review. Any find_addressed failure
+    must degrade to no addressed section like the store lookup does."""
+    import logging
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _seed_stored_review(store, [_stored("src/a.py", 50, "Old bug")])
+    job = _job(store)
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+
+    def broken_addressed(*_args, **_kwargs):
+        raise UnicodeEncodeError("utf-8", "\ud800", 0, 1, "surrogates not allowed")
+
+    monkeypatch.setattr("delivery.worker.find_addressed", broken_addressed)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    with caplog.at_level(logging.WARNING, logger="delivery.worker"):
+        result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "dry_run"
+    stored = store.get_review_result(job.job_id)["result"]
+    assert stored["addressed"] == []
+    assert "addressed" in caplog.text.lower()
+
+
 def test_main_cli_concurrency_overrides_env(monkeypatch, tmp_path):
     _main_env(monkeypatch, tmp_path, REVIEW_WORKER_CONCURRENCY="4")
     seen = {}
