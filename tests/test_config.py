@@ -1074,6 +1074,23 @@ def test_readme_documents_expert_categories_fallback_327(monkeypatch):
     assert _parse_expert_categories() == ("security", "performance")
 
 
+def test_docs_do_not_promise_untested_python_versions_329():
+    """Regression #329: README/CONTRIBUTING/index.html promised
+    "Python 3.12+", but every CI job pins python-version 3.12 only
+    (SECURITY.md says 3.12 pinned). Docs must claim 3.12 tested instead
+    of an untested 3.13+ range."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    for name in ("README.md", "CONTRIBUTING.md", "index.html"):
+        text = (root / name).read_text()
+        assert "3.12+" not in text, name
+    assert "Python 3.12" in (root / "README.md").read_text()
+    assert "Python 3.12" in (root / "CONTRIBUTING.md").read_text()
+    ci = (root / ".github/workflows/ci.yml").read_text()
+    assert ci.count('python-version: "3.12"') == 2
+
+
 def test_env_example_model_examples_name_served_models():
     """Regression #771: .env.example advertised kimi-k3 / nemotron-3-ultra
     examples that the router refuses as not in the Hermes model set.
