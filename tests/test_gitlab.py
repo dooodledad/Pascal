@@ -723,6 +723,45 @@ def test_create_review_summary_only_and_request_changes_post_note():
     assert seen == [{"body": "summary only"}, {"body": "please fix"}]
 
 
+def test_get_file_contents_rejects_symlink_and_lfs_pointer_459():
+    """Regression #459: GitLab symlink mode (120000) and Git-LFS pointer
+    stubs are not file contents."""
+    import base64 as _b64
+
+    pointer = b"version https://git-lfs.github.com/spec/v1\noid sha256:abc\nsize 1234\n"
+    bodies = {
+        "link.py": {
+            "encoding": "base64",
+            "content": _b64.b64encode(b"../../secret.txt").decode(),
+            "size": 15,
+            "mode": "120000",
+        },
+        "lfs.bin": {
+            "encoding": "base64",
+            "content": _b64.b64encode(pointer).decode(),
+            "size": len(pointer),
+            "mode": "100644",
+        },
+        "real.py": {
+            "encoding": "base64",
+            "content": _b64.b64encode(b"real content\n").decode(),
+            "size": 13,
+            "mode": "100644",
+        },
+    }
+
+    def by_path(request):
+        for name, body in bodies.items():
+            if name in request.full_url:
+                return body
+        return None
+
+    client = _client([("repository/files", by_path)])
+    assert client.get_file_contents("g/p", "link.py", "a" * 40, 1) is None
+    assert client.get_file_contents("g/p", "lfs.bin", "a" * 40, 1) is None
+    assert client.get_file_contents("g/p", "real.py", "a" * 40, 1) == "real content\n"
+
+
 def test_create_review_discussion_failure_raises_after_marker_note_412():
     """Regression #412: a failed discussion must not return success — the
     marker note is still posted first so recovery can detect the partial

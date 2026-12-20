@@ -2419,6 +2419,34 @@ def test_list_open_pull_requests_exactly_at_page_bound_succeeds(tmp_path, monkey
             assert len(app.list_open_pull_requests("owner/repo", 3)) == 3000
 
 
+def test_get_file_contents_rejects_git_lfs_pointer_459(tmp_path, monkeypatch):
+    """Regression #459: a Git-LFS pointer stub is not file content."""
+    import base64 as _b64
+
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    pointer = b"version https://git-lfs.github.com/spec/v1\noid sha256:abc\nsize 1234\n"
+    responses = iter(
+        [
+            {
+                "type": "file",
+                "encoding": "base64",
+                "content": _b64.b64encode(pointer).decode(),
+                "size": len(pointer),
+            },
+            {
+                "type": "file",
+                "encoding": "base64",
+                "content": _b64.b64encode(b"real content\n").decode(),
+                "size": 13,
+            },
+        ]
+    )
+    monkeypatch.setattr(app, "_api_json", lambda *a, **k: next(responses))
+    assert app.get_file_contents("o/r", "a.py", "a" * 40, 3) is None
+    assert app.get_file_contents("o/r", "b.py", "a" * 40, 3) == "real content\n"
+
+
 @pytest.mark.parametrize(
     "method, record",
     [
