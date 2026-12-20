@@ -271,6 +271,38 @@ def test_parse_rule_file_reads_block_list_paths():
     assert rule.severity == "blocker"
 
 
+def test_parse_rule_file_strips_comments_and_supports_multiline_flow_lists_230():
+    """Regression #230: trailing YAML comments broke inline lists and
+    severity scalars, and a flow list spanning lines emitted "[" as a
+    path glob (silently unscoping the rule)."""
+    rule = parse_rule_file(
+        "r.md",
+        "---\npaths: [a.py] # only a\nseverity: major # urgent\n---\nBody.\n",
+    )
+    assert rule.paths == ("a.py",)
+    assert rule.severity == "major"
+
+    multiline = parse_rule_file(
+        "r.md",
+        '---\npaths: [ # start\n  a.py,\n  "b # c.py",\n  d#e.py\n] # end\n'
+        "severity: minor # note\n---\nBody.\n",
+    )
+    assert multiline.paths == ("a.py", "b # c.py", "d#e.py")
+    assert multiline.severity == "minor"
+
+    # Unterminated flow list is rejected, not turned into a "[" glob.
+    unterminated = parse_rule_file(
+        "r.md", "---\npaths: [\n  a.py,\n  b.py\n---\nBody.\n"
+    )
+    assert unterminated.paths == ()
+
+    # Block-list items also drop trailing comments.
+    block = parse_rule_file(
+        "r.md", "---\npaths:\n  - a.py # comment\n  - b.py\n---\nBody.\n"
+    )
+    assert block.paths == ("a.py", "b.py")
+
+
 def test_parse_rule_file_drops_invalid_severity_and_unterminated_frontmatter():
     bad = parse_rule_file("r.md", "---\nseverity: CRITICAL\n---\nBody.\n")
     assert bad.severity is None
