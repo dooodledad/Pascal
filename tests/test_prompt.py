@@ -1187,6 +1187,56 @@ def test_linked_issues_payload_enforces_total_budget_234():
     assert all(e["body"].encode("utf-8").decode("utf-8") == e["body"] for e in cjk)
 
 
+def test_memory_payload_enforces_total_budget_233():
+    """Regression #233: _memory_payload capped each field but had no
+    entry-count or total budget, so 2,000 max-size valid entries passed
+    through verbatim (~1.79M JSON chars)."""
+    from engine.prompt import (
+        MAX_MEMORY_ENTRIES,
+        MAX_MEMORY_TOTAL_CHARS,
+        _memory_payload,
+        _utf8_len,
+    )
+
+    entries = [
+        {
+            "path": "p" * 500,
+            "finding_title": "t" * 300,
+            "signal": "confirmed-useful",
+            "positive": 1,
+            "negative": 0,
+        }
+        for _ in range(2000)
+    ]
+    payload = _memory_payload(entries)
+    assert payload
+    assert len(payload) <= MAX_MEMORY_ENTRIES
+    assert len(payload) < len(entries)
+    charged = sum(_utf8_len(e["path"]) + _utf8_len(e["finding_title"]) for e in payload)
+    assert charged <= MAX_MEMORY_TOTAL_CHARS
+    assert payload[0]["path"] == "p" * 500
+    # Serialized budget stays bounded (entry count caps key overhead).
+    assert len(json.dumps(payload)) < 100_000
+
+    # CJK text is charged in UTF-8 bytes.
+    cjk = _memory_payload(
+        [
+            {
+                "path": "中" * 500,
+                "finding_title": "中" * 300,
+                "signal": "often-refuted",
+                "positive": 0,
+                "negative": 4,
+            }
+            for _ in range(50)
+        ]
+    )
+    assert cjk
+    charged_cjk = sum(_utf8_len(e["path"]) + _utf8_len(e["finding_title"]) for e in cjk)
+    assert charged_cjk <= MAX_MEMORY_TOTAL_CHARS
+    assert all(e["path"].encode("utf-8").decode("utf-8") == e["path"] for e in cjk)
+
+
 def test_memory_payload_drops_negative_counts():
     """#932: entries with negative positive/negative counts are dropped
     at the prompt boundary, never injected into the payload."""
