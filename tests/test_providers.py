@@ -2571,3 +2571,30 @@ def test_is_openrouter_rejects_non_official_url_components_1408(base_url, expect
     """Regression #1408: port, userinfo, query and fragment conjuncts
     must be pinned; dropping them accepted non-official URLs as official."""
     assert providers.is_openrouter(base_url) is expected
+
+
+def test_case_variant_duplicate_slug_rows_price_as_one_slug_478():
+    """Regression #478: provider_name casing varies between rows, so
+    grouping by exact slug let a 'Dup' cheap row price the pin while the
+    dearest 'DUP' row remained serveable under the same case-insensitive
+    pin. Group by slug.lower() and keep the first row's display slug."""
+    eps = [
+        _ep("Dup", "0.0000001", "0.0000001"),  # $0.10/Mtok
+        _ep("DUP", "0.00002", "0.00002"),  # $20/Mtok
+        _ep("Good", "0.000001", "0.000001"),  # $1/Mtok
+    ]
+    candidates = providers._endpoint_candidates(eps)
+    assert [(round(c[0] * 1e6, 2), c[3]) for c in candidates] == [
+        (20.0, "Dup"),
+        (1.0, "Good"),
+    ]
+    cap = 0.30 / 1_000_000
+    with pytest.raises(providers.OverBudgetError):
+        providers.cheapest_provider_slug(eps, max_rate=cap)
+    # Cap above the dearest row passes and keeps the display slug.
+    dup_only = eps[:2]
+    assert (
+        providers.cheapest_provider_slug(dup_only, max_rate=25.0 / 1_000_000) == "Dup"
+    )
+    # Selection compares the worst-row price, so Good wins.
+    assert providers.cheapest_provider_slug(eps) == "Good"

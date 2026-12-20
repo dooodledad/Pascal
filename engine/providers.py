@@ -954,16 +954,21 @@ def _worst_rate_per_slug(candidates):
     """
     by_slug: dict[str, tuple[float, float | None, float | None, str]] = {}
     for rate, latency, throughput, slug in candidates:
-        current = by_slug.get(slug)
+        # Group case-insensitively: provider_name is display-cased and
+        # bounds/pin matching lowercases slugs, so a cheap "Dup" row must
+        # not price the same upstream as a dear "DUP" row (#478). The
+        # stored tuple keeps the first row's display slug for the pin.
+        key = slug.lower()
+        current = by_slug.get(key)
         if current is None:
-            by_slug[slug] = (rate, latency, throughput, slug)
+            by_slug[key] = (rate, latency, throughput, slug)
             continue
         if rate > current[0]:
-            by_slug[slug] = (rate, latency, throughput, slug)
+            by_slug[key] = (rate, latency, throughput, current[3])
         elif rate == current[0] and _speed_key(rate, latency, throughput) < _speed_key(
             current[0], current[1], current[2]
         ):
-            by_slug[slug] = (rate, latency, throughput, slug)
+            by_slug[key] = (rate, latency, throughput, current[3])
     return list(by_slug.values())
 
 
