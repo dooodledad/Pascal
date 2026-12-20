@@ -1538,6 +1538,90 @@ def test_get_file_contents_rejects_alphabet_free_garbage_base64(tmp_path, monkey
     assert app.get_file_contents("o/r", "d.py", "a" * 40, 3) == "wrapped ok\n"
 
 
+def test_api_evicts_cached_token_and_retries_once_on_401_308(tmp_path, monkeypatch):
+    """Regression #308: a revoked/time-valid-cached token 401'd every
+    call until natural expiry. _api_json/_api_text must evict the
+    rejected token and retry exactly once with a freshly minted one."""
+    import urllib.error
+
+    path, _ = _key_file(tmp_path)
+    now = 1_800_000_000
+    monkeypatch.setattr(github.time, "time", lambda: now)
+    far = (
+        datetime.fromtimestamp(now + 3600, tz=timezone.utc)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+    for method_name, api_body, expected in (
+        ("_api_json", {"ok": True}, {"ok": True}),
+        ("_api_text", b"diff-body", "diff-body"),
+    ):
+        token_calls = []
+        api_auth = []
+
+        class FakeOpener:
+            def open(self, request, timeout):
+                if "/access_tokens" in request.full_url:
+                    token_calls.append(1)
+                    return _Response(
+                        {"token": f"tok-{len(token_calls)}", "expires_at": far}
+                    )
+                auth = request.get_header("Authorization")
+                api_auth.append(auth)
+                if auth == "Bearer tok-1":
+                    raise urllib.error.HTTPError(
+                        request.full_url, 401, "Bad credentials", {}, None
+                    )
+                return _Response(api_body)
+
+        app = GitHubApp(app_id="12345", private_key_path=path)
+        app._opener = FakeOpener()
+        call = getattr(app, method_name)
+        if method_name == "_api_json":
+            got = call("GET", "/repos/o/r", 3)
+        else:
+            got = call("GET", "/repos/o/r", 3, "application/vnd.github.diff")
+        assert got == expected, method_name
+        assert len(token_calls) == 2, method_name
+        assert api_auth == ["Bearer tok-1", "Bearer tok-2"], method_name
+        assert app._tokens[3][0] == "tok-2", method_name
+        # Healed: the next call reuses tok-2 without another mint.
+        if method_name == "_api_json":
+            assert app._api_json("GET", "/repos/o/r", 3) == expected
+        else:
+            assert (
+                app._api_text("GET", "/repos/o/r", 3, "application/vnd.github.diff")
+                == expected
+            )
+        assert len(token_calls) == 2 and api_auth[-1] == "Bearer tok-2"
+
+    # A persistent 401 retries only once (two API attempts, two mints)
+    # and propagates the HTTPError instead of looping.
+    token_calls = []
+    api_calls = []
+
+    class Always401:
+        def open(self, request, timeout):
+            if "/access_tokens" in request.full_url:
+                token_calls.append(1)
+                return _Response(
+                    {"token": f"tok-{len(token_calls)}", "expires_at": far}
+                )
+            api_calls.append(request.get_header("Authorization"))
+            raise urllib.error.HTTPError(
+                request.full_url, 401, "Bad credentials", {}, None
+            )
+
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    app._opener = Always401()
+    with pytest.raises(urllib.error.HTTPError) as excinfo:
+        app._api_json("GET", "/repos/o/r", 3)
+    assert excinfo.value.code == 401
+    assert len(api_calls) == 2
+    assert len(token_calls) == 2
+
+
 def test_create_status_rejects_non_string_description_and_target_url(
     tmp_path, monkeypatch
 ):

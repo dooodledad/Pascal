@@ -516,6 +516,61 @@ class GitHubApp:
                     pairs.append(pair)
         return pairs
 
+    def _evict_token(self, installation_id: int, rejected: str) -> None:
+        """Drop a cached token only if it is still the rejected one (#308).
+
+        Comparing against `rejected` keeps a concurrent fresh mint from
+        being clobbered by the eviction of an older token. The recorded
+        fetch failure is cleared too so the retry actually mints rather
+        than replaying a failure stamped with the current generation.
+        """
+        with self._lock:
+            cached = self._tokens.get(installation_id)
+            if cached is not None and cached[0] == rejected:
+                self._tokens.pop(installation_id, None)
+                self._token_failures.pop(installation_id, None)
+                self._token_generations[installation_id] = (
+                    self._token_generations.get(installation_id, 0) + 1
+                )
+
+    def _send_authorized(
+        self,
+        request: urllib.request.Request,
+        installation_id: int,
+        token: str,
+    ) -> bytes:
+        """Open an authorized request; on a 401 evict the rejected cached
+        token and retry exactly once with a freshly minted one (#308).
+
+        A revoked or permission-changed token that is still time-valid
+        otherwise failed every call until natural expiry (~1h). 401 is
+        rejected before processing, so one retry is safe; a second 401
+        propagates to the caller.
+        """
+        try:
+            with self._opener.open(request, timeout=self._timeout_s) as response:
+                return _read_bounded(response, timeout_s=self._timeout_s)
+        except urllib.error.HTTPError as exc:
+            exc.close()  # #789
+            if exc.code != 401:
+                raise
+        self._evict_token(installation_id, token)
+        fresh = self.installation_token(installation_id)
+        headers = dict(request.header_items())
+        headers["Authorization"] = f"Bearer {fresh}"
+        retry = urllib.request.Request(
+            request.full_url,
+            data=request.data,
+            method=request.get_method(),
+            headers=headers,
+        )
+        try:
+            with self._opener.open(retry, timeout=self._timeout_s) as response:
+                return _read_bounded(response, timeout_s=self._timeout_s)
+        except urllib.error.HTTPError as exc:
+            exc.close()  # #789
+            raise
+
     def _api_json(
         self,
         method: str,
@@ -537,12 +592,7 @@ class GitHubApp:
                 **({"Content-Type": "application/json"} if body is not None else {}),
             },
         )
-        try:
-            with self._opener.open(request, timeout=self._timeout_s) as response:
-                raw = _read_bounded(response, timeout_s=self._timeout_s)
-        except urllib.error.HTTPError as exc:
-            exc.close()  # #789
-            raise
+        raw = self._send_authorized(request, installation_id, token)
         if not raw:
             return None
         try:
@@ -573,12 +623,7 @@ class GitHubApp:
                 "X-GitHub-Api-Version": GITHUB_API_VERSION,
             },
         )
-        try:
-            with self._opener.open(request, timeout=self._timeout_s) as response:
-                raw = _read_bounded(response, timeout_s=self._timeout_s)
-        except urllib.error.HTTPError as exc:
-            exc.close()  # #789
-            raise
+        raw = self._send_authorized(request, installation_id, token)
         return raw.decode("utf-8")
 
     def _fetch_pull_diff(self, repo: str, number: int, installation_id: int) -> str:
