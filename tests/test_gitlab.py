@@ -740,6 +740,29 @@ def test_create_review_discussion_failure_raises_after_marker_note_412():
     assert seen == ["note", "discussion"]  # marker first, failure propagated
 
 
+def test_gitlab_list_directory_pins_recursive_false_460():
+    """Regression #460: list_directory must explicitly request
+    recursive=false rather than relying on the GitLab server default."""
+    opener = FakeOpener(
+        [
+            (
+                "/repository/tree",
+                [
+                    {"type": "blob", "name": "a.md"},
+                    {"type": "tree", "name": "sub"},
+                ],
+            )
+        ]
+    )
+    client = GitLabClient("tok")
+    client._opener = opener
+    ref = "a" * 40
+    assert client.list_directory("group/proj", ".pascal/rules", ref, 42) == ["a.md"]
+    url = opener.requests[0].full_url
+    assert "recursive=false" in url, url
+    assert "recursive=False" not in url
+
+
 def test_create_review_approve_failure_propagates_412():
     """Regression #412: a failed approve must not be swallowed as success."""
     seen = []
