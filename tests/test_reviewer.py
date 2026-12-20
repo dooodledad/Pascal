@@ -39,7 +39,7 @@ def test_to_comment_clamps_and_defaults():
         {
             "path": "a.py",
             "line": "-5",
-            "confidence": "9",
+            "confidence": "0.9",
             "severity": "CRITICAL",
             "title": " T ",
             "body": " b ",
@@ -48,7 +48,7 @@ def test_to_comment_clamps_and_defaults():
     assert c is not None
     assert (c.line, c.confidence, c.severity, c.title, c.body) == (
         0,
-        1.0,
+        0.9,
         "minor",
         "T",
         "b",
@@ -2387,6 +2387,29 @@ def test_per_file_verify_splits_budget_equally_with_batches(monkeypatch):
         pr, _settings(verify=False, pass_mode="per_file"), budget=FakeBudget()
     )
     assert shares[0] == 2
+
+
+@pytest.mark.parametrize("confidence", [5, "9", 1.01, -0.01, "-1", 10])
+def test_to_comment_rejects_out_of_range_confidence_509(confidence):
+    """Regression #509: confidence > 1 was clamped UP to 1.0 (a 0-10
+    scale value 5 passed every nit/style gate as manufactured
+    certainty). Anything outside [0, 1] is rejected like non-finite
+    values."""
+    assert (
+        reviewer.to_comment(
+            {
+                "path": "a.py",
+                "line": 1,
+                "severity": "nit",
+                "category": "style",
+                "title": "t",
+                "body": "b",
+                "confidence": confidence,
+                "suggestion": "x",
+            }
+        )
+        is None
+    )
 
 
 def test_to_comment_drops_contentless_finding_with_whitespace_suggestion_2629():
