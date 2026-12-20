@@ -6168,11 +6168,11 @@ def test_run_once_records_worker_heartbeat(tmp_path):
 
 
 def test_renewal_loop_keeps_heartbeat_fresh_during_long_job(tmp_path):
-    """Regression #568 review: a busy tick (fetch + LLM review + posting)
-    routinely exceeds the 60s staleness threshold, so the heartbeat
-    written at tick entry ages out mid-work and /api/status would flap
-    worker_alive=false on a healthy worker. The lease-renewal thread
-    must refresh the heartbeat while a job runs."""
+    """Regression #568 review (+ #673): a busy tick (fetch + LLM review +
+    posting) routinely exceeds the 60s staleness threshold, so a
+    heartbeat written only at tick entry ages out mid-work on a healthy
+    worker. The lease-renewal thread refreshes it when the pipeline
+    records observable progress."""
     import threading
 
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
@@ -6185,6 +6185,7 @@ def test_renewal_loop_keeps_heartbeat_fresh_during_long_job(tmp_path):
         max_completion_tokens=100,
         lease_seconds=0.3,
     )
+    worker._mark_progress()
     # A claimed job so renew_lease succeeds instead of exiting the loop.
     job = _job(store)
     claim = store.claim_next(worker_id="review-worker", lease_seconds=0.3)
@@ -6195,8 +6196,8 @@ def test_renewal_loop_keeps_heartbeat_fresh_during_long_job(tmp_path):
     )
     thread.start()
     try:
-        # The seeded heartbeat is an hour old; within a couple of
-        # renewal ticks it must read fresh again.
+        # The seeded heartbeat is an hour old; with progress recorded,
+        # within a couple of renewal ticks it must read fresh again.
         deadline = time.time() + 5.0
         while time.time() < deadline:
             if store.worker_liveness()["worker_alive"]:
@@ -6206,6 +6207,70 @@ def test_renewal_loop_keeps_heartbeat_fresh_during_long_job(tmp_path):
     finally:
         stop.set()
         thread.join(timeout=5)
+
+
+def test_renewal_loop_does_not_tick_heartbeat_without_progress_673(tmp_path):
+    """Regression #673: the renewal thread's heartbeat refresh used to
+    run unconditionally, so a main/review thread wedged in a slow-drip
+    call kept worker_alive=True for up to the full renewal deadline.
+    Without observable pipeline progress it must not refresh."""
+    import threading
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    store.record_worker_heartbeat("review-worker", now=time.time() - 3600.0)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        lease_seconds=0.3,
+    )
+    job = _job(store)
+    claim = store.claim_next(worker_id="review-worker", lease_seconds=0.3)
+    assert claim is not None and claim.job_id == job.job_id
+    stop = threading.Event()
+    thread = threading.Thread(
+        target=worker._renew_lease_loop, args=(claim, stop), daemon=True
+    )
+    thread.start()
+    try:
+        # Several renewal/heartbeat slices pass with no progress mark;
+        # the seeded stale heartbeat must stay stale.
+        time.sleep(1.2)
+        live = store.worker_liveness()
+        assert live["worker_alive"] is False
+        assert live["worker_last_seen_age_s"] > 3000
+        # Once the pipeline records progress, the next slice revives it.
+        worker._mark_progress()
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            if store.worker_liveness()["worker_alive"]:
+                break
+            time.sleep(0.05)
+        assert store.worker_liveness()["worker_alive"] is True
+    finally:
+        stop.set()
+        thread.join(timeout=5)
+
+
+def test_worker_marks_progress_as_pipeline_advances_673(tmp_path, monkeypatch):
+    """Regression #673: run_once and the review pipeline record progress
+    so the renewal thread can distinguish real work from a wedged call."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    worker = DeliveryWorker(
+        store,
+        FakeGitHub(),
+        _settings(),
+        budget_usd="1.00",
+        max_completion_tokens=100,
+        dry_run=True,
+    )
+    before = worker._progress_at
+    worker._mark_progress()
+    assert worker._progress_at > before
+    worker.run_once(now=5000.0)  # empty queue still marks tick progress
+    assert worker._progress_at > before
 
 
 def test_poll_sleep_keeps_heartbeat_fresh_at_long_poll_interval(tmp_path, monkeypatch):
