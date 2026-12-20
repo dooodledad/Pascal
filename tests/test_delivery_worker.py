@@ -9223,6 +9223,44 @@ def test_reconcile_examined_cap_bounds_heads_per_pass(tmp_path):
     assert worker._last_reconcile_at is not None
 
 
+def test_reconcile_examined_window_rotates_past_first_page(tmp_path):
+    """A repo with more open heads than the per-pass examined budget
+    must eventually examine its tail: the window advances per pass
+    instead of re-examining the same first slice forever (GitHub lists
+    newest-first, so a missed webhook on an older head was permanent)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    store.known_repos = lambda: [("owner/a", 3)]
+    cap = worker_module._RECONCILE_MAX_EXAMINED
+    total = cap + 50
+    pulls = [_open_pull(i, f"{i:040x}") for i in range(1, total + 1)]
+    github = _ListFakeGitHub({"owner/a": pulls})
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    examined = []
+    original_candidate = worker._reconcile_candidate
+
+    def counting_candidate(repo, pull):
+        examined.append(pull.get("number") if isinstance(pull, dict) else None)
+        return original_candidate(repo, pull)
+
+    worker._reconcile_candidate = counting_candidate
+    now = time.time()
+    worker._maybe_reconcile(now)
+    first_window = list(examined)
+    assert first_window == list(range(1, cap + 1))
+    # Next pass (after the interval) examines the tail, then wraps.
+    worker._maybe_reconcile(now + worker_module._RECONCILE_INTERVAL_S + 1)
+    second_window = examined[len(first_window) :]
+    assert second_window[:50] == list(range(cap + 1, total + 1))
+    assert second_window[50:] == list(range(1, cap - 49))
+    assert len(second_window) == cap
+
+
 def test_non_dict_pull_file_does_not_burn_the_job_to_dead_letter(tmp_path, monkeypatch):
     """Regression #2284: a non-dict row from list_pull_files raised raw
     AttributeError in the patch_omitted scan, so every tick retried and

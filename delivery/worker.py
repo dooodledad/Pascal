@@ -813,6 +813,11 @@ class DeliveryWorker:
         self._follow_up: list[tuple[dict, str]] = []
         self._last_reconcile_at: float | None = None
         self._reconcile_cursor: int = 0
+        # Per-repo rotation offset into that repo's open-head list: the
+        # examined budget is spent on a window of the list, and the
+        # window must move or heads past the first page are never
+        # rescanned (GitHub lists newest-first, so the tail starves).
+        self._reconcile_head_cursor: dict[tuple[str, int], int] = {}
         self._reconcile_pair_failures: dict[tuple[str, int], int] = {}
         self._reconcile_pair_next_try: dict[tuple[str, int], float] = {}
         self._reconcile_retry: list[tuple[str, int]] = []
@@ -1363,10 +1368,30 @@ class DeliveryWorker:
                 continue
             self._reconcile_pair_failures.pop(pair, None)
             self._reconcile_pair_next_try.pop(pair, None)
+            # Rotate the examined window within this repo's list: spend
+            # this pass's remaining budget on the next slice and advance
+            # past it, wrapping at the tail. Without this the cap is a
+            # permanent prefix cut — a repo with more open PRs than the
+            # budget keeps its tail heads out of every sweep forever,
+            # so a missed webhook there is never reconciled. Advancing
+            # by what was actually examined (not the budget) keeps the
+            # window aligned even when enqueue caps stop the pass early.
+            budget = _RECONCILE_MAX_EXAMINED - examined
+            if budget <= 0:
+                break
+            total_pulls = len(pulls)
+            if total_pulls <= budget:
+                window_pulls = pulls
+                self._reconcile_head_cursor.pop(pair, None)
+            else:
+                offset = self._reconcile_head_cursor.get(pair, 0) % total_pulls
+                window_pulls = (pulls[offset:] + pulls[:offset])[:budget]
+                advance = offset + len(window_pulls)
+                if advance >= total_pulls:
+                    advance = 0
+                self._reconcile_head_cursor[pair] = advance
             candidates = []
-            for pull in pulls:
-                if examined >= _RECONCILE_MAX_EXAMINED:
-                    break
+            for pull in window_pulls:
                 examined += 1
                 candidate = self._reconcile_candidate(repo, pull)
                 if candidate is not None:
