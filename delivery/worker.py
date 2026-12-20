@@ -2512,8 +2512,13 @@ class DeliveryWorker:
                 claim, "success", "Pascal review complete (dry run)"
             )
         elif status == "no_comments":
+            reason = result.get("reason")
             self._post_review_status(
-                claim, "success", "Pascal review complete: no postable findings"
+                claim,
+                "success",
+                f"Pascal review partial, {reason}"
+                if isinstance(reason, str) and reason
+                else "Pascal review complete: no postable findings",
             )
         elif status in ("posted", "complete"):
             self._post_review_status(claim, "success", "Pascal review posted")
@@ -3020,6 +3025,19 @@ class DeliveryWorker:
             "effort": pr.get("effort"),
             "merge_risk": pr.get("merge_risk"),
         }
+        unread = pr.get("unread_files")
+        if not isinstance(unread, list):
+            unread = []
+        unread = [p for p in unread if isinstance(p, str) and p]
+        if unread:
+            result["unread_files"] = unread
+            logger.warning(
+                "review of %s#%s cut %d file(s) short: %s",
+                claim.repo,
+                claim.number,
+                len(unread),
+                ", ".join(unread[:10]),
+            )
         if update_files:
             result["previous_head_sha"] = previous_head_sha
             result["update_files"] = [f["filename"] for f in update_files[:50]]
@@ -3039,18 +3057,23 @@ class DeliveryWorker:
                 "job_id": claim.job_id,
                 "status": "dry_run",
             }
-        if not inline and not rejected:
+        if not inline and not rejected and not unread:
             # Truly clean PR: post an APPROVE review; the marker is the
             # head-stable LGTM tag so a clean PR never accumulates approvals.
             return self._deliver(claim, marker, result, "ready", now, event="APPROVE")
         if not inline:
-            # Findings existed but were gated/rejected: surface nothing; do
-            # not APPROVE a PR the gate did not actually vet as clean.
+            # Findings existed but were gated/rejected, or the diff was cut
+            # short (#1220): never APPROVE a PR the model did not fully see.
             if not self._finish(claim, now=now, state="complete"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {
                 "job_id": claim.job_id,
                 "status": "no_comments",
+                **(
+                    {"reason": f"too large to read in full: {unread[0]}"}
+                    if unread
+                    else {}
+                ),
             }
         return self._deliver(claim, marker, result, "ready", now)
 

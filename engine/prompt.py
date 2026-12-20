@@ -1579,6 +1579,26 @@ def build_payload_files(files: list[dict]) -> list[dict]:
     return payload_files
 
 
+def cut_paths(files: list[dict]) -> list[str]:
+    """Paths whose patch build_payload_files cuts short (#1220).
+
+    Compares the shaped payload with the original patch so any cut
+    (per-line char cap, per-file line cap, total line budget, or
+    total char budget) is reported, using the same canonical path
+    the prompt shows the model.
+    """
+    entries = [_payload_entry(f) for f in files or []]
+    with_patch = [e for e in entries if e is not None and e["patch"]]
+    if not with_patch:
+        return []
+    shaped = build_payload_files(files)
+    return [
+        entry["path"]
+        for entry, out in zip(with_patch, shaped)
+        if out["patch"] != entry["patch"]
+    ]
+
+
 def build_messages(
     title: str,
     body: str,

@@ -1931,3 +1931,27 @@ def test_checklist_and_expert_system_prompts_scope_update_diff():
             "content"
         ]
     )
+
+
+def test_cut_paths_reports_files_whose_patch_is_truncated_1220():
+    """Regression #1220: cut_paths names files whose patch the prompt
+    builder shortens (line or char caps), using canonical paths."""
+    from engine.prompt import MAX_PATCH_LINES, cut_paths
+
+    small = [{"filename": "src/small.py", "patch": "@@ -0,0 +1 @@\n+x = 1"}]
+    assert cut_paths(small) == []
+    big_patch = "@@ -0,0 +1,1000 @@\n" + "\n".join(
+        f"+line_{i} = {i}" for i in range(1000)
+    )
+    assert cut_paths(
+        [{"filename": "src/small.py", "patch": little} for little in ("+x",)]
+        + [{"path": "src/big.py", "patch": big_patch}]
+    ) == ["src/big.py"]
+    # A single over-long line is cut by the char cap even under the line cap.
+    long_line = "@@ -0,0 +1 @@\n+" + "x" * 100_000
+    assert cut_paths([{"path": "src/wide.py", "patch": long_line}]) == ["src/wide.py"]
+    # Exactly MAX_PATCH_LINES lines is not cut (no truncation marker).
+    exact = "@@ -0,0 +1,%d @@\n" % MAX_PATCH_LINES + "\n".join(
+        "+x" for _ in range(MAX_PATCH_LINES - 1)
+    )
+    assert cut_paths([{"path": "src/exact.py", "patch": exact}]) == []
