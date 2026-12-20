@@ -996,6 +996,19 @@ def test_dedupe_collapses_titles_differing_only_in_internal_whitespace():
     assert len(out) == 1
 
 
+def test_passes_gate_raised_category_threshold_rejects_432():
+    """Regression #432: passes_gate's category_thresholds parameter had no
+    direct coverage. A raised per-category bar must reject a finding that
+    clears the global floor (independent of #338's lowered-threshold
+    semantics)."""
+    finding = _c(category="correctness", confidence=0.8)
+    assert passes_gate(finding, 0.7, False) is True
+    assert (
+        passes_gate(finding, 0.7, False, category_thresholds={"correctness": 0.99})
+        is False
+    )
+
+
 def test_expert_agreement_matches_titles_differing_in_internal_whitespace():
     """Regression #2111: filter_expert_agreement's by_title and lookup
     must normalize titles the same way as the rest of the pipeline."""
