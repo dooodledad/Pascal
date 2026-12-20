@@ -492,7 +492,8 @@ def filter_expert_agreement(
     it (including itself) — agreement is not transitive, so a chain of
     pairwise agreements does not carry a finding over the threshold.
     Only comments with non-empty expert_origin are counted; unattributed
-    comments pass through.
+    comments pass through. The result is not deduplicated (#407): callers
+    gate first, then dedupe (see apply_gate).
 
     Bucketed (#160): per-path sorted (line, expert) lists plus a
     (path, title) -> experts map replace the O(n^2) pairwise scan;
@@ -549,5 +550,9 @@ def filter_expert_agreement(
     result = [c for c in attributed if len(agreeing_experts(c)) >= min_experts]
     # Also keep comments without expert_origin (single-expert fallback)
     result.extend(c for c in comments if not _attributed(c))
-    # Dedupe result
-    return dedupe(result)
+    # #407: do not dedupe here. The caller runs apply_gate next, which
+    # filters before deduping; deduping agreement here kept only the
+    # highest-confidence version, so an agreeing version the gate rejects
+    # (nit suppression / higher category threshold) could suppress a
+    # passing agreeing version.
+    return result
