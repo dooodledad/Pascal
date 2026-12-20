@@ -10,6 +10,12 @@
 # with -15 and orphans the server child.
 set -e
 
+# Run from the repository root derived from this script's own location
+# (#319): `python -m delivery.*` and the default relative ledger path
+# require the repo root, whatever cwd the caller/container `-w` chose.
+_SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+cd "$_SCRIPT_DIR/.." || exit 1
+
 # In the container the published port must reach the listener, so bind all
 # interfaces by default; local direct runs keep the code's loopback default.
 export GITHUB_WEBHOOK_HOST="${GITHUB_WEBHOOK_HOST:-0.0.0.0}"

@@ -45,4 +45,4 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
 
 STOPSIGNAL SIGTERM
 
-ENTRYPOINT ["sh", "delivery/entrypoint.sh"]
+ENTRYPOINT ["sh", "/app/delivery/entrypoint.sh"]
