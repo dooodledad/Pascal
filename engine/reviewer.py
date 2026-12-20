@@ -955,6 +955,13 @@ def _apply_verification(
         # Spend-integrity failures are terminal/deliberate state, never an
         # ordinary verify failure (#337, #668): let the worker map them.
         raise
+    except SpendAttemptUnsettled:
+        # #337: spend-integrity failures are never swallowed — the
+        # request may have been accepted/billed, so the worker's
+        # SpendAttemptUnsettled handler (retry_later awaiting
+        # reconciliation, else blocked) must see it. Ordinary provider
+        # errors keep the deliberate fail-open below.
+        raise
     except Exception:
         return fail("verify chat failed")
     if "[" not in text:
