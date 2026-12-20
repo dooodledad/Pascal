@@ -93,6 +93,23 @@ def _is_cache_owned_name(name: str) -> bool:
     )
 
 
+def _is_cache_tmp_name(name: str) -> bool:
+    """Ownership check for an orphaned cache-write temp file (#219).
+
+    ``cache.write`` creates ``.<40-hex-sha1>.<random>.tmp`` via
+    ``tempfile.mkstemp`` before replacing the final ``<key>.json``. A
+    hard kill between mkstemp and replace leaves that file behind; the
+    prune sweeps aged ones so they cannot accumulate unboundedly. Only
+    our exact temp shape is owned — unrelated dotfiles/temp files in a
+    shared REVIEW_CACHE_DIR survive."""
+    if not (name.startswith(".") and name.endswith(".tmp")):
+        return False
+    stem, dot, random = name[1:-4].rpartition(".")
+    if dot != "." or not random:
+        return False
+    return _is_cache_owned_name(stem + ".json")
+
+
 def _is_cache_owned(path: Path) -> bool:
     """True iff `path` is a Pascal response-cache file (#1036).
 
@@ -123,6 +140,7 @@ def _prune_cache_dir(
     survivors is removed, so the directory still ends at max_files."""
     cutoff = (time.time() if now is None else now) - max_age_s
     aged: list[tuple[float, Path]] = []
+    aged_tmp: list[tuple[float, Path]] = []
     # os.scandir + filename-shape filter before any stat (#2258): the
     # old Path.glob("*.json") + is_file() + _is_cache_owned() path did
     # a stat() on every *.json (including non-Pascal files) and then
@@ -132,22 +150,32 @@ def _prune_cache_dir(
     try:
         with os.scandir(directory) as scanner:
             for entry in scanner:
-                if not _is_cache_owned_name(entry.name):
+                is_cache = _is_cache_owned_name(entry.name)
+                is_tmp = not is_cache and _is_cache_tmp_name(entry.name)
+                if not is_cache and not is_tmp:
                     continue
                 try:
                     if not entry.is_file(follow_symlinks=True):
                         continue
-                    aged.append(
-                        (
-                            entry.stat(follow_symlinks=True).st_mtime,
-                            Path(entry.path),
-                        )
-                    )
+                    mtime = entry.stat(follow_symlinks=True).st_mtime
                 except OSError:
                     continue
+                if is_tmp:
+                    # #219: orphaned temp files are only age-pruned,
+                    # never counted against max_files (a live writer's
+                    # fresh temp is seconds old at most).
+                    aged_tmp.append((mtime, Path(entry.path)))
+                else:
+                    aged.append((mtime, Path(entry.path)))
     except OSError:
         return
     aged.sort(key=lambda item: item[0])
+    for mtime, entry in aged_tmp:
+        if mtime < cutoff:
+            try:
+                entry.unlink()
+            except OSError:
+                pass
     # Count capacity against the SURVIVORS of age eviction, and never
     # award the newest/oldest slot to the protected `keep` entry and
     # then waste it (#1037): excess victims are the oldest eligible

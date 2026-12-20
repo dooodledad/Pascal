@@ -57,6 +57,30 @@ def test_prune_deletes_aged_and_overflow_oldest(tmp_path):
     assert fresh.exists() and newest.exists() and other.exists()
 
 
+def test_prune_removes_crash_orphaned_tmp_files_219(tmp_path, monkeypatch):
+    """Regression #219: a hard kill between mkstemp and os.replace
+    leaves a .<sha1>.<rand>.tmp orphan that the *.json-only prune never
+    removed. Age-based pruning now sweeps those temp files too, while a
+    fresh in-flight temp and unrelated .tmp files survive."""
+    now = 1_000_000.0
+    old_tmp = _write_file(tmp_path, "." + "a" * 40 + ".12345.tmp", now - 90000)
+    fresh_tmp = _write_file(tmp_path, "." + "b" * 40 + ".67890.tmp", now - 10)
+    other_tmp = _write_file(tmp_path, ".notes.tmp", now - 90000)
+    cache._prune_cache_dir(tmp_path, max_files=10, max_age_s=1000, now=now)
+    assert not old_tmp.exists()
+    assert fresh_tmp.exists()
+    assert other_tmp.exists()
+
+    # A normal cache.write prunes an aged orphan in the real flow.
+    monkeypatch.setenv("REVIEW_CACHE_DIR", str(tmp_path))
+    monkeypatch.setenv("REVIEW_CACHE_MAX_AGE_DAYS", "1000000")
+    orphan = _write_file(
+        tmp_path, "." + "c" * 40 + ".999.tmp", time.time() - 40 * 86400
+    )
+    cache.write("e" * 40, "value")
+    assert not orphan.exists()
+
+
 def test_write_prunes_overflow(tmp_path, monkeypatch):
     monkeypatch.setenv("REVIEW_CACHE_DIR", str(tmp_path))
     monkeypatch.setenv("REVIEW_CACHE_MAX_FILES", "2")
