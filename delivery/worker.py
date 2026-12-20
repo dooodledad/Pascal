@@ -712,6 +712,25 @@ def _marker_safe(text: str) -> str:
     return text.replace("<!-- pascal:", "<! -- pascal:")
 
 
+def _normalize_rejected_findings(value: object) -> list[dict[str, str]]:
+    """Shape-check reviewer discards for the stored rejected list (#845)."""
+    if not isinstance(value, list):
+        return []
+    out: list[dict[str, str]] = []
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        title = item.get("title")
+        reason = item.get("reason")
+        out.append(
+            {
+                "title": title if isinstance(title, str) else "",
+                "reason": reason if isinstance(reason, str) else "rejected",
+            }
+        )
+    return out
+
+
 class DeliveryWorker:
     """Process one leased job; dry-run is the default and performs no GitHub POST."""
 
@@ -2982,6 +3001,9 @@ class DeliveryWorker:
         _proof = pr.get("proof")
         proof = _proof.strip()[:_PROOF_MAX_CHARS] if isinstance(_proof, str) else ""
         inline, rejected = build_inline_comments(findings, files)
+        # #845: reviewer anchor/gate discards must reach the stored
+        # result so the no-APPROVE decision sees unpostable findings.
+        rejected = rejected + _normalize_rejected_findings(pr.get("rejected_findings"))
         addressed = self._addressed_findings(claim, inline, prior_snapshot)
         attestation = self._attestation(claim)
         # Clean PRs use a head-stable LGTM tag as the store marker; it doubles

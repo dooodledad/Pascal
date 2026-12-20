@@ -606,6 +606,50 @@ def test_parse_review_v15_walkthrough_extras_validated():
     assert extras == {}
 
 
+def test_review_pr_surfaces_anchor_rejection_845(monkeypatch):
+    """Regression #845: an anchored-line discard inside the reviewer was
+    invisible to the worker, which then posted APPROVE."""
+    monkeypatch.setattr(reviewer, "chat", lambda *a, **k: _finding(99, "bad line"))
+    pr = _pr()
+    assert reviewer.review_pr(pr, _settings()) == []
+    assert pr["rejected_findings"] == [
+        {"title": "bad line", "reason": "line_not_added"}
+    ]
+
+
+def test_review_pr_surfaces_gate_rejection_845(monkeypatch):
+    """Regression #845: a low-confidence gate drop was likewise invisible."""
+    monkeypatch.setattr(
+        reviewer, "chat", lambda *a, **k: _finding(10, "low confidence", 0.1)
+    )
+    pr = _pr()
+    assert reviewer.review_pr(pr, _settings()) == []
+    assert pr["rejected_findings"] == [
+        {"title": "low confidence", "reason": "below_confidence"}
+    ]
+
+
+def test_review_pr_clean_output_records_no_rejections_845(monkeypatch):
+    """#845 control: a genuinely clean [] review leaves no rejections."""
+    monkeypatch.setattr(reviewer, "chat", lambda *a, **k: "[]")
+    pr = _pr()
+    assert reviewer.review_pr(pr, _settings()) == []
+    assert not pr.get("rejected_findings")
+
+
+def test_per_file_surfaces_anchor_rejection_845(monkeypatch):
+    """Regression #845: per-file batches must surface their discards too."""
+    monkeypatch.setattr(reviewer, "chat", lambda *a, **k: _finding(99, "bad line"))
+    pr = _pr()
+    assert (
+        reviewer.review_pr(pr, _settings(pass_mode="per_file", prompt_version="v15"))
+        == []
+    )
+    assert pr["rejected_findings"] == [
+        {"title": "bad line", "reason": "line_not_added"}
+    ]
+
+
 def test_review_pr_v15_threads_summary_and_findings(monkeypatch):
     payload = (
         '{"summary": "Adds refund flow.", "findings": [{"path": "a.py", "line": 10, '

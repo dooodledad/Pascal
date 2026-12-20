@@ -16,6 +16,7 @@ from .gate import (
     file_path_key,
     filter_added_line_comments,
     filter_expert_agreement,
+    gate_rejection_reason,
     is_well_formed,
 )
 from .prompt import (
@@ -219,17 +220,18 @@ def _review_files_batch(
         )
         if c is not None
     ]
-    comments, _ = filter_added_line_comments(
+    comments, anchor_rejected = filter_added_line_comments(
         comments, [f for f in files or [] if isinstance(f, dict) and f.get("patch")]
     )
-    comments = apply_gate(
+    gated = apply_gate(
         comments,
         settings.min_confidence,
         settings.allow_nits,
         settings.category_thresholds,
         max_comments=getattr(settings, "max_comments", None),
     )
-    return sorted(comments, key=lambda c: c.sort_key())
+    _record_rejections(pr, list(anchor_rejected) + _gate_rejections(comments, settings))
+    return sorted(gated, key=lambda c: c.sort_key())
 
 
 def _dedupe_comments(comments: list[Comment]) -> list[Comment]:
@@ -845,6 +847,38 @@ def _maybe_verify(comments, pr, settings, budget):
     return _apply_verification(comments, pr, settings, budget)
 
 
+def _record_rejections(pr: dict, rejected: list[dict[str, str]]) -> None:
+    """Append reviewer discards to ``pr["rejected_findings"]`` (#845).
+
+    The worker's no-APPROVE decision reads this list; without it the
+    reviewer's anchor/gate drops vanished and an all-discarded review
+    looked identical to a genuinely clean one.
+    """
+    if not rejected:
+        return
+    bucket = pr.setdefault("rejected_findings", [])
+    if isinstance(bucket, list):
+        bucket.extend(rejected)
+
+
+def _gate_rejections(
+    comments: list[Comment], settings: Settings
+) -> list[dict[str, str]]:
+    return [
+        {"title": c.title, "reason": reason}
+        for c in comments
+        if (
+            reason := gate_rejection_reason(
+                c,
+                settings.min_confidence,
+                settings.allow_nits,
+                settings.category_thresholds,
+            )
+        )
+        is not None
+    ]
+
+
 def review_pr(pr: dict, settings: Settings, *, budget=None) -> list[Comment]:
     """pr: one record from data/prs.jsonl (title, body, files)."""
     pass_mode = getattr(settings, "pass_mode", "single")
@@ -886,17 +920,18 @@ def review_pr(pr: dict, settings: Settings, *, budget=None) -> list[Comment]:
     text = chat(messages, settings, chat_version, **kwargs)
     raw_findings = _parse_versioned(kind, text, pr)
     comments = [c for c in (to_comment(d) for d in raw_findings) if c is not None]
-    comments, _ = filter_added_line_comments(comments, pr.get("files") or [])
-    comments = sorted(
-        apply_gate(
-            comments,
-            settings.min_confidence,
-            settings.allow_nits,
-            settings.category_thresholds,
-            max_comments=getattr(settings, "max_comments", None),
-        ),
-        key=lambda c: c.sort_key(),
+    comments, anchor_rejected = filter_added_line_comments(
+        comments, pr.get("files") or []
     )
+    gated = apply_gate(
+        comments,
+        settings.min_confidence,
+        settings.allow_nits,
+        settings.category_thresholds,
+        max_comments=getattr(settings, "max_comments", None),
+    )
+    _record_rejections(pr, list(anchor_rejected) + _gate_rejections(comments, settings))
+    comments = sorted(gated, key=lambda c: c.sort_key())
     return _maybe_verify(comments, pr, settings, budget)
 
 
@@ -998,18 +1033,17 @@ def review_pr_experts(pr: dict, settings: Settings, *, budget=None) -> list[Comm
             raise failures[0]
         raise RuntimeError("experts mode needs at least 2 specialist passes")
 
-    comments, _ = filter_added_line_comments(union, files)
-    comments = filter_expert_agreement(comments, min_experts=2)
-    comments = sorted(
-        apply_gate(
-            comments,
-            settings.min_confidence,
-            settings.allow_nits,
-            settings.category_thresholds,
-            max_comments=getattr(settings, "max_comments", None),
-        ),
-        key=lambda c: c.sort_key(),
+    comments, anchor_rejected = filter_added_line_comments(union, files)
+    agreed = filter_expert_agreement(comments, min_experts=2)
+    gated = apply_gate(
+        agreed,
+        settings.min_confidence,
+        settings.allow_nits,
+        settings.category_thresholds,
+        max_comments=getattr(settings, "max_comments", None),
     )
+    _record_rejections(pr, list(anchor_rejected) + _gate_rejections(agreed, settings))
+    comments = sorted(gated, key=lambda c: c.sort_key())
     return _maybe_verify(comments, pr, settings, verify_budget)
 
 

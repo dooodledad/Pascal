@@ -310,6 +310,34 @@ def passes_gate(
     )
 
 
+def gate_rejection_reason(
+    comment: Comment,
+    min_confidence: float,
+    allow_nits: bool,
+    category_thresholds: dict[str, float] | None = None,
+) -> str | None:
+    """Why ``apply_gate`` would drop ``comment``, or None if it passes (#845).
+
+    Mirrors ``_passes_gate_validated`` so the reviewer can surface the
+    findings it discarded as ``rejected_findings`` for the worker's
+    no-APPROVE decision. Thresholds are validated by ``apply_gate``; a
+    non-dict mapping raises the same AttributeError as the gate would.
+    """
+    if not is_well_formed(comment) or comment.confidence < min_confidence:
+        return "below_confidence"
+    if category_thresholds is not None:
+        cat_thresh = category_thresholds.get(comment.category)
+        if cat_thresh is not None and comment.confidence < cat_thresh:
+            return "below_category_threshold"
+    if comment.severity == "nit":
+        if not allow_nits:
+            return "nits_disabled"
+        return None if comment.confidence >= 0.9 else "below_confidence"
+    if comment.category in NIT_CATEGORIES and comment.confidence < 0.9:
+        return "below_confidence"
+    return None
+
+
 def _normalized_title(title: str) -> str:
     """Canonical title identity: case-folded with internal whitespace
     collapsed, matching worker._normalized_title / store.finding_clusters
