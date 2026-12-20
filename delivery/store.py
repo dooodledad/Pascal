@@ -740,6 +740,10 @@ CREATE TABLE IF NOT EXISTS comment_feedback (
     finding_title  TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (repo, number, comment_id, sentiment)
 );
+-- feedback_memory()'s finding_key index is created by init's migration
+-- (#522) AFTER any legacy-missing finding_key column is added — creating
+-- it here would fail on a legacy comment_feedback table without that
+-- column (#1636 class).
 CREATE TABLE IF NOT EXISTS worker_heartbeats (
     worker_id TEXT PRIMARY KEY,
     last_seen REAL NOT NULL
@@ -1418,6 +1422,16 @@ class DeliveryStore:
                         conn.execute(
                             f"ALTER TABLE comment_feedback ADD COLUMN {column} {ddl}"
                         )
+                # #522: feedback_memory filters repo + finding_key and
+                # groups by finding_key on every job attempt; without
+                # this index SQLite scans every repo row and builds a
+                # temp B-tree for the GROUP BY (the table is never
+                # pruned). Created here so legacy tables have the
+                # finding_key column first.
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_comment_feedback_repo_finding "
+                    "ON comment_feedback(repo, finding_key)"
+                )
                 # #1640: a legacy comment_feedback table created without
                 # the composite PRIMARY KEY opened fine, but every
                 # record_feedback raised ON CONFLICT arbiter error
