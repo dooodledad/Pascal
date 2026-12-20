@@ -48,10 +48,12 @@ import fcntl
 import json
 import logging
 import os
+import re
 import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -82,6 +84,9 @@ _MAX_BODY_BYTES = 32 * 1024 * 1024
 
 # Batch statuses that mean the request will never produce an answer.
 _FINAL_DEAD = ("failed", "cancelled", "expired")
+# Production custom_ids are engine.cache.cache_key sha1 hexdigests; only
+# that shape may be used as a cache/ledger path component (#282).
+_CUSTOM_ID_RE = re.compile(r"[0-9a-f]{40}")
 
 
 class BatchError(Exception):
@@ -168,6 +173,37 @@ def _status_of(status: int, body) -> str | None:
 
 def _claim_path(key: str) -> Path:
     return LEDGER_DIR / f"{key}.json"
+
+
+def _batch_path(batch_id: object) -> str:
+    """URL path for one batch, quoting the id as a single segment (#282).
+
+    A corrupt/planted claim's batch_id like ``../../generation?id=...``
+    must not escape ``/batches/``. Dots are encoded too so a path-
+    normalizing client/server cannot collapse a ``..`` segment.
+    """
+    segment = urllib.parse.quote(_safe_id(batch_id), safe="")
+    return "/batches/" + segment.replace(".", "%2E")
+
+
+def _clear_claim_file(path: Path) -> None:
+    """Best-effort unlink of the claim file actually scanned (#282).
+
+    Clearing a content-derived path both missed claims whose filename was
+    not their custom_id and could target a directory/traversed path; FS
+    faults are logged, never raised, so one bad entry cannot abort the
+    reconcile pass.
+    """
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        logger.warning(
+            "batch claim clear failed for %s (%s) — claim kept; reconcile will retry",
+            path.name,
+            e,
+        )
 
 
 def _read_claim(key: str) -> dict | None:
@@ -539,7 +575,7 @@ def call(
     deadline = time.monotonic() + wait_s
     while True:
         try:
-            status, body = _http("GET", base_url, api_key, f"/batches/{batch_id}")
+            status, body = _http("GET", base_url, api_key, _batch_path(batch_id))
         except _BodyTooLarge as e:
             # #1497: retrying the same oversize body cannot shrink it —
             # fail this route rather than re-downloading for the whole
@@ -621,17 +657,33 @@ def reconcile(base_url: str, api_key: str) -> list[str]:
             claim = json.loads(p.read_text())
         except (OSError, ValueError):
             continue
+        if not isinstance(claim, dict):
+            logger.warning("ignoring malformed batch claim %s", p.name)
+            continue
         key, batch_id = claim.get("custom_id"), claim.get("batch_id")
-        if not key or not batch_id:
+        # #282: the claim filename is the path component the rest of the
+        # ledger/cache code uses. Require the production sha1-hex shape
+        # and key == filename so a planted claim cannot traverse paths or
+        # leave its own file behind.
+        if (
+            not isinstance(key, str)
+            or _CUSTOM_ID_RE.fullmatch(key) is None
+            or key != p.stem
+        ):
+            logger.warning(
+                "ignoring batch claim %s: invalid custom_id %s", p.name, _describe(key)
+            )
+            continue
+        if not isinstance(batch_id, str) or not batch_id:
             continue
         owner = claim.get("owner")
         if owner and owner.split("|", 1)[0] != base_url:
             continue  # #983: another route's batch — its reconcile owns it
         if cache.read(key) is not None:
-            _clear(key)  # already filed — drop the claim
+            _clear_claim_file(p)  # already filed — drop the claim
             continue
         try:
-            status, body = _http("GET", base_url, api_key, f"/batches/{batch_id}")
+            status, body = _http("GET", base_url, api_key, _batch_path(batch_id))
         except Exception as e:  # noqa: BLE001 — next pass retries
             logger.warning("batch reconcile poll failed for %s (%s)", batch_id, e)
             continue
@@ -641,7 +693,7 @@ def reconcile(base_url: str, api_key: str) -> list[str]:
         s = _status_of(status, body)
         if s in _FINAL_DEAD:
             logger.warning("batch %s %s — claim cleared", batch_id, s)
-            _clear(key)
+            _clear_claim_file(p)
             continue
         if s != "completed":
             continue
@@ -649,7 +701,7 @@ def reconcile(base_url: str, api_key: str) -> list[str]:
             content = _extract(body, batch_id, key)
         except BatchRequestError as e:
             logger.warning("batch %s: %s — claim cleared", batch_id, e)
-            _clear(key)
+            _clear_claim_file(p)
             continue
         except BatchError as e:
             logger.warning("batch %s: %s — claim kept", batch_id, e)
@@ -664,7 +716,7 @@ def reconcile(base_url: str, api_key: str) -> list[str]:
                 key,
             )
             continue
-        _clear(key)
+        _clear_claim_file(p)
         filed.append(key)
         logger.info(
             "batch %s answered %s — filed into the response cache", batch_id, key

@@ -79,7 +79,7 @@ def _claim_file(tmp_path, key, batch_id):
     return p
 
 
-KEY = "k" * 40
+KEY = "f" * 40
 BODY = {"messages": [{"role": "user", "content": "hi"}], "temperature": 0}
 
 
@@ -662,6 +662,92 @@ def test_reconcile_files_clears_and_leaves_open(tmp_path, monkeypatch):
     p = tmp_path / "data" / "batch" / f"{key_d}.json"
     assert p.exists() and json.loads(p.read_text())["batch_id"] is None
     assert len(fake.calls) == 3  # unresolved claim: no GET
+
+
+def test_reconcile_rejects_traversal_custom_id_282(tmp_path, monkeypatch):
+    """Regression #282: a planted claim custom_id like ../victim was used
+    as a cache/ledger path — a cache hit then deleted the traversed file.
+    Only 40-hex custom_ids matching the claim filename are accepted."""
+    monkeypatch.chdir(tmp_path)
+    d = tmp_path / "data" / "batch"
+    d.mkdir(parents=True, exist_ok=True)
+    victim = tmp_path / "data" / "victim.json"
+    victim.write_text(json.dumps({"content": "secret"}))
+    (d / "evil.json").write_text(
+        json.dumps({"custom_id": "../victim", "batch_id": "b-evil", "created_at": 0})
+    )
+    fake = _install(monkeypatch, [])
+    assert batch.reconcile(OR, "k") == []
+    assert fake.calls == []  # never polled or cleared anything
+    assert victim.exists() and json.loads(victim.read_text())["content"] == "secret"
+    assert (d / "evil.json").exists()
+
+
+def test_reconcile_ignores_mismatched_or_nonhex_claim_name_282(tmp_path, monkeypatch):
+    """Regression #282: a claim file aaa.json with custom_id=goodkey was
+    filed, but aaa.json was never cleared because _clear targeted the
+    content-derived path. Claim filename must equal custom_id, and the key
+    must be the sha1-hex shape production always uses."""
+    monkeypatch.chdir(tmp_path)
+    good = "a" * 40
+    d = tmp_path / "data" / "batch"
+    d.mkdir(parents=True, exist_ok=True)
+    mismatched = d / "aaa.json"
+    mismatched.write_text(
+        json.dumps({"custom_id": good, "batch_id": "b-1", "created_at": 0})
+    )
+    nonhex = "k" * 40
+    nonhex_claim = d / f"{nonhex}.json"
+    nonhex_claim.write_text(
+        json.dumps({"custom_id": nonhex, "batch_id": "b-2", "created_at": 0})
+    )
+    fake = _install(monkeypatch, [])
+    assert batch.reconcile(OR, "k") == []
+    assert fake.calls == []
+    assert mismatched.exists() and nonhex_claim.exists()
+    assert cache.read(good) is None
+
+
+def test_reconcile_continues_past_malformed_and_directory_claims_282(
+    tmp_path, monkeypatch
+):
+    """Regression #282: a non-dict claim crashed the pass; a claim whose
+    content key pointed at a directory aborted it via _clear. Malformed
+    entries are skipped and later claims are still processed."""
+    monkeypatch.chdir(tmp_path)
+    d = tmp_path / "data" / "batch"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"{'0' * 40}.json").write_text("[]")
+    (d / f"{'1' * 40}.json").mkdir()
+    good = "a" * 40
+    good_claim = _claim_file(tmp_path, good, "b-good")
+    fake = _install(monkeypatch, [_completed(good, "good answer")])
+    assert batch.reconcile(OR, "k") == [good]
+    assert cache.read(good) == "good answer"
+    assert not good_claim.exists()
+    assert len(fake.calls) == 1
+
+
+def test_batch_id_is_quoted_as_one_path_segment_282(tmp_path, monkeypatch):
+    """Regression #282: a claim batch_id like ../../generation?id=... was
+    interpolated into the request path unquoted, escaping /batches/."""
+    import urllib.parse
+
+    monkeypatch.chdir(tmp_path)
+    bad_id = "../../generation?id=gen-secret"
+    expected = "/batches/" + urllib.parse.quote(bad_id, safe="").replace(".", "%2E")
+    claim = _claim_file(tmp_path, KEY, bad_id)
+    assert claim.exists()
+
+    # reconcile path
+    fake = _install(monkeypatch, [_open()])
+    assert batch.reconcile(OR, "k") == []
+    assert fake.calls[0][1] == expected
+
+    # call() polling path (batch id recorded on our own claim)
+    fake = _install(monkeypatch, [_completed(KEY, "answer")])
+    assert batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30) == "answer"
+    assert fake.calls[0][1] == expected
 
 
 def test_reconcile_ignores_tmp_orphans(tmp_path, monkeypatch):
