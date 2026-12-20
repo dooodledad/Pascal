@@ -1357,6 +1357,43 @@ def test_backup_model_content_length_statuses_mirror_webhook(tmp_path):
         server.server_close()
 
 
+def test_dashboard_empty_states_render_messages_465(tmp_path):
+    """Regression #465: an empty store / unconfigured routes rendered blank
+    panels (indistinguishable from loading) and an empty backup select."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+        _response, body = _get(server, "/")
+        html = body.decode() if isinstance(body, (bytes, bytearray)) else str(body)
+    finally:
+        server.server_close()
+    # Empty-state copy for all three panels.
+    assert "No jobs yet" in html
+    assert "No model route configured — set a provider API key" in html
+    # Empty checks gate those messages (not just unused strings).
+    assert "jobStates.length === 0" in html
+    assert "status.routes.length === 0" in html
+    assert "data.jobs.length === 0" in html
+    # Backup Save starts disabled and is toggled off when no model exists.
+    assert '<button id="save-backup" class="btn" type="button" disabled>' in html
+    assert "save-backup').disabled = !hasModels" in html
+    assert "hasModels = true" in html
+
+
+def test_dashboard_maps_settings_unavailable_to_human_message_465(tmp_path):
+    """Regression #465: Save on a key-less server showed raw
+    'Failed: settings_unavailable'; map it to actionable text."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+        _response, body = _get(server, "/")
+        html = body.decode() if isinstance(body, (bytes, bytearray)) else str(body)
+    finally:
+        server.server_close()
+    assert "err.message === 'settings_unavailable'" in html
+    assert "Model routes unavailable — configure a provider key first." in html
+
+
 def test_backup_model_malformed_json_depth_and_bigint_return_400_272(tmp_path):
     """Regression #272: deeply nested JSON and >4300-digit ints raise
     RecursionError/ValueError out of json.loads and escaped the route,
