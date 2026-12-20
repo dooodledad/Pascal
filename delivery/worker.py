@@ -3561,17 +3561,10 @@ class DeliveryWorker:
                 "status": "blocked",
                 "reason": "stored blocked result has no reason",
             }
-        if state == "ready" and self.dry_run:
-            self.store.block_review_result(
-                claim.job_id, prior["marker"], "live posting disabled on recovery"
-            )
-            if not self._finish(claim, now=now, state="blocked"):
-                return {"job_id": claim.job_id, "status": "lease_lost"}
-            return {
-                "job_id": claim.job_id,
-                "status": "blocked",
-                "reason": "live posting disabled on recovery",
-            }
+        # #714: a ready result under dry_run is NOT blocked here — it
+        # routes through _deliver so the remote marker scan can reconcile
+        # a review that already posted before the crash; _deliver's own
+        # dry-run guard blocks only when no posted review exists.
         result = prior["result"]
         if not isinstance(result, dict):
             # Corrupt-row guard (#1076): `get_review_result` returns
