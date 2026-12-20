@@ -1377,6 +1377,115 @@ def test_run_check_command_keyboard_interrupt_kills_child_538(monkeypatch):
         assert _signal.getsignal(sig) is handler
 
 
+def _cli_recording_popen(monkeypatch, wrapper_cls=None):
+    real_popen = cli.subprocess.Popen
+    created = []
+    if wrapper_cls is None:
+
+        def popen(*args, **kwargs):
+            proc = real_popen(*args, **kwargs)
+            created.append(proc)
+            return proc
+
+    else:
+
+        def popen(*args, **kwargs):
+            wrapper = wrapper_cls(real_popen, *args, **kwargs)
+            created.append(wrapper)
+            return wrapper
+
+    monkeypatch.setattr(cli.subprocess, "Popen", popen)
+    return created
+
+
+def _cli_kill_leftover(proc):
+    import signal
+
+    if proc is not None and proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except Exception:  # noqa: BLE001 — best-effort test cleanup
+            pass
+
+
+def test_run_check_command_kills_child_on_keyboard_interrupt_786(monkeypatch):
+    """Regression #786: Ctrl-C during wait() left the check child orphaned
+    in its own session and the CLI signal handlers installed."""
+    import signal
+    import sys
+
+    before = {sig: signal.getsignal(sig) for sig in (signal.SIGHUP, signal.SIGTERM)}
+
+    class InterruptingPopen:
+        def __init__(self, real_popen, *args, **kwargs):
+            self._proc = real_popen(*args, **kwargs)
+            self._interrupted = False
+
+        def __getattr__(self, name):
+            return getattr(self._proc, name)
+
+        def wait(self, timeout=None):
+            if not self._interrupted:
+                self._interrupted = True
+                raise KeyboardInterrupt
+            return self._proc.wait(timeout=timeout)
+
+    created = _cli_recording_popen(monkeypatch, InterruptingPopen)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            cli._run_check_command(
+                f"{shlex.quote(sys.executable)} -c 'import time; time.sleep(30)'"
+            )
+        proc = created[0]._proc
+        assert proc.poll() is not None, "check child orphaned after interrupt"
+        assert cli._active_check_proc.proc is None
+        for sig, handler in before.items():
+            assert signal.getsignal(sig) is handler
+    finally:
+        for wrapper in created:
+            _cli_kill_leftover(wrapper._proc)
+        cli._active_check_proc.proc = None
+
+
+def test_run_check_command_kills_child_on_reader_start_failure_786(monkeypatch):
+    """Regression #786: a reader.start() failure escaped before cleanup,
+    orphaning the child and leaving the active-proc marker set."""
+    import signal
+    import sys
+    import threading
+
+    real_thread = threading.Thread
+    starts = {"n": 0}
+
+    class FailingSecondThread(real_thread):
+        def start(self):
+            starts["n"] += 1
+            if starts["n"] == 2:
+                raise RuntimeError("can't start new thread")
+            super().start()
+
+    before = {sig: signal.getsignal(sig) for sig in (signal.SIGHUP, signal.SIGTERM)}
+    monkeypatch.setattr(cli.threading, "Thread", FailingSecondThread)
+    created = _cli_recording_popen(monkeypatch)
+    try:
+        with pytest.raises(RuntimeError, match="can't start new thread"):
+            cli._run_check_command(
+                f"{shlex.quote(sys.executable)} -c 'import time; time.sleep(30)'"
+            )
+        assert created[0].poll() is not None, "check child orphaned after start failure"
+        assert cli._active_check_proc.proc is None
+        for sig, handler in before.items():
+            assert signal.getsignal(sig) is handler
+    finally:
+        for proc in created:
+            _cli_kill_leftover(proc)
+        cli._active_check_proc.proc = None
+
+
 def test_run_check_command_missing_binary_is_127():
     # (works on Windows too: Popen raises FileNotFoundError there)
     returncode, output = cli._run_check_command("pascal-no-such-binary-xyz --check")

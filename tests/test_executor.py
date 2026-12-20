@@ -19,6 +19,115 @@ def test_evidence_text_never_includes_argv(tmp_path):
     assert "exit 0" in result.evidence_text()
 
 
+def _kill_leftover(proc):
+    """Test cleanup: never leak a check child when the regression fires."""
+    import os
+    import signal
+
+    if proc is not None and proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except Exception:  # noqa: BLE001 — best-effort test cleanup
+            pass
+
+
+def _recording_popen(monkeypatch, wrapper_cls=None):
+    """Patch executor's subprocess.Popen to record the real child procs."""
+
+    from engine import executor as executor_mod
+
+    real_popen = executor_mod.subprocess.Popen
+    created = []
+
+    if wrapper_cls is None:
+
+        def popen(*args, **kwargs):
+            proc = real_popen(*args, **kwargs)
+            created.append(proc)
+            return proc
+
+    else:
+
+        def popen(*args, **kwargs):
+            wrapper = wrapper_cls(real_popen, *args, **kwargs)
+            created.append(wrapper)
+            return wrapper
+
+    monkeypatch.setattr(executor_mod.subprocess, "Popen", popen)
+    return created
+
+
+def test_run_check_kills_child_on_keyboard_interrupt_during_wait_786(
+    tmp_path, monkeypatch
+):
+    """Regression #786: KeyboardInterrupt during proc.wait() escaped with
+    the check child still running in its own session (timeout gone)."""
+
+    class InterruptingPopen:
+        def __init__(self, real_popen, *args, **kwargs):
+            self._proc = real_popen(*args, **kwargs)
+            self._interrupted = False
+
+        def __getattr__(self, name):
+            return getattr(self._proc, name)
+
+        def wait(self, timeout=None):
+            if not self._interrupted:
+                self._interrupted = True
+                raise KeyboardInterrupt
+            return self._proc.wait(timeout=timeout)
+
+    created = _recording_popen(monkeypatch, InterruptingPopen)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            run_check(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                workspace=tmp_path,
+                timeout_s=30,
+            )
+        proc = created[0]._proc
+        assert proc.poll() is not None, "check child orphaned after interrupt"
+    finally:
+        for wrapper in created:
+            _kill_leftover(wrapper._proc)
+
+
+def test_run_check_kills_child_on_reader_start_failure_786(tmp_path, monkeypatch):
+    """Regression #786: a second reader Thread.start() raising RuntimeError
+    escaped before cleanup and left the child running with no timeout."""
+    import threading
+
+    from engine import executor as executor_mod
+
+    real_thread = threading.Thread
+    starts = {"n": 0}
+
+    class FailingSecondThread(real_thread):
+        def start(self):
+            starts["n"] += 1
+            if starts["n"] == 2:
+                raise RuntimeError("can't start new thread")
+            super().start()
+
+    monkeypatch.setattr(executor_mod.threading, "Thread", FailingSecondThread)
+    created = _recording_popen(monkeypatch)
+    try:
+        with pytest.raises(RuntimeError, match="can't start new thread"):
+            run_check(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                workspace=tmp_path,
+                timeout_s=30,
+            )
+        assert created[0].poll() is not None, "check child orphaned after start failure"
+    finally:
+        for proc in created:
+            _kill_leftover(proc)
+
+
 def test_ephemeral_workspace_rejects_bad_content_as_valueerror_up_front_1273(
     tmp_path, monkeypatch
 ):
