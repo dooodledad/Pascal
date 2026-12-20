@@ -518,6 +518,82 @@ def test_entrypoint_health_wait_curl_has_timeouts(tmp_path):
     assert "--noproxy *" in args
 
 
+def test_entrypoint_shutdown_waits_for_children_termed_grace_before_exit_318(tmp_path):
+    """Regression #318: _shutdown sent TERM then exited 0 immediately.
+    As PID 1 that SIGKILLs the namespace before children can flush WAL
+    or finish cleanup. The trap must TERM both, wait a bounded grace
+    (shared), escalate to KILL for survivors, then exit 0."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    fake_curl = bindir / "curl"
+    fake_curl.write_text("#!/bin/sh\nexit 0\n")
+    fake_curl.chmod(0o755)
+    server_marker = tmp_path / "server-cleaned"
+    worker_pidfile = tmp_path / "worker.pid"
+    fake_python = bindir / "python"
+    fake_python.write_text(
+        "#!/bin/sh\n"
+        'case "$2" in\n'
+        "  delivery.server)\n"
+        f"    trap 'sleep 1; echo done > \"{server_marker}\"; exit 0' TERM\n"
+        "    while :; do sleep 0.1; done ;;\n"
+        "  delivery.worker)\n"
+        f'    echo $$ > "{worker_pidfile}"\n'
+        "    trap '' TERM\n"
+        "    while :; do sleep 1; done ;;\n"
+        "esac\n"
+    )
+    fake_python.chmod(0o755)
+    env = dict(os.environ)
+    env["PYTHON"] = str(fake_python)
+    env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
+    env["GITHUB_WEBHOOK_PORT"] = str(_free_port())
+    env["TERM_GRACE_S"] = "2"
+
+    proc = subprocess.Popen(
+        ["sh", str(ENTRYPOINT)],
+        cwd=REPO_ROOT,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        assert _wait_until(
+            lambda: (
+                worker_pidfile.exists() and worker_pidfile.read_text().strip().isdigit()
+            ),
+            timeout_s=10,
+        ), "worker did not start"
+        worker_pid = int(worker_pidfile.read_text().strip())
+        started = time.time()
+        proc.send_signal(signal.SIGTERM)
+        try:
+            rc = proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            raise AssertionError("entrypoint hung waiting for children") from None
+        elapsed = time.time() - started
+        assert rc == 0, f"entrypoint exited {rc}, want 0"
+        # The graceful server must have finished its TERM cleanup BEFORE
+        # the entrypoint returned (PID 1 exit would SIGKILL it).
+        assert server_marker.exists(), (
+            "entrypoint exited before its TERM'd child finished cleanup"
+        )
+        assert elapsed >= 0.8, f"shutdown returned too early: {elapsed:.2f}s"
+        assert elapsed < 6, f"shutdown ignored bounded grace: {elapsed:.2f}s"
+        # TERM-ignoring worker still got KILL escalation and was reaped.
+        assert _wait_until(lambda: not _pid_alive(worker_pid), timeout_s=3), (
+            "TERM-ignoring child survived entrypoint shutdown"
+        )
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        proc.wait(timeout=5)
+
+
 def test_entrypoint_health_timeout_reaps_term_ignoring_server(tmp_path):
     """Regression #1000: the health-wait timeout path TERM-killed the
     server and exited immediately — no wait, no grace/KILL escalation —
@@ -744,7 +820,8 @@ def test_entrypoint_huge_term_grace_falls_back_to_default(tmp_path, grace):
     sleep_log = tmp_path / "reap-sleeps.log"
     source = ENTRYPOINT.read_text()
     loop = "        sleep 1\n        _i=$((_i + 1))"
-    assert source.count(loop) == 1, "expected the _reap grace loop exactly once"
+    # The _reap loop and the signal handler's shared grace loop (#318).
+    assert source.count(loop) == 2, "expected the two grace loops"
     source = source.replace(
         loop, f"        echo 1 >> {shlex.quote(str(sleep_log))}\n        _i=$((_i + 1))"
     )
