@@ -8460,6 +8460,136 @@ def test_recent_jobs_surfaces_verify_skipped_1775(tmp_path):
     assert rows[18]["verify_skipped"] is False
 
 
+def test_prune_retention_scrubs_response_content_from_terminal_attempts_481(tmp_path):
+    """Regression #481: prune_retention kept raw model responses in
+    spend_attempts.details_json.response_content forever, even for
+    terminal jobs far past the retention window. The sweep now drops
+    that field from settled/breach attempts of terminal jobs older than
+    the cutoff while preserving cost/attestation/fingerprint fields,
+    and leaves live/young attempts untouched."""
+    import json
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    now = 1_700_000_000.0
+    day = 86400.0
+    old = now - 400 * day
+
+    def add_attempt(job, attempt_id, state="settled", actual="1.00"):
+        store.set_review_budget(job.job_id, "5.00")
+        assert store.reserve_attempt(job.job_id, attempt_id, "1.00") is True
+        details = {
+            "response_content": f"SECRET-MODEL-ECHO {job.job_id}",
+            "request_fingerprint": "f" * 64,
+            "attestation_valid": True,
+            "tokens": 42,
+        }
+        if state == "breach":
+            with pytest.raises(BudgetExceeded, match="reserved maximum"):
+                store.settle_attempt(job.job_id, attempt_id, "1.50", details=details)
+        else:
+            store.settle_attempt(job.job_id, attempt_id, actual, details=details)
+
+    def details_of(job, attempt_id):
+        conn = store._connect()
+        try:
+            row = conn.execute(
+                "SELECT details_json, state, actual_usd FROM spend_attempts "
+                "WHERE job_id = ? AND attempt_id = ?",
+                (job.job_id, attempt_id),
+            ).fetchone()
+        finally:
+            conn.close()
+        return json.loads(row[0]), row[1], row[2]
+
+    old_done = _enqueue(store, delivery_id="d481a", digest="b" * 64)
+    add_attempt(old_done, "att-old")
+    fresh_done = _enqueue(
+        store,
+        delivery_id="d481b",
+        digest="c" * 64,
+        number=18,
+        head_sha="c" * 40,
+    )
+    add_attempt(fresh_done, "att-fresh")
+    old_live = _enqueue(
+        store,
+        delivery_id="d481c",
+        digest="d" * 64,
+        number=19,
+        head_sha="d" * 40,
+    )
+    add_attempt(old_live, "att-live")
+    old_breach = _enqueue(
+        store,
+        delivery_id="d481d",
+        digest="e" * 64,
+        number=20,
+        head_sha="e" * 40,
+    )
+    add_attempt(old_breach, "att-breach", state="breach")
+
+    conn = store._connect()
+    try:
+        conn.execute(
+            "UPDATE review_jobs SET state = 'complete', updated_at = ? WHERE job_id = ?",
+            (old, old_done.job_id),
+        )
+        conn.execute(
+            "UPDATE review_jobs SET state = 'complete', updated_at = ? WHERE job_id = ?",
+            (now - day, fresh_done.job_id),
+        )
+        conn.execute(
+            "UPDATE review_jobs SET state = 'processing', updated_at = ? WHERE job_id = ?",
+            (old, old_live.job_id),
+        )
+        conn.execute(
+            "UPDATE review_jobs SET state = 'failed', updated_at = ? WHERE job_id = ?",
+            (old, old_breach.job_id),
+        )
+        conn.execute(
+            "UPDATE spend_attempts SET settled_at = ? WHERE attempt_id = 'att-old'",
+            (old,),
+        )
+        conn.execute(
+            "UPDATE spend_attempts SET settled_at = ? WHERE attempt_id = 'att-fresh'",
+            (now - day,),
+        )
+        conn.execute(
+            "UPDATE spend_attempts SET settled_at = ? WHERE attempt_id = 'att-live'",
+            (old,),
+        )
+        conn.execute(
+            "UPDATE spend_attempts SET settled_at = ? WHERE attempt_id = 'att-breach'",
+            (old,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    pruned = store.prune_retention(max_age_seconds=30 * day, now=now)
+    assert pruned == {"webhook_deliveries": 0, "pascal_commands": 0}
+
+    # Old terminal settled attempt: response_content gone, audit fields kept.
+    old_details, state, actual = details_of(old_done, "att-old")
+    assert "response_content" not in old_details
+    assert old_details["request_fingerprint"] == "f" * 64
+    assert old_details["attestation_valid"] is True
+    assert old_details["tokens"] == 42
+    assert (state, actual) == ("settled", "1.00")
+
+    # Old terminal breach attempt: scrubbed too.
+    breach_details, breach_state, _ = details_of(old_breach, "att-breach")
+    assert "response_content" not in breach_details
+    assert breach_details["attestation_valid"] is True
+    assert breach_state == "breach"
+
+    # Fresh terminal and live (non-terminal) attempts keep their content.
+    fresh_details, _, _ = details_of(fresh_done, "att-fresh")
+    assert fresh_details["response_content"].startswith("SECRET-MODEL-ECHO")
+    live_details, _, _ = details_of(old_live, "att-live")
+    assert live_details["response_content"].startswith("SECRET-MODEL-ECHO")
+
+
 def test_review_metrics_includes_breach_charges_263(tmp_path):
     """Regression #263: a breach settlement commits a real charge before
     raising BudgetExceeded, but review_metrics only counted settled rows
