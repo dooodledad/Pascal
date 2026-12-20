@@ -455,6 +455,22 @@ class FakeRulesGitHub:
         return self.listing
 
 
+def test_duplicate_paths_frontmatter_key_last_wins_consistently_508():
+    """Regression #508: a repeated paths: key merged in block form but
+    overwrote in inline form. Both syntaxes must agree: the last key
+    replaces the earlier scope."""
+    from engine.rules import parse_rule_file
+
+    cases = [
+        ("---\npaths:\n  - a.py\npaths:\n  - b.py\n---\nbody", ("b.py",)),
+        ("---\npaths: [a.py]\npaths:\n  - b.py\n---\nbody", ("b.py",)),
+        ("---\npaths: [a.py]\npaths: [b.py]\n---\nbody", ("b.py",)),
+        ("---\npaths:\n  - a.py\npaths: [b.py]\n---\nbody", ("b.py",)),
+    ]
+    for text, expected in cases:
+        assert parse_rule_file("r.md", text).paths == expected, text
+
+
 def test_fetch_repo_rules_reads_config_rules_and_auto_detected_files():
     github = FakeRulesGitHub(
         files={
