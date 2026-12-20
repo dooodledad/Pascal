@@ -153,6 +153,48 @@ def _is_finite(value) -> bool:
         return False
 
 
+def _write_now(now) -> float:
+    """Resolve and validate the clock for a fenced lifecycle mutation."""
+    current = time.time() if now is None else _to_float(now)
+    if not _is_finite(current):
+        raise ValueError("now must be a finite timestamp")
+    return current
+
+
+def _lease_write_allowed(
+    conn, job_id: str, lease_token: str | None, current: float
+) -> bool:
+    """Return True when a spend/post mutation is fenced onto a live owner.
+
+    Terminal jobs (complete/blocked/failed) never allow spend or result
+    mutations, even without a token. A queued job has no owner yet, so a
+    legacy token-less direct-ledger caller is allowed; once the job is
+    processing the caller must present the exact live lease token, checked
+    inside the caller's BEGIN IMMEDIATE like finish/rearm_review_post (#260).
+    """
+    row = conn.execute(
+        "SELECT state, lease_token, lease_until FROM review_jobs WHERE job_id = ?",
+        (job_id,),
+    ).fetchone()
+    if row is None:
+        # Missing rows keep each caller's established error surface.
+        return True
+    state, token, lease_until = row
+    if state == "queued":
+        return lease_token is None
+    if state != "processing":
+        return False
+    if not isinstance(lease_token, str) or not lease_token:
+        return False
+    return (
+        token == lease_token
+        and isinstance(lease_until, (int, float))
+        and not isinstance(lease_until, bool)
+        and _is_finite(lease_until)
+        and lease_until > current
+    )
+
+
 def _aged_transient_block(conn, job_id: str, now: float, updated_at) -> bool:
     """True when a blocked, result-less job failed transiently (#2031/#2101).
 
@@ -3858,6 +3900,8 @@ class DeliveryStore:
         amount_usd,
         *,
         request_fingerprint: str | None = None,
+        lease_token: str | None = None,
+        now: float | None = None,
     ) -> bool:
         """Durably reserve a bounded RPC charge before the transport is called."""
         self._ensure_writable()
@@ -3868,7 +3912,7 @@ class DeliveryStore:
         amount = _money(amount_usd, allow_zero=True)
         if not isinstance(job_id, str):
             raise ValueError("review budget must be configured before model work")
-        now = time.time()
+        current = _write_now(now)
         conn = self._connect()
         try:
             _begin_write(conn)
@@ -3879,6 +3923,9 @@ class DeliveryStore:
             ).fetchone()
             if budget is None:
                 raise ValueError("review budget must be configured before model work")
+            if not _lease_write_allowed(conn, job_id, lease_token, current):
+                conn.commit()
+                return False
             if budget[1] is not None:
                 try:
                     experiment = conn.execute(
@@ -4048,7 +4095,7 @@ class DeliveryStore:
                         separators=(",", ":"),
                         allow_nan=False,
                     ),
-                    now,
+                    current,
                 ),
             )
             conn.commit()
@@ -4066,6 +4113,8 @@ class DeliveryStore:
         actual_usd,
         *,
         details: dict,
+        lease_token: str | None = None,
+        now: float | None = None,
     ) -> bool:
         """Atomically persist charge/attestation and release unused reservation."""
         self._ensure_writable()
@@ -4074,7 +4123,7 @@ class DeliveryStore:
             raise ValueError("settlement details must be a JSON object")
         if not isinstance(job_id, str) or not isinstance(attempt_id, str):
             raise KeyError("unknown spend attempt")
-        now = time.time()
+        current = _write_now(now)
         conn = self._connect()
         overrun = False
         try:
@@ -4086,6 +4135,9 @@ class DeliveryStore:
             ).fetchone()
             if row is None:
                 raise KeyError("unknown spend attempt")
+            if not _lease_write_allowed(conn, job_id, lease_token, current):
+                conn.commit()
+                return False
             prior_details = _loads_spend_details(row[3])
             normalized_details = _normalize_detail_keys(details)
             # #243: settlement must not rewrite reservation/attestation
@@ -4128,7 +4180,7 @@ class DeliveryStore:
                     _money_text(actual),
                     "breach" if overrun else "settled",
                     details_json,
-                    now,
+                    current,
                     job_id,
                     attempt_id,
                 ),
@@ -4148,6 +4200,9 @@ class DeliveryStore:
         job_id: str,
         attempt_id: str,
         details: dict,
+        *,
+        lease_token: str | None = None,
+        now: float | None = None,
     ) -> bool:
         """Write response identity before cost lookup so a crash is recoverable."""
         self._ensure_writable()
@@ -4155,6 +4210,7 @@ class DeliveryStore:
             raise ValueError("response identity must be a non-empty JSON object")
         if not isinstance(job_id, str) or not isinstance(attempt_id, str):
             raise KeyError("unknown spend attempt")
+        current = _write_now(now)
         conn = self._connect()
         try:
             _begin_write(conn)
@@ -4165,6 +4221,9 @@ class DeliveryStore:
             ).fetchone()
             if row is None:
                 raise KeyError("unknown spend attempt")
+            if not _lease_write_allowed(conn, job_id, lease_token, current):
+                conn.commit()
+                return False
             if row[0] != "reserved":
                 raise SpendSettlementConflict(
                     "response identity must precede settlement"
@@ -4403,6 +4462,8 @@ class DeliveryStore:
         *,
         state: str = "ready",
         reason: str | None = None,
+        lease_token: str | None = None,
+        now: float | None = None,
     ) -> bool:
         """Persist an immutable review result before dry-run or any GitHub POST."""
         self._ensure_writable()
@@ -4423,7 +4484,7 @@ class DeliveryStore:
         if not isinstance(job_id, str):
             raise KeyError("unknown review job")
         result_json = _dumps_json(result)
-        now = time.time()
+        current = _write_now(now)
         conn = self._connect()
         try:
             _begin_write(conn)
@@ -4434,6 +4495,9 @@ class DeliveryStore:
                 is None
             ):
                 raise KeyError("unknown review job")
+            if not _lease_write_allowed(conn, job_id, lease_token, current):
+                conn.commit()
+                return False
             prior = conn.execute(
                 "SELECT marker, result_json, state, reason FROM review_results "
                 "WHERE job_id = ?",
@@ -4449,7 +4513,7 @@ class DeliveryStore:
                 "INSERT INTO review_results "
                 "(job_id, marker, result_json, state, reason, created_at, updated_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (job_id, marker, result_json, state, reason, now, now),
+                (job_id, marker, result_json, state, reason, current, current),
             )
             conn.commit()
             return True
@@ -4560,11 +4624,19 @@ class DeliveryStore:
             "reason": row[4],
         }
 
-    def begin_review_post(self, job_id: str, marker: str) -> bool:
+    def begin_review_post(
+        self,
+        job_id: str,
+        marker: str,
+        *,
+        lease_token: str | None = None,
+        now: float | None = None,
+    ) -> bool:
         """Atomically claim the only POST; an uncertain claim is never resent."""
         self._ensure_writable()
         if not isinstance(job_id, str):
             raise KeyError("review result does not exist")
+        current = _write_now(now)
         conn = self._connect()
         try:
             _begin_write(conn)
@@ -4576,13 +4648,16 @@ class DeliveryStore:
                 raise KeyError("review result does not exist")
             if row[0] != marker:
                 raise SpendSettlementConflict("review marker does not match")
+            if not _lease_write_allowed(conn, job_id, lease_token, current):
+                conn.commit()
+                return False
             if row[1] != "ready":
                 conn.commit()
                 return False
             conn.execute(
                 "UPDATE review_results SET state = 'posting', updated_at = ? "
                 "WHERE job_id = ? AND state = 'ready'",
-                (time.time(), job_id),
+                (current, job_id),
             )
             conn.commit()
             return True
@@ -4788,7 +4863,15 @@ class DeliveryStore:
         finally:
             conn.close()
 
-    def mark_review_posted(self, job_id: str, marker: str, review_id: int) -> bool:
+    def mark_review_posted(
+        self,
+        job_id: str,
+        marker: str,
+        review_id: int,
+        *,
+        lease_token: str | None = None,
+        now: float | None = None,
+    ) -> bool:
         self._ensure_writable()
         if (
             isinstance(review_id, bool)
@@ -4802,6 +4885,7 @@ class DeliveryStore:
             raise ValueError("review_id must be a positive integer")
         if not isinstance(job_id, str):
             raise KeyError("review result does not exist")
+        current = _write_now(now)
         conn = self._connect()
         try:
             _begin_write(conn)
@@ -4813,6 +4897,9 @@ class DeliveryStore:
                 raise KeyError("review result does not exist")
             if row[0] != marker:
                 raise SpendSettlementConflict("review marker does not match")
+            if not _lease_write_allowed(conn, job_id, lease_token, current):
+                conn.commit()
+                return False
             if row[1] == "posted":
                 if row[2] == review_id:
                     conn.commit()
@@ -4825,7 +4912,7 @@ class DeliveryStore:
             conn.execute(
                 "UPDATE review_results SET state = 'posted', review_id = ?, updated_at = ? "
                 "WHERE job_id = ?",
-                (review_id, time.time(), job_id),
+                (review_id, current, job_id),
             )
             conn.commit()
             return True

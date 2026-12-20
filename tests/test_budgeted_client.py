@@ -3978,6 +3978,53 @@ def test_cached_response_not_sent_row_continues_to_older_answer_1283():
     assert only_not_sent.cached_response() is None
 
 
+def test_review_budget_forwards_lease_token_260():
+    """#260: the durable spend ledger fences spend on the worker's live
+    lease, so ReviewBudget must forward its lease_token to reserve,
+    record_response and settle, and carry it into split/ensemble child
+    budgets (a dropped token would fence every worker spent attempt)."""
+    calls = []
+
+    class _Ledger:
+        def reserve_attempt(
+            self, job_id, attempt_id, amount, request_fingerprint=None, lease_token=None
+        ):
+            calls.append(("reserve", lease_token))
+            return True
+
+        def record_attempt_response(
+            self, job_id, attempt_id, details, *, lease_token=None
+        ):
+            calls.append(("record", lease_token))
+            return True
+
+        def settle_attempt(
+            self, job_id, attempt_id, actual, *, details, lease_token=None
+        ):
+            calls.append(("settle", lease_token))
+            return True
+
+    budget = ReviewBudget(
+        ledger=_Ledger(),
+        job_id="job-1",
+        max_completion_tokens=100,
+        lease_token="lease-tok",
+    )
+    assert budget.reserve("a", Decimal("0.01")) is True
+    assert budget.record_response("a", {"generation_id": "g"}) is True
+    assert budget.settle("a", Decimal("0.01"), details={}) is True
+    assert calls == [
+        ("reserve", "lease-tok"),
+        ("record", "lease-tok"),
+        ("settle", "lease-tok"),
+    ]
+    assert budget.for_batch(2).lease_token == "lease-tok"
+    with pytest.raises(ValueError, match="lease_token"):
+        ReviewBudget(
+            ledger=_Ledger(), job_id="job-1", max_completion_tokens=100, lease_token=""
+        )
+
+
 def test_budgeted_openai_http_payload_omits_temperature_for_reasoning(
     tmp_path, monkeypatch
 ):

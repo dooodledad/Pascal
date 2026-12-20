@@ -3111,6 +3111,7 @@ class DeliveryWorker:
                             },
                             state="blocked",
                             reason=reason,
+                            lease_token=claim.lease_token,
                         )
                     except (SpendSettlementConflict, KeyError) as save_conflict:
                         try:
@@ -3176,6 +3177,7 @@ class DeliveryWorker:
                                     "outcome": "blocked",
                                 },
                                 state="blocked",
+                                lease_token=claim.lease_token,
                             )
                         except SpendSettlementConflict:
                             logger.debug(
@@ -3313,6 +3315,7 @@ class DeliveryWorker:
                         },
                         state="blocked",
                         reason=reason,
+                        lease_token=claim.lease_token,
                     )
                 except (SpendSettlementConflict, KeyError) as save_conflict:
                     # A reclaim after lease loss (or a concurrent writer)
@@ -3456,6 +3459,7 @@ class DeliveryWorker:
                 claim.budget_limit if resolved_mode in ("per_file", "experts") else None
             ),
             pass_mode=resolved_mode,
+            lease_token=claim.lease_token,
         )
         # The queued prompt version governs the review, except that the
         # code constant stamped by default enqueues is a sentinel for
@@ -3511,6 +3515,7 @@ class DeliveryWorker:
                     },
                     state="blocked",
                     reason=reason,
+                    lease_token=claim.lease_token,
                 )
             except (SpendSettlementConflict, KeyError) as conflict:
                 logger.warning(
@@ -3590,7 +3595,13 @@ class DeliveryWorker:
             if update_summary:
                 result["update_summary"] = update_summary
         try:
-            self.store.save_review_result(claim.job_id, marker, result, state=state)
+            self.store.save_review_result(
+                claim.job_id,
+                marker,
+                result,
+                state=state,
+                lease_token=claim.lease_token,
+            )
         except SpendSettlementConflict:
             # #184: the head-stable clean-PR marker is shared across
             # pass modes for the same head, but review_results.marker is
@@ -3605,7 +3616,11 @@ class DeliveryWorker:
                 # Non-posting outcomes never carry the shared LGTM marker
                 # in the ledger; record this job's own terminal row.
                 self.store.save_review_result(
-                    claim.job_id, own_marker, result, state=state
+                    claim.job_id,
+                    own_marker,
+                    result,
+                    state=state,
+                    lease_token=claim.lease_token,
                 )
             else:
                 shared_id = self._shared_lgtm_review_id(claim, marker)
@@ -4533,7 +4548,9 @@ class DeliveryWorker:
                     "status": "blocked",
                     "reason": "review marker is ambiguous on GitHub",
                 }
-            self.store.mark_review_posted(claim.job_id, marker, review_id)
+            self.store.mark_review_posted(
+                claim.job_id, marker, review_id, lease_token=claim.lease_token
+            )
             if not self._finish(claim, now=now, state="complete"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "posted", "review_id": review_id}
@@ -4596,7 +4613,9 @@ class DeliveryWorker:
                 "reason": "PR head changed before review submission",
             }
         body = self._review_body(result, event).rstrip("\n") + "\n\n" + marker
-        if not self.store.begin_review_post(claim.job_id, marker):
+        if not self.store.begin_review_post(
+            claim.job_id, marker, lease_token=claim.lease_token
+        ):
             return {"job_id": claim.job_id, "status": "post_claim_unavailable"}
         try:
             review_id = self.github.create_review(
@@ -4695,7 +4714,9 @@ class DeliveryWorker:
         except Exception as exc:  # noqa: BLE001 — marker lookup is the only safe recovery
             logger.warning("GitHub review POST outcome uncertain (%s)", _describe(exc))
             return {"job_id": claim.job_id, "status": "post_uncertain"}
-        self.store.mark_review_posted(claim.job_id, marker, review_id)
+        self.store.mark_review_posted(
+            claim.job_id, marker, review_id, lease_token=claim.lease_token
+        )
         if not self._finish(claim, now=now, state="complete"):
             return {"job_id": claim.job_id, "status": "lease_lost"}
         return {"job_id": claim.job_id, "status": "posted", "review_id": review_id}
