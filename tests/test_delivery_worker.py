@@ -11623,6 +11623,32 @@ def test_lease_seconds_and_run_once_now_huge_int_are_valueerror_1471(tmp_path):
             worker.run_once(now=bad_now)
 
 
+def test_worker_records_executed_pass_mode_in_result_445(tmp_path, monkeypatch):
+    """Regression #445: a webhook/command job stamped pass_mode='single'
+    (the sentinel) executed with worker settings pass_mode='experts' must
+    persist the executed mode in the result for recent_jobs/dashboard."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    monkeypatch.setattr(
+        "delivery.worker.review_pr", lambda *a, **k: _fake_review(store)(*a, **k)
+    )
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(pass_mode="experts"),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=True,
+        lease_seconds=10,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "dry_run"
+    stored = store.get_review_result(job.job_id)
+    assert stored["result"]["pass_mode"] == "experts"
+    history = store.recent_jobs(limit=1)[0]
+    assert history["pass_mode"] == "experts"
+
+
 def test_reconcile_version_check_uses_configured_prompt_version_2462(tmp_path):
     """Regression #2462: the sweep compared against the code constant
     PROMPT_VERSION instead of the worker's configured REVIEW_PROMPT_VERSION,

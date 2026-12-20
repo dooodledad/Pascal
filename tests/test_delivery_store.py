@@ -7771,6 +7771,46 @@ def test_legacy_row_with_unknown_state_does_not_wedge_migration(tmp_path):
     DeliveryStore(path)
 
 
+def test_recent_jobs_prefers_result_pass_mode_with_legacy_fallback_445(tmp_path):
+    """Regression #445: recent_jobs reports the executed pass_mode stored
+    in the result; legacy rows without it fall back to the column."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = store.enqueue_review(
+        delivery_id="d445a",
+        payload_sha256="a" * 64,
+        repo="owner/repo",
+        number=17,
+        head_sha="a" * 40,
+        installation_id=3,
+        prompt_version="v15",
+    )
+    store.save_review_result(
+        job.job_id,
+        "marker-445a",
+        {"comments": [], "pass_mode": "experts"},
+        state="dry_run",
+    )
+    job2 = store.enqueue_review(
+        delivery_id="d445b",
+        payload_sha256="b" * 64,
+        repo="owner/repo",
+        number=18,
+        head_sha="b" * 40,
+        installation_id=3,
+        prompt_version="v15",
+        pass_mode="per_file",
+    )
+    store.save_review_result(
+        job2.job_id,
+        "marker-445b",
+        {"comments": []},
+        state="dry_run",
+    )
+    history = {row["number"]: row for row in store.recent_jobs(limit=2)}
+    assert history[17]["pass_mode"] == "experts"
+    assert history[18]["pass_mode"] == "per_file"
+
+
 def test_command_delivery_never_transient_resurrects_an_aged_block(tmp_path):
     """#2101 (Pascal review): same_head_delivery is computed beside the
     dedupe block, and a command delivery only resurrects through its
