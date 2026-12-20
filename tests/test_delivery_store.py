@@ -7761,6 +7761,37 @@ def test_known_repos_dedupes_across_tables_and_orders_by_newest_activity(tmp_pat
     ]
 
 
+def test_rearm_review_post_refunds_attempt_count_513(tmp_path):
+    """Regression #513: a definite 429 rearm consumed a job attempt
+    (rearm_review_post left attempt_count incremented by the claim), so
+    after max_attempts respected rate-limit deferrals the next claim
+    dead-lettered the ready review. Rearm must refund the attempt."""
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    job = _enqueue(store)
+    store.save_review_result(job.job_id, "marker-513", {"comments": []}, state="ready")
+
+    # max_attempts=1: the very first claim is allowed; a rearm without
+    # the refund would make the next claim exhaust and block the result.
+    now = 1000.0
+    claim = store.claim_next(worker_id="w", now=now, max_attempts=1)
+    assert claim is not None and claim.attempt == 1
+    assert store.begin_review_post(job.job_id, "marker-513") is True
+    assert store.rearm_review_post(
+        job.job_id, "marker-513", claim.lease_token, now=now + 1, retry_after_s=5.0
+    )
+    with sqlite3.connect(path) as conn:
+        count = conn.execute(
+            "SELECT attempt_count FROM review_jobs WHERE job_id = ?", (job.job_id,)
+        ).fetchone()[0]
+    assert count == 0
+
+    claim2 = store.claim_next(worker_id="w", now=now + 10, max_attempts=1)
+    assert claim2 is not None, "rearmed job must be claimable again"
+    assert claim2.attempt == 1
+    assert store.get_review_result(job.job_id)["state"] == "ready"
+
+
 def test_spawn_queues_a_fresh_job_without_touching_the_blocked_row(tmp_path):
     """#2101: a spawn is a new incarnation even when the same head is
     already known, and it never resurrects (so the #1904/#1953 supersede
