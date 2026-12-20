@@ -450,6 +450,10 @@ def fetch_diff(
     subdirectory, so `allowed_paths` would be cwd-relative while
     `--fix` applies at the worktree toplevel — writing the wrong file.
     """
+    # #420: an explicit empty/blank base must not silently fall back to the
+    # working-tree surface (git diff HEAD).
+    if base is not None and not base.strip():
+        raise ValueError("base must not be empty")
     if base:
         args = [
             "git",
@@ -1224,11 +1228,17 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--check-command requires --fix")
         if args.max_fix_iterations is not None:
             parser.error("--max-fix-iterations requires --fix")
+    # #420: blank-but-present flags must error instead of silently falling
+    # back to defaults (quoted-empty CI variables like --base "$BASE").
+    if args.base is not None and not args.base.strip():
+        parser.error("--base must not be empty")
     # #1432: an explicit empty --check-command is not "no check": it was
     # silently falsy in _run_fix_loop, skipping the verification gate while
     # exiting 0. Reject it at parse time like other invalid option values.
-    if args.fix and args.check_command == "":
-        parser.error("--check-command requires a non-empty command")
+    if args.check_command is not None and not args.check_command.strip():
+        parser.error(
+            "--check-command must not be empty: it requires a non-empty command"
+        )
     if args.max_fix_iterations is None:
         args.max_fix_iterations = 2
     if args.fix and not 1 <= args.max_fix_iterations <= HARD_MAX_FIX_ITERATIONS:
@@ -1354,7 +1364,7 @@ def _run_fix_loop(args) -> int:
             break
         applied_total += len(applied)
         print(f"Applied {len(applied)} suggestion(s).", file=sys.stderr)
-        if args.check_command:
+        if args.check_command is not None:
             returncode, output = _run_check_command(args.check_command)
             last_check_returncode = returncode
             last_check_output = output
