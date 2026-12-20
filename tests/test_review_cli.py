@@ -2402,6 +2402,33 @@ def test_fetch_diff_ignores_repo_textconv_and_ext_diff_drivers(tmp_path):
     assert not marker.exists()
 
 
+def test_apply_suggestions_refuses_cr_only_and_vt_ff_segments_692(tmp_path):
+    """Regression #692: lines were split on LF only, so a CR-only file was
+    one 'line' and a line-1 suggestion destroyed the rest of the file;
+    VT/FF-segmented lines lost every following segment. The model's line
+    numbers follow splitlines(), so apply must refuse interior line
+    boundaries instead of overwriting unrelated content."""
+    cr_only = tmp_path / "cr.py"
+    cr_only.write_bytes(b"one\rtwo\rthree\r")
+    cr_nonewline = tmp_path / "cr2.py"
+    cr_nonewline.write_bytes(b"one\rtwo\rthree")
+    vff = tmp_path / "vff.py"
+    vff.write_bytes(b"one\x0ctwo\nthree\n")
+    applied = cli.apply_suggestions(
+        [
+            _comment(path="cr.py", line=1, title="cr", suggestion="ONE"),
+            _comment(path="cr2.py", line=1, title="cr2", suggestion="ONE"),
+            _comment(path="vff.py", line=1, title="vff", suggestion="ONE"),
+        ],
+        tmp_path,
+        allowed_paths={"cr.py", "cr2.py", "vff.py"},
+    )
+    assert applied == []
+    assert cr_only.read_bytes() == b"one\rtwo\rthree\r"
+    assert cr_nonewline.read_bytes() == b"one\rtwo\rthree"
+    assert vff.read_bytes() == b"one\x0ctwo\nthree\n"
+
+
 def test_main_fix_rejects_empty_check_command_at_parse_time_1432(monkeypatch, capsys):
     """Regression #1432: --check-command "" was falsy in _run_fix_loop,
     so the verification gate was silently skipped and the loop could
