@@ -122,6 +122,25 @@ def test_api_json_refuses_oversized_response():
         client._api_json("GET", "/projects/o%2Fr/merge_requests/7")
 
 
+def test_api_json_recursion_error_becomes_value_error_821(monkeypatch):
+    """Regression #821: deeply nested JSON from a (self-hosted) GitLab
+    made json.loads raise RecursionError instead of ValueError.
+
+    RecursionError is injected deterministically: a 5000-deep payload
+    did not trip the C json scanner on the CI interpreter, so the
+    adapter contract is pinned by making json.loads raise the error."""
+    import json as _json
+
+    client = _client([("/user", b"{}")])
+
+    def bomb(*_args, **_kwargs):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(_json, "loads", bomb)
+    with pytest.raises(ValueError, match="invalid JSON"):
+        client._api_json("GET", "/user")
+
+
 def test_both_clients_satisfy_delivery_protocol(tmp_path):
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric import rsa

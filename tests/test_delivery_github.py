@@ -237,6 +237,39 @@ def test_api_json_refuses_oversized_response(tmp_path, monkeypatch):
         app._api_json("GET", "/repos/o/r/pulls/1", 3)
 
 
+def test_adapter_json_recursion_is_value_error_821(tmp_path, monkeypatch):
+    """Regression #821: deeply nested JSON made json.loads raise
+    RecursionError out of the token mint and _api_json, escaping the
+    worker's ValueError terminal/retry split. Both must raise ValueError.
+
+    RecursionError is injected deterministically: whether a 5000-deep
+    payload trips the C json scanner depends on the interpreter's C
+    recursion budget/stack (it did NOT raise on the CI runner), so the
+    adapter contract is pinned by making json.loads raise the error."""
+    import json as _json
+
+    path, _ = _key_file(tmp_path)
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            return _Response(b"{}")
+
+    def bomb(*_args, **_kwargs):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    app._opener = FakeOpener()
+    monkeypatch.setattr(_json, "loads", bomb)
+    with pytest.raises(ValueError, match="invalid JSON"):
+        app._fetch_installation_token(3, now=0.0)
+
+    app2 = GitHubApp(app_id="12345", private_key_path=path)
+    app2._opener = FakeOpener()
+    monkeypatch.setattr(app2, "installation_token", lambda _installation_id: "tok")
+    with pytest.raises(ValueError, match="invalid JSON"):
+        app2._api_json("GET", "/repos/o/r/pulls/1", 3)
+
+
 def test_api_text_sends_headers_and_decodes_strict_utf8(tmp_path, monkeypatch):
     """Regression #1983: the real _api_text twin was never executed —
     every diff test monkeypatched it. Drive it through a fake opener

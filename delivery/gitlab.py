@@ -151,7 +151,12 @@ class GitLabClient:
             raise
         if not raw:
             return None
-        return json.loads(raw)
+        try:
+            return json.loads(raw)
+        except (ValueError, RecursionError) as exc:
+            # #821: deeply nested JSON raises RecursionError; callers
+            # rely on ValueError for malformed API payloads.
+            raise ValueError("GitLab returned invalid JSON") from exc
 
     @staticmethod
     def _project_path(repo: str) -> str:
