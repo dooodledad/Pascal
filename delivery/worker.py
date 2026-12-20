@@ -222,6 +222,9 @@ _CONTEXT_FETCH_WORKERS = 5
 # are cheap indexed scans, but there is no reason to take the write
 # lock more than hourly.
 _RETENTION_INTERVAL_S = 3600.0
+# First retry delay after a failed retention sweep; doubles per failure,
+# capped at the normal interval (#488).
+_RETENTION_RETRY_BASE_S = 300.0
 # Missed-webhook reconciliation sweep cadence (#1772): slow like the
 # retention sweep — minutes, not a poll interval — so a sick API
 # degrades to webhook-only behavior instead of a hot loop.
@@ -806,7 +809,8 @@ class DeliveryWorker:
         # fails closed (normal review runs) rather than trusting a marker.
         slug = _configured_app_slug() if app_slug is None else _valid_app_slug(app_slug)
         self.bot_login = f"{slug}[bot]" if slug else None
-        self._last_retention_at: float | None = None
+        self._next_retention_at: float | None = None
+        self._retention_failures = 0
         # Takeovers a tick left undelivered for a later one (#2101/#2329).
         # A list (not a single slot) so one failed enqueue cannot strand
         # another head's mark.
@@ -858,6 +862,7 @@ class DeliveryWorker:
         reclaim: bool = True,
         ready_now: frozenset[str] = frozenset(),
         once: bool = False,
+        monotonic_now: float | None = None,
     ) -> dict | None:
         """One tick: heartbeat, maintenance, claim, run, finish (#103).
 
@@ -878,7 +883,7 @@ class DeliveryWorker:
             if not math.isfinite(current):
                 raise ValueError("now must be a finite epoch timestamp")
         self._record_heartbeat(worker_id, current)
-        self._maybe_prune_retention(current)
+        self._maybe_prune_retention(current, monotonic_now)
         # #2101: a follow-up left by the previous tick means the
         # incarnation it lapped is gone (see _launch_after_leash). Marks
         # are cleared only once actually (re)queued: a tick that claims
@@ -1189,29 +1194,41 @@ class DeliveryWorker:
         except Exception as exc:  # noqa: BLE001 — heartbeat must not block the drain
             logger.warning("worker heartbeat write failed: %s", exc)
 
-    def _maybe_prune_retention(self, now: float) -> None:
+    def _maybe_prune_retention(
+        self, now: float, monotonic_now: float | None = None
+    ) -> None:
         """Hourly retention sweep when retention_days is configured (#455).
 
         Best-effort like the rest of the drain: a sweep failure is
-        logged, never allowed to stop command/job processing, and
-        the timestamp only advances on success so the next pass
-        retries. Disabled entirely when retention_days is None.
+        logged, never allowed to stop command/job processing. Scheduling
+        uses a ``time.monotonic()`` deadline (#488), so a wall-clock NTP
+        step cannot suppress the sweep for days or trigger it early; the
+        row-age cutoff itself stays wall-based (rows carry wall stamps).
+        The deadline advances on failure too, with exponential backoff
+        capped at the normal interval, so a persistently locked DB does
+        not tax every poll with a busy-timeout wait. Disabled entirely
+        when retention_days is None.
         """
         if self.retention_days is None:
             return
-        if (
-            self._last_retention_at is not None
-            and now - self._last_retention_at < _RETENTION_INTERVAL_S
-        ):
+        mono = time.monotonic() if monotonic_now is None else monotonic_now
+        if self._next_retention_at is not None and mono < self._next_retention_at:
             return
         try:
             pruned = self.store.prune_retention(
                 max_age_seconds=self.retention_days * 86400.0, now=now
             )
         except Exception as exc:  # noqa: BLE001 — sweep must not block the drain
+            self._retention_failures += 1
+            delay = min(
+                _RETENTION_INTERVAL_S,
+                _RETENTION_RETRY_BASE_S * (2 ** min(self._retention_failures - 1, 10)),
+            )
+            self._next_retention_at = mono + delay
             logger.warning("ledger retention sweep failed: %s", exc)
             return
-        self._last_retention_at = now
+        self._retention_failures = 0
+        self._next_retention_at = mono + _RETENTION_INTERVAL_S
         if pruned["webhook_deliveries"] or pruned["pascal_commands"]:
             logger.info("ledger retention pruned %s", pruned)
 

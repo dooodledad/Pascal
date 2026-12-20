@@ -1608,7 +1608,7 @@ def test_retention_sweep_runs_hourly_when_configured(tmp_path):
         retention_days=30,
     )
     t0 = time.time()
-    assert worker.run_once(worker_id="test", now=t0) is None
+    assert worker.run_once(worker_id="test", now=t0, monotonic_now=1000.0) is None
     assert len(calls) == 1
     assert calls[0][1]["max_age_seconds"] == 30 * 86400.0
     conn = sqlite3.connect(store.path)
@@ -1620,10 +1620,12 @@ def test_retention_sweep_runs_hourly_when_configured(tmp_path):
         conn.close()
     assert remaining == 0
     # Second pass inside the interval must not sweep again.
-    assert worker.run_once(worker_id="test", now=t0 + 60) is None
+    assert worker.run_once(worker_id="test", now=t0 + 60, monotonic_now=1060.0) is None
     assert len(calls) == 1
     # After the interval it sweeps again (here: finds nothing).
-    assert worker.run_once(worker_id="test", now=t0 + 3601) is None
+    assert (
+        worker.run_once(worker_id="test", now=t0 + 3601, monotonic_now=4602.0) is None
+    )
     assert len(calls) == 2
 
 
@@ -5200,7 +5202,7 @@ def test_claim_lease_not_born_expired_after_slow_drain(tmp_path, monkeypatch):
         _time.sleep(0.6)
 
     monkeypatch.setattr(worker, "_drain_commands", slow_drain)
-    monkeypatch.setattr(worker, "_maybe_prune_retention", lambda current: None)
+    monkeypatch.setattr(worker, "_maybe_prune_retention", lambda *args: None)
     monkeypatch.setattr(worker, "_record_heartbeat", lambda wid, cur: None)
     # Capture claim lease_until via _run_claimed stub
     seen = {}
@@ -10019,3 +10021,76 @@ def test_lease_seconds_and_run_once_now_huge_int_are_valueerror_1471(tmp_path):
     for bad_now in (10**400, float("inf"), "not-a-number"):
         with pytest.raises(ValueError, match="now must be a finite epoch timestamp"):
             worker.run_once(now=bad_now)
+
+
+def test_retention_scheduling_monotonic_and_failure_backoff_488(tmp_path, caplog):
+    """Regression #488: retention scheduling used the wall clock and only
+    advanced on success, so a backward NTP step suppressed sweeps for the
+    whole step, and a persistently failing sweep retried every poll
+    (each paying up to busy_timeout before the drain). The schedule must
+    follow time.monotonic() and back off on failures."""
+    import logging
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    calls = []
+    fail = {"on": True}
+
+    class FlakyStore:
+        def __getattr__(self, name):
+            attr = getattr(store, name)
+            if name == "prune_retention":
+
+                def _prune(*args, **kwargs):
+                    calls.append((args, kwargs))
+                    if fail["on"]:
+                        raise sqlite3.OperationalError("database is locked")
+                    return attr(*args, **kwargs)
+
+                return _prune
+            return attr
+
+    worker = DeliveryWorker(
+        FlakyStore(),
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        retention_days=30,
+    )
+    t0 = time.time()
+    with caplog.at_level(logging.WARNING, logger="delivery.worker"):
+        # Three polls 5s apart while failing -> one attempt, then backoff.
+        worker.run_once(worker_id="test", now=t0, monotonic_now=0.0)
+        worker.run_once(worker_id="test", now=t0 + 5, monotonic_now=5.0)
+        worker.run_once(worker_id="test", now=t0 + 10, monotonic_now=10.0)
+    assert len(calls) == 1
+    assert any(
+        "ledger retention sweep failed" in r.getMessage() for r in caplog.records
+    )
+
+    # First retry at monotonic +300s; still failing -> next delay 600s.
+    worker.run_once(worker_id="test", now=t0 + 300, monotonic_now=300.0)
+    assert len(calls) == 2
+    worker.run_once(worker_id="test", now=t0 + 800, monotonic_now=800.0)
+    assert len(calls) == 2
+    worker.run_once(worker_id="test", now=t0 + 900, monotonic_now=900.0)
+    assert len(calls) == 3
+
+    # Third failure at 900 backs off 1200s -> next attempt at 2100. Recovery
+    # resets to the hourly interval on the monotonic clock.
+    fail["on"] = False
+    worker.run_once(worker_id="test", now=t0 + 1500, monotonic_now=1500.0)
+    assert len(calls) == 3
+    worker.run_once(worker_id="test", now=t0 + 2100, monotonic_now=2100.0)
+    assert len(calls) == 4
+    # A backward wall step (-2 days) does not suppress the next sweep...
+    worker.run_once(worker_id="test", now=t0 - 172800, monotonic_now=5700.0)
+    assert len(calls) == 5
+    # ...and inside the monotonic interval neither a forward wall jump nor
+    # a normal poll triggers an early sweep.
+    worker.run_once(worker_id="test", now=t0 + 90 * 86400, monotonic_now=5701.0)
+    worker.run_once(worker_id="test", now=t0 + 90 * 86400, monotonic_now=9299.0)
+    assert len(calls) == 5
+    worker.run_once(worker_id="test", now=t0 + 90 * 86400, monotonic_now=9300.0)
+    assert len(calls) == 6
