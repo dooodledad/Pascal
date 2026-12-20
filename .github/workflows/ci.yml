@@ -48,8 +48,15 @@ jobs:
         # Dummy key/env keep the worker loop alive on an empty queue.
         run: |
           openssl genpkey -algorithm RSA -out "$RUNNER_TEMP/gh-key.pem" -pkeyopt rsa_keygen_bits:2048 2>/dev/null
+          # #416: a hardened 0600 runner-owned key must boot as the runner
+          # uid (--user) with a host-owned data dir; the image's default
+          # uid 10001 cannot read a 0600 bind mount owned by the runner.
+          chmod 600 "$RUNNER_TEMP/gh-key.pem"
+          mkdir -p "$RUNNER_TEMP/pascal-data"
           cid=$(docker run -d --name pascal-smoke -p 8765:8765 \
+            --user "$(id -u):$(id -g)" \
             -v "$RUNNER_TEMP/gh-key.pem:/run/secrets/gh-key.pem:ro" \
+            -v "$RUNNER_TEMP/pascal-data:/app/data" \
             -e GITHUB_WEBHOOK_SECRET=smoke-secret \
             -e GITHUB_APP_ID=12345 \
             -e GITHUB_APP_PRIVATE_KEY_PATH=/run/secrets/gh-key.pem \
@@ -64,7 +71,12 @@ jobs:
             fi
             sleep 1
           done
-          test "$(docker inspect -f '{{.Config.User}}' "$cid")" = "pascal"
+          # #58: the IMAGE's default user is still pascal; this smoke run
+          # overrides it with --user so the 0600 runner-owned key is
+          # readable (#416), which makes the running container's
+          # Config.User the runner uid instead.
+          test "$(docker inspect -f '{{.Config.User}}' pascal-delivery:test)" = "pascal"
+          test "$(docker inspect -f '{{.Config.User}}' "$cid")" = "$(id -u):$(id -g)"
           curl -fsS --max-time 5 --noproxy "127.0.0.1" http://127.0.0.1:8765/healthz
 
   test:
