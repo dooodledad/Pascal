@@ -9938,3 +9938,70 @@ def test_lease_seconds_and_run_once_now_huge_int_are_valueerror_1471(tmp_path):
     for bad_now in (10**400, float("inf"), "not-a-number"):
         with pytest.raises(ValueError, match="now must be a finite epoch timestamp"):
             worker.run_once(now=bad_now)
+
+
+def test_definite_5xx_review_post_failure_rearms_instead_of_uncertain_411(
+    tmp_path, monkeypatch
+):
+    """Regression #411: a definite HTTP 5xx says GitHub rejected the POST
+    without committing a review; rearm with backoff like 429 instead of
+    leaving posting/post_uncertain (which blocks the reclaim)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    rejected_at = []
+
+    class EdgeErrorGitHub(FakeGitHub):
+        def create_review(
+            self,
+            repo,
+            number,
+            installation_id,
+            *,
+            commit_id,
+            body,
+            comments,
+            event="COMMENT",
+        ) -> int:
+            self.create_count += 1
+            if self.create_count == 1:
+                rejected_at.append(time.time())
+                raise HTTPError(
+                    "https://api.github.com/reviews",
+                    502,
+                    "bad gateway",
+                    Message(),
+                    None,
+                )
+            self.reviews.append({"id": 44, "body": body, "commit_id": commit_id})
+            return 44
+
+    github = EdgeErrorGitHub()
+    review_calls = []
+
+    def fake_review(*args, **kwargs):
+        review_calls.append(1)
+        return _fake_review(store)(*args, **kwargs)
+
+    monkeypatch.setattr("delivery.worker.review_pr", fake_review)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+        lease_seconds=10,
+    )
+
+    first = worker.run_once(worker_id="first")
+
+    assert first == {"job_id": job.job_id, "status": "retry_later"}
+    assert store.get_review_result(job.job_id)["state"] == "ready"
+    assert store.claim_next(worker_id="early", now=rejected_at[0] + 1.0) is None
+
+    second = worker.run_once(worker_id="second", now=rejected_at[0] + 61.0)
+
+    assert second == {"job_id": job.job_id, "status": "posted", "review_id": 44}
+    assert store.get_review_result(job.job_id)["state"] == "posted"
+    assert github.create_count == 2
+    assert review_calls == [1]
