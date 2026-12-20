@@ -46,9 +46,27 @@ _KEYWORD_RE = re.compile(
     r"\b(?:clos(?:e|es|ed)|fix(?:es|ed)?|resolv(?:e|es|ed)|refs|references)\b",
     re.IGNORECASE,
 )
+# Repo qualifier grammar for cross-repo references (owner/repo#N).
+# Matches the delivery clients' repo part charset (no traversal/empty).
+_REPO_QUALIFIER = r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
+_REPO_QUALIFIER_RE = re.compile(_REPO_QUALIFIER)
 # Same-line only: [ \t] (not \s) so a bare #N on a following line is
-# not swept into the previous keyword's list as a continuation.
-_NUMBER_LIST_RE = re.compile(r"(?:[ \t]*#(\d+)[ \t]*(?:,|\band\b)?)+", re.IGNORECASE)
+# not swept into the previous keyword's list as a continuation. The
+# optional owner/repo qualifier (#366) is captured per reference.
+_NUMBER_LIST_RE = re.compile(
+    r"(?:[ \t]*(?:" + _REPO_QUALIFIER + r")?#(\d+)[ \t]*(?:,|\band\b)?)+",
+    re.IGNORECASE,
+)
+_REF_IN_LIST_RE = re.compile(r"(?:" + _REPO_QUALIFIER + r")?#(\d+)")
+_REF_PART_RE = re.compile(r"(" + _REPO_QUALIFIER + r")?#(\d+)")
+
+
+def _valid_repo_qualifier(repo: str | None) -> bool:
+    """A qualified owner/repo with no traversal/empty segments (#366)."""
+    if not isinstance(repo, str) or not _REPO_QUALIFIER_RE.fullmatch(repo):
+        return False
+    return all(part not in ("", ".", "..") for part in repo.split("/"))
+
 
 # Markdown code constructs (#1039): a keyword+#N inside a code span,
 # fenced block, or blank-line-preceded indented block is documentation,
@@ -481,24 +499,34 @@ def _fit_json_field(entry: dict, field: str, text: str, budget: int) -> int:
     return _utf8_len(json.dumps(entry, ensure_ascii=False))
 
 
-def parse_linked_issue_numbers(text: str) -> list[int]:
-    """Issue numbers referenced by Closes/Fixes/Refs-style keywords.
+def parse_linked_issue_refs(text: str) -> list[tuple[str | None, int]]:
+    """(repo, number) references from Closes/Fixes/Refs-style keywords.
 
-    Handles keyword lists ("Closes #1, #2 and #3"), is
+    Handles keyword lists ("Closes #1, #2 and #3") and qualified
+    cross-repo references ("Fixes other-org/other-repo#7"), is
     case-insensitive, dedupes preserving first-seen order, and ignores
-    bare ``#N`` mentions without a linking keyword. At most
-    ``MAX_LINKED_ISSUES`` numbers are returned (fetch cap applies too).
+    bare mentions without a linking keyword. ``repo`` is the literal
+    ``owner/repo`` qualifier, or None for a same-repo reference. The
+    duplicate key is (repo, number) so the same number in two repos is
+    kept distinct. At most ``MAX_LINKED_ISSUES`` refs are returned
+    (fetch cap applies too).
     """
     if not isinstance(text, str) or not text:
         return []
     text = _strip_code_constructs(text)
-    numbers: list[int] = []
-    seen: set[int] = set()
+    refs: list[tuple[str | None, int]] = []
+    seen: set[tuple[str | None, int]] = set()
     for keyword in _KEYWORD_RE.finditer(text):
         tail = _NUMBER_LIST_RE.match(text, keyword.end())
         if tail is None:
             continue
-        for digits in re.findall(r"#(\d+)", tail.group(0)):
+        for part in _REF_IN_LIST_RE.finditer(tail.group(0)):
+            match = _REF_PART_RE.fullmatch(part.group(0))
+            if match is None:
+                continue
+            repo, digits = match.group(1), match.group(2)
+            if repo is not None and not _valid_repo_qualifier(repo):
+                continue
             # Check the full digit run so a mixed reference like #12٣
             # cannot be mistaken for either #12 or #123.
             if not digits.isascii():
@@ -510,11 +538,35 @@ def parse_linked_issue_numbers(text: str) -> list[int]:
             if len(digits) > 10:
                 continue
             number = int(digits)
-            if number > 0 and number not in seen:
-                seen.add(number)
-                numbers.append(number)
-                if len(numbers) >= MAX_LINKED_ISSUES:
-                    return numbers
+            if number <= 0:
+                continue
+            ref_repo = repo if repo else None
+            key = (ref_repo.lower() if ref_repo else None, number)
+            if key in seen:
+                continue
+            seen.add(key)
+            refs.append((ref_repo, number))
+            if len(refs) >= MAX_LINKED_ISSUES:
+                return refs
+    return refs
+
+
+def parse_linked_issue_numbers(text: str) -> list[int]:
+    """Issue numbers referenced by Closes/Fixes/Refs-style keywords.
+
+    Numbers-only view of :func:`parse_linked_issue_refs` kept for
+    callers that need just the numbers (same-repo and qualified refs;
+    qualified refs carry their repo in the refs API, #366). Dedupes
+    numbers preserving first-seen order; capped at MAX_LINKED_ISSUES.
+    """
+    numbers: list[int] = []
+    seen: set[int] = set()
+    for _repo, number in parse_linked_issue_refs(text):
+        if number not in seen:
+            seen.add(number)
+            numbers.append(number)
+            if len(numbers) >= MAX_LINKED_ISSUES:
+                break
     return numbers
 
 
@@ -555,22 +607,39 @@ def fetch_linked_issues(
     # Input hygiene (#1251): only real positive ints, deduped in
     # order — bools (True == 1), floats and duplicates previously
     # passed straight through, triple-charging the total budget.
-    seen: set[int] = set()
-    cleaned: list[int] = []
-    for n in numbers:
-        if isinstance(n, bool) or not isinstance(n, int) or n <= 0 or n in seen:
+    # #366: entries may also be (repo, number) refs from
+    # parse_linked_issue_refs; None repo means the default `repo`.
+    # The duplicate key is (repo, number) so the same number in two
+    # repos is distinct. Malformed repo qualifiers are skipped.
+    seen: set[tuple[str, int]] = set()
+    cleaned: list[tuple[str, int]] = []
+    for item in numbers:
+        if isinstance(item, (tuple, list)) and len(item) == 2:
+            ref_repo, n = item
+            if ref_repo is None:
+                target_repo = repo
+            elif _valid_repo_qualifier(ref_repo):
+                target_repo = ref_repo
+            else:
+                continue
+        else:
+            target_repo, n = repo, item
+        if isinstance(n, bool) or not isinstance(n, int) or n <= 0:
             continue
-        seen.add(n)
-        cleaned.append(n)
+        key = (target_repo.lower(), n)
+        if key in seen:
+            continue
+        seen.add(key)
+        cleaned.append((target_repo, n))
     selected = cleaned[:max_issues]
     if not selected:
         return []
 
-    def fetch_one(number):
+    def fetch_one(target_repo, number):
         try:
-            return github.get_issue(repo, number, installation_id)
+            return github.get_issue(target_repo, number, installation_id)
         except Exception:  # noqa: BLE001 — linked context is best-effort
-            logger.debug("linked issue %s#%s skipped", repo, number)
+            logger.debug("linked issue %s#%s skipped", target_repo, number)
             return None
 
     # Fetch concurrently under one overall deadline (#584), like the
@@ -578,19 +647,19 @@ def fetch_linked_issues(
     # applied afterwards in `numbers` order, so results (including
     # budget truncation) are identical to the old serial loop.
     deadline = time.monotonic() + _FETCH_DEADLINE_S
-    by_number: dict[int, object] = {}
+    by_ref: dict[tuple[str, int], object] = {}
     ex = ThreadPoolExecutor(max_workers=min(len(selected), MAX_LINKED_ISSUES))
     futures = {}
     try:
-        futures = {ex.submit(fetch_one, n): n for n in selected}
+        futures = {ex.submit(fetch_one, r, n): (r, n) for r, n in selected}
         try:
             for fut in as_completed(futures, timeout=_FETCH_DEADLINE_S):
                 if time.monotonic() > deadline:
                     break
                 try:
-                    by_number[futures[fut]] = fut.result()
+                    by_ref[futures[fut]] = fut.result()
                 except Exception:  # noqa: BLE001 — fetch_one already swallows
-                    by_number[futures[fut]] = None
+                    by_ref[futures[fut]] = None
         except FuturesTimeoutError:
             # Deadline passed with futures outstanding: degrade to the
             # results collected so far; missing numbers skip below.
@@ -606,10 +675,10 @@ def fetch_linked_issues(
 
     fetched: list[dict] = []
     budget = total_chars
-    for number in selected:
+    for target_repo, number in selected:
         if budget <= 0:
             break
-        issue = by_number.get(number)
+        issue = by_ref.get((target_repo, number))
         # Response identity is type-strict (#1721): True == 1 and
         # 1.0 == 1 under loose equality, so a bool/float "number" would
         # pass as the requested issue and be re-emitted under it.
@@ -626,6 +695,10 @@ def fetch_linked_issues(
         # too (#2094 review): an uncapped title could otherwise ship
         # arbitrary bytes beside the budgeted body.
         entry: dict = {"number": number, "title": "", "body": ""}
+        if target_repo != repo:
+            # #366: cross-repo context carries the qualified repo so the
+            # prompt can tell it apart from a same-numbered PR-repo issue.
+            entry["repo"] = target_repo
         if isinstance(state, str) and state:
             # Cap the free-form API `state` too (#2094 review): every
             # field is bounded so the serialized payload cannot exceed

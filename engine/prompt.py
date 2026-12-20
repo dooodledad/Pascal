@@ -957,6 +957,10 @@ def _linked_issues_payload(linked_issues: list | None) -> list[dict]:
         state = issue.get("state")
         if isinstance(state, str) and state:
             entry["state"] = _utf8_prefix(state, 20)
+        repo = issue.get("repo")
+        if isinstance(repo, str) and repo:
+            # #366: qualified cross-repo linked issues carry their repo.
+            entry["repo"] = _utf8_prefix(repo, 200)
         payload.append(entry)
     return payload
 

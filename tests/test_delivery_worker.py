@@ -10019,3 +10019,49 @@ def test_lease_seconds_and_run_once_now_huge_int_are_valueerror_1471(tmp_path):
     for bad_now in (10**400, float("inf"), "not-a-number"):
         with pytest.raises(ValueError, match="now must be a finite epoch timestamp"):
             worker.run_once(now=bad_now)
+
+
+def test_worker_fetches_cross_repo_linked_issue_from_qualified_repo_366(
+    tmp_path, monkeypatch
+):
+    """Regression #366: a Closes owner/repo#N reference in the PR body
+    must fetch issue N from owner/repo, not the PR's own repo's issue N.
+    The qualified repo is carried through to the issue entry."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    github = LinkedIssueGitHub(
+        body="Fixes other-org/other-repo#42, closes #8",
+        issue={"number": 42, "title": "Other repo issue", "body": "Details"},
+    )
+
+    # Return each requested number's own record so both refs resolve.
+    base_get_issue = github.get_issue
+
+    def per_repo_get_issue(repo, number, installation_id):
+        issue = base_get_issue(repo, number, installation_id)
+        return {**issue, "number": number}
+
+    github.get_issue = per_repo_get_issue
+    captured = {}
+
+    def capture_review(pr, settings, *, budget):
+        captured["pr"] = pr
+        return _fake_review(store)(pr, settings, budget=budget)
+
+    monkeypatch.setattr("delivery.worker.review_pr", capture_review)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "dry_run"
+    assert github.issue_calls == [
+        ("other-org/other-repo", 42, 3),
+        ("owner/repo", 8, 3),
+    ]
+    linked = captured["pr"]["linked_issues"]
+    assert len(linked) == 2
+    assert linked[0]["number"] == 42 and linked[0]["repo"] == "other-org/other-repo"
