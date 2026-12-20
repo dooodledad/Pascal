@@ -4321,16 +4321,21 @@ class DeliveryStore:
             raise ValueError("review budget has not been configured")
         conn = self._connect()
         try:
-            budget = conn.execute(
-                "SELECT limit_usd FROM review_budgets WHERE job_id = ?", (job_id,)
-            ).fetchone()
-            if budget is None:
-                raise ValueError("review budget has not been configured")
-            rows = conn.execute(
-                "SELECT state, reserved_usd, actual_usd FROM spend_attempts "
-                "WHERE job_id = ?",
-                (job_id,),
-            ).fetchall()
+            # #399: same snapshot for the budget and attempt rows.
+            conn.execute("BEGIN")
+            try:
+                budget = conn.execute(
+                    "SELECT limit_usd FROM review_budgets WHERE job_id = ?", (job_id,)
+                ).fetchone()
+                if budget is None:
+                    raise ValueError("review budget has not been configured")
+                rows = conn.execute(
+                    "SELECT state, reserved_usd, actual_usd FROM spend_attempts "
+                    "WHERE job_id = ?",
+                    (job_id,),
+                ).fetchall()
+            finally:
+                conn.commit()
         finally:
             conn.close()
         charged = sum(
@@ -4374,12 +4379,18 @@ class DeliveryStore:
             )
         conn = self._connect()
         try:
-            cap = conn.execute(
-                "SELECT limit_usd, status FROM spend_caps WHERE cap_id = ?", (cap_id,)
-            ).fetchone()
-            if cap is None:
-                raise KeyError(f"unknown shared spend cap {cap_id!r}")
-            rows = self._cap_attempt_rows(conn, cap_id)
+            # #399: same snapshot for the cap row and its attempt rows.
+            conn.execute("BEGIN")
+            try:
+                cap = conn.execute(
+                    "SELECT limit_usd, status FROM spend_caps WHERE cap_id = ?",
+                    (cap_id,),
+                ).fetchone()
+                if cap is None:
+                    raise KeyError(f"unknown shared spend cap {cap_id!r}")
+                rows = self._cap_attempt_rows(conn, cap_id)
+            finally:
+                conn.commit()
         finally:
             conn.close()
         charged = sum(
@@ -5651,21 +5662,29 @@ class DeliveryStore:
         since_value = float(since) if since is not None else None
         severity_re = re.compile(r"^\*\*\[(blocker|major|minor|nit)/")
         with closing(self._connect()) as conn:
-            job_rows = conn.execute(
-                "SELECT j.repo, j.state, j.created_at, r.state, r.result_json "
-                "FROM review_jobs j LEFT JOIN review_results r ON r.job_id = j.job_id "
-                "WHERE (? IS NULL OR (j.created_at >= ? AND j.created_at <= ?)) "
-                "ORDER BY j.created_at",
-                (since_value, since_value, _now),
-            ).fetchall()
-            cost_rows = conn.execute(
-                "SELECT j.repo, j.created_at, a.actual_usd "
-                "FROM spend_attempts a JOIN review_jobs j ON j.job_id = a.job_id "
-                "WHERE a.state IN ('settled', 'breach') "
-                "AND a.actual_usd IS NOT NULL "
-                "AND (? IS NULL OR (j.created_at >= ? AND j.created_at <= ?))",
-                (since_value, since_value, _now),
-            ).fetchall()
+            # #399: one deferred read transaction for both SELECTs so WAL
+            # serves a single snapshot; autocommit let a concurrent
+            # enqueue commit between them, leaving per-repo costs not
+            # summing to cost_usd_total.
+            conn.execute("BEGIN")
+            try:
+                job_rows = conn.execute(
+                    "SELECT j.repo, j.state, j.created_at, r.state, r.result_json "
+                    "FROM review_jobs j LEFT JOIN review_results r ON r.job_id = j.job_id "
+                    "WHERE (? IS NULL OR (j.created_at >= ? AND j.created_at <= ?)) "
+                    "ORDER BY j.created_at",
+                    (since_value, since_value, _now),
+                ).fetchall()
+                cost_rows = conn.execute(
+                    "SELECT j.repo, j.created_at, a.actual_usd "
+                    "FROM spend_attempts a JOIN review_jobs j ON j.job_id = a.job_id "
+                    "WHERE a.state IN ('settled', 'breach') "
+                    "AND a.actual_usd IS NOT NULL "
+                    "AND (? IS NULL OR (j.created_at >= ? AND j.created_at <= ?))",
+                    (since_value, since_value, _now),
+                ).fetchall()
+            finally:
+                conn.commit()
         repos: dict[str, dict] = {}
         daily: dict[str, dict] = {}
         findings_by_severity = {

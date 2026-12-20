@@ -8157,6 +8157,78 @@ def test_save_posted_review_result_rejects_int64_overflow(tmp_path):
     )
 
 
+def test_review_metrics_reads_jobs_and_costs_from_one_snapshot_399(
+    tmp_path, monkeypatch
+):
+    """Regression #399: review_metrics ran its jobs SELECT and costs SELECT
+    as two autocommit statements, so a concurrent enqueue for a new repo
+    committing between them produced per-repo costs that don't sum to
+    cost_usd_total. Both SELECTs (and the dashboard readers) now run in
+    one read transaction so WAL serves a single snapshot."""
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    seed = _enqueue(store, delivery_id="seed-delivery", number=1)
+    store.set_review_budget(seed.job_id, "10.00")
+    assert store.reserve_attempt(seed.job_id, "att", "1.00") is True
+    store.settle_attempt(seed.job_id, "att", "1.00", details={})
+
+    writer = DeliveryStore(path)
+    fired = {"n": 0}
+
+    def concurrent_enqueue():
+        fired["n"] += 1
+        job = writer.enqueue_review(
+            delivery_id="new-delivery",
+            payload_sha256="e" * 64,
+            repo="new/repo",
+            number=2,
+            head_sha="e" * 40,
+            installation_id=3,
+            prompt_version=PROMPT_VERSION,
+        )
+        writer.set_review_budget(job.job_id, "10.00")
+        writer.reserve_attempt(job.job_id, "att", "2.50")
+        writer.settle_attempt(job.job_id, "att", "2.50", details={})
+
+    class InterleavingConn:
+        def __init__(self, real):
+            self._real = real
+            self._done = False
+
+        def execute(self, sql, params=()):
+            cur = self._real.execute(sql, params)
+            if not self._done and "LEFT JOIN review_results" in sql:
+                self._done = True
+                concurrent_enqueue()
+            return cur
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+    real_connect = DeliveryStore._connect
+
+    def connect_with_interleave(self):
+        return InterleavingConn(real_connect(self))
+
+    monkeypatch.setattr(DeliveryStore, "_connect", connect_with_interleave)
+    metrics = store.review_metrics()
+    monkeypatch.setattr(DeliveryStore, "_connect", real_connect)
+
+    assert fired["n"] == 1  # the concurrent enqueue really happened mid-read
+    total = Decimal(metrics["cost_usd_total"])
+    per_repo = sum(Decimal(r["cost_usd"]) for r in metrics["repos"])
+    # The two snapshots agree: both the old state (total 1.00, new/repo
+    # absent) or both the new state (total 3.50, new/repo present).
+    assert per_repo == total
+    assert metrics["total_jobs"] == sum(r["jobs"] for r in metrics["repos"])
+    if total == Decimal("1.00"):
+        assert all(r["repo"] != "new/repo" for r in metrics["repos"])
+        assert all(d["jobs"] > 0 for d in metrics["daily"])
+    else:
+        assert total == Decimal("3.50")
+        assert any(r["repo"] == "new/repo" for r in metrics["repos"])
+
+
 def test_enqueue_normalizes_repo_and_head_sha_case_736(tmp_path):
     """Regression #736: uppercase hex SHA and repo casing created a
     second job for the same head because the unique key is bytewise."""
