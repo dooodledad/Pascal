@@ -3196,6 +3196,10 @@ class DeliveryStore:
                 "claim time and lease must be finite; lease must be positive"
             )
         conn = self._connect()
+        # #401: collect dead-letters locally and extend the caller's list
+        # only after commit — a rolled-back scan must not report terminal
+        # dead-letters for jobs it left processing under a live lease.
+        pending_dead_letters: list[DeadLetter] = []
         try:
             _begin_write(conn)
             # #1376: sample the clock *after* acquiring the write lock
@@ -3235,6 +3239,8 @@ class DeliveryStore:
                 row = _older_claim_row(queued_row, expired_row)
                 if row is None:
                     conn.commit()
+                    if dead_lettered is not None:
+                        dead_lettered.extend(pending_dead_letters)
                     return None
                 attempt_count = row[7]
                 if (
@@ -3285,7 +3291,7 @@ class DeliveryStore:
                         (job_state, current, row[0]),
                     )
                     if dead_lettered is not None and job_state != "complete":
-                        dead_lettered.append(
+                        pending_dead_letters.append(
                             DeadLetter(
                                 _coerce_text(row[0]),
                                 _coerce_text(row[1]),
@@ -3307,6 +3313,8 @@ class DeliveryStore:
                     (current, attempt, worker_id, token, until, row[0]),
                 )
                 conn.commit()
+                if dead_lettered is not None:
+                    dead_lettered.extend(pending_dead_letters)
                 return JobClaim(
                     _coerce_text(row[0]),
                     _coerce_text(row[1]),
