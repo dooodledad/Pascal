@@ -1802,6 +1802,27 @@ def test_legacy_non_text_content_is_deterministic_provider_error_279(
     assert list((tmp_path / "data/cache").glob("*.json")) == []
 
 
+def test_legacy_close_failure_does_not_discard_billed_response_422(
+    tmp_path, monkeypatch
+):
+    """Regression #422: a close() error must not replace a successful answer."""
+    monkeypatch.chdir(tmp_path)
+    fake_openai = types.ModuleType("openai")
+
+    class _CloseBoomClient:
+        def __init__(self, **kwargs):
+            self.chat = types.SimpleNamespace(completions=_FakeCompletions({"n": 0}))
+
+        def close(self):
+            raise RuntimeError("close boom")
+
+    fake_openai.OpenAI = _CloseBoomClient
+    monkeypatch.setitem(sys.modules, "openai", fake_openai)
+    assert (
+        client_mod.chat([{"role": "user", "content": "hi"}], _settings(), "v1") == "[]"
+    )
+
+
 def test_legacy_openai_client_disables_sdk_internal_retries_344(tmp_path, monkeypatch):
     """Regression #344: the legacy path constructed OpenAI() without
     max_retries=0, so the SDK's default 2 internal retries multiplied the
