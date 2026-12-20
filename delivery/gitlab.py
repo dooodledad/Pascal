@@ -695,6 +695,18 @@ class GitLabClient:
                 # Deleted-line (LEFT) anchors reference the old version.
                 position["old_line" if side == "LEFT" else "new_line"] = line
                 positions.append({"body": comment["body"], "position": position})
+        else:
+            # #413: even a summary-only review or a clean-PR APPROVE must
+            # be pinned to the reviewed commit. GitLab's approve endpoint
+            # takes no commit, so checking the current head before posting
+            # anything is the only guard against approving a moved head.
+            mr = self._get_mr(repo, number)
+            diff_refs = mr.get("diff_refs") if isinstance(mr, dict) else None
+            if (
+                not isinstance(diff_refs, dict)
+                or diff_refs.get("head_sha") != commit_id
+            ):
+                raise ValueError("GitLab merge request has no diff refs for positions")
         # Marker note FIRST (#23 review): recovery detects partial posts
         # via this note, so one failed discussion can never orphan the
         # already-posted ones without a marker or duplicate on retry.
