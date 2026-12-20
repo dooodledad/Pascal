@@ -941,3 +941,19 @@ def test_expert_agreement_min_experts_one_dedupes_duplicates_1441():
     q = _c(path="a.py", line=10, title="dup", expert_origin="security", confidence=0.9)
     assert filter_expert_agreement([p, q], min_experts=1) == dedupe([p, q])
     assert len(filter_expert_agreement([p, q], min_experts=1)) == 1
+
+
+def test_moved_anchor_reports_only_edits_near_the_line():
+    from engine.gate import moved_anchor
+
+    for patch, line, moved in [
+        ("@@ -1 +1,4 @@\n a\n+x\n+y\n+z", 40, None),
+        ("@@ -40,3 +43,3 @@\n a\n-old\n+new\n b", 41, 44),
+        ("@@ -40,3 +40,2 @@\n a\n-gone\n b", 41, 41),
+        ("@@ -10,2 +10,3 @@\n a\n+guard\n b", 12, 13),
+        ("@@ -10,2 +10,3 @@\n a\n+guard\n b", 14, None),
+        ("@@ -1 +1,4 @@\n a\n+x\n+y\n+z\n@@ -40 +43 @@\n-o\n+n", 40, 43),
+        ("", 1, None),
+        (None, 1, None),
+    ]:
+        assert moved_anchor(patch, line) == moved, (patch, line)

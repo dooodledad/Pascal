@@ -4851,9 +4851,12 @@ def test_worker_annotates_addressed_prior_findings_in_result(tmp_path, monkeypat
     _seed_stored_review(store, [_stored("src/a.py", 50, "Old bug")])
     job = _job(store)
     monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    github = _UpdateFakeGitHub(
+        update_files=[{"filename": "src/a.py", "patch": "@@ -50 +50 @@\n-old\n+new"}]
+    )
     worker = DeliveryWorker(
         store,
-        cast(GitHubApp, FakeGitHub()),
+        cast(GitHubApp, github),
         _settings(),
         budget_usd="0.01",
         max_completion_tokens=100,
@@ -9938,3 +9941,62 @@ def test_lease_seconds_and_run_once_now_huge_int_are_valueerror_1471(tmp_path):
     for bad_now in (10**400, float("inf"), "not-a-number"):
         with pytest.raises(ValueError, match="now must be a finite epoch timestamp"):
             worker.run_once(now=bad_now)
+
+
+def _addressed_after_update(tmp_path, monkeypatch, prior, update_files, **github_kw):
+    """Run a re-review of PR 17 and return what it lists as addressed."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _seed_stored_review(store, prior)
+    job = _job(store)
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    github = _UpdateFakeGitHub(update_files=update_files, **github_kw)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    worker.run_once(worker_id="test", now=time.time())
+    return store.get_review_result(job.job_id)["result"]["addressed"]
+
+
+def test_a_finding_that_only_moved_is_not_called_addressed(tmp_path, monkeypatch):
+    patch = "@@ -1,2 +1,72 @@\n a\n" + "+x\n" * 70 + " b"
+    assert (
+        _addressed_after_update(
+            tmp_path,
+            monkeypatch,
+            [_stored("src/a.py", 50, "Greedy pattern")],
+            [{"filename": "src/a.py", "patch": patch}],
+        )
+        == []
+    )
+
+
+def test_a_finding_raised_again_at_its_new_line_is_not_called_addressed(
+    tmp_path, monkeypatch
+):
+    patch = "@@ -1,11 +1,2 @@\n" + "-x\n" * 9 + "-flaw\n+flaw, reworded\n end"
+    assert (
+        _addressed_after_update(
+            tmp_path,
+            monkeypatch,
+            [_stored("src/a.py", 10, "Old wording")],
+            [{"filename": "src/a.py", "patch": patch}],
+        )
+        == []
+    )
+
+
+def test_nothing_is_called_addressed_without_the_update_diff(tmp_path, monkeypatch):
+    assert (
+        _addressed_after_update(
+            tmp_path,
+            monkeypatch,
+            [_stored("src/a.py", 50, "Old bug")],
+            [],
+            compare_error=OSError("compare failed"),
+        )
+        == []
+    )
