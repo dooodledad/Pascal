@@ -169,6 +169,25 @@ def test_issue_comment_review_command_is_queued_for_worker(tmp_path):
     assert store.claim_next(worker_id="test") is None
 
 
+def test_parse_pascal_command_ignores_non_mentions_and_code_276():
+    """Regression #276: the regex had no left boundary and fired inside
+    code spans/fences (email addresses, quoted docs)."""
+    assert parse_pascal_command("mail me@pascal review please") is None
+    assert parse_pascal_command("```\n@pascal review\n```") is None
+    assert parse_pascal_command("```python\n@pascal explain 2\n```") is None
+    assert parse_pascal_command("~~~\n@pascal review\n~~~") is None
+    assert parse_pascal_command("```\n@pascal review") is None
+    assert parse_pascal_command("`@pascal explain 2`") is None
+    # Controls: real mentions outside code still parse.
+    assert parse_pascal_command("@pascal review") == ("review", None)
+    assert parse_pascal_command("please @pascal review now") == ("review", "now")
+    assert parse_pascal_command("(@pascal explain 2)") == ("explain", "2)")
+    assert parse_pascal_command("```\n@pascal review\n```\nthen @pascal explain 2") == (
+        "explain",
+        "2",
+    )
+
+
 def test_parse_pascal_command_argument_stays_on_command_line():
     r"""Regression #1474: \s separators span newlines, so a comment
     that ends its command line captured the next line's first token

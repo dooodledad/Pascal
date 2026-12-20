@@ -99,7 +99,10 @@ def _command_re(app_slug: object = None) -> re.Pattern[str]:
     alternatives = "pascal" if slug == "pascal" else rf"(?:pascal|{re.escape(slug)})"
     mention = rf"{alternatives}(?:\[bot\])?"
     return re.compile(
-        rf"@{mention}[ \t]+(review|explain)\b(?:[ \t]+(\S+))?", re.IGNORECASE
+        # #276: require a non-word boundary before "@" so email addresses
+        # like "me@pascal review" do not trigger commands.
+        rf"(?<![A-Za-z0-9_])@{mention}[ \t]+(review|explain)\b(?:[ \t]+(\S+))?",
+        re.IGNORECASE,
     )
 
 
@@ -155,6 +158,34 @@ def _installation_id_of(payload: dict) -> int | None:
     return value
 
 
+def _strip_code(text: str) -> str:
+    """Remove fenced and inline code so quoted commands are ignored (#276)."""
+    lines = text.split("\n")
+    out: list[str] = []
+    fence: str | None = None
+    for line in lines:
+        stripped = line.lstrip(" ")
+        marker = re.match(r"(`{3,}|~{3,})", stripped)
+        indented_ok = len(line) - len(stripped) <= 3
+        if fence is None:
+            if marker and indented_ok:
+                fence = marker.group(1)
+                out.append("")
+            else:
+                out.append(line)
+        else:
+            out.append("")
+            if (
+                marker
+                and indented_ok
+                and marker.group(1)[0] == fence[0]
+                and len(marker.group(1)) >= len(fence)
+                and stripped[len(marker.group(1)) :].strip() == ""
+            ):
+                fence = None
+    return re.sub(r"`[^`\n]*`", "", "\n".join(out))
+
+
 def parse_pascal_command(
     text: str, *, app_slug: object = None
 ) -> tuple[str, str | None] | None:
@@ -171,7 +202,7 @@ def parse_pascal_command(
     """
     if not isinstance(text, str):
         return None
-    match = _command_re(app_slug).search(text)
+    match = _command_re(app_slug).search(_strip_code(text))
     if match is None:
         return None
     return match.group(1).lower(), match.group(2)
