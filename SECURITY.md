@@ -111,6 +111,10 @@ the GitHub API and an LLM provider.
 
 ## CI / Supply Chain
 
-- GitHub Actions runs tests on every push/PR (`python -m pytest -q`)
+- GitHub Actions runs CI on pushes to `main` and on every pull request
+  (`on.push.branches: [main]`; feature-branch pushes without an open PR do
+  not trigger it). Jobs: `test` (`python -m pytest -q`), `lint`
+  (`ruff check .` and `ruff format --check .`), and `docker` (build the
+  delivery image and boot it non-root until `/healthz` responds).
 - No secrets in workflow files
 - Python 3.12 pinned
