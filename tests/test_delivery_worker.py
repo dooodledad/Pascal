@@ -9189,8 +9189,12 @@ def test_reconcile_noop_precheck_keeps_resurrection_and_conflicts(tmp_path):
 
 def test_reconcile_examined_cap_bounds_heads_per_pass(tmp_path):
     """#1813: a repo returning thousands of open PRs must not make a
-    pass examine them all (nor list remaining repos); already-delivered
-    duplicates count against the per-pass examination budget."""
+    pass examine them all; already-delivered duplicates count against
+    the examination budget. The bound is PER-REPO per pass (a single
+    global budget let the most-recently-active repo burn it every
+    pass, starving every later repo and its own tail PRs forever;
+    see test_reconcile_missed_head_in_second_repo_is_rescued), and
+    each repo's slice rotates across passes."""
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     store.known_repos = lambda: [("owner/a", 3), ("owner/b", 3)]
     cap = worker_module._RECONCILE_MAX_EXAMINED
@@ -9216,11 +9220,102 @@ def test_reconcile_examined_cap_bounds_heads_per_pass(tmp_path):
         return original_candidate(repo, pull)
 
     worker._reconcile_candidate = counting_candidate
-    worker._maybe_reconcile(time.time())
+    t0 = time.time()
+    worker._maybe_reconcile(t0)
+    # Exactly cap heads of owner/a were considered this pass (#1813
+    # bound preserved), not all cap+50. owner/b is not listed yet:
+    # every owner/a head here is undelivered, so the pass spends its
+    # global enqueue budget rescuing them first (writes stay capped).
     assert github.list_calls == [("owner/a", 3)]
-    # Exactly cap heads were considered, not all cap+50.
-    assert len(examined) == cap
+    assert sum(1 for repo, _ in examined if repo == "owner/a") == cap
     assert worker._last_reconcile_at is not None
+    # The per-repo slice rotates: the next pass reaches owner/a's tail
+    # instead of re-examining the same first slice forever.
+    examined.clear()
+    github.list_calls.clear()
+    worker._maybe_reconcile(t0 + 300.0)
+    tail = {number for repo, number in examined if repo == "owner/a"}
+    assert cap + 1 in tail
+    # Once owner/a's one-time enqueue flood drains, owner/b is listed
+    # (within a few passes) — deferred by the write bound, never
+    # permanently starved by the examined bound.
+    seen_b = ("owner/b", 3) in github.list_calls
+    for step in (600.0, 900.0, 1200.0):
+        if seen_b:
+            break
+        github.list_calls.clear()
+        worker._maybe_reconcile(t0 + step)
+        seen_b = ("owner/b", 3) in github.list_calls
+    assert seen_b
+
+
+def test_reconcile_missed_head_in_second_repo_is_rescued(tmp_path):
+    """Regression: a lost webhook strands a head outside the queue
+    forever when the sweep cannot reach it. With one global examined
+    budget, the most-recently-active repo (first in known_repos
+    order, e.g. Pascal with ~400 open PRs) burned the whole budget
+    every pass, so a later repo's missed head — and the busy repo's
+    own PRs past the first slice — were never enqueued. The bound
+    is now per-repo per pass with a rotating slice: the second
+    repo's missed head is rescued in the same pass, and the busy
+    repo's tail head on the next."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    store.known_repos = lambda: [("owner/a", 3), ("owner/b", 3)]
+    cap = worker_module._RECONCILE_MAX_EXAMINED
+    # owner/a's first `cap` heads already delivered (queued jobs under
+    # the deterministic reconcile delivery ids); its tail heads and
+    # owner/b's only head never arrived — the lost-webhook shape.
+    for i in range(1, cap + 1):
+        sha = f"{i:040x}"
+        delivery_id = f"reconcile:owner/a#{i}:{sha}:{PROMPT_VERSION}"
+        store.enqueue_review(
+            delivery_id=delivery_id,
+            payload_sha256=hashlib.sha256(delivery_id.encode("utf-8")).hexdigest(),
+            repo="owner/a",
+            number=i,
+            head_sha=sha,
+            installation_id=3,
+            prompt_version=PROMPT_VERSION,
+            pass_mode="single",
+        )
+    github = _ListFakeGitHub(
+        {
+            "owner/a": [_open_pull(i, f"{i:040x}") for i in range(1, cap + 51)],
+            "owner/b": [_open_pull(999, "f" * 40)],
+        }
+    )
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+
+    def job_count(repo, number, sha):
+        conn = sqlite3.connect(tmp_path / "delivery.sqlite3")
+        try:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM review_jobs "
+                "WHERE repo = ? AND number = ? AND head_sha = ?",
+                (repo, number, sha),
+            ).fetchone()
+            return row[0]
+        finally:
+            conn.close()
+
+    t0 = time.time()
+    worker._maybe_reconcile(t0)
+    # owner/b's missed head rescued in the SAME pass despite owner/a
+    # ahead of it with cap+50 open PRs; owner/a's tail (past this
+    # pass's per-repo slice) not yet enqueued.
+    assert job_count("owner/b", 999, "f" * 40) == 1
+    assert job_count("owner/a", cap + 1, f"{cap + 1:040x}") == 0
+    # Next pass rotates owner/a's slice: the tail head is rescued and
+    # owner/b's head dedupes instead of double-enqueueing.
+    worker._maybe_reconcile(t0 + 300.0)
+    assert job_count("owner/a", cap + 1, f"{cap + 1:040x}") == 1
+    assert job_count("owner/b", 999, "f" * 40) == 1
 
 
 def test_non_dict_pull_file_does_not_burn_the_job_to_dead_letter(tmp_path, monkeypatch):

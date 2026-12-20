@@ -227,11 +227,19 @@ _RETENTION_INTERVAL_S = 3600.0
 # degrades to webhook-only behavior instead of a hot loop.
 _RECONCILE_INTERVAL_S = 300.0
 _RECONCILE_FAILURE_RETRY_S = 60.0
-# Per-sweep bounds: repos rescanned, open heads examined, and PRs
-# enqueued per pass, so a huge install cannot monopolize a tick (the
-# next pass continues). Examined counts already-delivered heads too: a
-# busy repo returning thousands of open PRs must not turn a pass into
-# thousands of store checks (#1813).
+# Per-sweep bounds: repos rescanned, open heads examined PER REPO,
+# and PRs enqueued per pass, so a huge install cannot monopolize a
+# tick (the next pass continues). Examined counts already-delivered
+# heads too: a busy repo returning thousands of open PRs must not turn
+# a pass into thousands of store checks (#1813). The examined bound
+# used to be ONE GLOBAL budget: the most-recently-active repo (first
+# in known_repos order) burned it every pass, so later repos — and
+# that repo's own PRs past the first slice — were never swept and a
+# lost webhook stranded their heads outside the queue forever. The
+# bound is now per-repo per pass with a rotating slice (each repo's
+# offset advances by the slice it examined), so every open head is
+# eventually examined while each pass stays bounded; writes remain
+# capped globally by enqueues.
 _RECONCILE_MAX_REPOS = 20
 _RECONCILE_MAX_ENQUEUES = 100
 _RECONCILE_MAX_EXAMINED = 200
@@ -813,6 +821,10 @@ class DeliveryWorker:
         self._follow_up: list[tuple[dict, str]] = []
         self._last_reconcile_at: float | None = None
         self._reconcile_cursor: int = 0
+        # Per-(repo, installation) pull offsets for the rotating
+        # reconcile slice: where in the repo's open-PR list the next
+        # pass resumes examining (see _RECONCILE_MAX_EXAMINED).
+        self._reconcile_pull_offsets: dict[tuple[str, int], int] = {}
         self._reconcile_pair_failures: dict[tuple[str, int], int] = {}
         self._reconcile_pair_next_try: dict[tuple[str, int], float] = {}
         self._reconcile_retry: list[tuple[str, int]] = []
@@ -1264,7 +1276,6 @@ class DeliveryWorker:
                 )
             known = kept
         enqueued = 0
-        examined = 0
         failed = False
         # Rotating window (Pascal, PR #1774): the scan bound is
         # per-pass, not a permanent cut-off — advance a cursor over
@@ -1320,13 +1331,11 @@ class DeliveryWorker:
                 self._reconcile_cursor = (offset + 1) % total
         failed_repos: list[tuple[str, int]] = []
         for repo, installation_id in window:
-            # Enqueue or examined budget spent: stop listing further
-            # repos too, not just enqueueing from them (each list_open
-            # is paginated).
-            if (
-                enqueued >= _RECONCILE_MAX_ENQUEUES
-                or examined >= _RECONCILE_MAX_EXAMINED
-            ):
+            # Enqueue budget spent: stop listing further repos too,
+            # not just enqueueing from them (each list_open is
+            # paginated). The examined bound is per-repo (below), so
+            # it no longer stops the sweep from reaching later repos.
+            if enqueued >= _RECONCILE_MAX_ENQUEUES:
                 break
             pair = (repo, installation_id)
             # #1791: a permanently dead (repo, installation_id) pair (e.g.
@@ -1363,14 +1372,29 @@ class DeliveryWorker:
                 continue
             self._reconcile_pair_failures.pop(pair, None)
             self._reconcile_pair_next_try.pop(pair, None)
+            # Per-repo rotating slice (#1813 bound): examine at most
+            # _RECONCILE_MAX_EXAMINED of this repo's pulls per pass,
+            # starting where the last pass stopped, so a repo with
+            # more open PRs than the bound still sweeps its tail on
+            # later passes. The offset advances by the slice examined
+            # (modulo the current list length, so PRs opening/closing
+            # between passes only shift the resume point, never lose
+            # coverage: the wrap re-examines the head of the list).
+            pull_offset = (
+                self._reconcile_pull_offsets.get(pair, 0) % len(pulls) if pulls else 0
+            )
+            ordered_pulls = pulls[pull_offset:] + pulls[:pull_offset]
             candidates = []
-            for pull in pulls:
-                if examined >= _RECONCILE_MAX_EXAMINED:
-                    break
-                examined += 1
+            examined_here = 0
+            for pull in ordered_pulls[:_RECONCILE_MAX_EXAMINED]:
+                examined_here += 1
                 candidate = self._reconcile_candidate(repo, pull)
                 if candidate is not None:
                     candidates.append(candidate)
+            if pulls:
+                self._reconcile_pull_offsets[pair] = (
+                    pull_offset + examined_here
+                ) % len(pulls)
             if not candidates:
                 continue
             # #1813: one read-only batch lookup per repo keeps the sweep
