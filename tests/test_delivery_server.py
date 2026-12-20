@@ -1394,6 +1394,21 @@ def test_backup_model_malformed_json_depth_and_bigint_return_400_272(tmp_path):
         server.server_close()
 
 
+def test_dashboard_discloses_truncated_history_comments_468(tmp_path):
+    """Regression #468: /api/history caps comments at 10 while the summary
+    shows the full comments_count; the UI must disclose the truncation."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+        _response, body = _get(server, "/")
+        html = body.decode() if isinstance(body, (bytes, bytearray)) else str(body)
+    finally:
+        server.server_close()
+    assert "job.comments_count > job.comments.length" in html
+    assert "Showing first ' + job.comments.length" in html
+    assert "' of ' + job.comments_count + ' comments.'" in html
+
+
 def test_slow_drip_headers_are_closed_at_total_deadline(tmp_path, monkeypatch):
     """Regression #869: the 10s socket timeout is per-recv, so a
     client dripping bytes inside an unfinished request line /
