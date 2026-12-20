@@ -725,9 +725,10 @@ CREATE INDEX IF NOT EXISTS idx_pascal_commands_pending
 -- Companion covering index for known_repos() (#1793).
 CREATE INDEX IF NOT EXISTS idx_pascal_commands_repo_install_created
     ON pascal_commands(repo, installation_id, created_at);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_pascal_commands_source
-    ON pascal_commands(repo, source_kind, source_comment_id)
-    WHERE source_comment_id IS NOT NULL AND source_kind IS NOT NULL;
+-- idx_pascal_commands_source is created in __init__ AFTER the
+-- source_kind column migration (#402): putting it in _SCHEMA failed on
+-- pre-source_kind DBs because CREATE INDEX cannot reference a column
+-- the legacy table does not have yet.
 CREATE TABLE IF NOT EXISTS comment_feedback (
     repo           TEXT NOT NULL,
     number         INTEGER NOT NULL CHECK (number > 0),
