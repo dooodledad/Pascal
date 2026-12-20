@@ -2410,7 +2410,7 @@ class DeliveryStore:
         head_sha: str,
         installation_id: int,
         prompt_version: str,
-    ) -> None:
+    ) -> tuple[str, str]:
         if (
             not isinstance(delivery_id, str)
             or not delivery_id
@@ -2448,6 +2448,10 @@ class DeliveryStore:
             or len(prompt_version) > 64
         ):
             raise ValueError("invalid prompt version")
+        # #736: hex SHAs and repo names are case-insensitive, but the
+        # unique key and lookups are bytewise — normalize fresh writes
+        # so the same head cannot create a twin job.
+        return repo.lower(), head_sha.lower()
 
     def enqueue_review(
         self,
@@ -2496,7 +2500,7 @@ class DeliveryStore:
             raise ValueError("spawn must be a bool")
         if spawn and explicit_retry:
             raise ValueError("spawn and explicit_retry are mutually exclusive")
-        self._validate(
+        repo, head_sha = self._validate(
             delivery_id,
             payload_sha256,
             repo,
@@ -3070,7 +3074,7 @@ class DeliveryStore:
         rather than holding back a head whose attempts are all
         provably-not-sent history (#2224).
         """
-        self._validate_command(repo, number, require_number=True)
+        repo = self._validate_command(repo, number, require_number=True)
         if not isinstance(head_sha, str) or not _SHA_RE.fullmatch(head_sha):
             raise ValueError("head_sha must be a 40- or 64-character hex SHA")
         head_sha = head_sha.lower()
@@ -4841,7 +4845,7 @@ class DeliveryStore:
         *,
         require_number: bool = False,
         require_installation: bool = False,
-    ) -> None:
+    ) -> str:
         parts = repo.split("/") if isinstance(repo, str) else []
         if (
             len(parts) < 2
@@ -4864,6 +4868,9 @@ class DeliveryStore:
             or not 0 < installation_id <= _SQLITE_INT64_MAX
         ):
             raise ValueError("installation_id must be a positive integer")
+        # #736: repo names are case-insensitive; normalize so jobs,
+        # commands, feedback and history readers share one spelling.
+        return repo.lower()
 
     def record_command(
         self,
@@ -4879,7 +4886,7 @@ class DeliveryStore:
     ) -> str:
         """Durably queue one @pascal command for the worker to drain."""
         self._ensure_writable()
-        self._validate_command(
+        repo = self._validate_command(
             repo,
             number,
             installation_id,
@@ -5187,7 +5194,7 @@ class DeliveryStore:
         against them would shadow the last review users actually saw
         (#91).
         """
-        self._validate_command(repo, number, require_number=True)
+        repo = self._validate_command(repo, number, require_number=True)
         with closing(self._connect()) as conn:
             row = conn.execute(
                 "SELECT r.result_json FROM review_results r "
@@ -5384,7 +5391,7 @@ class DeliveryStore:
         used to bind silently (SQLite maps True to PR #1) or raise a raw
         OverflowError instead of the store's ValueError contract.
         """
-        self._validate_command(repo, number, require_number=True)
+        repo = self._validate_command(repo, number, require_number=True)
         if not isinstance(head_sha, str) or not _SHA_RE.fullmatch(head_sha):
             raise ValueError("head_sha must be a full SHA")
         head_sha = head_sha.lower()
@@ -5418,7 +5425,7 @@ class DeliveryStore:
 
     def recent_posted_numbers(self, repo: str, *, limit: int) -> list[int]:
         """PR numbers of the repo's newest posted reviews (#1236)."""
-        self._validate_command(repo)
+        repo = self._validate_command(repo)
         if (
             isinstance(limit, bool)
             or not isinstance(limit, int)
@@ -5498,7 +5505,7 @@ class DeliveryStore:
         phantom "addressed" findings for reviews nobody saw (#79) —
         and would shadow the last review that actually posted.
         """
-        self._validate_command(repo, number, require_number=True)
+        repo = self._validate_command(repo, number, require_number=True)
         if not isinstance(exclude_head_sha, str) or not _SHA_RE.fullmatch(
             exclude_head_sha
         ):
@@ -5546,7 +5553,7 @@ class DeliveryStore:
         just per GitHub comment.
         """
         self._ensure_writable()
-        self._validate_command(repo, number, require_number=True)
+        repo = self._validate_command(repo, number, require_number=True)
         if not isinstance(sentiment, str) or sentiment not in {
             "positive",
             "negative",
@@ -5798,7 +5805,7 @@ class DeliveryStore:
         if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
             raise ValueError("limit must be a positive integer")
         if repo is not None:
-            self._validate_command(repo)
+            repo = self._validate_command(repo)
         with closing(self._connect()) as conn:
             rows = conn.execute(
                 "SELECT j.repo, j.job_id, j.created_at, r.result_json "
@@ -6094,7 +6101,7 @@ class DeliveryStore:
         signal first. Rows without a finding identity (recorded before
         #18) never enter the prompt.
         """
-        self._validate_command(repo)
+        repo = self._validate_command(repo)
         if (
             isinstance(min_total, bool)
             or not isinstance(min_total, int)
