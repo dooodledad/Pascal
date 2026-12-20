@@ -408,6 +408,27 @@ def test_mobile_nav_links_stay_visible_at_small_widths() -> None:
         assert target in html
 
 
+def test_quick_start_sets_webhook_secret_before_starting_server_328() -> None:
+    """Regression #328: the landing-page quick-start copied .env.example
+    to .env and immediately ran delivery.server, which exits 1 with
+    'GITHUB_WEBHOOK_SECRET is required' because .env.example ships the
+    secret empty. The block must include a fill-in step between the copy
+    and the server start."""
+    html = PAGE.read_text(encoding="utf-8")
+    match = re.search(r'<code id="cmd">(.*?)</code>', html, re.S)
+    assert match is not None
+    code = match.group(1)
+    lines = [line.strip() for line in code.splitlines() if line.strip()]
+    copy_at = lines.index("cp .env.example .env")
+    start_at = lines.index("python -m delivery.server")
+    between = lines[copy_at + 1 : start_at]
+    assert between, "no step between copying .env.example and starting the server"
+    assert any("GITHUB_WEBHOOK_SECRET" in line for line in between), between
+    assert any(
+        word in " ".join(between).lower() for word in ("edit", "set", "fill", "replace")
+    ), between
+
+
 def test_copy_fallback_failure_shows_failure_label() -> None:
     """Regression #881: if Range selection throws AND the textarea
     fallback throws (e.g. appendChild blocked), selectCmd() returns
