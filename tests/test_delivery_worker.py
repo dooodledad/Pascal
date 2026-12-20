@@ -10479,6 +10479,68 @@ def test_main_bad_concurrency_exits_cleanly_before_creating_ledger(
     assert not db_path.exists()
 
 
+@pytest.mark.parametrize(
+    "result_kind,expected_description",
+    [
+        ("posted", "Pascal review posted"),
+        ("dry_run", "Pascal review complete (dry run)"),
+    ],
+)
+def test_worker_posts_success_status_for_exhausted_final_result_516(
+    tmp_path, result_kind, expected_description
+):
+    """Regression #516: a job whose result was already posted/dry_run and
+    then exhausted its attempts was stamped complete by the claim scan and
+    reported to nobody, leaving the PR's pending status standing forever.
+    The scan now reports the outcome and the worker posts a success status
+    once (no failure status) without spawning a takeover."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    if result_kind == "posted":
+        assert store.save_review_result(
+            job.job_id, "marker-516", {"comments": []}, state="ready"
+        )
+        assert store.begin_review_post(job.job_id, "marker-516")
+        assert store.mark_review_posted(job.job_id, "marker-516", 42)
+    else:
+        assert store.save_review_result(
+            job.job_id, "marker-516", {"comments": []}, state="dry_run"
+        )
+    with sqlite3.connect(store.path) as conn:
+        conn.execute(
+            "UPDATE review_jobs SET state = 'processing', attempt_count = 5, "
+            "lease_until = 1.0 WHERE job_id = ?",
+            (job.job_id,),
+        )
+        conn.commit()
+    github = StatusGitHub()
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        lease_seconds=1.0,
+        dry_run=False,
+        takeover_ramp_s=0,
+    )
+    assert worker.run_once(worker_id="test", now=time.time() + 100) is None
+    expected = ("owner/repo", "a" * 40, 3, "success", expected_description)
+    assert github.statuses == [expected]
+    with sqlite3.connect(store.path) as conn:
+        job_state = conn.execute(
+            "SELECT state FROM review_jobs WHERE job_id = ?", (job.job_id,)
+        ).fetchone()[0]
+        takeovers = conn.execute(
+            "SELECT COUNT(*) FROM webhook_deliveries WHERE delivery_id LIKE 'takeover:%'"
+        ).fetchone()[0]
+    assert job_state == "complete"
+    assert takeovers == 0
+    # A later scan never re-posts: the completed job is terminal.
+    assert worker.run_once(worker_id="test", now=time.time() + 200) is None
+    assert github.statuses == [expected]
+
+
 def test_repeated_429_rearms_do_not_exhaust_attempts_513(tmp_path, monkeypatch):
     """Regression #513: five respected 429 deferrals used to consume all
     five job attempts and dead-letter the ready review. A 429 rearm must
