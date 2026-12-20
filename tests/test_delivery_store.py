@@ -2624,6 +2624,41 @@ def test_command_and_feedback_timestamps_must_be_finite_258(tmp_path):
     assert store.pending_commands(now=1002.0) == []
 
 
+def test_store_positive_ints_reject_beyond_int64_266(tmp_path):
+    """Regression #266: ids/counts/limits >= 2**63 reached SQLite and
+    raised raw OverflowError instead of ValueError."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    huge = 2**63
+    with pytest.raises(ValueError, match="limit"):
+        store.pending_commands(limit=huge)
+    with pytest.raises(ValueError, match="limit"):
+        store.recent_jobs(limit=huge)
+    with pytest.raises(ValueError, match="comments_limit"):
+        store.recent_jobs(limit=5, comments_limit=huge)
+    with pytest.raises(ValueError, match="min_total"):
+        store.feedback_memory("owner/repo", min_total=huge)
+    with pytest.raises(ValueError, match="limit"):
+        store.feedback_memory("owner/repo", limit=huge)
+    with pytest.raises(ValueError, match="comment_id"):
+        store.record_feedback(
+            repo="owner/repo",
+            number=1,
+            comment_id=huge,
+            sentiment="positive",
+            reaction_count=1,
+        )
+    with pytest.raises(ValueError, match="reaction_count"):
+        store.record_feedback(
+            repo="owner/repo",
+            number=1,
+            comment_id=1,
+            sentiment="positive",
+            reaction_count=huge,
+        )
+    # Largest valid int64 still works.
+    assert store.pending_commands(limit=2**63 - 1) == []
+
+
 def test_only_proven_unsent_attempt_can_release_reservation(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     job = _enqueue(store)
