@@ -342,6 +342,39 @@ def test_fetch_diff_builds_expected_git_args():
     ]
 
 
+def test_fetch_diff_rejects_leading_dash_base_570():
+    """Regression #570: a base starting with '-' would be parsed by git
+    as an option (e.g. --base=--output=FILE diverts the diff to a file
+    and the CLI reports 'No changes to review.' exit 0). fetch_diff must
+    refuse it before spawning git."""
+    calls = []
+
+    def runner(args, **kwargs):
+        calls.append(args)
+        return _FakeResult(stdout=SAMPLE_DIFF)
+
+    with pytest.raises(RuntimeError, match="must not start with"):
+        cli.fetch_diff(base="--output=pwned", runner=runner)
+    assert calls == []
+
+
+def test_main_rejects_leading_dash_base_570(monkeypatch, capsys):
+    """Regression #570 twin: the CLI rejects a leading-dash --base with
+    a clean parser error instead of running git diff."""
+    import subprocess as _sp
+
+    def _run_should_not_happen(*args, **kwargs):
+        raise AssertionError("git must not be invoked for a leading-dash base")
+
+    monkeypatch.setattr(_sp, "run", _run_should_not_happen)
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--base=--output=pwned"])
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "--base" in err
+    assert "must not start with" in err
+
+
 def test_fetch_diff_unborn_head_diffs_against_empty_tree():
     """Regression #694: in a repo with no commits, `git diff HEAD`
     errors ('unknown revision') — the default surface must fall

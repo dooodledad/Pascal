@@ -455,6 +455,12 @@ def fetch_diff(
     if base is not None and not base.strip():
         raise ValueError("base must not be empty")
     if base:
+        if base.startswith("-"):
+            # #570: a leading-dash base is parsed by git as an option
+            # (e.g. --output=FILE diverts the diff and the CLI sees an
+            # empty stdout, reporting a false-clean "No changes to
+            # review." exit 0). Refuse it before spawning git.
+            raise RuntimeError(f"invalid diff base {base!r}: must not start with '-'")
         args = [
             "git",
             "diff",
@@ -1230,6 +1236,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.base is not None and not args.base.strip():
         parser.error("--base requires a non-empty ref")
 
+    if args.base is not None and args.base.startswith("-"):
+        # #570: reject a leading-dash --base up front rather than letting
+        # git parse it as an option (see fetch_diff).
+        parser.error("--base must not start with '-'")
     if args.fix and (args.staged or args.base):
         parser.error(
             "--fix requires the default working-tree diff (cannot combine with --staged/--base)"
