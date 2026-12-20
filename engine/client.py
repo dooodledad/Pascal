@@ -1195,8 +1195,34 @@ def _call_budgeted_route(
 
     try:
         response = client.chat.completions.create(**kwargs, timeout=settings.timeout_s)
-        choice = response.choices[0]
-        content = _normalize_message_content(choice.message.content)
+        try:
+            choice = response.choices[0]
+            raw_content = choice.message.content
+        except (IndexError, KeyError, TypeError, AttributeError) as exc:
+            # #278: a malformed 200 shape used to escape before
+            # record_response and fall into the generic "may be billed"
+            # handler, retaining a reservation with no recoverable response
+            # identity. The request was billed, so settle at the reservation
+            # bound with an invalid attestation.
+            unsettled_details = {
+                "requested_model": model,
+                "requested_provider": slug,
+                "route_index": route_index,
+                "base_url": route.base_url,
+                "request_fingerprint": request_fingerprint,
+                "error": _safe_provider_error_context(exc),
+                "cost_basis": RESERVATION_MAXIMUM_COST_BASIS,
+                "actual_cost_usd": str(maximum_charge),
+                "attestation_valid": False,
+                "usage_error": "malformed provider response shape",
+            }
+            budget.settle(attempt_id, maximum_charge, details=unsettled_details)
+            raise SpendAttemptUnsettled(
+                "provider response has a malformed shape; spend settled at the "
+                "reservation bound and the review is refused",
+                recoverable=False,
+            ) from None
+        content = _normalize_message_content(raw_content)
         if content is None:
             # #279: a non-text message shape is a provider error. The
             # request may have been billed, so settle at the reservation

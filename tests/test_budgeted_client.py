@@ -7637,3 +7637,43 @@ def test_chat_does_not_fall_back_on_store_unresolved_spend_attempt_1372(
     assert excinfo.value.recoverable is False
     assert len(reserve_calls) == 1
     monkeypatch.setattr(store, "reserve_attempt", real_reserve)
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda r: setattr(r, "choices", []),
+        lambda r: setattr(r, "choices", None),
+        lambda r: setattr(r.choices[0], "message", None),
+    ],
+    ids=["empty-choices", "none-choices", "none-message"],
+)
+def test_budgeted_chat_malformed_response_settles_at_bound_278(
+    tmp_path, monkeypatch, mutate
+):
+    """Regression #278: a malformed 200 response shape (empty choices,
+    missing message) used to escape extraction before
+    record_response and retain a reservation with no recoverable identity,
+    wedging the job forever."""
+    response = _openrouter_inline_response()
+    mutate(response)
+    store, job, budget, settings, sent = _openrouter_harness(
+        monkeypatch,
+        tmp_path,
+        generation_stats=_unavailable_generation_record,
+        response=response,
+    )
+
+    with pytest.raises(SpendAttemptUnsettled, match="malformed shape"):
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], settings, "v5", budget=budget
+        )
+    assert sent["calls"] == 1
+    attempt = store.spend_attempts(job.job_id)[-1]
+    assert attempt["state"] == "settled"
+    assert attempt["details"]["attestation_valid"] is False
+    assert attempt["details"]["cost_basis"] == client_mod.RESERVATION_MAXIMUM_COST_BASIS
+    assert store.spend_state(job.job_id)["reserved_usd"] == "0"
+    # The job is not wedged: a fresh attempt reserves and settles normally.
+    assert budget.reserve("attempt-after", Decimal("0.001200")) is True
+    assert budget.settle("attempt-after", Decimal("0"), details={"x": "ok"}) is True
