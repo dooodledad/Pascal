@@ -1564,6 +1564,70 @@ def test_slow_drip_bodies_are_closed_at_total_deadline(tmp_path, monkeypatch):
         server.server_close()
 
 
+def test_server_level_gitlab_dispatch_on_shared_webhook_path_324(tmp_path):
+    """Regression #324: server-level GitLab dispatch (platform='gitlab'
+    through create_server) was untested and the shared webhook URL path
+    was undocumented. GitLab posts to the same /github/webhook path;
+    /gitlab/webhook is 404."""
+    from pathlib import Path
+
+    store = DeliveryStore(tmp_path / "gitlab.sqlite3")
+    server, _thread = _serve(store, SECRET, platform="gitlab")
+    payload = {
+        "object_kind": "merge_request",
+        "project": {"id": 42, "path_with_namespace": "group/proj"},
+        "object_attributes": {
+            "iid": 7,
+            "action": "open",
+            "draft": False,
+            "work_in_progress": False,
+            "diff_refs": {"head_sha": "a" * 40, "base_sha": "b" * 40},
+        },
+    }
+    body = json.dumps(payload).encode()
+
+    def post(path, token):
+        connection = http.client.HTTPConnection(
+            "127.0.0.1", server.server_port, timeout=5
+        )
+        connection.request(
+            "POST",
+            path,
+            body,
+            headers={
+                "X-Gitlab-Token": token,
+                "X-Gitlab-Event-UUID": "evt-324",
+                "Content-Type": "application/json",
+            },
+        )
+        response = connection.getresponse()
+        parsed = json.loads(response.read())
+        status = response.status
+        connection.close()
+        return status, parsed
+
+    try:
+        assert post("/gitlab/webhook", SECRET) == (404, {"status": "not_found"})
+        assert post("/github/webhook", "wrong") == (401, {"status": "invalid_token"})
+        assert post("/github/webhook", SECRET) == (202, {"status": "queued"})
+        claim = store.claim_next(worker_id="w")
+        assert claim is not None
+        assert (claim.repo, claim.number, claim.head_sha, claim.installation_id) == (
+            "group/proj",
+            7,
+            "a" * 40,
+            42,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    readme = (Path(__file__).resolve().parent.parent / "README.md").read_text()
+    section = readme.split("### GitLab mode", 1)[1].split("\n### ", 1)[0]
+    assert "/github/webhook" in section
+    assert "/gitlab/webhook" in section
+
+
 def test_watchdog_killed_connection_logs_one_line_no_traceback(
     tmp_path, monkeypatch, capsys
 ):
