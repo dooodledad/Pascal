@@ -134,9 +134,25 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error creating output directory {out_dir}: {exc}", file=sys.stderr)
         return 1
     written: set[Path] = set()
+    resolved_out = out_dir.resolve()
     try:
         for cluster in clusters:
             target = out_dir / _slug(cluster)
+            # #316: never write through a planted symlink or any path
+            # escaping the resolved output dir — skip and warn instead.
+            try:
+                resolved_target = None if target.is_symlink() else target.resolve()
+            except (OSError, RuntimeError):
+                resolved_target = None
+            if resolved_target is None or not resolved_target.is_relative_to(
+                resolved_out
+            ):
+                print(
+                    f"Warning: skipping draft {target.name}: target is a "
+                    f"symlink or escapes {out_dir}",
+                    file=sys.stderr,
+                )
+                continue
             if target in written:
                 # #1430: never silently lose a cluster by overwriting a
                 # draft written earlier in this same run.
@@ -153,7 +169,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error writing draft rule: {exc}", file=sys.stderr)
         return 1
     summary = (
-        f"wrote {len(clusters)} draft rule(s) to {out_dir} "
+        f"wrote {len(written)} draft rule(s) to {out_dir} "
         "(review and move under .pascal/rules/ to enable; never auto-enabled)"
     )
     if truncated:

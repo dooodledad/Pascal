@@ -382,3 +382,36 @@ def test_finding_clusters_tolerates_corrupt_created_at_1387(tmp_path):
     assert len(clusters) == 1
     assert isinstance(clusters[0]["last_seen"], float)
     assert clusters[0]["occurrences"] == 3
+
+
+def test_draft_rules_refuses_symlink_escape_from_out_dir_316(
+    tmp_path, capsys, monkeypatch
+):
+    """Regression #316: a pre-planted symlink in the output dir made
+    target.write_text follow it and overwrite a file outside --out-dir.
+    Resolve the target against the resolved out-dir and skip+warn when
+    containment fails."""
+    db_path = _seed(tmp_path)
+    out_dir = tmp_path / "drafts"
+    out_dir.mkdir()
+    victim_dir = tmp_path / "victim"
+    victim_dir.mkdir()
+    victim = victim_dir / "important.md"
+    victim.write_text("ORIGINAL")
+    monkeypatch.setattr(draft_rules, "_slug", lambda cluster: "evil.md")
+    (out_dir / "evil.md").symlink_to(victim)
+    rc = draft_rules.main(
+        [
+            "--db",
+            str(db_path),
+            "--repo",
+            "owner/repo",
+            "--out-dir",
+            str(out_dir),
+        ]
+    )
+    assert rc == 0
+    assert victim.read_text() == "ORIGINAL"
+    err = capsys.readouterr().err
+    assert "skipp" in err.lower() or "symlink" in err.lower()
+    assert "evil.md" in err
