@@ -590,6 +590,25 @@ def test_missing_title_findings_do_not_collapse_or_forge_agreement():
     assert filter_expert_agreement([e, f], min_experts=2) == [e]
 
 
+def test_changed_right_lines_respects_hunk_new_side_count_448():
+    """Regression #448: trust only added lines inside the hunk's declared
+    new-side range; overrunning lines are not authorized, count 0 means
+    none, line 0 is malformed, and omitted count defaults to 1."""
+    assert changed_right_lines("@@ -1,1 +10,1 @@\n+one\n+two\n+three\n") == {10}
+    assert changed_right_lines("@@ -1,1 +10,0 @@\n+one\n") == set()
+    assert changed_right_lines("@@ -1,1 +0,1 @@\n+one\n") == set()
+    assert changed_right_lines("@@ -1,1 +1 @@\n+one\n+two\n") == {1}
+    # Context and additions consume the new-side count; deletions do not.
+    assert changed_right_lines("@@ -1,1 +5,1 @@\n-old\n+new\n+extra\n") == {5}
+    assert changed_right_lines("@@ -1,2 +5,2 @@\n-old\n ctx\n+new\n+extra\n") == {6}
+
+
+def test_changed_right_lines_combined_respects_new_side_count_448():
+    assert changed_right_lines("@@@ -1,1 -1,1 +10,1 @@@\n++one\n++two\n") == {10}
+    assert changed_right_lines("@@@ -1,1 -1,1 +10,0 @@@\n++one\n") == set()
+    assert changed_right_lines("@@@ -1,1 -1,1 +0,1 @@@\n++one\n") == set()
+
+
 def test_changed_right_lines_huge_hunk_start_fails_closed():
     """Regression #1239: a >4300-digit hunk start raised ValueError
     from int() on the added-line gate's critical path. An
