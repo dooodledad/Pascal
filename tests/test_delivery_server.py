@@ -2700,3 +2700,38 @@ def test_main_out_of_range_port_keeps_accurate_message_1310(tmp_path, monkeypatc
     with pytest.raises(SystemExit) as excinfo:
         server_module.main()
     assert str(excinfo.value) == "GITHUB_WEBHOOK_PORT must be an integer"
+
+
+def test_do_get_malformed_absolute_form_target_returns_400_555(tmp_path):
+    """Regression #555: a malformed absolute-form request-target makes
+    urlparse raise Invalid IPv6 URL before dispatch; do_GET must answer a
+    structured 400 instead of letting the exception drop the connection
+    with zero bytes (and must not take /healthz down with it)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+        with socket.create_connection(("127.0.0.1", server.server_port)) as sock:
+            sock.sendall(b"GET http://[::1/api/status HTTP/1.1\r\nHost: x\r\n\r\n")
+            sock.settimeout(5)
+            data = b""
+            while True:
+                try:
+                    chunk = sock.recv(4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                data += chunk
+        assert data, "server dropped the connection with no response"
+        head, _, body = data.partition(b"\r\n\r\n")
+        assert b"400" in head.split(b"\r\n")[0], data
+        assert json.loads(body) == {"status": "invalid_path"}
+        # A valid request on the same server still works.
+        with socket.create_connection(("127.0.0.1", server.server_port)) as sock:
+            sock.sendall(b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")
+            sock.settimeout(5)
+            ok = sock.recv(4096)
+        assert b"200" in ok.split(b"\r\n")[0], ok
+    finally:
+        server.shutdown()
+        server.server_close()
