@@ -1946,3 +1946,54 @@ def test_build_payload_files_non_iterable_container_returns_empty():
     assert build_payload_files(None) == []
     # Strings are iterable but not a file list; treat like the siblings.
     assert build_payload_files("abc") == []
+
+
+def test_prompt_category_vocabularies_are_one_canonical_set_405():
+    """Regression #405: prompt category vocabularies disagreed — V11/V12
+    examples emitted 'testing' while their enums offered 'test', V10
+    bullets listed maintainability but its enum forbade it, and expert
+    templates hard-coded their own specialty in the output category.
+    One canonical tuple now drives every enum, every example category is
+    a member of it, and every expert template emits the full enum with
+    the specialty-unless-cross-category rule."""
+    import re
+
+    import engine.prompt as prompt
+
+    categories = getattr(prompt, "PROMPT_CATEGORIES", None)
+    assert isinstance(categories, tuple) and categories
+    assert len(set(categories)) == len(categories)
+    assert "testing" in categories and "test" not in categories
+    assert "maintainability" in categories
+    enum = getattr(prompt, "PROMPT_CATEGORY_ENUM", None)
+    assert enum == "|".join(categories)
+
+    system_names = [
+        name for name in vars(prompt) if name == "SYSTEM" or name.startswith("SYSTEM_V")
+    ]
+    assert len(system_names) >= 10
+    category_value = re.compile(r'"category": "([^"]+)"')
+    for name in system_names:
+        text = getattr(prompt, name)
+        assert isinstance(text, str)
+        values = category_value.findall(text)
+        assert values, f"{name} has no category schema"
+        # Every output schema enum equals the canonical enum exactly.
+        enums = [v for v in values if "|" in v]
+        assert enums, f"{name} has no category enum"
+        assert all(e == enum for e in enums), (name, enums)
+        # Every worked example category is a real canonical category.
+        for value in values:
+            if "|" not in value:
+                assert value in categories, (name, value)
+
+    assert len(prompt.EXPERT_SYSTEMS) == len(prompt.EXPERT_CATEGORIES)
+    for expert, text in prompt.EXPERT_SYSTEMS.items():
+        values = category_value.findall(text)
+        enums = [v for v in values if "|" in v]
+        assert enums and all(e == enum for e in enums), (expert, enums)
+        assert "use your specialty" in text.lower()
+        assert "cross-category" in text.lower()
+        for value in values:
+            if "|" not in value:
+                assert value in categories, (expert, value)
