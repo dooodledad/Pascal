@@ -3847,6 +3847,96 @@ class DeliveryStore:
         finally:
             conn.close()
 
+    @staticmethod
+    def _cap_totals(conn: sqlite3.Connection, cap_id: str) -> dict:
+        """Aggregate shared-cap usage in one SQL query (#188).
+
+        Fetching every attempt under a growing shared cap into Python
+        under BEGIN IMMEDIATE stalled enqueue_review behind the write
+        lock. SQLite aggregates the rows instead and the result is
+        quantized back to the maximum stored decimal scale so totals and
+        spend_cap_state formatting match Decimal addition; corrupt
+        stored money text fails closed with SpendError.
+        """
+
+        def corrupt(col: str) -> str:
+            return (
+                f"(typeof({col}) <> 'text' OR {col} = '' "
+                f"OR {col} GLOB '*[^0-9.]*' "
+                f"OR (length({col}) - length(replace({col}, '.', ''))) > 1 "
+                f"OR {col} LIKE '.%' OR {col} LIKE '%.' "
+                f"OR CAST({col} AS REAL) >= 1e308)"
+            )
+
+        def scale(col: str) -> str:
+            return (
+                f"CASE WHEN instr({col}, '.') > 0 "
+                f"THEN length({col}) - instr({col}, '.') ELSE 0 END"
+            )
+
+        charged_states = "a.state IN ('settled', 'breach')"
+        columns = "a.state AS state, a.reserved_usd AS reserved_usd, "
+        columns += "a.actual_usd AS actual_usd"
+        direct = (
+            f"SELECT {columns} FROM spend_attempts a JOIN review_spend_caps j "
+            "ON j.job_id = a.job_id WHERE j.cap_id = ?"
+        )
+        # Jobs bound only through a benchmark experiment mapped to the cap
+        # count too; a job carrying both bindings is counted once (#182).
+        benchmark = (
+            f"SELECT {columns} FROM spend_attempts a "
+            "JOIN review_budgets r ON r.job_id = a.job_id "
+            "JOIN benchmark_spend_experiment_caps b "
+            "ON b.experiment_id = r.benchmark_experiment_id "
+            "WHERE b.spend_cap_id = ? AND r.job_id NOT IN "
+            "(SELECT job_id FROM review_spend_caps WHERE cap_id = ?)"
+        )
+        source, params = f"{direct} UNION ALL {benchmark}", (cap_id,) * 3
+        try:
+            conn.execute(f"{source} LIMIT 0", params)
+        except sqlite3.OperationalError:
+            source, params = direct, (cap_id,)
+        row = conn.execute(
+            "SELECT "
+            f"printf('%.30f', COALESCE(SUM(CASE WHEN {charged_states} "
+            "THEN CAST(a.actual_usd AS REAL) ELSE 0 END), 0)), "
+            f"COALESCE(MAX(CASE WHEN {charged_states} AND {corrupt('a.actual_usd')} "
+            "THEN 1 ELSE 0 END), 0), "
+            f"COALESCE(MAX(CASE WHEN {charged_states} THEN {scale('a.actual_usd')} "
+            "ELSE 0 END), 0), "
+            "printf('%.30f', COALESCE(SUM(CASE WHEN a.state = 'reserved' "
+            "THEN CAST(a.reserved_usd AS REAL) ELSE 0 END), 0)), "
+            "COALESCE(MAX(CASE WHEN a.state = 'reserved' AND "
+            f"{corrupt('a.reserved_usd')} THEN 1 ELSE 0 END), 0), "
+            f"COALESCE(MAX(CASE WHEN a.state = 'reserved' THEN "
+            f"{scale('a.reserved_usd')} ELSE 0 END), 0), "
+            "COALESCE(SUM(CASE WHEN a.state = 'breach' THEN 1 ELSE 0 END), 0) "
+            f"FROM ({source}) a",
+            params,
+        ).fetchone()
+        (
+            charged_text,
+            charged_corrupt,
+            charged_scale,
+            reserved_text,
+            reserved_corrupt,
+            reserved_scale,
+            breaches,
+        ) = row
+        if charged_corrupt or reserved_corrupt:
+            raise SpendError("stored spend amount is not canonical money text")
+
+        def exact(text: str, scale_n: int) -> Decimal:
+            whole, _, frac = text.partition(".")
+            frac = (frac + "0" * scale_n)[:scale_n]
+            return Decimal(f"{whole}.{frac}" if scale_n else whole)
+
+        return {
+            "charged": exact(charged_text, charged_scale),
+            "reserved": exact(reserved_text, reserved_scale),
+            "breach": bool(breaches),
+        }
+
     def reserve_attempt(
         self,
         job_id: str,
@@ -4011,17 +4101,10 @@ class DeliveryStore:
             for cap in caps:
                 if cap[2] != "open":
                     raise BudgetExceeded("shared spend cap is closed")
-                cap_rows = self._cap_attempt_rows(conn, cap[0])
-                if any(state == "breach" for state, _, _ in cap_rows):
+                totals = self._cap_totals(conn, cap[0])
+                if totals["breach"]:
                     raise BudgetExceeded("shared spend cap has a settled overrun")
-                cap_used = sum(
-                    (
-                        _finite_money_text(reserved if state == "reserved" else actual)
-                        for state, reserved, actual in cap_rows
-                        if state in {"reserved", "settled"}
-                    ),
-                    Decimal("0"),
-                )
+                cap_used = totals["charged"] + totals["reserved"]
                 if cap_used + amount > _finite_money_text(cap[1]):
                     raise BudgetExceeded(
                         "attempt reservation exceeds remaining shared spend cap"
@@ -4360,34 +4443,17 @@ class DeliveryStore:
             ).fetchone()
             if cap is None:
                 raise KeyError(f"unknown shared spend cap {cap_id!r}")
-            rows = self._cap_attempt_rows(conn, cap_id)
+            totals = self._cap_totals(conn, cap_id)
         finally:
             conn.close()
-        charged = sum(
-            (
-                _finite_money_text(actual)
-                for state, _, actual in rows
-                if state in {"settled", "breach"} and actual is not None
-            ),
-            Decimal("0"),
-        )
-        reserved = sum(
-            (
-                _finite_money_text(amount)
-                for state, amount, _ in rows
-                if state == "reserved"
-            ),
-            Decimal("0"),
-        )
+        charged = totals["charged"]
+        reserved = totals["reserved"]
         limit = _finite_money_text(cap[0])
         return {
             "limit_usd": cap[0],
             "charged_usd": _money_text(charged),
             "reserved_usd": _money_text(reserved),
-            "blocked": (
-                any(state == "breach" for state, _, _ in rows)
-                or charged + reserved >= limit
-            ),
+            "blocked": totals["breach"] or charged + reserved >= limit,
             "closed": cap[1] == "closed",
         }
 
