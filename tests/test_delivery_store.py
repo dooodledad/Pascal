@@ -2391,6 +2391,54 @@ def test_response_identity_is_durable_before_cost_settlement(tmp_path):
         )
 
 
+def test_record_attempt_response_cannot_overwrite_reserved_fingerprint_259(tmp_path):
+    """Regression #259: the first record_attempt_response call merged
+    details unchecked, overwriting the reserved request_fingerprint and
+    accepting conflicting replays unless generation_id was already set."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store, delivery_id="d-259", digest="d" * 64)
+    store.set_review_budget(job.job_id, "0.50")
+    fp_a, fp_b = "a" * 64, "b" * 64
+    assert (
+        store.reserve_attempt(job.job_id, "attempt-1", "0.20", request_fingerprint=fp_a)
+        is True
+    )
+    with pytest.raises(SpendSettlementConflict, match="identity changed"):
+        store.record_attempt_response(
+            job.job_id,
+            "attempt-1",
+            {
+                "request_fingerprint": fp_b,
+                "generation_id": "g1",
+                "response_content": "ANS",
+                "attestation_valid": True,
+            },
+        )
+    details = store.spend_attempts(job.job_id)[0]["details"]
+    assert details == {"request_fingerprint": fp_a}
+
+    good = {
+        "request_fingerprint": fp_a,
+        "generation_id": "g1",
+        "response_content": "ANS",
+        "attestation_valid": True,
+    }
+    assert store.record_attempt_response(job.job_id, "attempt-1", good) is True
+    assert store.record_attempt_response(job.job_id, "attempt-1", good) is False
+    assert (
+        store.settle_attempt(job.job_id, "attempt-1", "0.05", details={"model": "m"})
+        is True
+    )
+
+    # Watermark merge is also guarded without generation_id: replaying the
+    # same details is idempotent, changing an existing key is refused.
+    assert store.reserve_attempt(job.job_id, "attempt-2", "0.10") is True
+    assert store.record_attempt_response(job.job_id, "attempt-2", {"foo": 1}) is True
+    assert store.record_attempt_response(job.job_id, "attempt-2", {"foo": 1}) is False
+    with pytest.raises(SpendSettlementConflict, match="identity changed"):
+        store.record_attempt_response(job.job_id, "attempt-2", {"foo": 2})
+
+
 def test_review_result_and_post_claim_are_durable_and_single_writer(tmp_path):
     path = tmp_path / "delivery.sqlite3"
     store = DeliveryStore(path)
