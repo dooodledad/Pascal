@@ -456,6 +456,19 @@ def test_local_privacy_claims_qualify_cloud_fallbacks_1580():
     assert "keyless Kilo" in readme
 
 
+def test_ci_docker_smoke_asserts_container_healthcheck_status():
+    """Regression #505: the docker smoke job polled /healthz by hand but
+    never read Docker's own Health.Status, so a broken HEALTHCHECK shipped
+    green. It must wait for and assert healthy."""
+    import re
+
+    ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert "{{.State.Health.Status}}" in ci
+    # Bounded wait loop ending in an assertion that the status is healthy.
+    assert re.search(r"\.State\.Health\.Status.*?=\s*\"healthy\"", ci, re.S)
+    assert "reported unhealthy" in ci
+
+
 def _subprocess_attr_counts(tree: ast.AST) -> dict[str, int]:
     """Count every subprocess entry-point reference, call or not.
 

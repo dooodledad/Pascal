@@ -66,6 +66,22 @@ jobs:
           done
           test "$(docker inspect -f '{{.Config.User}}' "$cid")" = "pascal"
           curl -fsS --max-time 5 --noproxy "127.0.0.1" http://127.0.0.1:8765/healthz
+          # The hand-rolled curl above can pass while the image HEALTHCHECK
+          # itself is broken (#505): assert Docker's own health status
+          # reaches "healthy" too. Interval 30s + start-period 5s + retries 3
+          # means up to ~2 min; poll bounded within the job's 15 min timeout.
+          for i in $(seq 1 60); do
+            status=$(docker inspect -f '{{.State.Health.Status}}' "$cid")
+            if [ "$status" = "healthy" ]; then
+              break
+            fi
+            if [ "$status" = "unhealthy" ]; then
+              echo "container HEALTHCHECK reported unhealthy" >&2
+              exit 1
+            fi
+            sleep 2
+          done
+          test "$(docker inspect -f '{{.State.Health.Status}}' "$cid")" = "healthy"
 
   test:
     runs-on: ubuntu-latest
