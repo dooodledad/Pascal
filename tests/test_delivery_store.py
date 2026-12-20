@@ -2514,12 +2514,17 @@ def test_prune_retention_deletes_only_stale_terminal_rows(tmp_path):
     assert live.job_id  # live job exists; its delivery row is the one kept
 
     pruned = store.prune_retention(max_age_seconds=30 * day, now=now)
-    assert pruned == {"webhook_deliveries": 1, "pascal_commands": 1}
+    assert pruned == {
+        "webhook_deliveries": 1,
+        "pascal_commands": 1,
+        "worker_heartbeats": 0,
+    }
     assert _counts(store) == {"webhook_deliveries": 2, "pascal_commands": 2}
     # Nothing left to prune on a second sweep.
     assert store.prune_retention(max_age_seconds=30 * day, now=now) == {
         "webhook_deliveries": 0,
         "pascal_commands": 0,
+        "worker_heartbeats": 0,
     }
     # Audit surfaces untouched.
     conn = sqlite3.connect(store.path)
@@ -2628,6 +2633,71 @@ def test_worker_heartbeat_never_regresses_795(tmp_path):
     store.record_worker_heartbeat("worker-1", now=1005.0)
     store.record_worker_heartbeat("worker-1", now=1000.0)
     assert store.worker_liveness(now=1005.0)["worker_last_seen_at"] == 1005.0
+
+
+def test_worker_heartbeat_future_tick_does_not_immortalize_liveness_672(tmp_path):
+    """Regression #672: worker_liveness took MAX(last_seen) at face
+    value, so one far-future tick (or a backward clock step) read
+    worker_alive=True with negative age indefinitely. Future-dated
+    rows are ignored; a stale valid row still determines liveness."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    real_now = time.time()
+    store.record_worker_heartbeat("w-future", now=real_now + 10 * 365 * 86400)
+    live = store.worker_liveness(now=real_now)
+    assert live["worker_alive"] is False
+    assert live["worker_last_seen_at"] is None
+    assert live["worker_last_seen_age_s"] is None
+    # A stale valid row is not rescued by a future one.
+    store.record_worker_heartbeat("w-valid", now=1000.0)
+    live = store.worker_liveness(now=5000.0)
+    assert live["worker_alive"] is False
+    assert live["worker_last_seen_at"] == 1000.0
+    assert live["worker_last_seen_age_s"] == pytest.approx(4000.0)
+
+
+def test_worker_heartbeat_rejects_bool_str_and_bad_ids_672(tmp_path):
+    """Regression #672: bool/str `now` coerced through float() and
+    padded/newline/oversized worker ids stored verbatim as distinct
+    rows. Validate timestamps as real numbers and normalize/bound ids."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    for bad_now in (True, False, "1000", float("nan"), 10**400):
+        with pytest.raises(ValueError):
+            store.record_worker_heartbeat("w", now=bad_now)
+    with pytest.raises(ValueError):
+        store.worker_liveness(now=True)
+    with pytest.raises(ValueError):
+        store.worker_liveness(now="1000")
+    for bad_id in ("", "   ", "with\nnewline", "x" * 100_000):
+        with pytest.raises(ValueError):
+            store.record_worker_heartbeat(bad_id, now=1000.0)
+    store.record_worker_heartbeat("  padded  ", now=1000.0)
+    store.record_worker_heartbeat("padded", now=1010.0)
+    conn = sqlite3.connect(store.path)
+    try:
+        rows = conn.execute(
+            "SELECT worker_id, last_seen FROM worker_heartbeats"
+        ).fetchall()
+    finally:
+        conn.close()
+    assert rows == [("padded", 1010.0)]
+
+
+def test_prune_retention_prunes_worker_heartbeats_672(tmp_path):
+    """Regression #672: worker_heartbeats accumulated forever.
+    prune_retention deletes rows older than the liveness staleness
+    threshold and future-dated rows, keeping fresh ticks."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    store.record_worker_heartbeat("old", now=1000.0)
+    store.record_worker_heartbeat("fresh", now=5000.0)
+    store.record_worker_heartbeat("future", now=9999.0)
+    pruned = store.prune_retention(max_age_seconds=0, now=5000.0)
+    assert pruned["worker_heartbeats"] == 2
+    conn = sqlite3.connect(store.path)
+    try:
+        rows = conn.execute("SELECT worker_id FROM worker_heartbeats").fetchall()
+    finally:
+        conn.close()
+    assert rows == [("fresh",)]
 
 
 def test_renew_command_claim_rejects_non_finite_now_1546(tmp_path):

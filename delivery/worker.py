@@ -1212,7 +1212,11 @@ class DeliveryWorker:
             logger.warning("ledger retention sweep failed: %s", exc)
             return
         self._last_retention_at = now
-        if pruned["webhook_deliveries"] or pruned["pascal_commands"]:
+        if (
+            pruned["webhook_deliveries"]
+            or pruned["pascal_commands"]
+            or pruned.get("worker_heartbeats")
+        ):
             logger.info("ledger retention pruned %s", pruned)
 
     def _maybe_reconcile(self, now: float) -> None:
