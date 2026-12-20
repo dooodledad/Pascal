@@ -1198,10 +1198,20 @@ class DeliveryWorker:
         """
         if self.retention_days is None:
             return
-        if (
-            self._last_retention_at is not None
-            and now - self._last_retention_at < _RETENTION_INTERVAL_S
-        ):
+        # #476: the throttle timestamp is persisted in the store so a fresh
+        # process (`worker --once` cron invocations) honours the last sweep;
+        # the in-memory copy still guards if the timestamp write failed.
+        try:
+            persisted = self.store.retention_last_swept()
+        except Exception as exc:  # noqa: BLE001 — sweep must not block the drain
+            logger.warning("ledger retention throttle check failed: %s", exc)
+            persisted = None
+        last = max(
+            (t for t in (self._last_retention_at, persisted) if t is not None),
+            default=None,
+        )
+        if last is not None and now - last < _RETENTION_INTERVAL_S:
+            self._last_retention_at = last
             return
         try:
             pruned = self.store.prune_retention(
@@ -1211,6 +1221,10 @@ class DeliveryWorker:
             logger.warning("ledger retention sweep failed: %s", exc)
             return
         self._last_retention_at = now
+        try:
+            self.store.record_retention_sweep(now)
+        except Exception as exc:  # noqa: BLE001 — sweep must not block the drain
+            logger.warning("ledger retention sweep timestamp write failed: %s", exc)
         if pruned["webhook_deliveries"] or pruned["pascal_commands"]:
             logger.info("ledger retention pruned %s", pruned)
 

@@ -650,6 +650,10 @@ CREATE TABLE IF NOT EXISTS worker_heartbeats (
     worker_id TEXT PRIMARY KEY,
     last_seen REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS retention_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    last_swept_at REAL NOT NULL
+);
 """
 
 
@@ -4270,6 +4274,45 @@ class DeliveryStore:
             )
             conn.commit()
             return cursor.rowcount > 0
+
+    def retention_last_swept(self) -> float | None:
+        """Last successful retention sweep time, or None if never swept (#476).
+
+        Persisted in the store so the worker's hourly throttle holds across
+        processes (e.g. `worker --once` cron invocations), not just within
+        one long-lived process. A corrupt/non-finite stored value reads as
+        None so a sweep can repair the row.
+        """
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT last_swept_at FROM retention_state WHERE id = 1"
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            value = _to_float(row[0])
+        except (TypeError, ValueError):
+            return None
+        return value if _is_finite(value) else None
+
+    def record_retention_sweep(self, now: float | None = None) -> None:
+        """Persist a successful retention sweep time (#476).
+
+        Monotonic: a wall-clock step backward never shortens the throttle
+        interval (MAX keeps the later timestamp).
+        """
+        self._ensure_writable()
+        current = time.time() if now is None else _to_float(now)
+        if isinstance(now, bool) or not _is_finite(current):
+            raise ValueError("retention sweep time must be finite")
+        with closing(self._connect()) as conn:
+            conn.execute(
+                "INSERT INTO retention_state (id, last_swept_at) VALUES (1, ?) "
+                "ON CONFLICT(id) DO UPDATE SET "
+                "last_swept_at = MAX(last_swept_at, excluded.last_swept_at)",
+                (current,),
+            )
+            conn.commit()
 
     def prune_retention(
         self, *, max_age_seconds: float, now: float | None = None
