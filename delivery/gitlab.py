@@ -569,7 +569,11 @@ class GitLabClient:
             if note.get("system"):
                 continue
             note_id = note.get("id")
-            if not isinstance(note_id, int) or isinstance(note_id, bool):
+            if (
+                not isinstance(note_id, int)
+                or isinstance(note_id, bool)
+                or note_id <= 0
+            ):
                 continue
             author = note.get("author")
             username = author.get("username") if isinstance(author, dict) else None
@@ -711,12 +715,11 @@ class GitLabClient:
             f"/projects/{project}/merge_requests/{number}/notes",
             {"body": body},
         )
-        if (
-            not isinstance(note, dict)
-            or not isinstance(note.get("id"), int)
-            or isinstance(note.get("id"), bool)
-            or note.get("id") <= 0
-        ):
+        # #304: ids <= 0 are refused here; the worker hands this id to
+        # store.mark_review_posted outside its try, so a non-positive
+        # id used to kill the run loop with the job stuck in posting.
+        note_id = note.get("id") if isinstance(note, dict) else None
+        if isinstance(note_id, bool) or not isinstance(note_id, int) or note_id <= 0:
             raise ValueError("GitLab note response has no valid id")
         # #412: GitLab posts are not atomic (marker note, then one
         # discussion per finding, then optional approve). Attempt every
@@ -751,7 +754,7 @@ class GitLabClient:
                     first_failure = exc
         if first_failure is not None:
             raise first_failure
-        return note["id"]
+        return note_id
 
     def search_code(self, repo: str, query: str, installation_id: int) -> list[dict]:
         """Blob search in a project for #30 context (best-effort shape).
@@ -804,14 +807,10 @@ class GitLabClient:
             f"/projects/{self._project_path(repo)}/merge_requests/{number}/notes",
             {"body": body},
         )
-        if (
-            not isinstance(result, dict)
-            or not isinstance(result.get("id"), int)
-            or isinstance(result.get("id"), bool)
-            or result.get("id") <= 0
-        ):
+        note_id = result.get("id") if isinstance(result, dict) else None
+        if isinstance(note_id, bool) or not isinstance(note_id, int) or note_id <= 0:
             raise ValueError("GitLab note response has no valid id")
-        return result["id"]
+        return note_id
 
     def list_review_comments(
         self, repo: str, number: int, installation_id: int
