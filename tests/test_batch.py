@@ -1273,6 +1273,95 @@ def test_main_reconcile_failure_is_clean_error(tmp_path, monkeypatch, capsys):
     assert "Traceback" not in err
 
 
+def test_reconcile_memoizes_unchanged_claim_parses_461(tmp_path, monkeypatch, caplog):
+    """Regression #461: reconcile re-read and re-parsed the whole ledger on
+    every pass (and re-warned 410 claims forever). Unchanged claims are
+    cached by stat identity; unresolved claims are parsed once; a 410
+    claim is tombstoned, so it warns and polls only once."""
+    import logging
+
+    monkeypatch.chdir(tmp_path)
+    key_open, key_unres, key_gone = "a" * 40, "b" * 40, "c" * 40
+    open_claim = _claim_file(tmp_path, key_open, "b-open")
+    _claim_file(tmp_path, key_unres, None)
+    _claim_file(tmp_path, key_gone, "b-gone")
+    fake = _install(
+        monkeypatch,
+        [
+            _open(),
+            (410, {"error": {"message": "gone"}}),
+            _open(),
+            (410, {"error": {"message": "gone"}}),
+        ],
+    )
+
+    real_read = cache.read_regular_text
+    reads = []
+
+    def counting_read(path):
+        if path.parent.name == "batch" and path.suffix == ".json":
+            reads.append(path.name)
+        return real_read(path)
+
+    monkeypatch.setattr(cache, "read_regular_text", counting_read)
+    with caplog.at_level(logging.WARNING, logger="engine.batch"):
+        assert batch.reconcile(OR, "k") == []
+        first_reads = list(reads)
+        assert batch.reconcile(OR, "k") == []
+    # Only the first pass parsed the ledger; the second pass re-used the
+    # stat-keyed cache; only the tombstoned 410 claim changed and is re-read.
+    assert first_reads.count("b" * 40 + ".json") == 1
+    assert reads.count("b" * 40 + ".json") == 1
+    assert reads.count(f"{key_open}.json") == 1
+    assert reads.count(f"{key_gone}.json") == 2
+    # Open claim still polled once per pass; 410 claim polled and warned once.
+    assert [c[0] for c in fake.calls] == ["GET", "GET", "GET"]
+    gone_warnings = [
+        r.getMessage()
+        for r in caplog.records
+        if "b-gone results are gone (410)" in r.getMessage()
+    ]
+    assert len(gone_warnings) == 1, gone_warnings
+
+    # An in-place rewrite changes the stat identity and re-parses.
+    open_claim.write_text(
+        json.dumps({"custom_id": key_open, "batch_id": "b-open-2", "created_at": 0})
+    )
+    _install(monkeypatch, [_open()])
+    assert batch.reconcile(OR, "k") == []
+    assert reads.count(f"{key_open}.json") == 2
+
+
+def test_reconcile_retries_transient_claim_read_oserror_461(tmp_path, monkeypatch):
+    """Regression #461 review: a transient OSError on a write-once claim
+    file must not be memoized — the file's stat identity never changes,
+    so caching the sentinel made the claim permanently skippable and its
+    ready result never filed. ValueError (unparseable content) stays
+    cached."""
+    monkeypatch.chdir(tmp_path)
+    key = "d" * 40
+    _claim_file(tmp_path, key, "b-ready")
+    fake = _install(monkeypatch, [_completed(key, "ANSWER")])
+
+    real_read = cache.read_regular_text
+    state = {"failed": False}
+
+    def flaky_read(path):
+        if path.parent.name == "batch" and path.stem == key and not state["failed"]:
+            state["failed"] = True
+            return None  # what read_regular_text returns on an OSError
+        return real_read(path)
+
+    monkeypatch.setattr(cache, "read_regular_text", flaky_read)
+    # First pass: the read fails, the claim is skipped this pass.
+    assert batch.reconcile(OR, "k") == []
+    # Second pass: the read succeeds (failure was NOT memoized) and the
+    # ready result is filed.
+    assert batch.reconcile(OR, "k") == [key]
+    assert cache.read(key) == "ANSWER"
+    assert fake.calls and fake.calls[0][1] == "/batches/b-ready"
+
+
 def test_record_failure_after_submit_preserves_batch_id(tmp_path, monkeypatch, caplog):
     """Regression #657: _record failing after a successful 202 must
     not escape as a raw OSError with the batch id lost. The id is
