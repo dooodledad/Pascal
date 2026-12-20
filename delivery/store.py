@@ -4769,21 +4769,6 @@ class DeliveryStore:
         # -> False), so this conversion cannot raise here.
         since_value = float(since) if since is not None else None
         severity_re = re.compile(r"^\*\*\[(blocker|major|minor|nit)/")
-        with closing(self._connect()) as conn:
-            job_rows = conn.execute(
-                "SELECT j.repo, j.state, j.created_at, r.state, r.result_json "
-                "FROM review_jobs j LEFT JOIN review_results r ON r.job_id = j.job_id "
-                "WHERE (? IS NULL OR (j.created_at >= ? AND j.created_at <= ?)) "
-                "ORDER BY j.created_at",
-                (since_value, since_value, _now),
-            ).fetchall()
-            cost_rows = conn.execute(
-                "SELECT j.repo, j.created_at, a.actual_usd "
-                "FROM spend_attempts a JOIN review_jobs j ON j.job_id = a.job_id "
-                "WHERE a.state = 'settled' AND a.actual_usd IS NOT NULL "
-                "AND (? IS NULL OR (j.created_at >= ? AND j.created_at <= ?))",
-                (since_value, since_value, _now),
-            ).fetchall()
         repos: dict[str, dict] = {}
         daily: dict[str, dict] = {}
         findings_by_severity = {
@@ -4795,86 +4780,106 @@ class DeliveryStore:
         }
 
         jobs_by_state: dict[str, int] = {}
-        for repo_name, job_state, created_at, result_state, result_json in job_rows:
-            jobs_by_state[job_state] = jobs_by_state.get(job_state, 0) + 1
-            repo_entry = repos.setdefault(
-                repo_name,
-                {
-                    "repo": repo_name,
-                    "jobs": 0,
-                    "completed": 0,
-                    "posted_reviews": 0,
-                    "findings_total": 0,
-                    "findings_by_severity": {
-                        "blocker": 0,
-                        "major": 0,
-                        "minor": 0,
-                        "nit": 0,
-                        "unknown": 0,
+        total_jobs = 0
+        with closing(self._connect()) as conn:
+            # #462: stream job rows instead of fetchall()'ing every posted
+            # result_json — peak memory stays O(1) rows.
+            job_rows = conn.execute(
+                "SELECT j.repo, j.state, j.created_at, r.state, r.result_json "
+                "FROM review_jobs j LEFT JOIN review_results r ON r.job_id = j.job_id "
+                "WHERE (? IS NULL OR (j.created_at >= ? AND j.created_at <= ?)) "
+                "ORDER BY j.created_at",
+                (since_value, since_value, _now),
+            )
+            for repo_name, job_state, created_at, result_state, result_json in job_rows:
+                jobs_by_state[job_state] = jobs_by_state.get(job_state, 0) + 1
+                repo_entry = repos.setdefault(
+                    repo_name,
+                    {
+                        "repo": repo_name,
+                        "jobs": 0,
+                        "completed": 0,
+                        "posted_reviews": 0,
+                        "findings_total": 0,
+                        "findings_by_severity": {
+                            "blocker": 0,
+                            "major": 0,
+                            "minor": 0,
+                            "nit": 0,
+                            "unknown": 0,
+                        },
+                        "cost_usd": "0",
                     },
-                    "cost_usd": "0",
-                },
-            )
-            repo_entry["jobs"] += 1
-            if job_state == "complete":
-                repo_entry["completed"] += 1
-            if result_state == "posted":
-                repo_entry["posted_reviews"] += 1
-            day = _metrics_day(created_at)
-            day_entry = daily.setdefault(
-                day, {"day": day, "jobs": 0, "findings": 0, "cost_usd": "0"}
-            )
-            day_entry["jobs"] += 1
-            if result_state == "posted" and result_json:
-                result = _loads_result_json(result_json)
-                comments = result.get("comments") if isinstance(result, dict) else None
-                if isinstance(comments, list):
-                    for comment in comments:
-                        if not isinstance(comment, dict):
-                            continue
-                        body = (
-                            comment.get("body")
-                            if isinstance(comment.get("body"), str)
-                            else ""
-                        )
-                        match = severity_re.match(body)
-                        severity = match.group(1) if match else "unknown"
-                        findings_by_severity[severity] += 1
-                        repo_entry["findings_by_severity"][severity] += 1
-                        repo_entry["findings_total"] += 1
-                        day_entry["findings"] += 1
-        with localcontext() as ctx:
-            ctx.prec = 50
-            total_cost = Decimal("0")
-            for repo_name, created_at, actual in cost_rows:
-                # Canonical settled amounts are _money_text output:
-                # finite, non-negative, plain decimal text (#992).
-                if (
-                    not isinstance(actual, str)
-                    or actual != actual.strip()
-                    or "_" in actual
-                ):
-                    continue
-                try:
-                    amount = Decimal(actual)
-                except InvalidOperation:
-                    continue
-                if not amount.is_finite() or amount < 0:
-                    continue
-                total_cost += amount
-                if repo_name in repos:
-                    repos[repo_name]["cost_usd"] = str(
-                        Decimal(repos[repo_name]["cost_usd"]) + amount
-                    )
+                )
+                repo_entry["jobs"] += 1
+                if job_state == "complete":
+                    repo_entry["completed"] += 1
+                if result_state == "posted":
+                    repo_entry["posted_reviews"] += 1
                 day = _metrics_day(created_at)
                 day_entry = daily.setdefault(
                     day, {"day": day, "jobs": 0, "findings": 0, "cost_usd": "0"}
                 )
-                day_entry["cost_usd"] = str(Decimal(day_entry["cost_usd"]) + amount)
-            cost_total_text = str(total_cost)
+                day_entry["jobs"] += 1
+                if result_state == "posted" and result_json:
+                    result = _loads_result_json(result_json)
+                    comments = (
+                        result.get("comments") if isinstance(result, dict) else None
+                    )
+                    if isinstance(comments, list):
+                        for comment in comments:
+                            if not isinstance(comment, dict):
+                                continue
+                            body = (
+                                comment.get("body")
+                                if isinstance(comment.get("body"), str)
+                                else ""
+                            )
+                            match = severity_re.match(body)
+                            severity = match.group(1) if match else "unknown"
+                            findings_by_severity[severity] += 1
+                            repo_entry["findings_by_severity"][severity] += 1
+                            repo_entry["findings_total"] += 1
+                            day_entry["findings"] += 1
+            with localcontext() as ctx:
+                ctx.prec = 50
+                total_cost = Decimal("0")
+                cost_rows = conn.execute(
+                    "SELECT j.repo, j.created_at, a.actual_usd "
+                    "FROM spend_attempts a JOIN review_jobs j ON j.job_id = a.job_id "
+                    "WHERE a.state = 'settled' AND a.actual_usd IS NOT NULL "
+                    "AND (? IS NULL OR (j.created_at >= ? AND j.created_at <= ?))",
+                    (since_value, since_value, _now),
+                )
+                for repo_name, created_at, actual in cost_rows:
+                    # Canonical settled amounts are _money_text output:
+                    # finite, non-negative, plain decimal text (#992).
+                    if (
+                        not isinstance(actual, str)
+                        or actual != actual.strip()
+                        or "_" in actual
+                    ):
+                        continue
+                    try:
+                        amount = Decimal(actual)
+                    except InvalidOperation:
+                        continue
+                    if not amount.is_finite() or amount < 0:
+                        continue
+                    total_cost += amount
+                    if repo_name in repos:
+                        repos[repo_name]["cost_usd"] = str(
+                            Decimal(repos[repo_name]["cost_usd"]) + amount
+                        )
+                    day = _metrics_day(created_at)
+                    day_entry = daily.setdefault(
+                        day, {"day": day, "jobs": 0, "findings": 0, "cost_usd": "0"}
+                    )
+                    day_entry["cost_usd"] = str(Decimal(day_entry["cost_usd"]) + amount)
+                cost_total_text = str(total_cost)
         return {
             "jobs_by_state": jobs_by_state,
-            "total_jobs": len(job_rows),
+            "total_jobs": total_jobs,
             "posted_reviews": sum(r["posted_reviews"] for r in repos.values()),
             "findings_by_severity": findings_by_severity,
             "findings_total": sum(findings_by_severity.values()),
@@ -4910,78 +4915,84 @@ class DeliveryStore:
             re.DOTALL,
         )
         with closing(self._connect()) as conn:
+            # #462: stream posted results instead of fetchall()'ing every
+            # result_json — peak memory stays O(1) rows.
             rows = conn.execute(
                 "SELECT j.repo, j.job_id, j.created_at, r.result_json "
                 "FROM review_results r JOIN review_jobs j ON j.job_id = r.job_id "
                 "WHERE r.state = 'posted' AND (? IS NULL OR j.repo = ?) "
                 "ORDER BY j.created_at",
                 (repo, repo),
-            ).fetchall()
-        clusters: dict[tuple[str, str, str], dict] = {}
-        severity_rank = {"blocker": 0, "major": 1, "minor": 2, "nit": 3}
-        for repo_name, job_id, created_at, result_json in rows:
-            result = _loads_result_json(result_json)
-            if not isinstance(result, dict):
-                continue
-            comments = result.get("comments") if isinstance(result, dict) else None
-            if not isinstance(comments, list):
-                continue
-            for comment in comments:
-                if not isinstance(comment, dict):
+            )
+            clusters: dict[tuple[str, str, str], dict] = {}
+            severity_rank = {"blocker": 0, "major": 1, "minor": 2, "nit": 3}
+            for repo_name, job_id, created_at, result_json in rows:
+                result = _loads_result_json(result_json)
+                if not isinstance(result, dict):
                     continue
-                path = comment.get("path")
-                body = comment.get("body")
-                if not isinstance(path, str) or not path or not isinstance(body, str):
+                comments = result.get("comments") if isinstance(result, dict) else None
+                if not isinstance(comments, list):
                     continue
-                # Shared finding-line parse (#991): don't split on the
-                # first line (titles may contain newlines/form-feeds
-                # before the closing **). The category is read up to the
-                # first ] and the closing ** must end the title block
-                # (next line is blank or end-of-text, with only inline
-                # whitespace allowed after **), so a ] or ** inside the
-                # title itself does not truncate it. A ] *inside* the
-                # category is unrecoverable for the reader — that half
-                # is fixed at the emitter (#991/#212): build_inline_comments
-                # strips ] from the category it writes.
-                match = title_re.match(body)
-                if match is None:
-                    continue
-                severity, title = match.group(1), match.group(2).strip()
-                if not title:
-                    continue
-                normalized = " ".join(title.lower().split())
-                key = (repo_name, path, normalized)
-                cluster = clusters.setdefault(
-                    key,
-                    {
-                        "repo": repo_name,
-                        "path": path,
-                        "title": title,
-                        "occurrences": 0,
-                        "jobs": set(),
-                        "severities": {},
-                        "last_seen": created_at,
-                        "last_line": comment.get("line")
-                        if isinstance(comment.get("line"), int)
-                        and not isinstance(comment.get("line"), bool)
-                        and comment.get("line", 0) > 0
-                        else 0,
-                    },
-                )
-                cluster["occurrences"] += 1
-                cluster["jobs"].add(job_id)
-                cluster["severities"][severity] = (
-                    cluster["severities"].get(severity, 0) + 1
-                )
-                if created_at >= cluster["last_seen"]:
-                    cluster["last_seen"] = created_at
-                    _line = comment.get("line")
+                for comment in comments:
+                    if not isinstance(comment, dict):
+                        continue
+                    path = comment.get("path")
+                    body = comment.get("body")
                     if (
-                        isinstance(_line, int)
-                        and not isinstance(_line, bool)
-                        and _line > 0
+                        not isinstance(path, str)
+                        or not path
+                        or not isinstance(body, str)
                     ):
-                        cluster["last_line"] = _line
+                        continue
+                    # Shared finding-line parse (#991): don't split on the
+                    # first line (titles may contain newlines/form-feeds
+                    # before the closing **). The category is read up to the
+                    # first ] and the closing ** must end the title block
+                    # (next line is blank or end-of-text, with only inline
+                    # whitespace allowed after **), so a ] or ** inside the
+                    # title itself does not truncate it. A ] *inside* the
+                    # category is unrecoverable for the reader — that half
+                    # is fixed at the emitter (#991/#212): build_inline_comments
+                    # strips ] from the category it writes.
+                    match = title_re.match(body)
+                    if match is None:
+                        continue
+                    severity, title = match.group(1), match.group(2).strip()
+                    if not title:
+                        continue
+                    normalized = " ".join(title.lower().split())
+                    key = (repo_name, path, normalized)
+                    cluster = clusters.setdefault(
+                        key,
+                        {
+                            "repo": repo_name,
+                            "path": path,
+                            "title": title,
+                            "occurrences": 0,
+                            "jobs": set(),
+                            "severities": {},
+                            "last_seen": created_at,
+                            "last_line": comment.get("line")
+                            if isinstance(comment.get("line"), int)
+                            and not isinstance(comment.get("line"), bool)
+                            and comment.get("line", 0) > 0
+                            else 0,
+                        },
+                    )
+                    cluster["occurrences"] += 1
+                    cluster["jobs"].add(job_id)
+                    cluster["severities"][severity] = (
+                        cluster["severities"].get(severity, 0) + 1
+                    )
+                    if created_at >= cluster["last_seen"]:
+                        cluster["last_seen"] = created_at
+                        _line = comment.get("line")
+                        if (
+                            isinstance(_line, int)
+                            and not isinstance(_line, bool)
+                            and _line > 0
+                        ):
+                            cluster["last_line"] = _line
         ranked = []
         for cluster in clusters.values():
             if cluster["occurrences"] < min_occurrences:
