@@ -1808,3 +1808,36 @@ def test_fetch_diff_pins_submodule_short_against_diff_submodule_config(tmp_path)
     assert "sub/s.py" not in diff
     files = cli.parse_unified_diff(diff)
     assert all(f["filename"] == "sub" for f in files), files
+
+
+@pytest.mark.skipif(
+    __import__("os").name == "nt",
+    reason="POSIX-only check primitives (killpg/start_new_session)",
+)
+def test_run_check_command_setsid_escapee_keeps_output_and_shared_deadline_314(
+    monkeypatch,
+):
+    """Regression #314: a start_new_session descendant holding the pipes
+    after the check parent exits must not discard the parent's output
+    (the tail is published incrementally) and must not stall 5s per
+    reader (both readers share one join deadline)."""
+    import sys
+    import time
+
+    monkeypatch.setattr(cli, "_CHECK_READER_JOIN_S", 1.0, raising=False)
+    script = (
+        "import subprocess,sys\n"
+        'print("PARENT-OUT", flush=True)\n'
+        'subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"],'
+        " start_new_session=True)\n"
+    )
+    cmd = f"{shlex.quote(sys.executable)} -c '{script}'"
+    started = time.monotonic()
+    returncode, output = cli._run_check_command(cmd)
+    elapsed = time.monotonic() - started
+    assert returncode == 0, (returncode, output)
+    assert "PARENT-OUT" in output, output
+    # Old code joined each reader for 5s (10s total) and lost the tail;
+    # the patched join budget is 1.0s SHARED, so a still-running escapee
+    # must cost at most one deadline (sequential joins would take ~2s).
+    assert elapsed < 1.8, elapsed
