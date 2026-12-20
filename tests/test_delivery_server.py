@@ -468,11 +468,122 @@ def test_server_bounds_active_handler_threads(monkeypatch):
         assert started.wait(1)
         server.process_request(second, ("local", 2))
         second_peer.settimeout(1)
-        assert second_peer.recv(1) == b""
+        # #650: a shed connection gets a minimal 503 instead of a bare
+        # TCP reset with no response.
+        chunks = []
+        while True:
+            chunk = second_peer.recv(4096)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        raw = b"".join(chunks)
+        assert raw.startswith(b"HTTP/1.0 503 Service Unavailable\r\n")
+        assert raw.endswith(b'{"status": "overloaded"}')
+        assert b"Content-Length: 24\r\n" in raw
         assert state == {"active": 1, "maximum": 1}
 
         release.set()
         assert finished.wait(1)
+    finally:
+        release.set()
+        server.server_close()
+        first_peer.close()
+        second_peer.close()
+
+
+def test_shed_drains_unread_request_before_closing_650(monkeypatch):
+    """#650 review: the shed path wrote the 503 and closed without reading
+    the request the client had already sent, so a real sender got a RST
+    (ECONNRESET/EPIPE) racing the 503. The unread request bytes must be
+    drained from the receive queue before the close."""
+
+    class RecordingSocket:
+        def __init__(self, sock):
+            self._sock = sock
+            self.drained = b""
+            self.recv_calls = 0
+
+        def recv(self, n):
+            self.recv_calls += 1
+            data = self._sock.recv(n)
+            self.drained += data
+            return data
+
+        def __getattr__(self, name):
+            return getattr(self._sock, name)
+
+    monkeypatch.setattr(server_module, "_MAX_ACTIVE_REQUESTS", 1, raising=False)
+    release = threading.Event()
+    started = threading.Event()
+
+    class BlockingServer(server_module._DeliveryHTTPServer):
+        def finish_request(self, request, client_address):
+            started.set()
+            release.wait(2)
+
+    server = BlockingServer(("127.0.0.1", 0), server_module.BaseHTTPRequestHandler)
+    first, first_peer = socket.socketpair()
+    second, second_peer = socket.socketpair()
+    recording = RecordingSocket(second)
+    try:
+        server.process_request(first, ("local", 1))
+        assert started.wait(1)
+        # The shedding client has already transmitted its request.
+        request_bytes = (
+            b"POST /github/webhook HTTP/1.1\r\n"
+            b"Host: localhost\r\n"
+            b"Content-Length: 2\r\n\r\n{}"
+        )
+        second_peer.sendall(request_bytes)
+        server.process_request(recording, ("local", 2))
+        second_peer.settimeout(1)
+        raw = b""
+        while True:
+            chunk = second_peer.recv(4096)
+            if not chunk:
+                break
+            raw += chunk
+        assert raw.startswith(b"HTTP/1.0 503 Service Unavailable\r\n")
+        assert recording.drained == request_bytes
+    finally:
+        release.set()
+        server.server_close()
+        first_peer.close()
+        second_peer.close()
+
+
+def test_saturated_request_logs_the_shed_650(monkeypatch, caplog):
+    """Regression #650: when all request slots are busy the server used
+    to close the socket with no response and no log line. It must warn
+    about the shed and answer 503."""
+    import logging
+
+    monkeypatch.setattr(server_module, "_MAX_ACTIVE_REQUESTS", 1, raising=False)
+    release = threading.Event()
+    started = threading.Event()
+
+    class BlockingServer(server_module._DeliveryHTTPServer):
+        def finish_request(self, request, client_address):
+            started.set()
+            release.wait(2)
+
+    server = BlockingServer(("127.0.0.1", 0), server_module.BaseHTTPRequestHandler)
+    first, first_peer = socket.socketpair()
+    second, second_peer = socket.socketpair()
+    try:
+        with caplog.at_level(logging.WARNING, logger=server_module.__name__):
+            server.process_request(first, ("local", 1))
+            assert started.wait(1)
+            server.process_request(second, ("local", 2))
+        second_peer.settimeout(1)
+        raw = b""
+        while True:
+            chunk = second_peer.recv(4096)
+            if not chunk:
+                break
+            raw += chunk
+        assert raw.startswith(b"HTTP/1.0 503 Service Unavailable\r\n")
+        assert any("request shed" in rec.getMessage() for rec in caplog.records)
     finally:
         release.set()
         server.server_close()

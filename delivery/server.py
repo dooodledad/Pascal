@@ -50,6 +50,13 @@ _BODY_DEADLINE_S = 10.0
 # mid-request; main() joins tracked handlers up to this fixed deadline
 # so in-flight writes finish without hanging shutdown on a slow client.
 _HANDLER_DRAIN_TIMEOUT_S = 2.0
+# Bounded receive drain for a shed connection (#650): the client has
+# usually already written its request head/body into our receive queue,
+# and closing with unread data makes the kernel answer with an RST that
+# races the 503 we just wrote. Drain briefly (bounded in time and bytes)
+# so real senders parse the 503 instead of ECONNRESET.
+_SHED_DRAIN_TIMEOUT_S = 0.25
+_SHED_DRAIN_MAX_BYTES = 1 << 20
 
 
 class _DeliveryHTTPServer(ThreadingHTTPServer):
@@ -69,6 +76,16 @@ class _DeliveryHTTPServer(ThreadingHTTPServer):
 
     def process_request(self, request, client_address):
         if not self._request_slots.acquire(blocking=False):
+            # #650: shedding must be observable — return a minimal 503
+            # so senders can retry-classify the overload, and log the
+            # drop so operators can see intake shedding happening.
+            logger.warning(
+                "request shed: all %d handler slots busy (peer %s)",
+                _MAX_ACTIVE_REQUESTS,
+                client_address,
+            )
+            self._send_overloaded(request)
+            self._drain_shed_request(request)
             self.shutdown_request(request)
             return
         # #1665 review: register the thread BEFORE start() so a
@@ -89,6 +106,52 @@ class _DeliveryHTTPServer(ThreadingHTTPServer):
                 self._handler_threads.discard(thread)
             self._request_slots.release()
             raise
+
+    @staticmethod
+    def _send_overloaded(request) -> None:
+        """Best-effort minimal 503 for a shed connection (#650)."""
+        body = b'{"status": "overloaded"}'
+        response = (
+            b"HTTP/1.0 503 Service Unavailable\r\n"
+            b"Content-Type: application/json\r\n"
+            b"Retry-After: 1\r\n"
+            b"Content-Length: " + str(len(body)).encode("ascii") + b"\r\n"
+            b"Connection: close\r\n"
+            b"\r\n" + body
+        )
+        try:
+            request.sendall(response)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _drain_shed_request(request) -> None:
+        """Half-close and drain unread request bytes before closing (#650).
+
+        Closing a socket that still has unread data in its receive queue
+        makes the kernel emit an RST, which can beat the 503 to the client
+        and surface as ECONNRESET/EPIPE instead of the status. Shut down
+        our write half (the peer sees EOF after the 503) and discard what
+        the client already sent, bounded in both time and bytes.
+        """
+        try:
+            request.shutdown(socket.SHUT_WR)
+        except OSError:
+            return
+        try:
+            request.settimeout(_SHED_DRAIN_TIMEOUT_S)
+        except OSError:
+            return
+        deadline = time.monotonic() + _SHED_DRAIN_TIMEOUT_S
+        drained = 0
+        while drained < _SHED_DRAIN_MAX_BYTES and time.monotonic() < deadline:
+            try:
+                chunk = request.recv(4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            drained += len(chunk)
 
     def process_request_thread(self, request, client_address):
         thread = threading.current_thread()
