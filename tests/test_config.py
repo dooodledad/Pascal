@@ -2670,6 +2670,33 @@ def test_category_thresholds_empty_json_array_warns_non_object_2518(
         assert caplog.records == []
 
 
+def test_load_dotenv_duplicate_keys_last_wins_within_file_578(tmp_path, monkeypatch):
+    """Regression #578: within one .env the LAST definition of a key must
+    win (shell sourcing / python-dotenv semantics), so appending a
+    corrected line at the bottom actually takes effect. Real process
+    environment still wins over the file (#50)."""
+    monkeypatch.chdir(tmp_path)
+    # setenv before delenv so teardown also removes what load_dotenv sets.
+    for name in ("REVIEW_MODEL", "REVIEW_TIMEOUT_S"):
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+    (tmp_path / ".env").write_text(
+        "REVIEW_MODEL=old-model\n"
+        "REVIEW_TIMEOUT_S=10\n"
+        "REVIEW_MODEL=new-model\n"
+        "REVIEW_TIMEOUT_S=99\n",
+        encoding="utf-8",
+    )
+    load_dotenv()
+    assert os.environ["REVIEW_MODEL"] == "new-model"
+    assert os.environ["REVIEW_TIMEOUT_S"] == "99"
+
+    # Real environment keeps precedence over every duplicate in the file.
+    monkeypatch.setenv("REVIEW_MODEL", "from-real-env")
+    load_dotenv()
+    assert os.environ["REVIEW_MODEL"] == "from-real-env"
+
+
 def test_env_positive_int_rejects_over_digit_limit_with_named_error(monkeypatch):
     """Regression #2504: >4300-digit decimal strings must raise the named
     env-var ValueError rather than CPython's raw digit-limit message."""
