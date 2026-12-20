@@ -179,14 +179,23 @@ def _fetch_endpoints_cached(base_url: str, model: str, api_key: str) -> list[dic
                 flight = _ENDPOINT_FLIGHTS.setdefault(key, my_flight)
             if flight is not my_flight:
                 flight.wait()
-                continue
+                # #444: only non-empty catalogs are cached, so a follower
+                # waking to no fresh entry shares the leader's empty
+                # result instead of refetching in a serial cascade.
+                fresh = _bounded_cache_get(_catalog_cache, key)
+                if fresh is not None and time.monotonic() - fresh[0] < CATALOG_TTL_S:
+                    return fresh[1]
+                return []
             endpoints = fetch_endpoints(base_url, model, api_key)
-            _bounded_cache_put(
-                _catalog_cache,
-                key,
-                (time.monotonic(), endpoints),
-                _MAX_CATALOG_CACHE_ENTRIES,
-            )
+            if endpoints:
+                # #444: a transient failure degrades to [] — never pin an
+                # empty catalog in the TTL cache; a later call refetches.
+                _bounded_cache_put(
+                    _catalog_cache,
+                    key,
+                    (time.monotonic(), endpoints),
+                    _MAX_CATALOG_CACHE_ENTRIES,
+                )
             return endpoints
         finally:
             with _CATALOG_CACHE_LOCK:
@@ -1013,9 +1022,9 @@ def cheapest_provider_slug(
 def _catalogs(base_url: str, models: list[str], api_key: str) -> dict[str, list[dict]]:
     """Endpoints per model, one fetch per cold (base_url, model, api_key).
 
-    Shares ``_catalog_cache`` with the single-model pin path; empty
-    results are cached too, so a model that is not on OpenRouter does
-    not re-fetch on every call.
+    Shares ``_catalog_cache`` with the single-model pin path; only
+    non-empty results are cached (#444), so a transient failure is
+    not pinned for the whole TTL.
     """
     now = time.monotonic()
     catalogs, cold = {}, []

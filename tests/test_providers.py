@@ -2553,3 +2553,74 @@ def test_cost_bound_refuses_discount_at_or_above_one_1407(monkeypatch, discount)
         "https://openrouter.ai/api/v1", "m/x", "Pinned", "k"
     )
     assert bounds.prompt_rate > 0
+
+
+def test_transient_empty_catalog_is_not_cached_444(monkeypatch):
+    """Regression #444: a transient empty catalog must not poison the TTL —
+    the next call refetches and succeeds once the catalog recovers."""
+    responses = iter([[], ENDPOINTS["data"]["endpoints"]])
+    calls = []
+
+    def fake_fetch(base_url, model, api_key):
+        calls.append(model)
+        return next(responses)
+
+    monkeypatch.setattr(providers, "fetch_endpoints", fake_fetch)
+    assert providers.provider_pin("https://openrouter.ai/api/v1", "m/x", "k") is None
+    pin = providers.provider_pin("https://openrouter.ai/api/v1", "m/x", "k")
+    assert pin == {"provider": {"only": ["CheapBlend"], "allow_fallbacks": False}}
+    assert calls == ["m/x", "m/x"]
+
+
+def test_select_target_recovers_after_empty_catalog_444(monkeypatch):
+    responses = iter([[], ENDPOINTS["data"]["endpoints"]])
+    calls = []
+
+    def fake_fetch(base_url, model, api_key):
+        calls.append(model)
+        return next(responses)
+
+    monkeypatch.setattr(providers, "fetch_endpoints", fake_fetch)
+    if hasattr(providers, "select_target"):
+        first = providers.select_target("https://openrouter.ai/api/v1", ["m/x"], "k")
+        assert first is None
+        second = providers.select_target("https://openrouter.ai/api/v1", ["m/x"], "k")
+        assert second is not None
+    assert len(calls) == 2
+
+
+def test_empty_catalog_single_flight_does_not_cascade_444(monkeypatch):
+    """Concurrent callers on an empty/hidden catalog share the leader's
+    empty result instead of each refetching in turn."""
+    import threading
+
+    calls = []
+    entered = threading.Event()
+    release = threading.Event()
+
+    def fake_fetch(base_url, model, api_key):
+        calls.append(model)
+        entered.set()
+        assert release.wait(timeout=5)
+        return []
+
+    monkeypatch.setattr(providers, "fetch_endpoints", fake_fetch)
+    results = []
+
+    def call_pin():
+        results.append(
+            providers.provider_pin("https://openrouter.ai/api/v1", "m/x", "k")
+        )
+
+    threads = [threading.Thread(target=call_pin) for _ in range(4)]
+    for t in threads:
+        t.start()
+    assert entered.wait(timeout=3)
+    import time as _time
+
+    _time.sleep(0.1)
+    release.set()
+    for t in threads:
+        t.join(timeout=5)
+    assert results == [None, None, None, None]
+    assert len(calls) == 1, calls
