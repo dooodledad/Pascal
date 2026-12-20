@@ -152,6 +152,22 @@ def test_main_none_falls_back_to_sys_argv(monkeypatch, capsys):
     assert simple_review.main(None) == 1
 
 
+def test_load_pr_reads_lazily_without_materializing_whole_file_255(
+    tmp_path, monkeypatch
+):
+    """Regression #255: _load_pr called path.read_text() and splitlines,
+    materializing a whole JSONL dataset just to read its first record.
+    It must iterate the file lazily instead."""
+    pr_file = tmp_path / "pr.jsonl"
+    pr_file.write_text('{"title": "first", "files": []}\n' + '{"x": 1}\n' * 5000)
+
+    def fail_read_text(self, *a, **k):
+        raise AssertionError("_load_pr must not materialize the whole file")
+
+    monkeypatch.setattr(Path, "read_text", fail_read_text)
+    assert simple_review._load_pr(pr_file) == {"title": "first", "files": []}
+
+
 @pytest.mark.parametrize("separator", ["\u0085", "\u2028", "\u2029"])
 @pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
 def test_load_pr_preserves_unicode_separators_in_jsonl(tmp_path, separator, newline):

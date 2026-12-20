@@ -15,7 +15,6 @@ from scripts.review import _cli_settings
 def _load_pr(path: Path) -> dict:
     if not path.is_file():
         raise FileNotFoundError(f"PR file not found: {path}")
-    text = path.read_text()
 
     def _parse(raw: str) -> dict:
         try:
@@ -31,6 +30,20 @@ def _load_pr(path: Path) -> dict:
             raise ValueError("PR file must be a JSON object")
         return pr
 
+    # #255: a large JSONL dataset must not be materialized just to read its
+    # first record. A first line that parses on its own is the whole answer.
+    first = ""
+    with path.open() as handle:
+        for raw in handle:
+            first = raw.strip()
+            if first:
+                break
+    if first:
+        try:
+            return _parse(first)
+        except json.JSONDecodeError:
+            pass
+    text = path.read_text()
     # #467: pretty-printed JSON is a valid PR file; try the whole document
     # before falling back to the first non-empty line of a JSONL export.
     try:
