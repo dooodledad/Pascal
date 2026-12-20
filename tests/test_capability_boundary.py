@@ -342,12 +342,14 @@ _ALLOWED_SUBPROCESS: dict[str, frozenset[str]] = {
 
 _PINNED_SUBPROCESS_REFS: dict[str, dict[str, int]] = {
     "engine/executor.py": {"Popen": 1},
-    # run: exactly 1 reference — the runner=subprocess.run default
-    # in fetch_diff. Real run CALLS are pinned at 0 by this count:
-    # any added call makes it 2 and fails.
+    # run: exactly 2 references — the runner=subprocess.run defaults in
+    # fetch_diff and _repo_root (the fixed-argv `git rev-parse
+    # --show-toplevel` probe for --fix from a subdirectory, #199).
+    # Real run CALLS are pinned at 0 by this count: any added call
+    # makes it 3 and fails.
     # Popen: 2 references — the _run_check_command call plus the
     # `proc: subprocess.Popen` type annotation on _kill_group.
-    "scripts/review.py": {"run": 1, "Popen": 2},
+    "scripts/review.py": {"run": 2, "Popen": 2},
 }
 
 

@@ -342,6 +342,25 @@ def fetch_diff(
     return _run_git_diff(args, cwd=cwd, runner=runner)
 
 
+def _repo_root(runner=subprocess.run) -> Path:
+    """Resolve the repository toplevel for --fix (#199).
+
+    ``git diff`` emits repo-root-relative paths even from a subdirectory
+    while ``apply_suggestions`` resolves paths against its ``root``.
+    Use the toplevel as both the diff cwd and the apply root so `--fix`
+    works from anywhere in the worktree. Outside a git repository (or if
+    the probe fails) fall back to the process cwd.
+    """
+    try:
+        out = _run_git_diff(
+            ["git", "rev-parse", "--show-toplevel"], cwd=None, runner=runner
+        )
+    except RuntimeError:
+        return Path.cwd()
+    top = out.strip()
+    return Path(top) if top else Path.cwd()
+
+
 def _bounded_number(value):
     # #1738: a huge-int line/confidence (10**5000) crashes both
     # output arms with the raw 4300-digit ValueError after the
@@ -403,7 +422,9 @@ HARD_MAX_FIX_ITERATIONS = 5
 MAX_FIX_FILE_BYTES = 4 * 1024 * 1024
 
 
-def _snapshot_working_tree(paths) -> dict[str, list[str]]:
+def _snapshot_working_tree(
+    paths, *, root: str | Path | None = None
+) -> dict[str, list[str]]:
     """Capture the reviewed working-tree content for the given paths (#1618).
 
     `--fix` applies each suggestion to the file *as it exists at apply
@@ -412,7 +433,7 @@ def _snapshot_working_tree(paths) -> dict[str, list[str]]:
     `(path, line)` whose current text no longer matches, instead of
     overwriting an unrelated concurrent edit at that line number.
     """
-    root = Path.cwd()
+    root = Path.cwd() if root is None else Path(root)
     root_resolved = root.resolve()
     snapshot: dict[str, list[str]] = {}
     for path in paths:
@@ -1097,12 +1118,14 @@ def _run_fix_loop(args) -> int:
     last_check_returncode: int | None = None
     last_check_output = ""
     comments: list[Comment] = []
+    # #199: resolve the toplevel once; git diff paths are relative to it.
+    root = _repo_root()
     # Settings resolve lazily on the first non-empty diff: an empty
     # tree must not require model keys to report "no changes".
     settings = None
     for iteration in range(args.max_fix_iterations + 1):
         try:
-            diff = fetch_diff()
+            diff = fetch_diff(cwd=str(root))
         except (RuntimeError, OSError) as exc:
             print(f"Error running git diff: {exc}", file=sys.stderr)
             return 1
@@ -1124,7 +1147,7 @@ def _run_fix_loop(args) -> int:
         # authored against; a concurrent edit during the call makes the
         # target line text differ, so apply_suggestions skips it.
         try:
-            reviewed_snapshot = _snapshot_working_tree(allowed_paths)
+            reviewed_snapshot = _snapshot_working_tree(allowed_paths, root=root)
         except Exception:  # noqa: BLE001 — fail closed to no snapshot
             reviewed_snapshot = {}
         try:
@@ -1139,7 +1162,7 @@ def _run_fix_loop(args) -> int:
             break
         applied = apply_suggestions(
             comments,
-            Path.cwd(),
+            root,
             allowed_paths=allowed_paths,
             reviewed_snapshot=reviewed_snapshot,
         )
