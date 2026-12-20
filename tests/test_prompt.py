@@ -1100,6 +1100,41 @@ def test_rules_payload_skips_empty_text_entries():
     assert _rules_payload([_Rule()]) == []
 
 
+def test_pr_title_and_body_capped_in_prompt_payload_293():
+    """Regression #293: a 100k-char title/body passed verbatim into the
+    prompt payload, bypassing the line/patch budgets and crowding out the
+    diff. The shared payload boundary caps both with a truncation marker."""
+    from engine.prompt import MAX_PR_BODY_CHARS, MAX_PR_TITLE_CHARS
+
+    title = "T" + "t" * 100000
+    body = "B" + "b" * 100000
+    message = build_messages(title, body, [{"path": "a.py", "patch": "+x=1"}])[1][
+        "content"
+    ]
+    payload = _payload(message)
+    assert 0 < len(payload["title"]) <= MAX_PR_TITLE_CHARS
+    assert payload["title"].endswith("... [truncated]")
+    assert 0 < len(payload["description"]) <= MAX_PR_BODY_CHARS
+    assert payload["description"].endswith("... [truncated]")
+    assert len(message) < 20000
+
+    # Expert/checklist/v16 builders share the same payload boundary.
+    v16_payload = _payload(
+        build_messages_v16("T" * 5000, "B" * 5000, [{"path": "a.py", "patch": "+x"}])[
+            1
+        ]["content"]
+    )
+    assert len(v16_payload["title"]) <= MAX_PR_TITLE_CHARS
+    assert len(v16_payload["description"]) <= MAX_PR_BODY_CHARS
+
+    # Short inputs are untouched.
+    short = _payload(
+        build_messages("ttl", "desc", [{"path": "a.py", "patch": "+x"}])[1]["content"]
+    )
+    assert short["title"] == "ttl"
+    assert short["description"] == "desc"
+
+
 def test_linked_issues_payload_drops_nonpositive_numbers():
     """#931: linked issues with number <= 0 are dropped at the prompt
     boundary, never injected as #0/#-3."""

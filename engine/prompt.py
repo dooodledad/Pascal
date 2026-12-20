@@ -405,6 +405,28 @@ MAX_LINE_CHARS = 2000
 MAX_PATCH_CHARS = 60_000
 MAX_TOTAL_PATCH_CHARS = 150_000
 MAX_CONTEXT_CHARS = 60_000
+# #293: PR title/description are untrusted free text that used to enter
+# the prompt payload verbatim, bypassing the line/patch budgets. Cap
+# them (UTF-8 bytes, like the other prompt budgets) at the shared
+# payload boundary with a visible truncation marker.
+MAX_PR_TITLE_CHARS = 500
+MAX_PR_BODY_CHARS = 8000
+_PR_TRUNCATION_MARKER = "... [truncated]"
+
+
+def _cap_pr_text(value, max_bytes: int):
+    """Cap a PR title/description string at max_bytes UTF-8 bytes (#293).
+
+    Non-string/empty values keep the old ``value or ""`` payload shape.
+    """
+    if not isinstance(value, str):
+        return value if value else ""
+    if _utf8_len(value) <= max_bytes:
+        return value
+    keep = max(max_bytes - _utf8_len(_PR_TRUNCATION_MARKER), 0)
+    return _utf8_prefix(value, keep) + _PR_TRUNCATION_MARKER
+
+
 # Total source_context chars across ALL files (#1755 Pascal): the
 # per-file 60k cap alone let N files each ship 60k — up to
 # MAX_CONTEXT_LINES(600) x MAX_LINE_CHARS(2000) per file by lines is
@@ -2361,8 +2383,12 @@ def _build_messages_with_system(
     # objects) or huge ints would ride into the billed prompt or crash
     # json.dumps. Normalize non-str to "" like the sibling payload helpers.
     payload = {
-        "title": title if isinstance(title, str) else "",
-        "description": body if isinstance(body, str) else "",
+        "title": _cap_pr_text(
+            title if isinstance(title, str) else "", MAX_PR_TITLE_CHARS
+        ),
+        "description": _cap_pr_text(
+            body if isinstance(body, str) else "", MAX_PR_BODY_CHARS
+        ),
         "files": payload_files,
     }
     if update_diff:

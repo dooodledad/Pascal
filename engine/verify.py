@@ -4,7 +4,13 @@ from __future__ import annotations
 
 import json
 
-from engine.prompt import _utf8_len, _utf8_prefix, build_payload_files
+from engine.prompt import (
+    MAX_PR_TITLE_CHARS,
+    _cap_pr_text,
+    _utf8_len,
+    _utf8_prefix,
+    build_payload_files,
+)
 
 VERIFY_PROMPT_VERSION = "verify-v1"
 
@@ -128,8 +134,9 @@ def build_verify_messages(
     title = pr.get("title")
     pr_json = json.dumps(
         {
-            # #1394: non-str/dict titles crashed json.dumps as typed junk.
-            "title": title if isinstance(title, str) else "",
+            "title": _cap_pr_text(
+                title if isinstance(title, str) else "", MAX_PR_TITLE_CHARS
+            ),
             "files": build_payload_files(pr.get("files", [])),
         },
         ensure_ascii=False,
