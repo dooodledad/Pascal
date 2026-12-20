@@ -1004,6 +1004,26 @@ def test_ci_smoke_healthz_curls_bypass_proxy():
         assert '--noproxy "127.0.0.1"' in line, line
 
 
+def test_ci_workflow_least_privilege_permissions_and_checkout_256():
+    """Regression #256: ci.yml declared no permissions (inheriting the
+    repo default token scope) and checkout persisted GITHUB_TOKEN into
+    .git/config in jobs that install and run PR code."""
+    ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    lines = ci.splitlines()
+    # Top-level (column 0) permissions block granting contents: read only.
+    assert "permissions:" in lines
+    p_idx = lines.index("permissions:")
+    assert lines[p_idx + 1].strip() == "contents: read"
+    # Every checkout step disables credential persistence.
+    checkout_indices = [
+        i for i, line in enumerate(lines) if "actions/checkout@" in line
+    ]
+    assert len(checkout_indices) >= 3
+    for i in checkout_indices:
+        block = [line.strip() for line in lines[i + 1 : i + 5]]
+        assert "persist-credentials: false" in block, lines[i]
+
+
 def test_security_md_lists_redelivery_post():
     """Regression #1449: SECURITY.md's exhaustive POST inventory
     omitted the redelivery POST its own capability allowlist pins
