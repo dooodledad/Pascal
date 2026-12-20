@@ -74,3 +74,22 @@ jobs:
       - name: Run tests
         # Pascal engine + delivery suite (offline: fakes/mocks only).
         run: python -m pytest -q
+
+  # The Docker image ships a newer interpreter than the 3.12 jobs above
+  # (#741); exercise lint and the full suite on the interpreter that
+  # actually serves requests, keeping the required check names unchanged.
+  shipped-python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15"
+      - run: pip install -r requirements-dev.txt
+      - name: Run ruff lint
+        run: ruff check .
+      - name: Check formatting
+        run: ruff format --check .
+      - name: Run tests
+        run: python -m pytest -q

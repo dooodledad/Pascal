@@ -188,6 +188,30 @@ def test_dockerignore_excludes_nested_secrets_and_sqlite_sidecars():
         assert not _dockerignore_ignored(path, patterns), path
 
 
+def test_dockerfile_pin_comment_and_ci_cover_shipped_python_version():
+    """Regression #741: the Dockerfile pin comment still named 3.12-slim
+    after dependabot bumped FROM to a newer tag, and CI only exercised 3.12
+    while the image shipped another interpreter. The comment must name the
+    FROM tag's version and CI must have a job running lint + tests on it."""
+    import re
+
+    dockerfile = (REPO_ROOT / "Dockerfile").read_text()
+    m = re.search(r"^FROM python:([0-9.]+)-slim@sha256:", dockerfile, re.M)
+    assert m, "Dockerfile FROM python:<version>-slim@sha256: not found"
+    shipped = m.group(1)
+    assert f"what {shipped}-slim resolves to" in dockerfile
+    ci = (REPO_ROOT / ".github/workflows/ci.yml").read_text()
+    marker = f'python-version: "{shipped}"'
+    idx = ci.find(marker)
+    assert idx != -1, f"no CI job on shipped Python {shipped}"
+    tail = ci[idx:]
+    next_job = re.search(r"\n  [a-z][a-z0-9-]*:\n", tail)
+    job = tail[: next_job.start()] if next_job else tail
+    assert "python -m pytest -q" in job and "ruff check ." in job, (
+        f"no CI job runs lint + tests on shipped Python {shipped}"
+    )
+
+
 def test_both_loopback_curls_bypass_proxy():
     """Regression #701 (+ #531 follow-up): both loopback curl probes —
     the Dockerfile HEALTHCHECK and the entrypoint's readiness wait —
