@@ -1298,3 +1298,32 @@ def test_create_claim_o_excl_rejects_second_claim_1427(tmp_path, monkeypatch):
     # A racing second claimant must stand down and not overwrite.
     assert batch._create_claim("k-excl", "owner-b") is False
     assert claim.read_text() == original
+
+
+@pytest.mark.parametrize("torn", ["", "{", "not json"])
+def test_call_clears_torn_claim_instead_of_standing_down_428(
+    tmp_path, monkeypatch, torn
+):
+    """Regression #428: an empty/torn claim file must be cleared and
+    treated as no claim, not reported as 'another process just claimed'."""
+    monkeypatch.chdir(tmp_path)
+    d = tmp_path / "data" / "batch"
+    d.mkdir(parents=True)
+    (d / f"{KEY}.json").write_text(torn)
+    fake = _install(monkeypatch, [_submitted("b-new"), _completed(KEY, "ANS")])
+    assert batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30) == "ANS"
+    assert [c[0] for c in fake.calls] == ["POST", "GET"]
+    assert not (d / f"{KEY}.json").exists()
+
+
+def test_reconcile_clears_torn_claims_428(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    d = tmp_path / "data" / "batch"
+    d.mkdir(parents=True)
+    (d / "empty.json").write_text("")
+    (d / "torn.json").write_text("{")
+    fake = _install(monkeypatch, [])
+    assert batch.reconcile(OR, "k") == []
+    assert fake.calls == []
+    assert not (d / "empty.json").exists()
+    assert not (d / "torn.json").exists()

@@ -171,9 +171,22 @@ def _claim_path(key: str) -> Path:
 
 
 def _read_claim(key: str) -> dict | None:
+    path = _claim_path(key)
     try:
-        return json.loads(_claim_path(key).read_text())
-    except (OSError, ValueError):
+        raw = path.read_text()
+    except OSError:
+        return None
+    try:
+        return json.loads(raw)
+    except (ValueError, RecursionError):
+        # #428: an empty/torn claim (crash between O_EXCL create and the
+        # write) cannot represent a submitted batch — clear it and treat
+        # the key as unclaimed instead of standing down forever.
+        logger.warning("batch claim %s is unreadable — clearing it", path.name)
+        try:
+            path.unlink()
+        except OSError:
+            pass
         return None
 
 
@@ -619,7 +632,18 @@ def reconcile(base_url: str, api_key: str) -> list[str]:
     for p in sorted(LEDGER_DIR.glob("*.json")):
         try:
             claim = json.loads(p.read_text())
-        except (OSError, ValueError):
+        except OSError:
+            continue
+        except (ValueError, RecursionError):
+            # #428: torn/empty claim files are cleared instead of being
+            # silently rescanned on every pass forever.
+            logger.warning("batch claim %s is unreadable — clearing it", p.name)
+            try:
+                p.unlink()
+            except OSError:
+                pass
+            continue
+        if not isinstance(claim, dict):
             continue
         key, batch_id = claim.get("custom_id"), claim.get("batch_id")
         if not key or not batch_id:
