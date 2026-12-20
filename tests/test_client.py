@@ -161,6 +161,22 @@ def test_timeout_env_override(tmp_path, monkeypatch):
     assert Settings.from_env().timeout_s == 1200.0
 
 
+class _TransientProviderError(RuntimeError):
+    """Fake transient provider failure (upstream 5xx)."""
+
+    status_code = 503
+
+
+class _PermanentProviderError(RuntimeError):
+    """Fake permanent provider refusal (bad request)."""
+
+    default_status_code = 400
+
+    def __init__(self, message, status_code=400):
+        super().__init__(message)
+        self.status_code = status_code
+
+
 class _FailingCompletions:
     """Raises for the first `fail_n` create() calls, then succeeds."""
 
@@ -171,7 +187,7 @@ class _FailingCompletions:
     def create(self, **kwargs):
         self.store["n"] = self.store.get("n", 0) + 1
         if self.store["n"] <= self.fail_n:
-            raise RuntimeError(f"boom {self.store['n']}")
+            raise _TransientProviderError(f"boom {self.store['n']}")
         return types.SimpleNamespace(
             choices=[types.SimpleNamespace(message=types.SimpleNamespace(content="[]"))]
         )
@@ -252,6 +268,98 @@ def test_all_routes_failing_raises(tmp_path, monkeypatch):
             [{"role": "user", "content": "hi"}], _settings(routes=routes), "v1"
         )
     assert calls["n"] == 12  # both routes fully retried
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 422])
+def test_legacy_permanent_provider_error_not_retried_176(monkeypatch, status):
+    """Regression #176: a permanent provider refusal (e.g. 400 bad request)
+    must fail the route immediately — one send per route, no MAX_ATTEMPTS
+    retry storm or backoff sleeps. Only 408/429/5xx/timeout are transient."""
+    monkeypatch.setattr(client_mod.time, "sleep", lambda *a, **k: None)
+    monkeypatch.setattr(client_mod, "MAX_ATTEMPTS", 3)
+    calls = {"n": 0}
+
+    class _Completions:
+        def create(self, **kw):
+            calls["n"] += 1
+            raise _PermanentProviderError("bad request", status_code=status)
+
+    class _FakeClient:
+        def __init__(self, **kw):
+            self.chat = types.SimpleNamespace(completions=_Completions())
+
+        def close(self):
+            pass
+
+    fake_openai = types.ModuleType("openai")
+    fake_openai.OpenAI = _FakeClient
+    monkeypatch.setitem(sys.modules, "openai", fake_openai)
+    routes = (
+        Route(
+            provider="t", base_url="https://a.invalid/v1", api_key="k", models=("m",)
+        ),
+        Route(
+            provider="t", base_url="https://b.invalid/v1", api_key="k", models=("m",)
+        ),
+    )
+    with pytest.raises(_PermanentProviderError, match="bad request"):
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], _settings(routes=routes), "v1"
+        )
+    assert calls["n"] == 2  # one send per route, never retried
+
+
+@pytest.mark.parametrize("status", [408, 429, 500, 502, 503])
+def test_legacy_transient_provider_error_is_retried_176(monkeypatch, status):
+    """Guard: transient statuses and timeouts keep the existing per-route
+    retry budget (#176)."""
+    monkeypatch.setattr(client_mod.time, "sleep", lambda *a, **k: None)
+    monkeypatch.setattr(client_mod, "MAX_ATTEMPTS", 3)
+    calls = {"n": 0}
+
+    class _Completions:
+        def create(self, **kw):
+            calls["n"] += 1
+            raise _PermanentProviderError("try later", status_code=status)
+
+    class _FakeClient:
+        def __init__(self, **kw):
+            self.chat = types.SimpleNamespace(completions=_Completions())
+
+        def close(self):
+            pass
+
+    fake_openai = types.ModuleType("openai")
+    fake_openai.OpenAI = _FakeClient
+    monkeypatch.setitem(sys.modules, "openai", fake_openai)
+    with pytest.raises(_PermanentProviderError, match="try later"):
+        client_mod.chat([{"role": "user", "content": "hi"}], _settings(), "v1")
+    assert calls["n"] == 3
+
+
+def test_legacy_timeout_error_is_retried_176(monkeypatch):
+    monkeypatch.setattr(client_mod.time, "sleep", lambda *a, **k: None)
+    monkeypatch.setattr(client_mod, "MAX_ATTEMPTS", 3)
+    calls = {"n": 0}
+
+    class _Completions:
+        def create(self, **kw):
+            calls["n"] += 1
+            raise TimeoutError("slow provider")
+
+    class _FakeClient:
+        def __init__(self, **kw):
+            self.chat = types.SimpleNamespace(completions=_Completions())
+
+        def close(self):
+            pass
+
+    fake_openai = types.ModuleType("openai")
+    fake_openai.OpenAI = _FakeClient
+    monkeypatch.setitem(sys.modules, "openai", fake_openai)
+    with pytest.raises(TimeoutError):
+        client_mod.chat([{"role": "user", "content": "hi"}], _settings(), "v1")
+    assert calls["n"] == 3
 
 
 def test_cached_route_skips_api_without_falling_through(tmp_path, monkeypatch):
