@@ -8417,6 +8417,108 @@ def test_loads_spend_details_rejects_exponent_overflow_float(tmp_path):
     assert "Infinity" not in details and "generation_id" in details
 
 
+def test_rearm_review_post_rejects_wrong_token_wrong_state_and_expired_lease_434(
+    tmp_path,
+):
+    """Regression #434: rearm_review_post returns False unless the result
+    is posting, the job is processing with the matching lease token and a
+    live lease. Removing the lease_token check let a stale worker rearm
+    another worker's in-flight POST and extend its lease; no test covered
+    the guards. Pin all three rejections plus the happy path."""
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    job = _enqueue(store, delivery_id="d434a", digest="b" * 64)
+    claim = store.claim_next(worker_id="w1", now=100.0, lease_seconds=10.0)
+    assert claim is not None and claim.job_id == job.job_id
+    token = claim.lease_token
+    marker = "marker-434-a"
+    store.save_review_result(job.job_id, marker, {"comments": []}, state="ready")
+
+    def job_and_result():
+        conn = store._connect()
+        try:
+            job_row = conn.execute(
+                "SELECT state, lease_until FROM review_jobs WHERE job_id = ?",
+                (job.job_id,),
+            ).fetchone()
+            res_row = conn.execute(
+                "SELECT state FROM review_results WHERE job_id = ?",
+                (job.job_id,),
+            ).fetchone()
+        finally:
+            conn.close()
+        return tuple(job_row), res_row[0]
+
+    # Non-posting result (still ready): refused, nothing changes.
+    assert (
+        store.rearm_review_post(
+            job.job_id, marker, token, now=105.0, retry_after_s=30.0
+        )
+        is False
+    )
+    assert job_and_result() == (("processing", 110.0), "ready")
+
+    assert store.begin_review_post(job.job_id, marker) is True
+    assert job_and_result() == (("processing", 110.0), "posting")
+
+    # Wrong token: refused, result stays posting, lease_until unchanged.
+    assert (
+        store.rearm_review_post(
+            job.job_id, marker, "WRONG-TOKEN", now=105.0, retry_after_s=30.0
+        )
+        is False
+    )
+    assert job_and_result() == (("processing", 110.0), "posting")
+
+    # Expired lease (at expiry): matching token is still refused.
+    assert (
+        store.rearm_review_post(
+            job.job_id, marker, token, now=110.0, retry_after_s=30.0
+        )
+        is False
+    )
+    assert job_and_result() == (("processing", 110.0), "posting")
+
+    # Happy path: live matching token rearms ready and defers the lease;
+    # a second rearm then refuses because the result is no longer posting.
+    assert store.finish(job.job_id, token, now=109.0, state="complete") is True
+    job2 = _enqueue(
+        store,
+        delivery_id="d434b",
+        digest="c" * 64,
+        number=18,
+        head_sha="c" * 40,
+    )
+    claim2 = store.claim_next(worker_id="w2", now=200.0, lease_seconds=10.0)
+    assert claim2 is not None and claim2.job_id == job2.job_id
+    marker2 = "marker-434-b"
+    store.save_review_result(job2.job_id, marker2, {"comments": []}, state="ready")
+    assert store.begin_review_post(job2.job_id, marker2) is True
+    assert (
+        store.rearm_review_post(
+            job2.job_id, marker2, claim2.lease_token, now=205.0, retry_after_s=30.0
+        )
+        is True
+    )
+    conn = store._connect()
+    try:
+        row = conn.execute(
+            "SELECT lease_until FROM review_jobs WHERE job_id = ?", (job2.job_id,)
+        ).fetchone()
+        res_state = conn.execute(
+            "SELECT state FROM review_results WHERE job_id = ?", (job2.job_id,)
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    assert row[0] == 235.0 and res_state == "ready"
+    assert (
+        store.rearm_review_post(
+            job2.job_id, marker2, claim2.lease_token, now=206.0, retry_after_s=30.0
+        )
+        is False
+    )
+
+
 def test_recent_jobs_surfaces_verify_skipped_1775(tmp_path):
     """Regression #1775: mirror of #1677 — the worker records
     verify_skipped, and recent_jobs must surface it to /api/history and
