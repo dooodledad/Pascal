@@ -1509,6 +1509,52 @@ def test_get_file_contents_validates_path_and_ref(tmp_path):
         app.get_file_contents("o/r", "a.py", "not-a-sha", 3)
 
 
+def test_github_app_rejects_invalid_private_key_at_init_307(tmp_path):
+    """Regression #307: construction only checked non-empty bytes, so a
+    garbage/truncated key or a public-key mix-up constructed fine and
+    failed on the first token mint with a PyJWT InvalidKeyError. Parse
+    the PEM (and require RSA) at init with a named ValueError."""
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    path = tmp_path / "garbage.pem"
+    path.write_bytes(b"not a pem at all")
+    with pytest.raises(ValueError, match="not a valid PEM private key"):
+        GitHubApp(app_id="12345", private_key_path=path)
+
+    path.write_bytes(b"")
+    with pytest.raises(ValueError, match="empty"):
+        GitHubApp(app_id="12345", private_key_path=path)
+
+    _, public_key = _key_file(tmp_path)
+    pub_path = tmp_path / "pub.pem"
+    pub_path.write_bytes(
+        public_key.public_bytes(
+            serialization.Encoding.PEM,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+    )
+    with pytest.raises(ValueError, match="not a valid PEM private key"):
+        GitHubApp(app_id="12345", private_key_path=pub_path)
+
+    ec_key = ec.generate_private_key(ec.SECP256R1())
+    ec_path = tmp_path / "ec.pem"
+    ec_path.write_bytes(
+        ec_key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    with pytest.raises(ValueError, match="must be an RSA private key"):
+        GitHubApp(app_id="12345", private_key_path=ec_path)
+
+    # A valid RSA key still constructs and mints.
+    valid_dir = tmp_path / "valid"
+    valid_dir.mkdir()
+    rsa_path, _ = _key_file(valid_dir)
+    assert GitHubApp(app_id="12345", private_key_path=rsa_path).app_id == "12345"
+
+
 def test_get_file_contents_rejects_alphabet_free_garbage_base64(tmp_path, monkeypatch):
     """Regression #587: b64decode(validate=False) discards non-alphabet
     bytes, so '####' decoded to a phantom empty file instead of None.
@@ -1578,10 +1624,11 @@ def test_github_app_expands_tilde_in_private_key_path(tmp_path, monkeypatch):
     startup because the tilde was never expanded."""
     home = tmp_path / "home"
     home.mkdir()
-    (home / "key.pem").write_bytes(b"fake-key-bytes")
+    # #307: the key is parsed at construction, so use a real RSA PEM.
+    _key_file(home)
     monkeypatch.setenv("HOME", str(home))
-    app = GitHubApp(app_id="123", private_key_path="~/key.pem")
-    assert app._private_key == b"fake-key-bytes"
+    app = GitHubApp(app_id="123", private_key_path="~/app.pem")
+    assert app._private_key == (home / "app.pem").read_bytes()
 
 
 def test_github_compare_pull_files_maps_and_validates(tmp_path, monkeypatch):
@@ -2737,9 +2784,11 @@ def test_make_jwt_normalizes_key_parse_failures_to_valueerror_1498(tmp_path):
     """Regression #1498: a garbage/unsupported key surfaced raw
     InvalidKeyError/TypeError/AttributeError from jwt.encode, escaping
     the worker's ValueError blocked path; it is now a chained ValueError."""
-    bad = tmp_path / "garbage.pem"
-    bad.write_bytes(b"not a pem key")
-    app = GitHubApp(app_id="123", private_key_path=bad)
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="123", private_key_path=path)
+    # #307 rejects a garbage file at construction; corrupt the loaded key
+    # so the signing-time guard is still exercised.
+    app._private_key = b"not a pem key"
     with pytest.raises(ValueError, match="not usable") as excinfo:
         app._make_jwt()
     assert excinfo.value.__cause__ is not None
@@ -2750,9 +2799,8 @@ def test_make_jwt_does_not_masquerade_unrelated_exceptions_1498(tmp_path, monkey
     ValueError; unrelated encode errors keep their retry semantics."""
     import delivery.github as github_mod
 
-    key = tmp_path / "garbage.pem"
-    key.write_bytes(b"not a pem key")
-    app = github_mod.GitHubApp(app_id="123", private_key_path=key)
+    path, _ = _key_file(tmp_path)
+    app = github_mod.GitHubApp(app_id="123", private_key_path=path)
 
     def boom(*_args, **_kwargs):
         raise RuntimeError("transient signer failure")

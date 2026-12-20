@@ -16,6 +16,9 @@ from pathlib import Path
 from urllib.parse import quote, urlencode
 
 import jwt
+from cryptography.exceptions import UnsupportedAlgorithm
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
 from engine.gate import path_skipped
 from engine.git_path import unquote_git_path
@@ -196,6 +199,17 @@ class GitHubApp:
             ) from exc
         if not key:
             raise ValueError("GitHub App private key file is empty")
+        # #307: parse the key at construction so a garbage, truncated or
+        # public-key file fails fast with a named ValueError instead of
+        # crashing the first token mint with a PyJWT InvalidKeyError.
+        try:
+            parsed_key = load_pem_private_key(key, password=None)
+        except (ValueError, TypeError, UnsupportedAlgorithm) as exc:
+            raise ValueError(
+                "GitHub App private key is not a valid PEM private key"
+            ) from exc
+        if not isinstance(parsed_key, rsa.RSAPrivateKey):
+            raise ValueError("GitHub App private key must be an RSA private key")
         self.app_id = app_id
         self._private_key = key
         self._timeout_s = float(timeout_s)
