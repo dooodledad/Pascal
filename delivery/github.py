@@ -1322,20 +1322,34 @@ class GitHubApp:
                 raise ValueError("GitHub returned invalid review comments")
             return result
 
+        def _normalize(c: dict) -> dict:
+            entry = {
+                **c,
+                # Normalize body to str (#805, the #700 list_reviews
+                # twin): the reaction-feedback poll keys on
+                # (path, line, body), so a raw non-string body (a list
+                # is unhashable) would crash it outside its guard.
+                "body": c.get("body") if isinstance(c.get("body"), str) else "",
+            }
+            # #457: GitHub returns line=null (with original_line set)
+            # for a comment whose diff line went outdated after a later
+            # push. Substitute original_line so the reaction-feedback
+            # poll's (path, line, body) key still matches stored findings.
+            line = c.get("line")
+            if not (isinstance(line, int) and not isinstance(line, bool) and line > 0):
+                original = c.get("original_line")
+                if (
+                    isinstance(original, int)
+                    and not isinstance(original, bool)
+                    and original > 0
+                ):
+                    entry["line"] = original
+            return entry
+
         comments = []
         for page in range(1, _MAX_PAGES + 1):
             result = fetch(page)
-            # Normalize body to str (#805, the #700 list_reviews
-            # twin): the reaction-feedback poll keys on
-            # (path, line, body), so a raw non-string body (a list
-            # is unhashable) would crash it outside its guard.
-            comments.extend(
-                {
-                    **c,
-                    "body": c.get("body") if isinstance(c.get("body"), str) else "",
-                }
-                for c in result
-            )
+            comments.extend(_normalize(c) for c in result)
             if len(result) < 100:
                 return comments
         # Exactly _MAX_PAGES full pages: only an EMPTY probe page
