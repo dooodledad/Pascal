@@ -66,6 +66,9 @@ def test_write_prunes_overflow(tmp_path, monkeypatch):
     k1 = cache.cache_key("m", "v6", None, [{"role": "user", "content": "1"}])
     k2 = cache.cache_key("m", "v6", None, [{"role": "user", "content": "2"}])
     cache.write(k1, "v1")
+    # #368: pruning is time-throttled per directory; simulate the
+    # interval having elapsed so this second write prunes again.
+    cache._PRUNE_THROTTLE.clear()
     cache.write(k2, "v2")
     # 3 files > cap 2: the oldest (`old`) is evicted, new writes kept.
     assert not old.exists()
@@ -409,3 +412,56 @@ def test_write_rejects_non_str_content_1523(tmp_path, monkeypatch):
         assert cache.read("k") is None
     assert cache.write("k", "ok") is True
     assert cache.read("k") == "ok"
+
+
+def test_write_throttles_prune_per_directory_368(tmp_path, monkeypatch):
+    """Regression #368: every write re-scanned/statted/sorted the whole
+    cache dir (~20x write cost at the 1000-file cap) even when nothing
+    needed pruning. Pruning is now throttled per cache directory: the
+    first write takes a pass, later writes within the interval skip the
+    scan, and the next write after the interval prunes and restores the
+    max_files bound. Different directories throttle independently."""
+    import time as _time
+
+    d1 = tmp_path / "one"
+    d1.mkdir()
+    d2 = tmp_path / "two"
+    d2.mkdir()
+    monkeypatch.setenv("REVIEW_CACHE_DIR", str(d1))
+    monkeypatch.setenv("REVIEW_CACHE_MAX_FILES", "2")
+    monkeypatch.setenv("REVIEW_CACHE_MAX_AGE_DAYS", "1000000")
+    calls = []
+    real_prune = cache._prune_cache_dir
+
+    def spy(*args, **kwargs):
+        calls.append(args[0])
+        return real_prune(*args, **kwargs)
+
+    monkeypatch.setattr(cache, "_prune_cache_dir", spy)
+    now = {"t": 1000.0}
+    monkeypatch.setattr(cache.time, "monotonic", lambda: now["t"])
+    cache._PRUNE_THROTTLE.clear()
+
+    old = _write_file(d1, "e" * 40 + ".json", _time.time() - 100)
+    keys = [
+        cache.cache_key("m", "v6", None, [{"role": "user", "content": str(i)}])
+        for i in range(6)
+    ]
+    for i in range(5):
+        assert cache.write(keys[i], f"v{i}") is True
+    # First write pruned; the four within the interval did not re-scan.
+    assert len(calls) == 1
+    assert old.exists()
+    assert len(list(d1.iterdir())) == 6  # grew past cap between prunes
+
+    # After the interval the next write prunes again and restores the cap.
+    now["t"] += cache._PRUNE_INTERVAL_S + 1.0
+    assert cache.write(keys[5], "v5") is True
+    assert len(calls) == 2
+    assert not old.exists()
+    assert len(list(d1.iterdir())) <= 2
+
+    # A different directory throttles independently (prunes immediately).
+    monkeypatch.setenv("REVIEW_CACHE_DIR", str(d2))
+    assert cache.write(keys[0], "other") is True
+    assert len(calls) == 3

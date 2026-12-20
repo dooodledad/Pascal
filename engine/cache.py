@@ -175,6 +175,14 @@ def _prune_cache_dir(
             pass
 
 
+# #368: pruning is best-effort housekeeping; scanning the whole cache
+# directory on every write made the write pay ~20x at the 1000-file cap.
+# Prune at most once per interval per cache directory (the first write
+# always prunes), so cost no longer scales with write volume while the
+# bounds are restored by the next pass.
+_PRUNE_INTERVAL_S = 30.0
+_PRUNE_THROTTLE: dict[Path, float] = {}
+
 _MAX_CACHE_KEY_VISITS = 10_000
 
 
@@ -333,12 +341,21 @@ def write(key: str, content: str) -> bool:
                 pass
             finally:
                 os.close(dir_fd)
-        try:
-            _prune_cache_dir(
-                directory, max_cache_files(), max_cache_age_s(), keep=cache_file
-            )
-        except Exception:  # noqa: BLE001 — pruning must never break a write
-            pass
+        now = time.monotonic()
+        last_prune = _PRUNE_THROTTLE.get(directory)
+        if (
+            last_prune is None
+            or now - last_prune >= _PRUNE_INTERVAL_S
+            or now < last_prune
+        ):
+            try:
+                _prune_cache_dir(
+                    directory, max_cache_files(), max_cache_age_s(), keep=cache_file
+                )
+            except Exception:  # noqa: BLE001 — pruning must never break a write
+                pass
+            else:
+                _PRUNE_THROTTLE[directory] = now
     finally:
         try:
             os.unlink(temp_path)
