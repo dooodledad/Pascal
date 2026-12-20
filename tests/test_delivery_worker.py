@@ -10051,6 +10051,8 @@ def test_reconcile_version_check_uses_configured_prompt_version_2462(tmp_path):
     )
     worker._maybe_reconcile(time.time())
     assert seen == ["v15"]
+
+
 def test_main_corrupt_store_exits_cleanly_1515(monkeypatch, tmp_path):
     """Regression #1515: a corrupt ledger raises StoreCorruptionError
     from construction; worker.main must convert it into the clean
