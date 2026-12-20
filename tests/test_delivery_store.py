@@ -8377,6 +8377,52 @@ def test_recent_posted_numbers_skips_corrupt_text_number(tmp_path):
     assert store.recent_posted_numbers("owner/repo", limit=300) == [3, 1]
 
 
+def test_settle_attempt_rejects_released_and_differently_settled_attempts_433(tmp_path):
+    """Regression #433: settle_attempt's not-reserved guard and
+    different-replay conflict had no coverage; deleting the guard made
+    settling a released (not_sent) attempt return True while touching
+    zero rows. Pin both conflicts and that the attempt stays not_sent."""
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    job = _enqueue(store, delivery_id="d433", digest="b" * 64)
+    store.set_review_budget(job.job_id, "5.00")
+
+    def attempt_row(attempt_id):
+        conn = store._connect()
+        try:
+            return conn.execute(
+                "SELECT state, actual_usd FROM spend_attempts "
+                "WHERE job_id = ? AND attempt_id = ?",
+                (job.job_id, attempt_id),
+            ).fetchone()
+        finally:
+            conn.close()
+
+    # reserve -> release -> settle must conflict, leaving not_sent intact.
+    assert store.reserve_attempt(job.job_id, "att-released", "1.00") is True
+    assert store.release_attempt(job.job_id, "att-released", proof="never sent") is True
+    with pytest.raises(SpendSettlementConflict, match="not awaiting settlement"):
+        store.settle_attempt(job.job_id, "att-released", "1.00", details={})
+    assert tuple(attempt_row("att-released")) == ("not_sent", "0")
+
+    # settled -> identical replay is a no-op; a different amount or
+    # different details is a SpendSettlementConflict.
+    assert store.reserve_attempt(job.job_id, "att-settled", "1.00") is True
+    assert (
+        store.settle_attempt(job.job_id, "att-settled", "1.00", details={"tokens": 10})
+        is True
+    )
+    assert (
+        store.settle_attempt(job.job_id, "att-settled", "1.00", details={"tokens": 10})
+        is False
+    )
+    with pytest.raises(SpendSettlementConflict, match="already settled differently"):
+        store.settle_attempt(job.job_id, "att-settled", "2.00", details={"tokens": 10})
+    with pytest.raises(SpendSettlementConflict, match="already settled differently"):
+        store.settle_attempt(job.job_id, "att-settled", "1.00", details={"tokens": 11})
+    assert tuple(attempt_row("att-settled")) == ("settled", "1.00")
+
+
 def test_loads_spend_details_rejects_exponent_overflow_float(tmp_path):
     """Regression #2400: 1e999 parsed to inf, and the settle/record merge
     re-dumps with allow_nan=False, raising ValueError on every attempt so
