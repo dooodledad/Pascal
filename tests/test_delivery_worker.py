@@ -11854,6 +11854,41 @@ def test_worker_skips_pr_with_only_patchless_files_1308(tmp_path, monkeypatch):
     assert job["state"] == "complete"
 
 
+def test_repo_context_burst_stops_fetching_once_budget_full_410(tmp_path):
+    """Regression #410: candidate contents calls beyond the filled char
+    budget must not be made; fetch in waves and stop submitting."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+
+    class CountingContextGitHub(FakeGitHub):
+        def __init__(self):
+            self.calls = 0
+
+        def get_file_contents(self, repo, path, ref, installation_id):
+            self.calls += 1
+            return "x" * 65536
+
+    github = CountingContextGitHub()
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(repo_context=True),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    files = [
+        {"filename": f"src/f{i}.py", "patch": "p" * (i + 1) * 10} for i in range(20)
+    ]
+    claim = store.claim_next(worker_id="w")
+    assert claim is not None
+    worker._add_repo_context(claim, files)
+    with_context = [f for f in files if f.get("context")]
+    assert len(with_context) == 4
+    assert sum(len(f["context"]) for f in with_context) == 262144
+    # One wave of _CONTEXT_FETCH_WORKERS fills the budget; no later wave.
+    assert github.calls == worker_module._CONTEXT_FETCH_WORKERS
+
+
 def test_worker_withheld_patch_blocks_not_skips_2712(tmp_path, monkeypatch):
     """Regression #2712: the #1308 patchless guard must not preempt the
     #1218 withheld-diff block — a withheld patch is also empty, and must
