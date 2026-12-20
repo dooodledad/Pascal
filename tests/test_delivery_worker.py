@@ -206,6 +206,50 @@ def test_worker_blocks_stale_head_before_any_model_call(tmp_path, monkeypatch):
     assert store.claim_next(worker_id="next") is None
 
 
+def test_worker_blocks_head_drift_during_file_fetch_before_model_call_247(
+    tmp_path, monkeypatch
+):
+    """Regression #247: the head was validated once, then repo-rules /
+    context / file fetches ran, then review_pr spent with no recheck — a
+    push landing during list_pull_files was billed under the old claim
+    head. Revalidate the head before the billed call."""
+
+    class PushDuringFilesGitHub(FakeGitHub):
+        def list_pull_files(self, repo, number, installation_id, skip_globs=()):
+            files = super().list_pull_files(
+                repo, number, installation_id, skip_globs=skip_globs
+            )
+            self.head_sha = "b" * 40  # a push lands mid-fetch
+            return files
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    github = PushDuringFilesGitHub()
+    calls = []
+
+    def fail_if_called(*a, **kw):
+        calls.append((a, kw))
+        raise AssertionError("review_pr must not run after head drift")
+
+    monkeypatch.setattr("delivery.worker.review_pr", fail_if_called)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+
+    result = worker.run_once(worker_id="test", now=time.time())
+
+    assert result is not None
+    assert result["status"] == "blocked"
+    assert result["reason"] == "PR head changed before review submission"
+    assert calls == []
+    assert store.spend_state(job.job_id)["charged_usd"] == "0"
+    assert store.claim_next(worker_id="next") is None
+
+
 def test_worker_blocks_queued_prompt_version_mismatch_before_model_call(
     tmp_path, monkeypatch
 ):
