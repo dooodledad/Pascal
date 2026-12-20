@@ -638,6 +638,10 @@ def call(
                 f"batch submit rejected (HTTP {status}): {json.dumps(body)[:200]}"
             )
         batch_id = _batch_of(body).get("id") if body else None
+        # #423: record the stripped id; a padded one would be interpolated
+        # into the batch URL with whitespace.
+        if isinstance(batch_id, str):
+            batch_id = batch_id.strip()
         # A non-empty string id is the documented shape; positive numeric
         # ids were accepted by the old truthiness check on 202 and must
         # stay accepted (Pascal review: providers/gateways return them).

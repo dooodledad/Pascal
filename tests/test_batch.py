@@ -1324,6 +1324,58 @@ def test_clear_failure_after_filing_keeps_answer(tmp_path, monkeypatch, caplog):
     assert KEY in caplog.text
 
 
+@pytest.mark.parametrize(
+    "bad_id",
+    [{"x": 1}, ["b-1"], True, "", "   "],
+)
+def test_submit_202_with_non_string_batch_id_refuses_and_keeps_claim_423(
+    tmp_path, monkeypatch, bad_id
+):
+    """Regression #423: a non-string/blank id in a 202 submit response must
+    not be recorded and polled as a URL component."""
+    monkeypatch.chdir(tmp_path)
+    fake = _install(monkeypatch, [(202, {"id": bad_id})])
+    with pytest.raises(batch.BatchError, match="without a usable id"):
+        batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
+    assert fake.calls == [("POST", "/batches", fake.calls[0][2])]
+    claim_path = tmp_path / "data" / "batch" / f"{KEY}.json"
+    assert claim_path.exists()
+    claim = json.loads(claim_path.read_text())
+    assert claim["batch_id"] is None
+
+
+def test_submit_202_with_padded_batch_id_records_stripped_id_423(tmp_path, monkeypatch):
+    """Regression #423 review: a padded id ("  b-1  ") passes the
+    non-blank guard; it must be recorded STRIPPED so the later batch URL
+    never carries surrounding whitespace (an invalid URL / failed poll)."""
+    monkeypatch.chdir(tmp_path)
+    fake = _install(
+        monkeypatch,
+        [(202, {"data": {"id": "  b-1  ", "status": "validating"}}), _completed(KEY)],
+    )
+    assert batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30) == "batch-answer"
+    # The poll URL uses the stripped id, never the padded form.
+    assert fake.calls[1] == ("GET", "/batches/b-1", None)
+
+    # And the recorded claim carries the stripped id (claim survives when
+    # the cache write fails after the batch answered).
+    monkeypatch.setattr(
+        batch.cache,
+        "write",
+        lambda key, content: (_ for _ in ()).throw(OSError(28, "no space")),
+    )
+    key2 = "j" * 40
+    fake2 = _install(
+        monkeypatch,
+        [(202, {"data": {"id": "  b-2  ", "status": "validating"}}), _completed(key2)],
+    )
+    # #670 on main: a failed cache write keeps the claim and still answers.
+    assert batch.call(OR, "k", "m/x:batch", key2, BODY, wait_s=30) == "batch-answer"
+    claim = json.loads((tmp_path / "data" / "batch" / f"{key2}.json").read_text())
+    assert claim["batch_id"] == "b-2"
+    assert fake2.calls[1][1] == "/batches/b-2"
+
+
 def test_batch_ledger_dir_follows_review_cache_dir_217(tmp_path, monkeypatch):
     """Regression #217: the batch ledger was hardcoded to cwd-relative
     data/batch, so with an absolute REVIEW_CACHE_DIR two workers in
@@ -1541,7 +1593,7 @@ def test_submit_202_without_batch_id_refuses_and_keeps_claim(tmp_path, monkeypat
     monkeypatch.chdir(tmp_path)
     fake = _install(monkeypatch, [(202, {})])
     with pytest.raises(batch.BatchError, match="without a usable id"):
-        batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
+        batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=0)
     assert fake.calls == [("POST", "/batches", fake.calls[0][2])]
     claim_path = tmp_path / "data" / "batch" / f"{KEY}.json"
     assert claim_path.exists()
