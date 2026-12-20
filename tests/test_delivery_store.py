@@ -6675,3 +6675,43 @@ def test_mark_review_posted_rejects_review_id_beyond_int64(tmp_path):
     assert store.get_review_result(job.job_id)["state"] == "ready"
     # The int64 ceiling itself remains accepted.
     assert store.mark_review_posted(job.job_id, "marker-x", 2**63 - 1) is True
+
+
+def test_ledger_and_side_files_private_permissions_484(tmp_path):
+    """Regression #484: the ledger SQLite (and its WAL/SHM) was created
+    world-readable (0644) and its new parent directory 0755 under a
+    typical umask, exposing result_json/spend details locally. The won't
+    regress: parent 0700 on creation, db and side files 0600, including
+    a pre-existing world-readable ledger tightened on open."""
+    import os
+    import stat
+
+    old_umask = os.umask(0o022)
+    try:
+        ledger_dir = tmp_path / "fresh" / "nested"
+        path = ledger_dir / "delivery.sqlite3"
+        DeliveryStore(path)
+        assert stat.S_IMODE(ledger_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        for side in (
+            path.with_name(path.name + "-wal"),
+            path.with_name(path.name + "-shm"),
+        ):
+            if side.exists():
+                assert stat.S_IMODE(side.stat().st_mode) == 0o600, side
+
+        # A pre-existing ledger created 0644 is tightened on next open.
+        legacy = tmp_path / "legacy" / "delivery.sqlite3"
+        legacy.parent.mkdir(parents=True)
+        import sqlite3
+
+        conn = sqlite3.connect(legacy)
+        conn.execute("CREATE TABLE t(x)")
+        conn.commit()
+        conn.close()
+        os.chmod(legacy, 0o644)
+        assert stat.S_IMODE(legacy.stat().st_mode) == 0o644
+        DeliveryStore(legacy)
+        assert stat.S_IMODE(legacy.stat().st_mode) == 0o600
+    finally:
+        os.umask(old_umask)

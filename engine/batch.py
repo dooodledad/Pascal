@@ -224,11 +224,13 @@ def _create_claim(key: str, owner: str = "") -> bool:
     """
     path = _claim_path(key)
     try:
-        LEDGER_DIR.mkdir(parents=True, exist_ok=True)
+        # #484: the claim holds the prompt's custom_id/batch_id; keep
+        # the ledger directory and newly created claim file private.
+        LEDGER_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
     except OSError as exc:
         raise BatchError(f"failed to create batch claim for {key}: {exc}") from exc
     try:
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     except FileExistsError:
         return False
     except OSError as exc:

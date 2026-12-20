@@ -6,6 +6,7 @@ import hashlib
 import logging
 import math
 import json
+import os
 import re
 import sqlite3
 import time
@@ -1046,7 +1047,10 @@ class DeliveryStore:
             if not self.path.is_file():
                 raise FileNotFoundError(f"read-only store does not exist: {self.path}")
             return
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        # #484: the ledger holds private diff quotes and journalled
+        # model responses; create its directory private and keep the
+        # database (and WAL/SHM side files) 0600 like the response cache.
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         with closing(self._connect()) as conn:
             _set_wal_mode(conn)
             try:
@@ -1936,6 +1940,18 @@ class DeliveryStore:
             conn.execute("PRAGMA query_only=ON")
         else:
             conn = sqlite3.connect(self.path, timeout=10.0)
+            # #484: SQLite creates the db/WAL/SHM with umask defaults;
+            # restrict them on every writable connect so secrets stay
+            # private (and pre-existing ledgers are tightened too).
+            for candidate in (
+                self.path,
+                Path(f"{self.path}-wal"),
+                Path(f"{self.path}-shm"),
+            ):
+                try:
+                    os.chmod(candidate, 0o600)
+                except FileNotFoundError:
+                    pass
         # #2136: decode-replace invalid UTF-8 TEXT on every connection.
         # The default strict text_factory raised OperationalError during
         # fetch on one corrupt cell, killing the worker's claim/reconcile

@@ -1298,3 +1298,24 @@ def test_create_claim_o_excl_rejects_second_claim_1427(tmp_path, monkeypatch):
     # A racing second claimant must stand down and not overwrite.
     assert batch._create_claim("k-excl", "owner-b") is False
     assert claim.read_text() == original
+
+
+def test_batch_claim_file_and_ledger_dir_private_permissions_484(tmp_path, monkeypatch):
+    """Regression #484: newly created batch claims were 0755/0644 under
+    umask 022 (os.open default mode); they must be 0600 with a 0700
+    ledger directory, and _record's atomic replace must keep 0600."""
+    import stat
+
+    monkeypatch.chdir(tmp_path)
+    ledger_dir = tmp_path / "data" / "batch"
+    monkeypatch.setattr(batch, "LEDGER_DIR", ledger_dir)
+    old_umask = os.umask(0o022)
+    try:
+        assert batch._create_claim("kperm") is True
+        claim_path = ledger_dir / "kperm.json"
+        assert stat.S_IMODE(ledger_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE(claim_path.stat().st_mode) == 0o600
+        batch._record("kperm", "batch-perm")
+        assert stat.S_IMODE(claim_path.stat().st_mode) == 0o600
+    finally:
+        os.umask(old_umask)
