@@ -2553,3 +2553,45 @@ def test_cost_bound_refuses_discount_at_or_above_one_1407(monkeypatch, discount)
         "https://openrouter.ai/api/v1", "m/x", "Pinned", "k"
     )
     assert bounds.prompt_rate > 0
+
+
+def test_canonical_model_slug_rejects_traversal_and_quotes_segments_365(monkeypatch):
+    """Regression #365: canonical_model_slug spliced the journalled model
+    id into /model/<model> verbatim, so `../../generation?id=gen-1`
+    escaped the path (with the API-key bearer header attached) or spaces/
+    newlines produced malformed requests. Same validation + per-segment
+    quoting as fetch_endpoints (#333): refuse traversal/empty segments,
+    whitespace/control chars, backslashes, ? and #; quote the rest while
+    preserving `author/model` slashes and `:variant`."""
+    providers._canonical_slug_cache.clear()
+    base = "https://openrouter.ai/api/v1"
+    seen = []
+    payload = json.dumps({"data": {"canonical_slug": "ok/x"}}).encode()
+
+    def fake_open(request, timeout=None):
+        seen.append(request.full_url)
+        return _FakeResp(payload)
+
+    _patch_catalog_open(monkeypatch, fake_open)
+    for bad in (
+        "../../generation?id=gen-1",
+        "a/../b",
+        "a/./b",
+        "a//b",
+        "a b/c",
+        "a\nb",
+        "a\tb",
+        "a?x=1",
+        "a#frag",
+        "a\\b",
+        "author/",
+        "/model",
+        "   ",
+    ):
+        assert providers.canonical_model_slug(base, bad, "k") is None, bad
+    assert seen == []  # no traversal/invalid request was ever issued
+
+    # Valid model: slashes and :variant stay literal, reserved characters
+    # are percent-encoded per segment.
+    assert providers.canonical_model_slug(base, "author/model:free[x]", "k") == "ok/x"
+    assert seen == [f"{base}/model/author/model:free%5Bx%5D"]
