@@ -4827,7 +4827,12 @@ def run_worker_loop(
             _sleep_poll_slice(worker, poll_seconds, stop_event)
             continue
         if result is None:
-            logger.debug("delivery queue empty")
+            if once:
+                # #463: --once on an empty queue must not be silent at the
+                # configured INFO level; continuous polling stays quiet.
+                logger.info("no queued delivery job")
+            else:
+                logger.debug("delivery queue empty")
         else:
             reason = result.get("reason")
             detail = f" ({reason})" if isinstance(reason, str) and reason else ""
