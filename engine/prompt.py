@@ -1704,7 +1704,13 @@ def build_payload_files(
     # reused for both sizing and emission (#1955).
     line_capped = [{**f, "patch": _cap_line_chars(f["patch"])} for f in with_patch]
     line_caps = _compute_caps(line_capped, line_budget)
-    truncated = [_truncate(f["patch"], cap) for f, cap in zip(line_capped, line_caps)]
+    # #296: a zero line cap cannot hold content or a marker line;
+    # _truncate(patch, 0) emits one marker line that is outside the
+    # budget, so leave the truncated text empty and drop the entry below.
+    truncated = [
+        _truncate(f["patch"], cap) if cap > 0 else ""
+        for f, cap in zip(line_capped, line_caps)
+    ]
     payload_files = []
     char_caps = _char_caps(
         [{"patch": patch} for patch in truncated],
