@@ -83,21 +83,19 @@ KNOWN_REPOS_SQL = (
 
 
 def _to_float(value) -> float:
-    """float() that maps OverflowError to ValueError (#608).
+    """float() that maps OverflowError/TypeError to ValueError (#608/#267).
 
     `float(10**400)` raises OverflowError, not ValueError — and
     `math.isfinite(10**400)` does too. Every timestamp/duration
     parameter in the store funnels through here so a huge int
     surfaces as the documented ValueError like prune_retention
-    already did (#477). Non-numeric types raise TypeError from
-    float() itself, unchanged; ``bool`` is the exception — an int
-    subclass that every numeric guard in this module rejects with
-    ValueError (the store-wide contract callers already handle for
-    ``now=``/``received_at=``), never silently coerced to 0.0/1.0."""
-    if isinstance(value, bool):
+    already did (#477). Bools and non-(int, float) types (strings,
+    Decimal, containers) are refused with ValueError instead of being
+    silently coerced to 1.0/0.0 or leaking raw TypeError (#267)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         # #1460: bool is an int subclass; accepting True as 1.0 made
         # born-expired leases (lease_until=1801) and epoch-1.0 rows.
-        raise ValueError("value must be a finite number, not a bool")
+        raise ValueError(f"value must be a finite number: {value!r}")
     try:
         return float(value)
     except OverflowError as exc:
@@ -3175,7 +3173,11 @@ class DeliveryStore:
         # and roll back the dead-letter, wedging the queue.
         if dead_lettered is not None and not isinstance(dead_lettered, list):
             raise ValueError("dead_lettered must be a list or None")
-        if takeover_not_before is not None and not _is_finite(takeover_not_before):
+        if takeover_not_before is not None and (
+            isinstance(takeover_not_before, bool)
+            or not isinstance(takeover_not_before, (int, float))
+            or not _is_finite(takeover_not_before)
+        ):
             raise ValueError("takeover_not_before must be finite when given")
         current = time.time() if now is None else _to_float(now)
         if (
@@ -3192,6 +3194,9 @@ class DeliveryStore:
             # #1379: a sub-ulp lease rounds away in current + lease.
             or current + lease_seconds <= current
         ):
+            # #267: type check first — bool was silently coerced to a
+            # 1s lease and Decimal passed _is_finite then crashed on
+            # float+Decimal, mirroring renew_lease (#853).
             raise ValueError(
                 "claim time and lease must be finite; lease must be positive"
             )
