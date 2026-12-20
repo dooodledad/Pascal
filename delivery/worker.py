@@ -2036,7 +2036,14 @@ class DeliveryWorker:
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return result
         except SpendAttemptUnsettled as exc:
-            attempts = self.store.spend_attempts(claim.job_id)
+            # #489: the handler's whole job is to block or defer a
+            # poisoned job; a transient store failure here (locked DB,
+            # corrupt row) must degrade to retry_later instead of
+            # escaping run_once and killing the worker loop.
+            try:
+                attempts = self.store.spend_attempts(claim.job_id)
+            except (sqlite3.Error, OSError) as store_exc:
+                return self._handler_store_retry(claim, store_exc)
             recoverable = exc.recoverable
             for attempt in attempts:
                 if attempt["state"] == "breach":
@@ -2067,7 +2074,11 @@ class DeliveryWorker:
                 self._post_review_status(
                     claim, "failure", "Pascal review blocked: spend attempt unsettled"
                 )
-                if not self._finish(claim, now=current, state="blocked"):
+                try:
+                    finished = self._finish(claim, now=current, state="blocked")
+                except (sqlite3.Error, OSError) as store_exc:
+                    return self._handler_store_retry(claim, store_exc)
+                if not finished:
                     return {"job_id": claim.job_id, "status": "lease_lost"}
                 return {
                     "job_id": claim.job_id,
@@ -2117,7 +2128,11 @@ class DeliveryWorker:
             self._post_review_status(
                 claim, "failure", f"Pascal review blocked: {reason}"
             )
-            if not self._finish(claim, now=current, state="blocked"):
+            try:
+                finished = self._finish(claim, now=current, state="blocked")
+            except (sqlite3.Error, OSError) as store_exc:
+                return self._handler_store_retry(claim, store_exc)
+            if not finished:
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "blocked", "reason": reason}
         except Exception as exc:  # noqa: BLE001 — retry after a short backoff
@@ -2126,6 +2141,21 @@ class DeliveryWorker:
             # shortens the lease after stopping and joining it.
             self._retry_shorten_pending = True
             return {"job_id": claim.job_id, "status": "retry_later"}
+
+    def _handler_store_retry(self, claim: JobClaim, exc: BaseException) -> dict:
+        """Defer a blocked-job handler whose store call raised (#489).
+
+        The lease is deliberately left in place for reclaim: a transient
+        store failure (locked DB, disk I/O) should not mark the job
+        terminal nor shorten the lease on behalf of a handler that
+        could not read the state it was judging.
+        """
+        logger.warning(
+            "review job %s deferred: blocked-job handler store error (%s)",
+            claim.job_id,
+            _describe(exc),
+        )
+        return {"job_id": claim.job_id, "status": "retry_later"}
 
     def _shorten_lease(self, claim: JobClaim, now: float) -> None:
         """Retry a failed attempt on the backoff schedule (#1219).
