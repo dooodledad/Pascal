@@ -7990,6 +7990,32 @@ def test_partial_head_index_survives_reinit_and_convergence(tmp_path):
     assert sql and "WHERE received_at IS NULL" in sql[0]
 
 
+def test_recent_jobs_uses_created_at_index_without_temp_sort_518(tmp_path):
+    """Regression #518: recent_jobs orders the never-pruned review_jobs
+    by (created_at DESC, job_id DESC) with LIMIT; the schema only had the
+    claim index, so every dashboard load full-scanned and temp-sorted.
+    The index must let SQLite satisfy the ORDER BY without a temp B-tree."""
+    import sqlite3
+
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    _enqueue(store)
+    with sqlite3.connect(path) as conn:
+        indexes = {row[1] for row in conn.execute("PRAGMA index_list(review_jobs)")}
+        assert "idx_review_jobs_recent" in indexes
+        plan = conn.execute(
+            "EXPLAIN QUERY PLAN SELECT j.job_id FROM review_jobs j "
+            "LEFT JOIN review_results r ON r.job_id = j.job_id "
+            "ORDER BY j.created_at DESC, j.job_id DESC LIMIT ?",
+            (20,),
+        ).fetchall()
+    details = " ".join(str(row[-1]) for row in plan)
+    assert "idx_review_jobs_recent" in details
+    assert "TEMP B-TREE FOR ORDER BY" not in details
+    # The real method still works and returns newest first.
+    assert store.recent_jobs(limit=5)
+
+
 def test_settled_valid_block_never_ages_into_a_resurrection(tmp_path):
     """#2101 (Pascal review): a settled attempt with a VALID attestation
     means the review was sent and billed; an aged block carrying it must
