@@ -163,13 +163,20 @@ class Rule:
         # fnmatch's OS-case folding is preserved (#749 review).
         if self.paths:
             normcased = [os.path.normcase(g) for g in self.paths]
+            # #341: a whole-segment `**/` means zero or more directories
+            # (gitignore/globset dialect), but fnmatch requires the slash
+            # — so `**/*.py` missed root-level `main.py`. Compile the
+            # original glob plus every zero-directory collapse.
+            expanded: list[str] = []
+            for glob in normcased:
+                expanded.extend(_globstar_zero_variants(glob))
             combined = (
                 "(?:"
-                + "|".join(fnmatch.translate(g).removesuffix("\\Z") for g in normcased)
+                + "|".join(fnmatch.translate(g).removesuffix("\\Z") for g in expanded)
                 + ")\\Z"
             )
             object.__setattr__(self, "_matcher", re.compile(combined))
-            runs = [_glob_literal_runs(g) for g in normcased]
+            runs = [_glob_literal_runs(g) for g in expanded]
             object.__setattr__(
                 self, "_required_prefix", _common_prefix([p for p, _ in runs])
             )
@@ -462,6 +469,33 @@ def parse_rule_file(source: str, text: str, *, truncated: bool = False) -> Rule:
         severity=severity,
         truncated=truncated,
     )
+
+
+def _globstar_zero_variants(glob: str) -> list[str]:
+    """Every variant of ``glob`` with whole-segment ``**/`` collapsed (#341).
+
+    ``**/`` at the start or right after a ``/`` means zero or more
+    directories in common glob dialects; fnmatch treats it as requiring
+    a literal slash, so ``**/*.py`` never matched root-level files. Each
+    eligible ``**/`` can be removed; the original glob is always kept so
+    fnmatch semantics still apply. Non-segment occurrences (``a**/b``)
+    are left untouched."""
+    variants = {glob}
+    frontier = [glob]
+    while frontier:
+        current = frontier.pop()
+        index = 0
+        while True:
+            pos = current.find("**/", index)
+            if pos == -1:
+                break
+            index = pos + 1
+            if pos == 0 or current[pos - 1] == "/":
+                collapsed = current[:pos] + current[pos + 3 :]
+                if collapsed not in variants:
+                    variants.add(collapsed)
+                    frontier.append(collapsed)
+    return list(variants)
 
 
 def _glob_literal_runs(glob: str) -> tuple[str, str]:
