@@ -654,7 +654,24 @@ def _call_route(
                 resp = client.chat.completions.create(
                     **kwargs, timeout=settings.timeout_s
                 )
-                content = _normalize_message_content(resp.choices[0].message.content)
+                # #332: a malformed 200 (no choices, missing message, or
+                # non-string content) is deterministic provider garbage —
+                # refuse it once with a typed error instead of letting an
+                # IndexError/AttributeError be retried MAX_ATTEMPTS times.
+                choices = getattr(resp, "choices", None)
+                if not isinstance(choices, (list, tuple)) or not choices:
+                    raise _MalformedResponse(
+                        "provider returned malformed completion: missing choices"
+                    )
+                choice = choices[0]
+                message = getattr(choice, "message", None)
+                try:
+                    raw_content = message.content
+                except AttributeError as e:
+                    raise _MalformedResponse(
+                        "provider returned malformed completion: missing message"
+                    ) from e
+                content = _normalize_message_content(raw_content)
                 if content is None:
                     raise _MalformedResponse(
                         "provider returned non-text message content"
@@ -662,7 +679,7 @@ def _call_route(
                 # Legacy path never read finish_reason (#995): a
                 # length-truncated partial must be retried/refused, never
                 # returned or cached for 30 days like a clean review.
-                finish = getattr(resp.choices[0], "finish_reason", None)
+                finish = getattr(choice, "finish_reason", None)
                 if finish == "length":
                     raise _TruncatedCompletion(
                         "completion truncated (finish_reason=length); "
