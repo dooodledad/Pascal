@@ -288,6 +288,107 @@ def test_installation_token_is_cached_and_scoped_to_minimum_permissions(
     assert len(requests) == 2
 
 
+def test_status_and_issue_use_scoped_tokens_with_422_fallback_198(
+    tmp_path, monkeypatch
+):
+    """Regression #198: the base installation token only grants
+    contents:read + pull_requests:write, so commit status POSTs and
+    issues GETs need their own scoped tokens; a 422 mint (app lacks the
+    requested permission) falls back to the base token instead of
+    failing the call."""
+    import urllib.error
+
+    path, _ = _key_file(tmp_path)
+    clock = {"now": 1_800_000_000}
+    monkeypatch.setattr(github.time, "time", lambda: clock["now"])
+    mints = []
+    api = []
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            url = request.full_url
+            if "/access_tokens" in url:
+                perms = json.loads(request.data)["permissions"]
+                mints.append(perms)
+                token = "tok:" + ",".join(f"{k}={v}" for k, v in sorted(perms.items()))
+                return _Response(
+                    {
+                        "token": token,
+                        "expires_at": datetime.fromtimestamp(
+                            clock["now"] + 3600, timezone.utc
+                        ).isoformat(),
+                    }
+                )
+            api.append((request.get_method(), url, request.get_header("Authorization")))
+            if "/issues/42" in url:
+                return _Response({"number": 42})
+            return _Response({})
+
+    monkeypatch.setattr(github.urllib.request, "build_opener", lambda *_: FakeOpener())
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    app.create_status("owner/repo", "a" * 40, 3, "pending", "d")
+    app.create_status("owner/repo", "a" * 40, 3, "success", "d")
+    assert app.get_issue("owner/repo", 42, 3) == {"number": 42}
+    app.get_issue("owner/repo", 42, 3)
+
+    base = {"contents": "read", "pull_requests": "write"}
+    status_perm = {**base, "statuses": "write"}
+    issue_perm = {**base, "issues": "read"}
+    assert mints.count(status_perm) == 1
+    assert mints.count(issue_perm) == 1
+    status_auth = [a for m, u, a in api if "/statuses/" in u]
+    assert status_auth
+    assert all(
+        a == "Bearer tok:contents=read,pull_requests=write,statuses=write"
+        for a in status_auth
+    )
+    issue_auth = [a for m, u, a in api if "/issues/42" in u]
+    assert issue_auth
+    assert all(
+        a == "Bearer tok:contents=read,issues=read,pull_requests=write"
+        for a in issue_auth
+    )
+
+    # 422 fallback: the app is not granted statuses:write. The scoped
+    # mint is rejected, the base token is used, and the fallback is
+    # cached (second status POST does not retry the rejected mint).
+    mints.clear()
+    api.clear()
+    rejected = []
+
+    class FallbackOpener:
+        def open(self, request, timeout):
+            url = request.full_url
+            if "/access_tokens" in url:
+                perms = json.loads(request.data)["permissions"]
+                if "statuses" in perms:
+                    rejected.append(perms)
+                    raise urllib.error.HTTPError(
+                        url, 422, "Unprocessable Entity", None, None
+                    )
+                mints.append(perms)
+                return _Response(
+                    {
+                        "token": "base-token",
+                        "expires_at": datetime.fromtimestamp(
+                            clock["now"] + 3600, timezone.utc
+                        ).isoformat(),
+                    }
+                )
+            api.append((request.get_method(), url, request.get_header("Authorization")))
+            return _Response({})
+
+    monkeypatch.setattr(
+        github.urllib.request, "build_opener", lambda *_: FallbackOpener()
+    )
+    app2 = GitHubApp(app_id="12345", private_key_path=path)
+    app2.create_status("owner/repo", "a" * 40, 3, "pending", "d")
+    app2.create_status("owner/repo", "a" * 40, 3, "success", "d")
+    assert len(rejected) == 1
+    assert mints == [{"contents": "read", "pull_requests": "write"}]
+    assert api and all(a == "Bearer base-token" for m, u, a in api)
+
+
 def test_installation_token_fetch_does_not_block_other_installation(
     tmp_path, monkeypatch
 ):
