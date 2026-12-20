@@ -480,7 +480,10 @@ def _call_route(
     of re-resolving, so sweep/write/send all agree on one pin. ""
     means deliberately unpinned."""
 
-    from openai import OpenAI  # lazy: unit tests never need the SDK installed
+    from openai import (
+        DefaultHttpxClient,
+        OpenAI,
+    )  # lazy: unit tests never need the SDK installed
 
     # Cap gate: after the cache check in chat(), so a cached answer is
     # never discarded for today's price. Known over-cap rate → refuse —
@@ -599,12 +602,17 @@ def _call_route(
 
     client = None
     try:
+        # #483: match the budgeted path's deliberate refusal to follow
+        # redirects — a redirecting endpoint would otherwise forward the
+        # full prompt body to the redirect target.
         # #344: disable the SDK's own retries (default 2) so they do not
-        # multiply the manual MAX_ATTEMPTS loop; mirrors the budgeted path.
+        # multiply the manual MAX_ATTEMPTS loop.
+        http_client = DefaultHttpxClient(follow_redirects=False)
         client = OpenAI(
             base_url=route.base_url,
             api_key=route.api_key or "missing-key",
             max_retries=0,
+            http_client=http_client,
         )
         is_direct_openai = (
             route.provider == "openai"
