@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import copy
 import json
+import math
 import re
 import threading
 import time
@@ -141,8 +142,15 @@ class GitHubApp:
             or int(app_id) <= 0
         ):
             raise ValueError("GitHub App ID must be a positive decimal string")
-        if not isinstance(timeout_s, (int, float)) or timeout_s <= 0:
-            raise ValueError("timeout_s must be positive")
+        if (
+            isinstance(timeout_s, bool)
+            or not isinstance(timeout_s, (int, float))
+            or not math.isfinite(timeout_s)
+            or timeout_s <= 0
+        ):
+            # #252: NaN slipped past <= 0, inf meant no timeout, and bool
+            # is an int — reject all three with the constructor error.
+            raise ValueError("timeout_s must be a finite positive number")
         # expanduser (#583): the README suggests saving the key under
         # ~/.config/... — a leading ~/ must resolve, not crash startup.
         try:
