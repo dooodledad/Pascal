@@ -5338,9 +5338,23 @@ class DeliveryStore:
             raise ValueError("heartbeat time must be finite")
         with closing(self._connect()) as conn:
             conn.execute(
+                # #2447: only a finite numeric stored value may win the
+                # monotonic max — SQLite's MAX sorts TEXT above REAL, so
+                # a corrupt 'abc' (or +inf) row previously survived every
+                # fresh tick and kept worker_liveness crashing. Anything
+                # non-numeric/non-finite is replaced by the fresh tick.
                 "INSERT INTO worker_heartbeats (worker_id, last_seen) VALUES (?, ?) "
                 "ON CONFLICT(worker_id) DO UPDATE SET "
-                "last_seen = MAX(last_seen, excluded.last_seen)",
+                # Explicit finiteness guard (#2447 review): the old
+                # 9e999 literal only worked through REAL-literal
+                # overflow to Infinity, so spell out the finite range
+                # (and the NaN self-comparison) instead.
+                "last_seen = CASE "
+                "WHEN typeof(last_seen) IN ('integer', 'real') "
+                "AND last_seen = last_seen "
+                "AND last_seen > -1e308 AND last_seen < 1e308 "
+                "AND last_seen > excluded.last_seen "
+                "THEN last_seen ELSE excluded.last_seen END",
                 (worker_id, current),
             )
             conn.commit()
