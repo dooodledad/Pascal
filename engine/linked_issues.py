@@ -450,7 +450,6 @@ def _strip_code_constructs(text: str) -> str:
     degrades to scanning the (partially) stripped text — never raises.
     """
     try:
-        text = _HTML_COMMENT_RE.sub(" ", text)
         text = _blank_fenced_blocks(text)
         # Indented blocks next (before unterminated-fence blanking, so
         # a fence run inside an indented block cannot swallow following
@@ -463,6 +462,10 @@ def _strip_code_constructs(text: str) -> str:
         # literal prose (see helper).
         text = _blank_unterminated_fences(text)
         text = _blank_inline_spans(text)
+        # Run HTML-comment stripping last (#3059) so an unmatched `<!--`
+        # inside a code fence, indented block, or inline span is already
+        # blanked and cannot pair with a later `-->` across prose.
+        text = _HTML_COMMENT_RE.sub(" ", text)
     except Exception:  # noqa: BLE001 — best-effort sanitize, scan raw on failure
         return text
     return text

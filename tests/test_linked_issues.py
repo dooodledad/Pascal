@@ -659,3 +659,26 @@ def test_fetch_linked_issues_accepts_general_iterables_1439():
 
     fetched = fetch_linked_issues(github, "o/r", Seq(), 1)
     assert [entry["number"] for entry in fetched] == [1, 2]
+
+
+def test_parse_linked_issue_numbers_ignores_comment_openers_inside_code_3059():
+    """Regression #3059: an unmatched `<!--` inside a fenced/indented code
+    block or inline code span must not pair with a later `-->` and swallow
+    real closing keywords in prose between them."""
+    fenced = (
+        "How we write docs:\n\n"
+        "```\n<!--\n```\n\n"
+        "Closes #42\n\n"
+        "Some note: use --> to close a comment.\n"
+    )
+    assert parse_linked_issue_numbers(fenced) == [42]
+
+    indented = (
+        "Example of a comment start:\n\n"
+        "    <!--\n\n"
+        "Closes #42 and later a close marker --> appears in the doc."
+    )
+    assert parse_linked_issue_numbers(indented) == [42]
+
+    inline = "Start with `<!--`, then Closes #42, end with `-->`."
+    assert parse_linked_issue_numbers(inline) == [42]
