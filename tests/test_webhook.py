@@ -337,6 +337,30 @@ def test_bot_login_mention_queues_on_real_payload_shape(tmp_path, monkeypatch):
     assert len(store.pending_commands()) == 2
 
 
+def test_long_pascal_argument_is_truncated_and_queued_782(tmp_path):
+    """Regression #782: a long @pascal explain argument must be truncated
+    to the store's 50-char cap and queued (202), not passed through to
+    record_command where the cap raises and the webhook 400s, silently
+    losing the command. Mutation-verified: deleting the [:50] slice makes
+    handle_webhook return 400 invalid_payload with nothing pending."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    long_arg = "x" * 70
+    headers, raw = _request(
+        _comment_payload(body=f"@pascal explain {long_arg}"),
+        event="issue_comment",
+        delivery="delivery-long-arg",
+    )
+    assert handle_webhook(headers, raw, SECRET, store) == (
+        202,
+        {"status": "command_queued"},
+    )
+    pending = store.pending_commands()
+    assert len(pending) == 1
+    assert pending[0]["command"] == "explain"
+    assert pending[0]["argument"] == "x" * 50
+    assert len(pending[0]["argument"]) == 50
+
+
 def test_review_comment_explain_command_carries_argument(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     payload = _comment_payload(body="@pascal explain 2")
@@ -563,6 +587,7 @@ def test_valid_signature_with_deep_json_or_huge_int_is_bad_request_1288(
     assert body["status"] == "invalid_json"
 
 
+<<<<<<< HEAD
 def test_base_branch_edit_queues_fresh_review_1226(tmp_path):
     """Regression #1226: an edited event changing the base branch must
     queue a new review for the same head; title-only edits stay ignored."""
@@ -624,6 +649,63 @@ def test_repeated_base_branch_edits_queue_distinct_incarnations_1226(tmp_path):
     assert all(r[1] == "queued" for r in rows)
     claims = [store.claim_next(worker_id="w") for _ in range(5)]
     assert sum(1 for c in claims if c is not None) == 4
+=======
+def test_webhook_ignore_paths_without_delivery_id_are_ignored_847(tmp_path):
+    """Regression #847: the GitHub delivery-id check sat above the
+    action/draft/comment ignore paths, so ignored payloads without an
+    X-GitHub-Delivery header returned 400 missing_delivery_id while
+    GitLab (#806) returned 202 ignored. Ignore paths must win even
+    without the header; only a queueable delivery still refuses 400."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+
+    def send(payload, *, event="pull_request", delivery=None):
+        headers, raw = _request(payload, event=event)
+        if delivery is None:
+            headers.pop("X-GitHub-Delivery", None)
+        else:
+            headers["X-GitHub-Delivery"] = delivery
+        return handle_webhook(headers, raw, SECRET, store)
+
+    # Non-queueable actions and drafts are ignored without the header.
+    assert send(_payload("closed")) == (202, {"status": "ignored"})
+    draft = _payload("opened")
+    draft["pull_request"]["draft"] = True
+    assert send(draft) == (202, {"status": "ignored"})
+
+    # Comment ignore paths (wrong action, bot author, non-command body).
+    deleted = _comment_payload(action="deleted")
+    assert send(deleted, event="issue_comment") == (202, {"status": "ignored"})
+    bot = _comment_payload()
+    bot["comment"]["user"] = {"login": "pascal-review[bot]", "type": "Bot"}
+    assert send(bot, event="issue_comment") == (202, {"status": "ignored"})
+    chat = _comment_payload(body="thanks!")
+    assert send(chat, event="issue_comment") == (202, {"status": "ignored"})
+
+    # Queueable PR/comment payloads still refuse a missing delivery id.
+    assert send(_payload()) == (400, {"status": "missing_delivery_id"})
+    assert send(_comment_payload(), event="issue_comment") == (
+        400,
+        {"status": "missing_delivery_id"},
+    )
+
+    # Reserved prefixes are still refused on queueable deliveries.
+    assert send(_payload(), delivery="reconcile:spoofed") == (
+        400,
+        {"status": "invalid_delivery_id"},
+    )
+    assert send(
+        _comment_payload(), event="issue_comment", delivery="command:spoofed"
+    ) == (400, {"status": "invalid_delivery_id"})
+
+    # And a well-formed queueable delivery still queues exactly once.
+    assert send(_payload(), delivery="d-847") == (202, {"status": "queued"})
+    assert send(_payload(), delivery="d-847") == (202, {"status": "duplicate"})
+    assert send(_comment_payload(), event="issue_comment", delivery="d-847-cmd") == (
+        202,
+        {"status": "command_queued"},
+    )
+    assert store.claim_next(worker_id="w") is not None
+>>>>>>> origin/main
 
 
 def test_whitespace_delivery_id_is_rejected_1565(tmp_path):
@@ -861,3 +943,80 @@ def test_read_only_store_reports_queue_unavailable_not_invalid_payload_1526(tmp_
         503,
         {"status": "queue_unavailable"},
     )
+
+
+def test_allowed_installations_oversized_entry_log_is_bounded_1529(caplog, monkeypatch):
+    """Regression #1529: decimal-but-unusable entries (0*5000 or
+    >4300-digit int()) must be truncated in the warning like the
+    non-decimal sibling, not logged in full on every delivery."""
+    import logging
+
+    from delivery.webhook import allowed_installations
+
+    with caplog.at_level(logging.WARNING, logger="delivery.webhook"):
+        for raw in ("0" * 5000, "9" * 5000):
+            caplog.clear()
+            monkeypatch.setenv(ALLOWED_INSTALLATIONS_ENV, raw)
+            assert allowed_installations() == frozenset()
+            monkeypatch.delenv(ALLOWED_INSTALLATIONS_ENV, raising=False)
+            assert caplog.records
+            for record in caplog.records:
+                message = record.getMessage()
+                assert "0" * 51 not in message and "9" * 51 not in message
+                assert len(message) < 300
+
+
+def test_comment_user_without_login_is_ignored_1442(tmp_path):
+    """Regression #1442: type=="User" with a missing/non-string/empty
+    login queued a command with actor=None; it must be ignored like every
+    other malformed user shape, while a real User+login still queues."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    cases = [
+        {"type": "User"},
+        {"type": "User", "login": None},
+        {"type": "User", "login": 123},
+        {"type": "User", "login": ["alice"]},
+        {"type": "User", "login": ""},
+        {"type": "User", "login": "   "},
+    ]
+    for i, user in enumerate(cases):
+        payload = _comment_payload()
+        payload["comment"]["user"] = user
+        headers, raw = _request(payload, delivery=f"nologin-{i}", event="issue_comment")
+        assert handle_webhook(headers, raw, SECRET, store) == (
+            202,
+            {"status": "ignored"},
+        ), user
+    assert store.pending_commands() == []
+    headers, raw = _request(
+        _comment_payload(), delivery="login-ok", event="issue_comment"
+    )
+    assert handle_webhook(headers, raw, SECRET, store) == (
+        202,
+        {"status": "command_queued"},
+    )
+    assert [c["actor"] for c in store.pending_commands()] == ["alice"]
+
+
+def test_hyphen_glued_verb_suffix_is_ignored_1444(tmp_path):
+    """Regression #1444: a hyphen after the verb is not a separator —
+    `review-foo` spent a paid review and `explain-1` lost its number.
+    Word-char and hyphen-glued suffixes must not match a command."""
+    for text in (
+        "@pascal review-foo",
+        "@pascal review-2",
+        "@pascal explain-1",
+        "@pascal explain-x",
+    ):
+        assert parse_pascal_command(text) is None, text
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    headers, raw = _request(
+        _comment_payload(body="@pascal review-foo"),
+        delivery="hyphen-glued",
+        event="issue_comment",
+    )
+    assert handle_webhook(headers, raw, SECRET, store) == (202, {"status": "ignored"})
+    assert store.pending_commands() == []
+    # Controls: punctuation/space boundaries still parse.
+    assert parse_pascal_command("@pascal review, now") == ("review", None)
+    assert parse_pascal_command("@pascal explain 1") == ("explain", "1")

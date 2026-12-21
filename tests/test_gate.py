@@ -118,6 +118,18 @@ def test_nits_dropped_unless_allowed_and_confident():
     assert passes_gate(unsure_nit, min_confidence=0.7, allow_nits=True) is False
 
 
+def test_formatting_category_needs_high_confidence_1365():
+    """Regression #1365: prompt v12/v14 emit `formatting`, but only
+    `style` was in NIT_CATEGORIES, so formatting findings at the base
+    threshold leaked through nit suppression."""
+    low = _c(category="formatting", confidence=0.75)
+    assert passes_gate(low, min_confidence=0.7, allow_nits=False) is False
+    assert passes_gate(low, min_confidence=0.7, allow_nits=True) is False
+    high = _c(category="formatting", confidence=0.95)
+    assert passes_gate(high, min_confidence=0.7, allow_nits=False) is True
+    assert passes_gate(high, min_confidence=0.7, allow_nits=True) is True
+
+
 def test_style_category_needs_high_confidence_even_when_not_nit():
     style = _c(category="style", confidence=0.8)
     assert passes_gate(style, min_confidence=0.7, allow_nits=False) is False
@@ -156,6 +168,44 @@ def test_apply_gate_filters_then_dedupes():
     drop = _c(confidence=0.5, line=2, title="noise")
     out = apply_gate([keep, drop], min_confidence=0.7, allow_nits=False)
     assert out == [keep]
+
+
+def test_added_line_filter_computes_only_commented_paths_775(monkeypatch):
+    """Regression #775: changed_right_lines ran for every file in the
+    diff on every gate pass regardless of which paths comments target.
+    A comment on one file of a 50-file diff must parse only that
+    file's patch (duplicate entries for the path still union)."""
+    from engine import gate as gate_mod
+
+    calls: list[str] = []
+    real = gate_mod.changed_right_lines
+
+    def counting(patch):
+        calls.append(patch)
+        return real(patch)
+
+    monkeypatch.setattr(gate_mod, "changed_right_lines", counting)
+    files = [
+        {"path": f"f{i}.py", "patch": f"@@ -1 +1,2 @@\n+x{i}\n+y{i}"} for i in range(50)
+    ]
+    kept, rejected = filter_added_line_comments(
+        [_c(path="f7.py", line=1, title="anchored")], files
+    )
+    assert [c.path for c in kept] == ["f7.py"]
+    assert rejected == []
+    assert calls == [files[7]["patch"]]
+    # Duplicate entries for a targeted path still union their hunks.
+    dup_files = [
+        {"path": "a.py", "patch": "@@ -1 +1 @@\n+first"},
+        {"path": "a.py", "patch": "@@ -5 +5 @@\n+second"},
+        {"path": "b.py", "patch": "@@ -1 +1 @@\n+other"},
+    ]
+    calls.clear()
+    kept, rejected = filter_added_line_comments(
+        [_c(path="a.py", line=5, title="second entry")], dup_files
+    )
+    assert [c.line for c in kept] == [5]
+    assert calls == [dup_files[0]["patch"], dup_files[1]["patch"]]
 
 
 def test_added_line_filter_is_shared_and_rejects_unanchored_comments():
@@ -318,6 +368,17 @@ def test_expert_agreement_treats_non_string_expert_origin_as_unattributed():
     assert {c.expert_origin for c in filter_expert_agreement([good_a, good_b], 2)} == {
         "correctness"
     }
+
+
+def test_expert_agreement_empty_titles_do_not_agree_801():
+    """Regression #801: two findings with empty/whitespace-only titles on
+    distant lines from different experts must not "agree" via an empty
+    normalized title. Mutation-verified: letting the empty title into the
+    by-title index (dropping the ``if t`` guards) forge-agrees them."""
+    a = _c(line=10, title="", expert_origin="correctness")
+    b = _c(line=200, title="   ", expert_origin="security")
+
+    assert filter_expert_agreement([a, b], min_experts=2) == []
 
 
 def test_expert_agreement_distant_lines_different_titles_disagree():
@@ -809,7 +870,9 @@ def test_filter_expert_agreement_drops_malformed_comments_at_one_expert():
 )
 def test_sort_key_never_raises_on_a_malformed_field(bad):
     key = _comment(**bad).sort_key()
-    assert len(key) == 4
+    # #1440: the key grew deterministic tiebreak fields beyond the
+    # documented 4-tuple prefix; the point here is purely no-raise.
+    assert isinstance(key, tuple) and len(key) >= 4
 
 
 def test_apply_gate_survives_a_malformed_comment():
@@ -897,6 +960,63 @@ def test_expert_agreement_matches_titles_differing_in_internal_whitespace():
     assert len(out) == 1
 
 
+def test_path_skipped_uses_combined_matcher_774(monkeypatch):
+    """Regression #774: path_skipped fanned out one fnmatch per glob per
+    file (100 globs x 3000 files = 300k calls per review). It must
+    compile one combined matcher per glob set and never call
+    fnmatch.fnmatch per file."""
+    from engine import gate as gate_mod
+    from engine.gate import path_skipped
+
+    calls = []
+    real = gate_mod.fnmatch.fnmatch
+
+    def counting(name, pat):
+        calls.append(pat)
+        return real(name, pat)
+
+    monkeypatch.setattr(gate_mod.fnmatch, "fnmatch", counting)
+    globs = tuple(f"gen{i}/**" for i in range(100))
+    files = [{"filename": f"src/f{i}.py"} for i in range(300)]
+    assert not [f for f in files if path_skipped(f, globs)]
+    assert calls == []
+
+
+def test_path_skipped_combined_matcher_matches_fnmatch_semantics_774():
+    """#774: the combined Skip matcher regex must keep fnmatch.fnmatch's
+    semantics for every glob form (star, globstar, classes, ?)."""
+    import fnmatch as fnmatch_mod
+
+    from engine.gate import path_skipped
+
+    globs = (
+        "*.lock",
+        "generated/**",
+        "src/**/test_*.py",
+        "[ab].txt",
+        "docs/*.md",
+        "?",
+    )
+    paths = [
+        "x.lock",
+        "a/b.lock",
+        "generated/a.py",
+        "generated/sub/a.py",
+        "src/test_1.py",
+        "src/x/test_a.py",
+        "src/x/y/test_b.py",
+        "a.txt",
+        "c.txt",
+        "docs/a.md",
+        "docs/sub/a.md",
+        "q",
+        "README.md",
+    ]
+    for path in paths:
+        expected = any(fnmatch_mod.fnmatch(path, g) for g in globs)
+        assert path_skipped({"filename": path}, globs) is expected, path
+
+
 def test_path_skipped_rejects_bare_string_globs():
     """Regression #2334: a bare str/bytes globs must not iterate per character."""
     from engine.gate import path_skipped
@@ -941,3 +1061,99 @@ def test_expert_agreement_min_experts_one_dedupes_duplicates_1441():
     q = _c(path="a.py", line=10, title="dup", expert_origin="security", confidence=0.9)
     assert filter_expert_agreement([p, q], min_experts=1) == dedupe([p, q])
     assert len(filter_expert_agreement([p, q], min_experts=1)) == 1
+
+
+def test_passes_gate_enforces_per_category_threshold_1428():
+    """Regression #1428: deleting the per-category threshold block kept
+    the suite green. The category bar applies even when the global
+    min_confidence floor is cleared, and only to its own category."""
+    c = _c(category="correctness", confidence=0.5)
+    assert (
+        passes_gate(
+            c,
+            min_confidence=0.1,
+            allow_nits=True,
+            category_thresholds={"correctness": 0.99},
+        )
+        is False
+    )
+    # Exactly at the bar passes (comparison is strict `<`).
+    assert (
+        passes_gate(
+            _c(category="correctness", confidence=0.99),
+            min_confidence=0.1,
+            allow_nits=True,
+            category_thresholds={"correctness": 0.99},
+        )
+        is True
+    )
+    # A threshold for another category leaves this comment alone.
+    assert (
+        passes_gate(
+            c,
+            min_confidence=0.1,
+            allow_nits=True,
+            category_thresholds={"style": 0.99},
+        )
+        is True
+    )
+    # Empty dict falls back to the global floor only.
+    assert (
+        passes_gate(c, min_confidence=0.1, allow_nits=True, category_thresholds={})
+        is True
+    )
+
+
+def test_dedupe_exact_tie_resolved_deterministically_1440():
+    """Regression #1440: sort_key stopped at (severity, confidence, path,
+    line), so distinct comments with equal keys let input order decide
+    the dedupe survivor. Tiebreaks must make the result order-independent."""
+    a = _c(
+        path="a.py",
+        line=32,
+        severity="blocker",
+        category="testing",
+        title="Bug X",
+        body="body-A",
+        confidence=1.0,
+    )
+    b = _c(
+        path="a.py",
+        line=32,
+        severity="blocker",
+        category="correctness",
+        title="",
+        body="body-B",
+        confidence=1.0,
+    )
+    assert a.sort_key() != b.sort_key()
+    assert dedupe([a, b]) == dedupe([b, a])
+    assert len(dedupe([a, b])) == 1
+
+
+def test_changed_right_lines_full_diff_headers_not_counted_1416():
+    """Regression #1416: feeding a full multi-file diff counted the next
+    file's `+++` header as an added line 0 after a +0,0 deletion hunk,
+    and let numbering carry across file boundaries. Headers outside a
+    hunk must never produce additions."""
+    diff = (
+        "diff --git a/gone.py b/gone.py\n"
+        "deleted file mode 100644\n"
+        "--- a/gone.py\n"
+        "+++ /dev/null\n"
+        "@@ -1,2 +0,0 @@\n"
+        "-x = 1\n"
+        "-y = 2\n"
+        "diff --git a/new.py b/new.py\n"
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        "+++ b/new.py\n"
+        "@@ -0,0 +1 @@\n"
+        "+z = 3\n"
+    )
+    assert changed_right_lines(diff) == {1}
+    # A deletion-only file followed by a header pair with no diff line.
+    assert (
+        changed_right_lines("@@ -1 +0,0 @@\n-a\n+++ b/other.py\n--- a/other.py\n")
+        == set()
+    )

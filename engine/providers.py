@@ -77,6 +77,7 @@ API costs one timeout window, not one per candidate.
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import math
@@ -85,9 +86,10 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation, ROUND_CEILING
+from decimal import Decimal, InvalidOperation, Overflow, ROUND_CEILING
 from typing import NamedTuple
 from urllib.parse import urlencode, urlsplit
 
@@ -287,6 +289,9 @@ def canonical_model_slug(base_url: str, model: str, api_key: str) -> str | None:
                     # generation-record model names (#863).
                     slug = canonical.strip()
             except Exception as e:  # noqa: BLE001 — resolution is best-effort
+                # #789: close an HTTPError response body before dropping it.
+                if isinstance(e, urllib.error.HTTPError):
+                    e.close()
                 logger.warning("canonical slug lookup failed for %s (%s)", model, e)
             # Cache both outcomes: success for the full TTL, failure for
             # the short negative window (#2054). Every leader path reaches
@@ -363,7 +368,33 @@ def read_bounded(
     chunks: list[bytes] = []
     total = 0
     while True:
-        chunk = response.read(65536)
+        try:
+            chunk = response.read(65536)
+        except http.client.IncompleteRead as exc:
+            # #1494: a chunked body missing only its terminating zero-
+            # length chunk makes http.client raise IncompleteRead with
+            # the fully decoded payload in .partial. Discarding it lost
+            # complete JSON (and wedged an ambiguous-fate batch claim).
+            # Keep the received bytes under the same cap/deadline.
+            # #2674: a Content-Length body cut short ALSO raises
+            # IncompleteRead, but .partial is then only a prefix of a
+            # truncated body; accepting it silently returned corrupted
+            # data to callers that do not json.loads the bytes. Only
+            # chunked responses are recoverable; re-raise otherwise.
+            if not getattr(response, "chunked", False):
+                raise
+            chunk = exc.partial or b""
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > cap:
+                raise ValueError(f"provider response exceeds {cap} byte cap")
+            chunks.append(chunk)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"provider response exceeded {timeout_s}s total read deadline"
+                )
+            break
         if not chunk:
             break
         total += len(chunk)
@@ -486,8 +517,18 @@ class ProviderCostBounds:
         scale = Decimal("1000000")
         quantum = Decimal("0.000001")
         prompt_rate, completion_rate = self.rates_for_prompt_tokens(prompt_tokens)
-        prompt = (prompt_rate * scale).quantize(quantum, rounding=ROUND_CEILING)
-        completion = (completion_rate * scale).quantize(quantum, rounding=ROUND_CEILING)
+        try:
+            prompt = (prompt_rate * scale).quantize(quantum, rounding=ROUND_CEILING)
+            completion = (completion_rate * scale).quantize(
+                quantum, rounding=ROUND_CEILING
+            )
+        except (InvalidOperation, Overflow) as exc:
+            # #169: a finite non-negative rate can still be too large for
+            # the default 28-digit context to scale and quantize to
+            # per-million quanta (1e30 needs 42 digits; 1e999999 overflows
+            # the multiplication). That is an unpriceable bound, not a
+            # raw decimal crash mid-pricing.
+            raise UnpriceableRoute("priced rate is too large to quantize") from exc
         return prompt / scale, completion / scale
 
     @property
@@ -641,6 +682,9 @@ def fetch_endpoints(base_url: str, model: str, api_key: str) -> list[dict]:
         endpoints = data.get("data", {}).get("endpoints", [])
         return endpoints if isinstance(endpoints, list) else []
     except Exception as e:  # noqa: BLE001 — any fetch failure degrades to unpinned
+        # #789: close an HTTPError response body before dropping it.
+        if isinstance(e, urllib.error.HTTPError):
+            e.close()
         logger.warning(
             "provider catalog fetch failed for %s (%s) — routing unpinned", url, e
         )
@@ -676,11 +720,18 @@ def blended_rate(pricing: dict) -> float | None:
     would silently win the min().
     """
     try:
-        p = float(pricing["prompt"])
-        c = float(pricing["completion"])
+        raw_prompt = pricing["prompt"]
+        raw_completion = pricing["completion"]
+        # #177: JSON booleans are ints; float(True) == 1.0 would mint a
+        # fake $1/Mtok price. Negative prices would flow through check_rate
+        # and win cheapest selection. Both are unusable pricing.
+        if isinstance(raw_prompt, bool) or isinstance(raw_completion, bool):
+            return None
+        p = float(raw_prompt)
+        c = float(raw_completion)
     except (KeyError, TypeError, ValueError, OverflowError):
         return None
-    if not (math.isfinite(p) and math.isfinite(c)):
+    if not (math.isfinite(p) and math.isfinite(c)) or p < 0 or c < 0:
         return None
     factor = _discount_factor(pricing)
     if factor is None:
@@ -694,8 +745,12 @@ def _meta_float(value) -> float | None:
 
     Non-finite or negative values are nonsense for a rate/time and are
     treated as absent, so garbage can never win a tie-break it should
-    not even enter.
+    not even enter. Booleans are rejected explicitly (#691/#241):
+    float(True/False) would turn catalog JSON booleans into 1.0/0.0,
+    and 0.0 is the optimum for both latency and throughput tie-breaks.
     """
+    if isinstance(value, bool):
+        return None
     try:
         v = float(value)
     except (TypeError, ValueError, OverflowError):
@@ -840,7 +895,11 @@ def _capacity_fits(endpoint: dict, est_prompt_tokens: int) -> bool:
     capacity = _usable_capacity(endpoint)
     if capacity is None:
         return True
-    return capacity * CAPACITY_MARGIN >= est_prompt_tokens
+    # Compare in integer space (#240): capacity * CAPACITY_MARGIN
+    # converted a huge JSON integer capacity (10**400) to float and
+    # raised OverflowError. CAPACITY_MARGIN is 9/10, so
+    # capacity * 9 >= est_prompt_tokens * 10 is exact and never overflows.
+    return capacity * 9 >= est_prompt_tokens * 10
 
 
 def estimate_prompt_tokens(messages: list[dict]) -> int:
@@ -882,13 +941,19 @@ def estimate_prompt_tokens(messages: list[dict]) -> int:
 
 
 def _check_provider_sequence(value, name: str) -> None:
-    """Reject str/bytes where a sequence of provider slugs is
-    annotated (#865): iterating a string yields its characters,
-    silently degrading an allowlist into a char set (fail-open
-    pin) or a batch pin into single letters. Real sequences
-    (list/tuple/set) and None pass through untouched."""
-    if isinstance(value, (str, bytes)):
+    """Reject str/bytes, mappings, and non-iterables where a sequence of
+    provider slugs is annotated (#865, #2497): iterating a string yields
+    its characters, iterating a dict yields its keys, and a truthy
+    non-iterable crashes raw inside comprehensions. Real iterables
+    (list/tuple/set/generator) and None pass through untouched."""
+    if value is None:
+        return
+    if isinstance(value, (str, bytes, bytearray)):
         raise TypeError(f"{name} must be a sequence of provider slugs, not a string")
+    if isinstance(value, Mapping) or not isinstance(value, Iterable):
+        raise TypeError(
+            f"{name} must be a sequence of provider slugs, got {type(value).__name__}"
+        )
 
 
 def _endpoint_candidates(
@@ -913,11 +978,15 @@ def _endpoint_candidates(
     best row at that worst rate (fastest wins — ``_speed_key``).
     """
     _check_provider_sequence(allowed_providers, "allowed_providers")
+    raw_allowed = list(allowed_providers) if allowed_providers is not None else []
     approved = None
-    if allowed_providers:
-        approved = {
-            str(p).strip().lower() for p in allowed_providers if str(p or "").strip()
-        } or None
+    if raw_allowed:
+        approved = {str(p).strip().lower() for p in raw_allowed if str(p or "").strip()}
+        if not approved:
+            # #290: a non-empty allowlist naming only blanks restricts to
+            # no provider at all — fail closed instead of becoming None
+            # (unrestricted) and selecting any upstream.
+            return []
     candidates = []
     fitting_slugs: set[str] = set()
     for e in endpoints or []:
@@ -1161,9 +1230,11 @@ def provider_cost_bounds(
     if not isinstance(provider_slug, str) or not provider_slug.strip():
         raise UnpriceableRoute("route is not pinned to one provider")
     _check_provider_sequence(allowed_providers, "allowed_providers")
-    approved = {
-        str(p).strip().lower() for p in allowed_providers if str(p or "").strip()
-    }
+    raw_allowed = list(allowed_providers) if allowed_providers is not None else []
+    approved = {str(p).strip().lower() for p in raw_allowed if str(p or "").strip()}
+    if raw_allowed and not approved:
+        # #290: blank-only allowlist names no provider — fail closed.
+        raise UnpriceableRoute("route allowlist names no providers")
     if approved and provider_slug.lower() not in approved:
         raise UnpriceableRoute("selected provider violates the route allowlist")
 
@@ -1448,10 +1519,17 @@ def openrouter_inline_spend_facts(response: object, base_url: str) -> dict:
     facts: dict = {}
 
     usage = getattr(response, "usage", None)
-    raw_cost = getattr(usage, "cost", None) if usage is not None else None
-    if raw_cost is None and isinstance(usage, dict):
-        raw_cost = usage.get("cost")
-    if not isinstance(raw_cost, bool) and isinstance(raw_cost, (int, float, str)):
+
+    def _usage_field(name: str):
+        # #283: usage may be an object or a plain dict; read both.
+        if isinstance(usage, dict):
+            return usage.get(name)
+        return getattr(usage, name, None) if usage is not None else None
+
+    raw_cost = _usage_field("cost")
+    if not isinstance(raw_cost, bool) and isinstance(
+        raw_cost, (int, float, str, Decimal)
+    ):
         try:
             amount = Decimal(str(raw_cost))
         except (InvalidOperation, TypeError, ValueError):
@@ -1496,10 +1574,8 @@ def openrouter_inline_spend_facts(response: object, base_url: str) -> dict:
                 if selected is not None:
                     facts["selected_model"] = selected
 
-    prompt_tokens = getattr(usage, "prompt_tokens", None) if usage is not None else None
-    completion_tokens = (
-        getattr(usage, "completion_tokens", None) if usage is not None else None
-    )
+    prompt_tokens = _usage_field("prompt_tokens")
+    completion_tokens = _usage_field("completion_tokens")
     if isinstance(prompt_tokens, int) and not isinstance(prompt_tokens, bool):
         facts["inline_prompt_tokens"] = prompt_tokens
     if isinstance(completion_tokens, int) and not isinstance(completion_tokens, bool):
@@ -1547,6 +1623,7 @@ def get_generation_stats(
                 )
             time.sleep(delay)
             waited += delay
+        attempt_started = time.monotonic()
         try:
             request = urllib.request.Request(
                 f"{base_url.rstrip('/')}/generation?{query}",
@@ -1561,8 +1638,14 @@ def get_generation_stats(
                     parse_float=Decimal,
                 )
         except urllib.error.HTTPError as exc:
+            # #789: close every error response body; code/headers stay
+            # valid on the closed HTTPError for the caller.
+            exc.close()
             if exc.code != 404:
                 raise
+            # Charge the request's own duration against wait_s (#222):
+            # a slow endpoint must not stretch the wait several-fold.
+            waited += max(0.0, time.monotonic() - attempt_started)
             last_404 = exc
             continue
         break
