@@ -86,10 +86,13 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import random
 import time
 import uuid
+from datetime import timezone
 from decimal import Decimal, InvalidOperation, ROUND_DOWN
+from email.utils import parsedate_to_datetime
 
 from . import batch, cache, providers
 from .budget import ReviewBudget, SpendAttemptUnsettled, SpendBreachError
@@ -114,6 +117,54 @@ class _TruncatedCompletion(_DeterministicRefusal):
 
 class _EmptyCompletion(_DeterministicRefusal):
     """Deterministic empty/whitespace completion refusal (#1539, #2417)."""
+
+
+class _MalformedResponse(_DeterministicRefusal):
+    """Deterministic provider response-decode failure (#1496).
+
+    A 200 whose body is not JSON (or not valid UTF-8) surfaces from the
+    SDK as JSONDecodeError/UnicodeDecodeError before Pascal ever sees
+    `choices`. Resending the same request cannot fix provider garbage,
+    so the legacy retry loop fails the route once with this typed error
+    instead of sleeping through every attempt and leaking a raw decode
+    exception.
+    """
+
+
+def _normalize_message_content(raw: object) -> str | None:
+    """Normalize assistant message content to text (#279).
+
+    Chat-completions APIs return a plain string, but content-parts lists
+    like ``[{"type": "text", "text": "..."}]`` are valid too. Joining the
+    text parts keeps ``chat() -> str`` on every path; returning a list
+    broke the reviewer (``str.find``) and was never servable from the
+    string-only response cache, re-billing the same answer forever.
+    Non-text parts (image/tool parts) are skipped; anything else that is
+    not a string or a list of well-formed parts returns None so the caller
+    treats it as a provider error.
+    """
+    if raw is None:
+        return ""
+    if isinstance(raw, str):
+        return raw
+    if not isinstance(raw, list):
+        return None
+    texts: list[str] = []
+    for part in raw:
+        if isinstance(part, dict):
+            part_type = part.get("type")
+            text = part.get("text")
+        else:
+            part_type = getattr(part, "type", None)
+            text = getattr(part, "text", None)
+        if not isinstance(part_type, str):
+            return None
+        if part_type != "text":
+            continue
+        if not isinstance(text, str):
+            return None
+        texts.append(text)
+    return "".join(texts)
 
 
 def _route_attempts(route: Route, settings: Settings) -> int:
@@ -189,7 +240,13 @@ def _resolve_target(
             bounds = providers.direct_cost_bounds(
                 route.provider, route.base_url, route.model, messages
             )
-            rate = float((bounds.prompt_rate + bounds.completion_rate) / 2)
+            # #342: price the cap rate at the request's conservative
+            # prompt bound so the high-context tier multipliers apply to
+            # the blended-rate cap just like they do to maximum_charge.
+            prompt_rate, completion_rate = bounds.rates_for_prompt_tokens(
+                bounds.max_prompt_tokens
+            )
+            rate = float((prompt_rate + completion_rate) / 2)
             return route.model, route.provider, rate
         models = [m for m in route.models if not m.endswith(":batch")]
         if not models:
@@ -277,6 +334,81 @@ def _pin_slug(
         return ""
     only = (pin.get("provider") or {}).get("only") or []
     return only[0] if only else ""
+
+
+# #718: bounded provider Retry-After hint (seconds) honored by both
+# engine retry loops — long enough for a real rate-limit window,
+# bounded so a corrupt header cannot wedge a review.
+_MAX_RETRY_AFTER_S = 120.0
+
+
+def _retry_after_seconds(error, *, now: float | None = None) -> float | None:
+    """Parse a provider Retry-After/X-RateLimit-Reset hint (#718).
+
+    Supports delta-seconds and HTTP-date Retry-After from either the
+    exception's own headers or its response's headers (OpenAI SDK
+    errors carry ``response.headers``). Returns seconds clamped to
+    [0, _MAX_RETRY_AFTER_S], or None when absent/unparseable.
+    """
+    # Check BOTH the exception's own headers and its response's headers
+    # (#718 review): an error object can expose a non-None but empty/partial
+    # ``headers`` mapping while the hint lives on ``error.response.headers``.
+    candidates = []
+    own = getattr(error, "headers", None)
+    if own is not None:
+        candidates.append(own)
+    response = getattr(error, "response", None)
+    resp_headers = getattr(response, "headers", None)
+    if resp_headers is not None and resp_headers is not own:
+        candidates.append(resp_headers)
+    if not candidates:
+        return None
+
+    def header(name: str):
+        for headers in candidates:
+            try:
+                value = headers.get(name)
+            except Exception:  # noqa: BLE001 — malformed header mapping
+                continue
+            if value is None:
+                try:
+                    value = headers.get(name.lower())
+                except Exception:  # noqa: BLE001
+                    continue
+            if value is not None:
+                return value
+        return None
+
+    current = time.time() if now is None else now
+    retry_after = header("Retry-After")
+    if retry_after is not None and str(retry_after).strip():
+        delay = None
+        try:
+            parsed = float(str(retry_after).strip())
+            if math.isfinite(parsed):
+                delay = parsed
+        except ValueError:
+            try:
+                retry_at = parsedate_to_datetime(str(retry_after))
+                if retry_at.tzinfo is None:
+                    retry_at = retry_at.replace(tzinfo=timezone.utc)
+                delay = retry_at.timestamp() - current
+                if not math.isfinite(delay):
+                    delay = None
+            except (TypeError, ValueError, OverflowError):
+                delay = None
+        if delay is not None:
+            return min(max(delay, 0.0), _MAX_RETRY_AFTER_S)
+
+    reset = header("X-RateLimit-Reset")
+    if reset is not None and str(reset).strip():
+        try:
+            delay = float(str(reset).strip()) - current
+        except (TypeError, ValueError):
+            delay = None
+        if delay is not None and math.isfinite(delay):
+            return min(max(delay, 0.0), _MAX_RETRY_AFTER_S)
+    return None
 
 
 def _route_cache_identity(route, model: str, reasoning: str | None) -> str:
@@ -425,12 +557,21 @@ def _call_route(
                 )
                 if not retryable or retry == attempts - 1:
                     raise
-                time.sleep(min(2**retry, 30) + random.random())
+                delay = min(2**retry, 30) + random.random()
+                if exc.retry_after_s is not None:
+                    delay = max(delay, min(exc.retry_after_s, _MAX_RETRY_AFTER_S))
+                time.sleep(delay)
         raise RuntimeError("no route attempts")
 
     client = None
     try:
-        client = OpenAI(base_url=route.base_url, api_key=route.api_key or "missing-key")
+        # #344: disable the SDK's own retries (default 2) so they do not
+        # multiply the manual MAX_ATTEMPTS loop; mirrors the budgeted path.
+        client = OpenAI(
+            base_url=route.base_url,
+            api_key=route.api_key or "missing-key",
+            max_retries=0,
+        )
         is_direct_openai = (
             route.provider == "openai"
             and providers.is_direct_openai_base_url(route.base_url)
@@ -479,7 +620,11 @@ def _call_route(
                 resp = client.chat.completions.create(
                     **kwargs, timeout=settings.timeout_s
                 )
-                content = resp.choices[0].message.content or ""
+                content = _normalize_message_content(resp.choices[0].message.content)
+                if content is None:
+                    raise _MalformedResponse(
+                        "provider returned non-text message content"
+                    )
                 # Legacy path never read finish_reason (#995): a
                 # length-truncated partial must be retried/refused, never
                 # returned or cached for 30 days like a clean review.
@@ -507,11 +652,20 @@ def _call_route(
             except _DeterministicRefusal:
                 # #1542/#2417: deterministic refusal — never retried here.
                 raise
+            except (json.JSONDecodeError, UnicodeDecodeError) as e:
+                # #1496: deterministic provider garbage — one send, typed.
+                raise _MalformedResponse(
+                    f"provider returned malformed JSON: {e}"
+                ) from e
             except Exception as e:  # noqa: BLE001 — transient provider errors, retried
                 last_err = e
                 if attempt == attempts - 1:
                     raise
-                time.sleep(min(2**attempt, 30) + random.random())
+                delay = min(2**attempt, 30) + random.random()
+                retry_after = _retry_after_seconds(e)
+                if retry_after is not None:
+                    delay = max(delay, retry_after)
+                time.sleep(delay)
         raise (
             last_err
             if last_err
@@ -620,9 +774,19 @@ def _costs_agree(inline_cost: Decimal, record_cost: Decimal) -> bool:
         return False
     if record_cost > inline_cost:
         return False
-    truncated = inline_cost.quantize(
-        _GENERATION_RECORD_COST_DECIMALS, rounding=ROUND_DOWN
-    )
+    try:
+        truncated = inline_cost.quantize(
+            _GENERATION_RECORD_COST_DECIMALS, rounding=ROUND_DOWN
+        )
+    except InvalidOperation:
+        # #719: a provider amount too large for the default 28-digit
+        # context to quantize to the record's 9dp resolution is outside
+        # the comparable range. It cannot be the record's truncated form
+        # of the response's figure, so it is a disagreement — settling
+        # at the conservative max cost with an invalid attestation
+        # instead of crashing the post-journal attestation path and
+        # wedging recovery forever.
+        return False
     return truncated == record_cost
 
 
@@ -983,7 +1147,30 @@ def _call_budgeted_route(
     try:
         response = client.chat.completions.create(**kwargs, timeout=settings.timeout_s)
         choice = response.choices[0]
-        content = choice.message.content or ""
+        content = _normalize_message_content(choice.message.content)
+        if content is None:
+            # #279: a non-text message shape is a provider error. The
+            # request may have been billed, so settle at the reservation
+            # bound with an invalid attestation rather than retaining an
+            # unsettleable reservation.
+            unsettled_details = {
+                "requested_model": model,
+                "requested_provider": slug,
+                "route_index": route_index,
+                "base_url": route.base_url,
+                "request_fingerprint": request_fingerprint,
+                "error": "non-text message content",
+                "cost_basis": RESERVATION_MAXIMUM_COST_BASIS,
+                "actual_cost_usd": str(maximum_charge),
+                "attestation_valid": False,
+                "usage_error": "provider returned non-text message content",
+            }
+            budget.settle(attempt_id, maximum_charge, details=unsettled_details)
+            raise SpendAttemptUnsettled(
+                "provider response has non-text message content; spend settled "
+                "at the reservation bound and the review is refused",
+                recoverable=False,
+            )
         # A completion cut off at the token cap is not a review: its JSON is
         # missing or half-written, and silently parsing it as "no findings"
         # corrupts the cohort. The refusal is raised after settlement below,
@@ -997,8 +1184,11 @@ def _call_budgeted_route(
         # resurrect them and attestation stays invalid.
         unusable = truncated or refused or not content.strip()
         generation_id = getattr(response, "id", None)
-        if not isinstance(generation_id, str) or not generation_id:
-            raise ValueError("provider response has no generation id")
+        generation_id_usable = isinstance(generation_id, str) and bool(generation_id)
+        # #1591: do not raise before journalling — that retained the
+        # reservation forever because recovery had no identity to
+        # reconcile. Treat it like the missing-cost branch below:
+        # record, settle at the reservation bound, and refuse.
         # Read the cost and serving identity the response carries before
         # journalling, so the journal alone is enough to settle this spend
         # offline if the process dies before the generation record is read.
@@ -1008,7 +1198,7 @@ def _call_budgeted_route(
             else {}
         )
         response_identity = {
-            "generation_id": generation_id,
+            "generation_id": generation_id if generation_id_usable else None,
             "requested_model": model,
             "requested_provider": slug,
             "response_content": content,
@@ -1029,6 +1219,20 @@ def _call_budgeted_route(
             # Journalled so crash recovery applies the same refusal (#994/#1539).
             "truncated": unusable,
         }
+        if not generation_id_usable:
+            unsettled_details = response_identity | {
+                "cost_basis": RESERVATION_MAXIMUM_COST_BASIS,
+                "actual_cost_usd": str(maximum_charge),
+                "attestation_valid": False,
+                "generation_id_error": "missing or invalid generation id",
+            }
+            budget.record_response(attempt_id, unsettled_details)
+            budget.settle(attempt_id, maximum_charge, details=unsettled_details)
+            raise SpendAttemptUnsettled(
+                "provider response has no usable generation id; spend settled "
+                "at the reservation bound and the review is refused",
+                recoverable=False,
+            )
         if is_openrouter:
             response_identity["inline_spend_facts"] = {
                 "total_cost": (
@@ -1089,6 +1293,7 @@ def _call_budgeted_route(
                 prompt_tokens is None
                 or completion_tokens is None
                 or prompt_tokens > bounds.max_prompt_tokens
+                or completion_tokens > budget.max_completion_tokens
             ):
                 # The request WAS billed, but its usage cannot be priced:
                 # the reservation is the conservative upper bound for this
@@ -1273,6 +1478,7 @@ def _call_budgeted_route(
             recoverable=recoverable,
             status_code=status,
             not_sent_proof=not_sent_proof,
+            retry_after_s=_retry_after_seconds(e),
         ) from None
     finally:
         try:
@@ -1407,12 +1613,17 @@ def _recover_budgeted_response(
                 # journal has no inline facts to fall back on (a journal
                 # written before they were journalled).
                 journalled_facts = _journalled_inline_spend_facts(identity)
+                if not isinstance(journalled_facts, dict):
+                    # Defensive: a non-dict/None helper result must behave
+                    # like no inline facts (truthiness check before the
+                    # #1589 change tolerated it).
+                    journalled_facts = {}
                 try:
                     stats = providers.get_generation_stats(
                         route.base_url,
                         route.api_key,
                         generation_id,
-                        wait_s=0 if journalled_facts else 62.0,
+                        wait_s=0 if "total_cost" in journalled_facts else 62.0,
                     )
                 except Exception as exc:  # noqa: BLE001 — a cross-check, not a source
                     logger.info(
@@ -1428,6 +1639,22 @@ def _recover_budgeted_response(
                 # response, so recovery rebuilds the same attestation with no
                 # live catalog lookup. A journal written before that field
                 # existed falls back to the legacy slug resolution.
+                #
+                # The completion bound is the journalled one too (#686): the
+                # live request was sent and billed under the cap recorded in
+                # the journal. Re-bounding it with the current budget cap
+                # settles a paid response with a false attestation whenever
+                # REVIEW_MAX_COMPLETION_TOKENS changed during the crash
+                # window, and overwrites the journalled cap in the settle
+                # details, so restoring the cap never heals it. A missing or
+                # corrupt journalled cap reads as -1 (attestation invalid,
+                # mirroring the max_prompt_tokens fallback) rather than
+                # promoting a stale cap.
+                journalled_max_completion_tokens = identity.get("max_completion_tokens")
+                if isinstance(journalled_max_completion_tokens, bool) or not isinstance(
+                    journalled_max_completion_tokens, int
+                ):
+                    journalled_max_completion_tokens = -1
                 recovered_cost, details = _openrouter_spend_attestation(
                     inline_facts=journalled_facts,
                     stats=stats,
@@ -1436,7 +1663,7 @@ def _recover_budgeted_response(
                     model=identity.get("requested_model", ""),
                     slug=identity.get("requested_provider", ""),
                     max_prompt_tokens=identity.get("max_prompt_tokens", -1),
-                    max_completion_tokens=budget.max_completion_tokens,
+                    max_completion_tokens=journalled_max_completion_tokens,
                     served_model_names=_journalled_served_model_names(
                         identity,
                         route.base_url,
@@ -1447,7 +1674,29 @@ def _recover_budgeted_response(
                     price_policy_id=price_policy_id,
                 )
                 if recovered_cost is None:
-                    raise ValueError("no reportable cost in the journalled response")
+                    # Facts without a cost cannot settle; the generation
+                    # record still never appeared. Mirror the direct-OpenAI
+                    # recovery (#1035): settle at the reservation maximum,
+                    # which bounds the real charge from above, and refuse
+                    # the attestation so the review is not served. A journal
+                    # without a usable reservation still fails closed (#1589).
+                    try:
+                        reserved_cost = Decimal(str(attempt["reserved_usd"]))
+                    except Exception:
+                        reserved_cost = None
+                    if (
+                        reserved_cost is None
+                        or not reserved_cost.is_finite()
+                        or reserved_cost < 0
+                    ):
+                        raise ValueError(
+                            "no reportable cost in the journalled response"
+                        )
+                    recovered_cost = reserved_cost
+                    details = dict(details)
+                    details["actual_cost_usd"] = str(reserved_cost)
+                    details["cost_basis"] = RESERVATION_MAXIMUM_COST_BASIS
+                    details["attestation_valid"] = False
                 if identity.get("truncated") is True:
                     details = dict(details)
                     details["attestation_valid"] = False
@@ -1459,17 +1708,18 @@ def _recover_budgeted_response(
                     "prior response cost could not be reconciled; reservation retained"
                 ) from None
         elif (
-            route.provider == "openai"
-            and providers.is_direct_openai_base_url(route.base_url)
-            and identity.get("requested_provider") == "openai"
+            not providers.is_openrouter(route.base_url)
+            and identity.get("requested_provider") == route.provider
         ):
             try:
                 requested_model = identity.get("requested_model")
+                if not isinstance(requested_model, str):
+                    raise ValueError("saved direct response model is missing")
                 temperature = providers.chat_temperature_for_request(
                     route.provider, route.base_url, requested_model, reasoning
                 )
-                bounds = providers.openai_cost_bounds(
-                    route.base_url, requested_model, messages
+                bounds = providers.direct_cost_bounds(
+                    route.provider, route.base_url, requested_model, messages
                 )
                 prompt_tokens = _usage_token_count(identity, "prompt_tokens")
                 completion_tokens = _usage_token_count(identity, "completion_tokens")
@@ -1478,7 +1728,7 @@ def _recover_budgeted_response(
                     prompt_version,
                     reasoning,
                     messages,
-                    "openai",
+                    route.provider,
                     budget.max_completion_tokens,
                     bounds.completion_limit_parameter,
                     temperature,
@@ -1509,7 +1759,7 @@ def _recover_budgeted_response(
                     or identity.get("completion_limit_parameter")
                     != bounds.completion_limit_parameter
                     or identity.get("price_policy_id") != bounds.price_policy_id
-                    or identity.get("provider") != "openai"
+                    or identity.get("provider") != route.provider
                     or identity.get("quantization") != bounds.quantization
                     or identity.get("cost_basis")
                     not in {
@@ -1519,11 +1769,11 @@ def _recover_budgeted_response(
                     or not isinstance(identity.get("attestation_valid"), bool)
                 ):
                     raise ValueError(
-                        "saved OpenAI response identity does not match the request"
+                        "saved direct response identity does not match the request"
                     )
                 saved_cost = Decimal(str(identity.get("actual_cost_usd")))
                 if not saved_cost.is_finite():
-                    raise ValueError("saved OpenAI usage cost is unavailable")
+                    raise ValueError("saved direct usage cost is unavailable")
                 if (
                     identity.get("cost_basis")
                     == "conservative_uncached_usage_upper_bound"
@@ -1531,7 +1781,7 @@ def _recover_budgeted_response(
                     actual_cost = bounds.upper_charge(prompt_tokens, completion_tokens)
                     if saved_cost != actual_cost:
                         raise ValueError(
-                            "saved OpenAI usage cost does not match its price bound"
+                            "saved direct usage cost does not match its price bound"
                         )
                 else:
                     # The usage was never verifiable, so the spend was
@@ -1550,7 +1800,7 @@ def _recover_budgeted_response(
                         or saved_cost > reserved_cost
                     ):
                         raise ValueError(
-                            "saved OpenAI maximum charge exceeds its reservation"
+                            "saved direct maximum charge exceeds its reservation"
                         )
                     actual_cost = saved_cost
                 details = identity
@@ -1561,7 +1811,13 @@ def _recover_budgeted_response(
                 # same — a foreign/absent journalled model invalidates
                 # the attestation instead of stranding the spend by
                 # blocking the settle.
-                if identity.get("model") != requested_model:
+                served_model = identity.get("model")
+                served_matches = served_model == requested_model or (
+                    route.provider == "local"
+                    and isinstance(served_model, str)
+                    and bool(served_model.strip())
+                )
+                if not served_matches:
                     details = dict(details)
                     details["attestation_valid"] = False
                 # Mirror the OpenRouter branch (#1033): a journalled
@@ -1579,7 +1835,7 @@ def _recover_budgeted_response(
                 raise
             except Exception:  # noqa: BLE001 — never release or resend unresolved spend
                 raise SpendAttemptUnsettled(
-                    "prior OpenAI response cost could not be reconciled; reservation retained",
+                    "prior direct response cost could not be reconciled; reservation retained",
                     recoverable=False,
                 ) from None
         else:
@@ -1616,6 +1872,12 @@ def _recover_budgeted_response(
         if isinstance(details, dict) and details.get("resurrection_superseded") is True:
             continue
         if not isinstance(details, dict):
+            continue
+        # #687: an invalid/unattested settlement can never be reused;
+        # skip it before route matching so its (possibly stale) route or
+        # fingerprint cannot block reuse of an older valid matching answer.
+        content = details.get("response_content")
+        if details.get("attestation_valid") is not True or not isinstance(content, str):
             continue
         requested_model = details.get("requested_model")
         requested_provider = details.get("requested_provider")
@@ -1691,13 +1953,6 @@ def _recover_budgeted_response(
             # same job budget: keep scanning for one that matches the
             # current request, and if none does return None so chat()
             # reserves and sends a fresh attempt (#2265).
-            continue
-        content = details.get("response_content")
-        if details.get("attestation_valid") is not True or not isinstance(content, str):
-            # Older settlements may predate the attestation/content
-            # fields; they cannot be reused, but must not turn a
-            # different (valid, attested) settlement into a hard
-            # failure — keep scanning / let a fresh attempt be reserved.
             continue
         return content
     return None
@@ -1855,6 +2110,11 @@ def chat(
                 last_err = exc
                 not_sent_err = exc
                 continue
+            raise
+        except SpendBreachError:
+            # #668: a committed breach is terminal and accounted for — it
+            # must not fall through to the next route (which would only be
+            # reclassified/refused from the breached ledger state).
             raise
         except Exception as e:  # noqa: BLE001 — try the next route in the chain
             last_err = e

@@ -71,15 +71,15 @@ def _completed(custom_id, content="batch-answer"):
     }
 
 
-def _claim_file(tmp_path, key, batch_id):
-    d = tmp_path / "data" / "batch"
+def _claim_file(tmp_path, key, batch_id, directory=None):
+    d = directory or (tmp_path / "data" / "batch")
     d.mkdir(parents=True, exist_ok=True)
     p = d / f"{key}.json"
     p.write_text(json.dumps({"custom_id": key, "batch_id": batch_id, "created_at": 0}))
     return p
 
 
-KEY = "k" * 40
+KEY = "e" * 40
 BODY = {"messages": [{"role": "user", "content": "hi"}], "temperature": 0}
 
 
@@ -162,6 +162,39 @@ def test_http_caps_error_body_to_none(monkeypatch):
     status, body = batch._http("GET", OR, "k", "/batches/b-1")
     assert status == 400
     assert body is None
+
+
+def test_http_error_response_is_closed(monkeypatch):
+    """Regression #789: HTTPError is raised by open(), so its response
+    body is never entered as a with-block. The error path must close
+    it on both the parseable-body and unreadable/oversized-body paths."""
+    import email.message
+    import io
+    import urllib.error
+
+    raised = []
+    for raw, expected in (
+        (b'{"message":"nope"}', {"message": "nope"}),
+        (b"not-json", None),
+        (b"x" * (batch._ERROR_BODY_CAP + 1), None),
+    ):
+        fp = io.BytesIO(raw)
+
+        def raise_with_body(req, timeout=None, _fp=fp):
+            err = urllib.error.HTTPError(
+                url=req.full_url,
+                code=400,
+                msg="bad request",
+                hdrs=email.message.Message(),
+                fp=_fp,
+            )
+            raised.append(err)
+            raise err
+
+        monkeypatch.setattr(batch.providers, "open_no_redirect", raise_with_body)
+        status, body = batch._http("GET", OR, "k", "/batches/b-1")
+        assert (status, body) == (400, expected)
+        assert fp.closed
 
 
 def test_http_does_not_forward_credentials_across_redirects():
@@ -268,6 +301,74 @@ def test_late_batch_call_uses_cached_answer_without_resubmitting(tmp_path, monke
     assert not (tmp_path / "data" / "batch" / f"{KEY}.json").exists()
 
 
+def test_call_cache_write_oserror_returns_answer_and_keeps_claim_670(
+    tmp_path, monkeypatch, caplog
+):
+    """Regression #670: a transient OSError from cache.write on the
+    completed path must not escape into route fallthrough (a second
+    billed call); return the extracted answer, keep the claim for
+    reconcile, and log the failure."""
+    import logging
+
+    monkeypatch.chdir(tmp_path)
+    fake = _install(monkeypatch, [_submitted("b-1"), _completed(KEY, "answer-1")])
+    real_write = cache.write
+
+    def boom(key, content):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(cache, "write", boom)
+    with caplog.at_level(logging.WARNING):
+        assert batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30) == "answer-1"
+    assert KEY in caplog.text
+    claim = tmp_path / "data" / "batch" / f"{KEY}.json"
+    assert claim.exists()
+    assert json.loads(claim.read_text())["batch_id"] == "b-1"
+    assert cache.read(KEY) is None
+
+    monkeypatch.setattr(cache, "write", real_write)
+    fake2 = _install(monkeypatch, [_completed(KEY, "answer-1")])
+    assert batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30) == "answer-1"
+    posts = [c for c in fake.calls + fake2.calls if c[0] == "POST"]
+    assert len(posts) == 1
+    assert cache.read(KEY) == "answer-1"
+    assert not claim.exists()
+
+
+def test_reconcile_cache_write_oserror_keeps_claim_and_continues_670(
+    tmp_path, monkeypatch, caplog
+):
+    """Regression #670: cache.write raising OSError in reconcile must
+    keep that claim for the next pass and continue filing the rest of
+    the claims instead of aborting the whole pass."""
+    import logging
+
+    monkeypatch.chdir(tmp_path)
+    key_a, key_b = "a" * 40, "b" * 40
+    _claim_file(tmp_path, key_a, "b-a")
+    _claim_file(tmp_path, key_b, "b-b")
+    _install(
+        monkeypatch,
+        [_completed(key_a, "answer-a"), _completed(key_b, "answer-b")],
+    )
+    real_write = cache.write
+
+    def fail_a(key, content):
+        if key == key_a:
+            raise OSError(28, "No space left on device")
+        return real_write(key, content)
+
+    monkeypatch.setattr(cache, "write", fail_a)
+    with caplog.at_level(logging.WARNING):
+        filed = batch.reconcile(OR, "k")
+    assert filed == [key_b]
+    assert key_a in caplog.text
+    assert cache.read(key_a) is None
+    assert (tmp_path / "data" / "batch" / f"{key_a}.json").exists()
+    assert cache.read(key_b) == "answer-b"
+    assert not (tmp_path / "data" / "batch" / f"{key_b}.json").exists()
+
+
 def test_completed_answer_is_durable_before_claim_clears(tmp_path, monkeypatch):
     """F1 regression: the answer must be in the cache BEFORE the
     claim is cleared. Clearing first loses both (no answer filed,
@@ -288,8 +389,10 @@ def test_completed_answer_is_durable_before_claim_clears(tmp_path, monkeypatch):
         raise OSError(28, "No space left on device")
 
     monkeypatch.setattr(cache, "write", boom)
-    with pytest.raises(OSError):
-        batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
+    # #670: the paid answer is returned rather than raising OSError into
+    # route fallthrough (a second synchronous spend); the claim survives
+    # so no resubmit can ever happen for this request.
+    assert batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30) == "answer-1"
     # The write failed AFTER the answer was durable in the batch:
     # the claim survives (batch id recorded), so no resubmit can
     # ever happen for this request — that is the invariant.
@@ -327,7 +430,7 @@ def test_unusable_cache_destination_keeps_batch_claim(tmp_path, monkeypatch):
     out = batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
     assert out == "answer-1"
     assert cache.read(KEY) is None
-    claim = tmp_path / "data" / "batch" / f"{KEY}.json"
+    claim = tmp_path / "batch" / f"{KEY}.json"
     assert claim.exists()
     assert json.loads(claim.read_text())["batch_id"] == "b-1"
 
@@ -345,14 +448,14 @@ def test_reconcile_unusable_cache_keeps_claim_and_does_not_report_filed(
     """Regression #2113: a skipped cache write means the answer was not
     filed — reconcile must keep the claim and leave key out of `filed`."""
     monkeypatch.chdir(tmp_path)
-    _claim_file(tmp_path, KEY, "b-done")
     blocker = tmp_path / "not-a-dir"
     blocker.write_text("x")
     monkeypatch.setenv("REVIEW_CACHE_DIR", str(blocker))
+    _claim_file(tmp_path, KEY, "b-done", directory=tmp_path / "batch")
     _install(monkeypatch, [_completed(KEY, "answer-1")])
     assert batch.reconcile(OR, "k") == []
     assert cache.read(KEY) is None
-    claim = tmp_path / "data" / "batch" / f"{KEY}.json"
+    claim = tmp_path / "batch" / f"{KEY}.json"
     assert claim.exists()
     assert json.loads(claim.read_text())["batch_id"] == "b-done"
 
@@ -369,8 +472,9 @@ def test_cache_commit_failure_keeps_batch_claim_recoverable(tmp_path, monkeypatc
         return real_replace(src, dst)
 
     monkeypatch.setattr(os, "replace", fail_cache_commit)
-    with pytest.raises(OSError, match="cache commit failure"):
-        batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
+    # #670: cache commit failure keeps the claim and still returns the
+    # already-billed answer (no OSError into route fallthrough).
+    assert batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30) == "answer-1"
 
     claim_path = tmp_path / "data" / "batch" / f"{KEY}.json"
     assert json.loads(claim_path.read_text())["batch_id"] == "b-cache"
@@ -482,7 +586,10 @@ def test_unresolved_claim_never_resubmits(tmp_path, monkeypatch):
     assert p.read_text()  # claim untouched
 
 
-@pytest.mark.parametrize("status", [400, 404, 422, 429])
+# 401/403 (#343) are equally definitive: the auth check rejects the
+# request before any batch is created, so keeping the null-id claim
+# permanently poisons batch eligibility for that key.
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 422, 429])
 def test_definitive_rejection_clears_claim_for_one_retry(tmp_path, monkeypatch, status):
     monkeypatch.chdir(tmp_path)
     fake = _install(
@@ -509,6 +616,48 @@ def test_ambiguous_submit_failure_keeps_claim_forever(tmp_path, monkeypatch):
     with pytest.raises(batch.BatchError, match="refusing to resubmit"):
         batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
     assert len([c for c in fake.calls if c[0] == "POST"]) == 1  # never a second
+
+
+def test_batch_poll_sleep_is_capped_to_remaining_wait_242(tmp_path, monkeypatch):
+    """Regression #242: the poll loop slept a full POLL_INTERVAL_S (15s)
+    even when wait_s was smaller, overshooting the deadline and polling
+    again after expiry."""
+    monkeypatch.chdir(tmp_path)
+    clock = {"t": 0.0}
+
+    def fake_monotonic():
+        return clock["t"]
+
+    def fake_sleep(s):
+        sleeps.append(s)
+        clock["t"] += s
+
+    sleeps = []
+    fake = _install(monkeypatch, [_submitted("b-242"), _open(), _open()])
+    monkeypatch.setattr(batch.time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(batch.time, "sleep", fake_sleep)
+    monkeypatch.setattr(batch, "POLL_INTERVAL_S", 15.0)
+    with pytest.raises(batch.BatchPendingError, match="claim kept"):
+        batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=1.0)
+    assert sleeps == [1.0]
+    polls = [c for c in fake.calls if c[0] == "GET"]
+    assert len(polls) == 1  # no extra poll after the budget expired
+
+
+def test_wait_s_must_be_finite_and_non_negative_284(tmp_path, monkeypatch):
+    """Regression #284: wait_s=NaN/inf never expired the poll deadline
+    and a negative value was accepted; validate at call() entry before
+    any claim/HTTP work."""
+    monkeypatch.chdir(tmp_path)
+    fake = _install(monkeypatch, [])
+    for bad in (float("nan"), float("inf"), -float("inf"), -1, -0.5):
+        with pytest.raises(ValueError):
+            batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=bad)
+    for bad in ("30", True, None):
+        with pytest.raises(TypeError):
+            batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=bad)
+    assert fake.calls == []
+    assert not (tmp_path / "data" / "batch").exists()
 
 
 def test_deadline_expiry_keeps_claim(tmp_path, monkeypatch):
@@ -630,12 +779,80 @@ def test_completed_batch_missing_result_keeps_claim(tmp_path, monkeypatch):
     assert (tmp_path / "data" / "batch" / f"{KEY}.json").exists()
 
 
+@pytest.mark.parametrize("status", [401, 403])
+def test_poll_auth_rejection_fails_fast_keeping_claim_170(
+    tmp_path, monkeypatch, status
+):
+    """Regression #170: a poll returning 401/403 is definitive, not a
+    transient blip — call() must raise BatchError immediately instead of
+    looping for the whole wait budget (so this wait_s=0 run raises now),
+    while keeping the claim because the batch may exist and have billed.
+    Mutation-verified: without the status guard this raises
+    BatchPendingError instead."""
+    monkeypatch.chdir(tmp_path)
+    _install(
+        monkeypatch,
+        [_submitted("b-170"), (status, {"error": {"message": "unauthorized"}})],
+    )
+    with pytest.raises(batch.BatchError, match=f"HTTP {status}") as excinfo:
+        batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=0)
+    assert not isinstance(excinfo.value, batch.BatchPendingError)
+    assert (tmp_path / "data" / "batch" / f"{KEY}.json").exists()
+
+
 def test_purged_results_keep_claim(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     _install(monkeypatch, [_submitted("b-7"), (410, {"error": {"message": "gone"}})])
     with pytest.raises(batch.BatchError, match="410"):
         batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
     assert (tmp_path / "data" / "batch" / f"{KEY}.json").exists()
+
+
+def test_purged_results_tombstone_claim_and_never_repoll_179(tmp_path, monkeypatch):
+    """Regression #179: a 410-purged claim is tombstoned in place (dead:
+    true, file kept so it is never resubmitted) and neither call() nor
+    reconcile() polls it again — no unbounded repeated GETs."""
+    monkeypatch.chdir(tmp_path)
+    fake = _install(
+        monkeypatch, [_submitted("b-179"), (410, {"error": {"message": "gone"}})]
+    )
+    with pytest.raises(batch.BatchError, match="410"):
+        batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
+    p = tmp_path / "data" / "batch" / f"{KEY}.json"
+    assert p.exists()
+    tomb = json.loads(p.read_text())
+    assert tomb["dead"] is True and tomb["batch_id"] == "b-179"
+    assert len(fake.calls) == 2
+
+    # A later call refuses from the tombstone without any HTTP poll.
+    with pytest.raises(batch.BatchError, match="410"):
+        batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=0)
+    assert len(fake.calls) == 2
+
+    # Reconcile likewise skips the dead claim with no GET.
+    assert batch.reconcile(OR, "k") == []
+    assert len(fake.calls) == 2
+
+
+def test_reconcile_tombstones_410_claim_so_next_pass_skips_it_179(
+    tmp_path, monkeypatch
+):
+    """Regression #179: reconcile's 410 arm tombstones the claim; a second
+    reconcile makes no HTTP call at all."""
+    monkeypatch.chdir(tmp_path)
+    key = "e" * 40
+    _claim_file(tmp_path, key, "b-dead")
+    fake = _install(monkeypatch, [(410, {"error": {"message": "gone"}})])
+    assert batch.reconcile(OR, "k") == []
+    assert len(fake.calls) == 1
+    p = tmp_path / "data" / "batch" / f"{key}.json"
+    assert p.exists()
+    tomb = json.loads(p.read_text())
+    assert tomb["dead"] is True and tomb["batch_id"] == "b-dead"
+
+    # No script left: any extra poll raises AssertionError inside the fake.
+    assert batch.reconcile(OR, "k") == []
+    assert len(fake.calls) == 1
 
 
 def test_reconcile_files_clears_and_leaves_open(tmp_path, monkeypatch):
@@ -662,6 +879,57 @@ def test_reconcile_files_clears_and_leaves_open(tmp_path, monkeypatch):
     p = tmp_path / "data" / "batch" / f"{key_d}.json"
     assert p.exists() and json.loads(p.read_text())["batch_id"] is None
     assert len(fake.calls) == 3  # unresolved claim: no GET
+
+
+def test_deeply_nested_claim_does_not_break_reconcile_688(tmp_path, monkeypatch):
+    """Regression #688: json.loads of a deeply nested claim raises
+    RecursionError, which reconcile only caught as ValueError — one poison
+    file aborted every pass before later claims could be filed."""
+    monkeypatch.chdir(tmp_path)
+    d = tmp_path / "data" / "batch"
+    d.mkdir(parents=True, exist_ok=True)
+    # Sorted first: with the bug it aborts before zzz is reached.
+    (d / "aaa.json").write_text("[" * 5000 + "]" * 5000)
+    _claim_file(tmp_path, KEY, "b-zzz")
+    fake = _install(monkeypatch, [_completed(KEY, "answer-zzz")])
+    assert batch.reconcile(OR, "k") == [KEY]
+    assert cache.read(KEY) == "answer-zzz"
+    assert len(fake.calls) == 1
+
+
+def test_deeply_nested_claim_does_not_escape_batch_call_688(tmp_path, monkeypatch):
+    """Regression #688: a deeply nested claim made _read_claim raise
+    RecursionError out of batch.call() instead of treating the claim as
+    unreadable. The unreadable file still blocks a new claim (the O_EXCL
+    invariant), so call() must stand down with the documented BatchError,
+    never a raw RecursionError, and never submit."""
+    monkeypatch.chdir(tmp_path)
+    path = batch._claim_path(KEY)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("[" * 5000 + "]" * 5000)
+    fake = _install(monkeypatch, [])
+    assert batch._read_claim(KEY) is None
+    with pytest.raises(batch.BatchError):
+        batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
+    assert fake.calls == []
+
+
+def test_non_dict_claim_json_is_unreadable_688(tmp_path, monkeypatch):
+    """Regression #688 residual: a claim file holding valid JSON that is
+    not an object (a deep array a newer CPython parses instead of raising
+    RecursionError, or any list/string/number) must read as unreadable so
+    call() stands down with BatchError instead of AttributeError."""
+    monkeypatch.chdir(tmp_path)
+    path = batch._claim_path(KEY)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    for body in ("[]", "[1, 2]", '"x"', "3"):
+        path.write_text(body)
+        assert batch._read_claim(KEY) is None, body
+    fake = _install(monkeypatch, [])
+    path.write_text('["not", "an", "object"]')
+    with pytest.raises(batch.BatchError):
+        batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
+    assert fake.calls == []
 
 
 def test_reconcile_ignores_tmp_orphans(tmp_path, monkeypatch):
@@ -892,6 +1160,32 @@ def test_clear_failure_after_filing_keeps_answer(tmp_path, monkeypatch, caplog):
     assert KEY in caplog.text
 
 
+def test_batch_ledger_dir_follows_review_cache_dir_217(tmp_path, monkeypatch):
+    """Regression #217: the batch ledger was hardcoded to cwd-relative
+    data/batch, so with an absolute REVIEW_CACHE_DIR two workers in
+    different cwds used separate claims and could double-submit. The
+    ledger now derives from the cache dir's parent lazily (or an
+    explicit REVIEW_BATCH_DIR)."""
+    shared = tmp_path / "shared"
+    monkeypatch.setenv("REVIEW_CACHE_DIR", str(shared / "cache"))
+    assert batch.batch_dir() == shared / "batch"
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir()
+    b.mkdir()
+    monkeypatch.chdir(a)
+    assert batch._create_claim("key217") is True
+    monkeypatch.chdir(b)
+    assert batch._read_claim("key217") is not None
+    assert (shared / "batch" / "key217.json").exists()
+    # Explicit override wins regardless of cwd.
+    monkeypatch.setenv("REVIEW_BATCH_DIR", str(tmp_path / "custom"))
+    assert batch.batch_dir() == tmp_path / "custom"
+    # Unset both overrides still defaults to data/cache's sibling.
+    monkeypatch.delenv("REVIEW_BATCH_DIR")
+    monkeypatch.delenv("REVIEW_CACHE_DIR")
+    assert batch.batch_dir() == Path("data/batch")
+
+
 def test_create_claim_and_record_fsync_file_and_directory(tmp_path, monkeypatch):
     """Regression #1002: claim create/record must fsync (power loss)."""
     monkeypatch.chdir(tmp_path)
@@ -1050,25 +1344,26 @@ def test_batch_call_rejects_string_provider_only(tmp_path, monkeypatch):
     (control). (Mutation-verified: dropping the guard re-fails
     this test with the char-split pin; nothing is submitted.)"""
     monkeypatch.chdir(tmp_path)
-    fake = _install(monkeypatch, [_submitted(), _completed("k1")])
+    key1, key2 = "1" * 40, "2" * 40
+    fake = _install(monkeypatch, [_submitted(), _completed(key1)])
     with pytest.raises(TypeError, match="provider_only"):
         batch.call(
             OR,
             KEY,
             "model-x",
-            "k1",
+            key1,
             {"messages": []},
             provider_only="StreamLake",
             wait_s=1,
         )
     assert fake.calls == []  # nothing submitted
     # Control: a real list pin submits verbatim.
-    fake2 = _install(monkeypatch, [_submitted(), _completed("k2")])
+    fake2 = _install(monkeypatch, [_submitted(), _completed(key2)])
     out = batch.call(
         OR,
         KEY,
         "model-x",
-        "k2",
+        key2,
         {"messages": []},
         provider_only=["StreamLake"],
         wait_s=1,
@@ -1280,3 +1575,87 @@ def test_poll_oversized_success_body_fails_fast_1497(tmp_path, monkeypatch):
         batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=1800)
     assert reads["n"] == 1  # no re-download loop
     assert sleeps == []
+
+
+def test_create_claim_o_excl_rejects_second_claim_1427(tmp_path, monkeypatch):
+    """Regression #1427: dropping O_EXCL let a second _create_claim
+    overwrite the first claim and return True, breaking the
+    never-two-submissions invariant."""
+    monkeypatch.chdir(tmp_path)
+    d = tmp_path / "data" / "batch"
+    d.mkdir(parents=True, exist_ok=True)
+
+    assert batch._create_claim("k-excl", "owner-a") is True
+    claim = d / "k-excl.json"
+    original = claim.read_text()
+    assert json.loads(original)["owner"] == "owner-a"
+
+    # A racing second claimant must stand down and not overwrite.
+    assert batch._create_claim("k-excl", "owner-b") is False
+    assert claim.read_text() == original
+
+
+def test_reconcile_uses_claim_filename_not_internal_custom_id_424(
+    tmp_path, monkeypatch
+):
+    """Regression #424: a claim file whose internal custom_id differs from
+    its stem must be treated as corrupt (skipped), never used to clear or
+    file another key's claim."""
+    monkeypatch.chdir(tmp_path)
+    d = tmp_path / "data" / "batch"
+    d.mkdir(parents=True)
+    # A real custom_id is the 40-hex cache key (#1296: cache.write raises
+    # for anything else), so the mismatched-stem claim keeps a valid key.
+    key = "f" * 40
+    bad = d / "abc.json"
+    bad.write_text(json.dumps({"custom_id": key, "batch_id": "b1", "created_at": 0}))
+    good = d / f"{key}.json"
+    good.write_text(
+        json.dumps({"custom_id": key, "batch_id": "b-LEGIT", "created_at": 0})
+    )
+    fake = _install(monkeypatch, [_completed(key, "ANSWER")])
+    assert batch.reconcile(OR, "k") == [key]
+    assert bad.exists()
+    assert not good.exists()
+    assert cache.read(key) == "ANSWER"
+    assert fake.calls == [("GET", "/batches/b-LEGIT", None)]
+
+
+def test_reconcile_mismatched_claim_is_skipped_without_polling_424(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    d = tmp_path / "data" / "batch"
+    d.mkdir(parents=True)
+    key = "f" * 40
+    bad = d / "abc.json"
+    bad.write_text(json.dumps({"custom_id": key, "batch_id": "b1", "created_at": 0}))
+    fake = _install(monkeypatch, [])
+    assert batch.reconcile(OR, "k") == []
+    assert bad.exists()
+    assert cache.read(key) is None
+    assert fake.calls == []
+
+
+def test_reconcile_skips_claim_with_non_cache_key_stem_1296(tmp_path, monkeypatch):
+    """Regression #1296/#424 interaction: cache.write raises for a key
+    that is not the 40-hex sha1 shape, so a corrupt claim file whose stem
+    is not a cache key (matched by its own custom_id) must be skipped
+    instead of crashing the reconcile sweep for every later claim."""
+    monkeypatch.chdir(tmp_path)
+    d = tmp_path / "data" / "batch"
+    d.mkdir(parents=True)
+    bad = d / "notakey.json"
+    bad.write_text(
+        json.dumps({"custom_id": "notakey", "batch_id": "b1", "created_at": 0})
+    )
+    key = "e" * 40
+    good = d / f"{key}.json"
+    good.write_text(
+        json.dumps({"custom_id": key, "batch_id": "b-GOOD", "created_at": 0})
+    )
+    fake = _install(monkeypatch, [_completed(key, "ANSWER")])
+    assert batch.reconcile(OR, "k") == [key]
+    assert bad.exists()
+    assert cache.read(key) == "ANSWER"
+    assert fake.calls == [("GET", "/batches/b-GOOD", None)]

@@ -17,7 +17,17 @@ from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import urlsplit
 
+from .providers import normalize_base_url
 from .safe_repr import bounded_repr
+
+
+class _ObjectPairs(list):
+    """Marker list for ``json.loads(object_pairs_hook=...)`` pairs.
+
+    A plain list would be indistinguishable from a real JSON array like
+    ``[]`` or ``[0.3]``; wrapping the hook output lets the parser reject
+    arrays as non-object values (and warn) as #1532 requires (#2518).
+    """
 
 
 def _parse_category_thresholds() -> dict | None:
@@ -32,15 +42,26 @@ def _parse_category_thresholds() -> dict | None:
     if not raw or not raw.strip():
         return None
     try:
-        parsed = json.loads(raw)
-        if not isinstance(parsed, dict):
+        # #2514: object_pairs_hook keeps duplicate exact keys so they
+        # follow the same higher-threshold rule .env.example documents
+        # for case/whitespace variants, instead of json.loads' last-wins
+        # silently lowering the gate.
+        parsed = json.loads(raw, object_pairs_hook=_ObjectPairs)
+        if not isinstance(parsed, _ObjectPairs):
             logging.getLogger(__name__).warning(
                 "REVIEW_CATEGORY_THRESHOLDS: ignoring non-object JSON value "
                 "(expected a mapping of category -> threshold)"
             )
             return None
         thresholds: dict[str, float] = {}
-        for k, v in parsed.items():
+        for pair in parsed:
+            if not isinstance(pair, tuple) or len(pair) != 2:
+                logging.getLogger(__name__).warning(
+                    "REVIEW_CATEGORY_THRESHOLDS: ignoring non-object JSON value "
+                    "(expected a mapping of category -> threshold)"
+                )
+                return None
+            k, v = pair
             # Skip (loudly) any entry that is not a real number in
             # [0, 1] — booleans (#370), strings, out-of-range numbers —
             # rather than discarding the whole mapping (#948).
@@ -56,7 +77,11 @@ def _parse_category_thresholds() -> dict | None:
                     v,
                 )
                 continue
-            thresholds[str(k)] = float(v)
+            key = str(k)
+            value = float(v)
+            thresholds[key] = (
+                max(thresholds[key], value) if key in thresholds else value
+            )
         return thresholds or None
     except (json.JSONDecodeError, ValueError, RecursionError) as exc:
         # Deeply nested JSON raises RecursionError (a RuntimeError, not
@@ -86,9 +111,15 @@ KNOWN_PROMPT_VERSIONS = frozenset(
 
 
 def _env_float(name: str, default: float) -> float:
-    """Float env var with the variable NAMED in the error (#93)."""
+    """Float env var with the variable NAMED in the error (#93).
+
+    A blank-but-set value (``REVIEW_TIMEOUT_S=``) is treated as unset and
+    falls back to the default (#576), matching every other knob
+    (string knobs use ``or``, booleans/containers treat blank as unset).
+    Non-blank garbage still raises the named ValueError.
+    """
     raw = os.environ.get(name)
-    if raw is None:
+    if raw is None or not raw.strip():
         return default
     try:
         return float(raw)
@@ -240,6 +271,29 @@ def _env_switch(name: str, default: bool) -> bool:
     return raw.strip().lower() not in _LOCAL_FALLBACK_DISABLED
 
 
+_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+_FALSE_VALUES = frozenset({"0", "false", "no", "off"})
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    """Strict boolean env var with the variable NAMED in the error (#288).
+
+    Whitespace-padded values (' true') used to compare unequal and silently
+    disable features, and typos/unrecognised spellings were silently False.
+    Strip and accept the common true/false spellings; anything else raises
+    a named ValueError so misconfiguration fails loudly at startup.
+    """
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    value = raw.strip().lower()
+    if value in _TRUE_VALUES:
+        return True
+    if value in _FALSE_VALUES:
+        return False
+    raise ValueError(f"{name} must be a boolean (true/false), got {raw!r}")
+
+
 def _env_positive_int(name: str, default: int) -> int:
     """Positive integer env var with the variable NAMED in the error."""
     raw = os.environ.get(name)
@@ -251,7 +305,12 @@ def _env_positive_int(name: str, default: int) -> int:
     # configured count.
     if not (stripped.isascii() and stripped.isdecimal()):
         raise ValueError(f"{name} must be a positive integer, got {raw!r}")
-    value = int(stripped)
+    try:
+        value = int(stripped)
+    except ValueError as exc:
+        raise ValueError(
+            f"{name} must be a positive integer, got {bounded_repr(raw)}"
+        ) from exc
     if value <= 0:
         raise ValueError(f"{name} must be a positive integer, got {raw!r}")
     return value
@@ -269,10 +328,20 @@ def _validate_base_url(value: str, env_name: str) -> str:
     value is refused too: ``urlsplit`` tolerates it in the netloc but
     the SDK does not.
     """
-    parts = urlsplit(value)
+    # #1368: malformed IPv6 brackets make urlsplit itself raise a raw
+    # "Invalid IPv6 URL" (unnamed), and an out-of-range/non-numeric port
+    # was never read (parts.port) so it passed startup validation and
+    # died per-RPC downstream. Both are named refusals here.
+    try:
+        parts = urlsplit(value)
+        port = parts.port  # noqa: F841 — property raises on invalid port
+    except ValueError as exc:
+        raise ValueError(
+            f"{env_name} must be an http(s) URL with a valid host and port, "
+            f"got {value!r}"
+        ) from exc
     # ``netloc`` alone is truthy for a host-less URL like ``http://:8080``,
-    # so require ``hostname`` too (#2212).  Malformed brackets already fail
-    # in urlsplit itself (Invalid IPv6 URL).
+    # so require ``hostname`` too (#2212).
     if (
         parts.scheme not in ("http", "https")
         or not parts.netloc
@@ -316,7 +385,11 @@ def _hatch_default_model(base_url: str) -> str:
     guardrail at the first RPC with a message blaming the budget knob
     instead of the missing pin.
     """
-    spec = next((s for s in ROUTES if s.base_url == base_url), None)
+    # #817: endpoint spellings are equivalent (trailing slash, default
+    # port, host/scheme casing); compare canonicalized URLs so a variant
+    # still inherits its own route's candidate instead of the chain head.
+    target = normalize_base_url(base_url)
+    spec = next((s for s in ROUTES if normalize_base_url(s.base_url) == target), None)
     models = (
         _models_of(spec)
         if spec is not None
@@ -467,14 +540,30 @@ def _resolve_routes(
 
     if base_url:
         _validate_base_url(base_url, "REVIEW_BASE_URL")
-        # Explicit single-route override; the key may come from REVIEW_API_KEY
-        # or fall back to the per-route env var already resolved.
+        # Explicit single-route override. The key comes from REVIEW_API_KEY
+        # or from a keyed route serving this exact endpoint; never from a
+        # different route (#174) — presenting NVIDIA/OpenRouter/first-keyed
+        # credentials to an operator-typed host leaks the key on a typo or
+        # hostile URL.
         key = (api_key or "").strip()
-        if not key and keyed:
-            match = next((r for r in keyed if r.base_url == base_url), None)
-            key = match.api_key if match else keyed[0].api_key
         if not key:
-            key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+            match = next((r for r in keyed if r.base_url == base_url), None)
+            key = match.api_key if match else ""
+        # #728: never return an explicit route with an empty key — the
+        # client substitutes "missing-key" and sends a doomed
+        # unauthenticated RPC, surfacing a provider 401 instead of a
+        # named startup error. Every other path refuses keyless; keep an
+        # endpoint that is keyless by design in ROUTES (key_env="")
+        # usable through the hatch.
+        keyless_by_design = any(
+            spec.key_env == "" and spec.base_url == base_url for spec in ROUTES
+        )
+        if not key and not keyless_by_design:
+            raise ValueError(
+                "REVIEW_BASE_URL is set but no API key is configured for the "
+                "explicit route — set REVIEW_API_KEY in the project .env "
+                "(or the matching provider key)."
+            )
         resolved_model = (model or "").strip() or _hatch_default_model(base_url)
         # #2064: the documented direct-OpenAI hatch must carry the
         # "openai" provider label that the budgeted pricing, request
@@ -502,9 +591,12 @@ def _resolve_routes(
             # models, which are deliberately outside the Hermes set.
             # LOCAL_API_KEY + REVIEW_MODEL=auto (or any local model id)
             # selects that route; without the key the pin still refuses.
+            # #815: an explicit non-Hermes pin resolves to local ALONE —
+            # appending cloud routes let a local 404 (e.g. a typo'd
+            # model) silently fall through and bill a cloud provider.
             local = _local_route(model)
             if local is not None:
-                return (local, *keyed)
+                return (local,)
             all_models = [m for s in ROUTES for m in _models_of(s)]
             raise ValueError(
                 f"REVIEW_MODEL={bounded_repr(model)} is not in the Hermes model set "
@@ -971,7 +1063,7 @@ class Settings:
             allow_nits=(
                 allow_nits
                 if allow_nits is not None
-                else os.environ.get("REVIEW_ALLOW_NITS", "false").lower() == "true"
+                else _env_bool("REVIEW_ALLOW_NITS", False)
             ),
             reasoning=(
                 reasoning.strip()
@@ -996,9 +1088,8 @@ class Settings:
                 if batch_wait_s is not None
                 else _env_float("REVIEW_BATCH_WAIT_S", 1800.0)
             ),
-            repo_context=os.environ.get("REVIEW_REPO_CONTEXT", "false").lower()
-            == "true",
-            verify=os.environ.get("REVIEW_VERIFY", "false").lower() == "true",
+            repo_context=_env_bool("REVIEW_REPO_CONTEXT", False),
+            verify=_env_bool("REVIEW_VERIFY", False),
             verify_exec_cmd=(
                 os.environ.get("REVIEW_VERIFY_EXEC_CMD", "").strip() or None
             ),

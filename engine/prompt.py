@@ -435,9 +435,12 @@ def _truncate(patch: str, max_lines: int = MAX_PATCH_LINES) -> str:
     and N covers the displaced content line too. This keeps the
     build_payload_files invariant (total <= MAX_TOTAL_LINES) true:
     previously every truncated file added one uncounted marker line.
-    A zero/negative cap cannot hold content plus marker; emit just
-    the marker so truncation is still signalled.
+    A zero/negative cap cannot hold content plus marker, so it emits
+    nothing (#669) — previously a marker line still leaked out for
+    each zero-capped file when file_count exceeded MAX_TOTAL_LINES.
     """
+    if max_lines <= 0:
+        return ""
     lines = _lf_lines(patch)
     if len(lines) <= max_lines:
         return patch
@@ -684,7 +687,11 @@ def _char_caps(files: list[dict], total_chars: int) -> list[int]:
     return caps
 
 
-def _context_allocation_with_texts(files: list[dict], total_chars: int):
+def _context_allocation_with_texts(
+    files: list[dict],
+    total_chars: int,
+    line_budget: int = MAX_CONTEXT_LINES,
+):
     """(line_caps, char_caps, texts) per context-bearing file.
 
     Line caps come from _compute_context_caps (total <= MAX_CONTEXT_
@@ -696,7 +703,7 @@ def _context_allocation_with_texts(files: list[dict], total_chars: int):
     The line-capped texts are materialized once and reused by the
     caller instead of recomputing _cap_line_chars (#1955).
     """
-    line_caps = _compute_context_caps(files)
+    line_caps = _compute_context_caps(files, line_budget)
     texts = []
     for f, cap in zip(files, line_caps):
         if cap <= 0:
@@ -918,6 +925,23 @@ def _rules_payload(rules: list | None) -> list[dict]:
     return payload
 
 
+# Prompt-boundary budgets for _linked_issues_payload (#234): the fetcher
+# caps upstream (5 issues / 8000 chars), but pr["linked_issues"] reaches
+# the builders directly from non-worker callers (JSONL/eval paths), so
+# cap count and total text bytes here too. Sequential fill mirrors
+# _contracts_payload / _memory_payload.
+MAX_LINKED_ISSUES_ENTRIES = 20
+MAX_LINKED_ISSUES_TOTAL_CHARS = 16000
+
+
+# Upper bound for integer fields in the prompt payload (#300): CPython
+# refuses int->str past 4300 digits (json.dumps raises ValueError), so an
+# out-of-range issue number/count from a direct caller crashed prompt
+# building. GitHub issue numbers and reaction counts sit far below the
+# SQLite int64 ceiling; out-of-range entries drop like any malformed field.
+_MAX_PROMPT_INT = 2**63 - 1
+
+
 def _linked_issues_payload(linked_issues: list | None) -> list[dict]:
     """Linked-issue context (issue #19) as untrusted prompt data.
 
@@ -931,11 +955,19 @@ def _linked_issues_payload(linked_issues: list | None) -> list[dict]:
     if not isinstance(linked_issues, (list, tuple)):
         return []
     payload = []
+    remaining = MAX_LINKED_ISSUES_TOTAL_CHARS
     for issue in linked_issues:
+        if len(payload) >= MAX_LINKED_ISSUES_ENTRIES or remaining <= 0:
+            break
         if not isinstance(issue, dict):
             continue
         number = issue.get("number")
-        if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
+        if (
+            isinstance(number, bool)
+            or not isinstance(number, int)
+            or number <= 0
+            or number > _MAX_PROMPT_INT
+        ):
             continue
         title = issue.get("title")
         body = issue.get("body")
@@ -949,14 +981,21 @@ def _linked_issues_payload(linked_issues: list | None) -> list[dict]:
             body = ""
         if not isinstance(title, str) or not isinstance(body, str):
             continue
+        kept_title = _utf8_prefix(title, min(200, remaining))
+        remaining -= _utf8_len(kept_title)
+        kept_body = _utf8_prefix(body, min(4000, remaining))
+        remaining -= _utf8_len(kept_body)
         entry = {
             "number": number,
-            "title": _utf8_prefix(title, 200),
-            "body": _utf8_prefix(body, 4000),
+            "title": kept_title,
+            "body": kept_body,
         }
         state = issue.get("state")
-        if isinstance(state, str) and state:
-            entry["state"] = _utf8_prefix(state, 20)
+        if isinstance(state, str) and state and remaining > 0:
+            kept_state = _utf8_prefix(state, min(20, remaining))
+            remaining -= _utf8_len(kept_state)
+            if kept_state:
+                entry["state"] = kept_state
         payload.append(entry)
     return payload
 
@@ -985,9 +1024,11 @@ def _memory_payload(memory: list | None) -> list[dict]:
             isinstance(positive, bool)
             or not isinstance(positive, int)
             or positive < 0
+            or positive > _MAX_PROMPT_INT
             or isinstance(negative, bool)
             or not isinstance(negative, int)
             or negative < 0
+            or negative > _MAX_PROMPT_INT
         ):
             continue
         # (#1045) Same boundary rule as linked issues: non-string
@@ -1098,27 +1139,27 @@ def _contracts_payload(contracts: list | None) -> list[dict]:
     return payload
 
 
-def _compute_caps(files: list[dict]) -> list[int]:
-    """Per-file line caps so the whole diff fits MAX_TOTAL_LINES.
+def _compute_caps(files: list[dict], total_lines: int = MAX_TOTAL_LINES) -> list[int]:
+    """Per-file line caps so the whole diff fits total_lines.
 
     Under budget: every file gets the full per-file cap (bounded by its own
     line count). Over budget: each file gets a proportional share of the
     budget, with MIN_FILE_LINES as a floor target so no changed file is
     dropped entirely. The floor is scaled down when the file count is high
-    (``MAX_TOTAL_LINES // len(files)``) so the returned caps always sum to
-    at most MAX_TOTAL_LINES. Every file stays within MAX_PATCH_LINES in
+    (``total_lines // len(files)``) so the returned caps always sum to
+    at most total_lines. Every file stays within MAX_PATCH_LINES in
     both branches (#1800): the per-file cap is a hard bound, so freed
     budget is left unused rather than handed to one huge file.
     """
     counts = [min(MAX_PATCH_LINES, len(_lf_lines(f["patch"]))) for f in files]
     total = sum(counts)
-    if total <= MAX_TOTAL_LINES:
+    if total <= total_lines:
         return [min(MAX_PATCH_LINES, n) for n in counts]
-    floor = min(MIN_FILE_LINES, MAX_TOTAL_LINES // len(files))
+    floor = min(MIN_FILE_LINES, total_lines // len(files))
     caps = [floor] * len(files)
-    remaining = MAX_TOTAL_LINES - floor * len(files)
+    remaining = total_lines - floor * len(files)
     caps = [cap + remaining * n // total for cap, n in zip(caps, counts)]
-    for i in range(MAX_TOTAL_LINES - sum(caps)):
+    for i in range(total_lines - sum(caps)):
         caps[i % len(caps)] += 1
     # Water-fill (#610): a cap above its file's own line count is
     # wasted budget — a 1-line patch "uses" 1 line but kept its
@@ -1130,7 +1171,7 @@ def _compute_caps(files: list[dict]) -> list[int]:
     # for the first pass. Caps still sum to at most the budget.
     caps = [min(cap, n) for cap, n in zip(caps, counts)]
     while True:
-        freed = MAX_TOTAL_LINES - sum(caps)
+        freed = total_lines - sum(caps)
         over = [i for i, n in enumerate(counts) if caps[i] < n]
         if freed <= 0 or not over:
             break
@@ -1147,20 +1188,22 @@ def _compute_caps(files: list[dict]) -> list[int]:
             # Remainder smaller than the proportional shares: hand
             # out single lines to still-over files, largest first.
             for i in sorted(over, key=lambda i: -(counts[i] - caps[i])):
-                if sum(caps) >= MAX_TOTAL_LINES:
+                if sum(caps) >= total_lines:
                     break
                 caps[i] += 1
             break
     return caps
 
 
-def _compute_context_caps(files: list[dict]) -> list[int]:
+def _compute_context_caps(
+    files: list[dict], total_lines: int = MAX_CONTEXT_LINES
+) -> list[int]:
     counts = [len(f["context"].split("\n")) for f in files]
     total = sum(counts)
-    if total <= MAX_CONTEXT_LINES:
+    if total <= total_lines:
         return counts
-    caps = [MAX_CONTEXT_LINES * n // total for n in counts]
-    for i in range(MAX_CONTEXT_LINES - sum(caps)):
+    caps = [total_lines * n // total for n in counts]
+    for i in range(total_lines - sum(caps)):
         caps[i % len(caps)] += 1
     return caps
 
@@ -1261,8 +1304,6 @@ Output ONLY a JSON array — no prose, no markdown fences:
 # prompt was tuned against, not this prompt's version. The version
 # string must match the reviewer dispatch key ("v11") used for cache
 # keys, budget fingerprints, and eval attribution (#52).
-PROMPT_VERSION_V11 = "v11"
-
 SYSTEM_V11 = """You are a senior code reviewer preparing a PR for merge. You review one
 pull request's diff and report the issues that require a fix before merge.
 
@@ -1500,6 +1541,20 @@ Output ONLY a JSON array — no prose, no markdown fences:
 
 # ── Prompt builders ───────────────────────────────────────────────────────────
 
+# Prompt-boundary cap for the per-file `path` identity string (#1661):
+# siblings (memory path, contract source, rule paths) all cap identity
+# strings at 500 bytes, but the file path was emitted verbatim for every
+# file — at the 3000-file bound, path length alone could dwarf the whole
+# patch budget. An over-cap path is dropped (not truncated: truncation
+# breaks finding anchoring), mirroring _contracts_payload's drop-invalid
+# validation.
+MAX_PAYLOAD_PATH_CHARS = 500
+# Aggregate path-byte budget for one payload (#1661): even under the
+# per-path cap, 3000 deep-monorepo paths (~200 chars each) would add
+# ~620KB to every prompt. Once the budget is spent later entries are
+# dropped (never truncated) so paths can never dwarf the patch budget.
+MAX_TOTAL_PATH_CHARS = 60_000
+
 
 def _payload_entry(file: object) -> dict | None:
     """One file as the payload holds it, or None when it is not usable.
@@ -1527,6 +1582,10 @@ def _payload_entry(file: object) -> dict | None:
     path = file_path_key(file)
     if path is None:
         return None
+    if _utf8_len(path) > MAX_PAYLOAD_PATH_CHARS:
+        # #1661: drop over-cap paths instead of letting them blow the
+        # prompt budget (truncating would break finding anchoring).
+        return None
     return {
         "path": path,
         "patch": patch,
@@ -1534,19 +1593,47 @@ def _payload_entry(file: object) -> dict | None:
     }
 
 
-def build_payload_files(files: list[dict]) -> list[dict]:
+def build_payload_files(
+    files: list[dict],
+    *,
+    line_budget: int = MAX_TOTAL_LINES,
+    patch_char_budget: int = MAX_TOTAL_PATCH_CHARS,
+    context_line_budget: int = MAX_CONTEXT_LINES,
+    context_char_budget: int = MAX_TOTAL_CONTEXT_CHARS,
+) -> list[dict]:
     """Capped payload shaping shared by review + verify prompts (#74).
 
     Patch-less files are dropped; patches are truncated by
-    `_compute_caps` (total ≤ MAX_TOTAL_LINES) and source context by
-    `_compute_context_caps` (total ≤ MAX_CONTEXT_LINES), with paths
-    with paths resolved canonically (filename-first, engine.gate.file_path_key, #152).
+    `_compute_caps` (total ≤ line_budget, default MAX_TOTAL_LINES) and
+    source context by `_context_allocation_with_texts` (total ≤
+    context_line_budget, default MAX_CONTEXT_LINES), with paths
+    resolved canonically (filename-first, engine.gate.file_path_key, #152).
+    Budgets are overridable so files and update_diff can share one
+    joint budget (#671).
     """
-    entries = [_payload_entry(f) for f in files or []]
+    # #1395: a truthy non-iterable container (JSONL ``{"files": 123}``)
+    # used to raise TypeError; match the sibling payload helpers.
+    if not isinstance(files, (list, tuple)):
+        return []
+    entries = [_payload_entry(f) for f in files]
     with_patch = [e for e in entries if e is not None and e["patch"]]
+    entries = [_payload_entry(f) for f in files or []]
+    kept_entries: list[dict] = []
+    path_total = 0
+    for entry in entries:
+        # #2502 finding: patchless entries never reach the payload, so they
+        # must not consume the aggregate path budget and starve patched files.
+        if entry is None or not entry["patch"]:
+            continue
+        cost = _utf8_len(entry["path"])
+        if path_total + cost > MAX_TOTAL_PATH_CHARS:
+            continue
+        path_total += cost
+        kept_entries.append(entry)
+    with_patch = [e for e in kept_entries if e["patch"]]
     with_context = [e for e in with_patch if e["context"]]
     _line_caps, _ctx_char_caps, _ctx_texts = _context_allocation_with_texts(
-        with_context, MAX_TOTAL_CONTEXT_CHARS
+        with_context, context_char_budget, line_budget=context_line_budget
     )
     context_caps = iter(zip(_line_caps, _ctx_char_caps, _ctx_texts))
     # Character budgets (#151): per-line cap first (bounds any single
@@ -1555,12 +1642,12 @@ def build_payload_files(files: list[dict]) -> list[dict]:
     # (line cap, line truncation, _compute_caps) is computed once and
     # reused for both sizing and emission (#1955).
     line_capped = [{**f, "patch": _cap_line_chars(f["patch"])} for f in with_patch]
-    line_caps = _compute_caps(line_capped)
+    line_caps = _compute_caps(line_capped, line_budget)
     truncated = [_truncate(f["patch"], cap) for f, cap in zip(line_capped, line_caps)]
     payload_files = []
     char_caps = _char_caps(
         [{"patch": patch} for patch in truncated],
-        MAX_TOTAL_PATCH_CHARS,
+        patch_char_budget,
     )
     for f, patch, char_cap in zip(line_capped, truncated, char_caps):
         entry = {
@@ -1575,6 +1662,11 @@ def build_payload_files(files: list[dict]) -> list[dict]:
                 # MAX_TOTAL_CONTEXT_CHARS bytes, each file within its
                 # cap, cut on a code-point boundary.
                 entry["source_context"] = _utf8_prefix(ctx, char_cap)
+        # #669: a zero-capped file has no patch to review — omit the
+        # entry entirely (like patchless inputs) instead of shipping an
+        # empty patch or a marker line beyond the line budget.
+        if not entry["patch"]:
+            continue
         payload_files.append(entry)
     return payload_files
 
@@ -1724,7 +1816,9 @@ _FOLLOWUP_SUMMARY_INSTRUCTION = (
     "reviewed head. For the summary field, instead summarize "
     "only what changed in update_diff (the latest commit(s)); do "
     "not re-summarize the whole PR. Findings still anchor to the "
-    "full PR diff."
+    'full PR diff. Also include an "update_summary" field: '
+    "1-3 plain-prose sentences summarizing what changed in "
+    "update_diff (do not list filenames)."
 )
 
 # Checklist/expert prompts have no summary/intent envelope field, so the
@@ -1746,7 +1840,9 @@ _FOLLOWUP_INTENT_INSTRUCTION = (
     "reviewed head. For the intent field, instead summarize "
     "only what changed in update_diff (the latest commit(s)); do "
     "not re-summarize the whole PR. Findings still anchor to the "
-    "full PR diff."
+    'full PR diff. Also include an "update_summary" field: '
+    "1-3 plain-prose sentences summarizing what changed in "
+    "update_diff (do not list filenames)."
 )
 
 
@@ -1778,9 +1874,6 @@ def build_messages_v15(
         update_diff=update_diff,
         followup_instruction=_FOLLOWUP_SUMMARY_INSTRUCTION,
     )
-
-
-PROMPT_VERSION_V16 = "v16"
 
 
 def build_messages_v16(
@@ -2083,6 +2176,49 @@ def build_messages_checklist(
     )
 
 
+def _payload_demands(files: list[dict]) -> tuple[int, int, int, int]:
+    """Per-side (patch lines, patch bytes, context lines, context bytes).
+
+    Uses the same entry selection and line-count shapes as
+    build_payload_files so the joint split matches actual demand (#671).
+    """
+    entries = [_payload_entry(f) for f in (files or [])]
+    with_patch = [e for e in entries if e is not None and e["patch"]]
+    patch_lines = sum(
+        min(MAX_PATCH_LINES, len(_lf_lines(e["patch"]))) for e in with_patch
+    )
+    patch_bytes = sum(_utf8_len(e["patch"]) for e in with_patch)
+    with_context = [e for e in with_patch if e["context"]]
+    context_lines = sum(len(e["context"].split("\n")) for e in with_context)
+    context_bytes = sum(_utf8_len(e["context"]) for e in with_context)
+    return patch_lines, patch_bytes, context_lines, context_bytes
+
+
+def _split_shared_budget(total: int, demand_a: int, demand_b: int) -> tuple[int, int]:
+    """Split `total` between two sides whose demands sum past it (#671).
+
+    When one side's demand fits inside half the budget it keeps its
+    full demand and the other side gets the remainder, so a small
+    update_diff never starves the primary diff (and vice versa).
+    """
+    if demand_a <= 0:
+        return 0, min(max(demand_b, 0), total)
+    if demand_b <= 0:
+        return min(demand_a, total), 0
+    if demand_a + demand_b <= total:
+        return demand_a, demand_b
+    half = total // 2
+    if demand_a <= half:
+        a = demand_a
+    elif demand_b <= half:
+        a = total - demand_b
+    else:
+        a = total * demand_a // (demand_a + demand_b)
+    if total >= 2:
+        a = max(1, min(total - 1, a))
+    return a, total - a
+
+
 def _build_messages_with_system(
     system: str,
     title: str,
@@ -2103,10 +2239,43 @@ def _build_messages_with_system(
     prompt differs. update_diff (#634 follow-up rounds) lives here too
     so build_messages can delegate without losing it (#162).
     """
-    payload_files = build_payload_files(files)
+    if update_diff:
+        # #671: files and update_diff share one joint budget for patch
+        # lines/bytes and source-context lines/bytes instead of each
+        # taking a full independent cap (2x the intended budget).
+        file_demand = _payload_demands(files)
+        update_demand = _payload_demands(update_diff)
+        file_line_budget, update_line_budget = _split_shared_budget(
+            MAX_TOTAL_LINES, file_demand[0], update_demand[0]
+        )
+        file_char_budget, update_char_budget = _split_shared_budget(
+            MAX_TOTAL_PATCH_CHARS, file_demand[1], update_demand[1]
+        )
+        file_ctx_line_budget, update_ctx_line_budget = _split_shared_budget(
+            MAX_CONTEXT_LINES, file_demand[2], update_demand[2]
+        )
+        file_ctx_char_budget, update_ctx_char_budget = _split_shared_budget(
+            MAX_TOTAL_CONTEXT_CHARS, file_demand[3], update_demand[3]
+        )
+        payload_files = build_payload_files(
+            files,
+            line_budget=file_line_budget,
+            patch_char_budget=file_char_budget,
+            context_line_budget=file_ctx_line_budget,
+            context_char_budget=file_ctx_char_budget,
+        )
+        filtered_update_diff = build_payload_files(
+            update_diff,
+            line_budget=update_line_budget,
+            patch_char_budget=update_char_budget,
+            context_line_budget=update_ctx_line_budget,
+            context_char_budget=update_ctx_char_budget,
+        )
+    else:
+        payload_files = build_payload_files(files)
+        filtered_update_diff = []
     payload = {"title": title or "", "description": body or "", "files": payload_files}
     if update_diff:
-        filtered_update_diff = build_payload_files(update_diff)
         if filtered_update_diff:
             payload["update_diff"] = filtered_update_diff
             if followup_instruction:
