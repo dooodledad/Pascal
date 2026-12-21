@@ -587,7 +587,6 @@ def test_valid_signature_with_deep_json_or_huge_int_is_bad_request_1288(
     assert body["status"] == "invalid_json"
 
 
-<<<<<<< HEAD
 def test_base_branch_edit_queues_fresh_review_1226(tmp_path):
     """Regression #1226: an edited event changing the base branch must
     queue a new review for the same head; title-only edits stay ignored."""
@@ -649,7 +648,8 @@ def test_repeated_base_branch_edits_queue_distinct_incarnations_1226(tmp_path):
     assert all(r[1] == "queued" for r in rows)
     claims = [store.claim_next(worker_id="w") for _ in range(5)]
     assert sum(1 for c in claims if c is not None) == 4
-=======
+
+
 def test_webhook_ignore_paths_without_delivery_id_are_ignored_847(tmp_path):
     """Regression #847: the GitHub delivery-id check sat above the
     action/draft/comment ignore paths, so ignored payloads without an
@@ -705,7 +705,6 @@ def test_webhook_ignore_paths_without_delivery_id_are_ignored_847(tmp_path):
         {"status": "command_queued"},
     )
     assert store.claim_next(worker_id="w") is not None
->>>>>>> origin/main
 
 
 def test_whitespace_delivery_id_is_rejected_1565(tmp_path):
