@@ -86,6 +86,39 @@ def _loads_first_wins(text: str):
     return json.loads(text, object_pairs_hook=_first_wins_object)
 
 
+def _loads_first_json_object(text: str) -> dict | None:
+    """First decodable JSON object envelope in model output (#721).
+
+    Prose before/after the v15/v16 envelope may contain braces (``hope
+    {this helps}`` or a leading ``{draft}``). Slicing from the first
+    ``{`` to the last ``}`` pulls those braces into the JSON text and
+    fails the decode, silently dropping summary/effort/merge_risk/
+    intent/proof. Try ``raw_decode`` at each ``{`` instead: prefer the
+    first object carrying the envelope's ``findings``/``summary`` key
+    so an unrelated small JSON object in prose cannot shadow it, fall
+    back to the first decodable object, and return None when nothing
+    decodes.
+    """
+    decoder = json.JSONDecoder(object_pairs_hook=_first_wins_object)
+    fallback: dict | None = None
+    pos = text.find("{")
+    while pos != -1:
+        try:
+            value, _end = decoder.raw_decode(text, pos)
+        except (json.JSONDecodeError, ValueError, RecursionError):
+            # ValueError covers digit-limited huge ints; RecursionError
+            # covers deeply nested output (#1240/#1967).
+            pos = text.find("{", pos + 1)
+            continue
+        if isinstance(value, dict):
+            if "findings" in value or "summary" in value:
+                return value
+            if fallback is None:
+                fallback = value
+        pos = text.find("{", pos + 1)
+    return fallback
+
+
 def _loads_first_json_array(text: str) -> list | None:
     """First decodable top-level JSON array in model output (#720).
 
@@ -582,8 +615,8 @@ def parse_review_v15(text: str, pr: dict) -> tuple[str, list[dict], dict]:
     v8 array parser with empty summary/extras, so a model that emits a
     bare array (or garbage) still yields findings.
     """
-    data = _extract_json_container(text, "{", dict)
-    if data is not None:
+    if "{" in text:
+        data = _loads_first_json_object(text)
         if isinstance(data, dict):
             # Walkthrough fields are computed from the parsed dict
             # first (#1671): findings absent/non-list must not discard

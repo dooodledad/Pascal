@@ -1845,6 +1845,35 @@ def test_parse_review_v15_keeps_walkthrough_when_findings_missing_or_nonlist():
         assert extras == expected_extras, variant
 
 
+def test_parse_review_v15_tolerates_surrounding_braced_prose_721():
+    """Regression #721: parse_review_v15 sliced from the first '{' to
+    the last '}', so a brace in trailing (or leading) prose broke the
+    decode and silently dropped summary/effort/merge_risk/intent/proof
+    while keeping the findings via the v8 fallback. Candidate-brace
+    raw decoding must find the real envelope instead."""
+    env = json.dumps(
+        {
+            "summary": "MY SUMMARY",
+            "findings": [{"path": "a.py", "line": 1, "confidence": 0.9}],
+            "effort": 4,
+            "merge_risk": "high",
+        }
+    )
+    expected_findings = [{"path": "a.py", "line": 1, "confidence": 0.9}]
+    for text in (
+        env + " hope {this helps}",
+        "Note {draft}: " + env,
+        "Draft {1}: " + env + " {end}",
+        # A valid unrelated JSON object in leading prose must not shadow
+        # the envelope that actually carries findings/summary.
+        '{"draft": 1}: ' + env,
+    ):
+        summary, raw, extras = reviewer.parse_review_v15(text, _pr())
+        assert summary == "MY SUMMARY", text
+        assert raw == expected_findings, text
+        assert extras == {"effort": 4, "merge_risk": "high"}, text
+
+
 def _one_finding_verify(monkeypatch, verdicts_json):
     payload = json.dumps(
         [
