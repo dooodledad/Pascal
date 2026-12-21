@@ -517,11 +517,15 @@ def _glob_literal_runs(glob: str) -> tuple[str, str]:
     last non-literal. (#943)
     """
     n = len(glob)
+    # #1364: precompute every class start/end once (linear) so the
+    # suffix scan's per-"]" membership test is O(1); the old
+    # _class_start rescans were super-quadratic on bracket-heavy globs.
+    closed_starts, class_ends = _glob_classes(glob)
     i = 0
     prefix = ""
     while i < n:
         c = glob[i]
-        if c == "[" and _class_end(glob, i) is not None:
+        if c == "[" and i in closed_starts:
             break
         if c in "*?":
             break
@@ -536,7 +540,7 @@ def _glob_literal_runs(glob: str) -> tuple[str, str]:
         c = glob[j - 1]
         if c in "*?":
             break
-        if c == "]" and _class_start(glob, j) is not None:
+        if c == "]" and j in class_ends:
             break
         suffix = c + suffix
         j -= 1
@@ -545,6 +549,38 @@ def _glob_literal_runs(glob: str) -> tuple[str, str]:
     if suffix_start is None or j == suffix_start:
         suffix = ""
     return prefix, suffix
+
+
+def _glob_classes(glob: str) -> tuple[frozenset[int], frozenset[int]]:
+    """Every complete fnmatch ``[...]`` class in ``glob`` (#1364).
+
+    Returns ``(starts, ends)``: the indices of the opening ``[`` and the
+    indices just past each closing ``]``. Computed with one backward pass
+    for the next-``]`` table and one forward pass for the classes, so
+    bracket-heavy globs stay linear instead of rescanning per trailing
+    ``]``. Mirrors ``_class_end``/``_class_start`` exactly: an optional
+    ``!``, an optional literal ``]`` as the first member, then the next
+    ``]`` closes the class; an unterminated ``[`` is a literal.
+    """
+    n = len(glob)
+    next_close = [n] * (n + 1)
+    for idx in range(n - 1, -1, -1):
+        next_close[idx] = idx if glob[idx] == "]" else next_close[idx + 1]
+    starts: set[int] = set()
+    ends: set[int] = set()
+    for i, c in enumerate(glob):
+        if c != "[":
+            continue
+        j = i + 1
+        if j < n and glob[j] == "!":
+            j += 1
+        if j < n and glob[j] == "]":
+            j += 1
+        close = next_close[j] if j <= n else n
+        if close < n:
+            starts.add(i)
+            ends.add(close + 1)
+    return frozenset(starts), frozenset(ends)
 
 
 def _class_end(glob: str, i: int) -> int | None:
