@@ -587,6 +587,69 @@ def test_valid_signature_with_deep_json_or_huge_int_is_bad_request_1288(
     assert body["status"] == "invalid_json"
 
 
+def test_base_branch_edit_queues_fresh_review_1226(tmp_path):
+    """Regression #1226: an edited event changing the base branch must
+    queue a new review for the same head; title-only edits stay ignored."""
+    import sqlite3
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    headers, raw = _request(_payload("opened"), delivery="d-open")
+    assert handle_webhook(headers, raw, SECRET, store) == (202, {"status": "queued"})
+
+    base_payload = _payload("edited")
+    base_payload["changes"] = {"base": {"ref": {"from": "release"}}}
+    headers, raw = _request(base_payload, delivery="d-base")
+    assert handle_webhook(headers, raw, SECRET, store) == (202, {"status": "queued"})
+    with sqlite3.connect(store.path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM review_jobs").fetchone()[0] == 2
+        rows = conn.execute(
+            "SELECT state, received_at FROM review_jobs ORDER BY rowid"
+        ).fetchall()
+    # The edited event spawned a distinct incarnation (stamped
+    # received_at) while the original opened row is untouched; the
+    # worker re-fetches the PR by head, so this re-reviews the new diff.
+    assert rows[0][0] == "queued"
+    assert rows[1][0] == "queued"
+    assert rows[1][1] is not None
+    assert rows[1][1] != rows[0][1]
+
+    title_payload = _payload("edited")
+    title_payload["changes"] = {"title": {"from": "old"}}
+    headers, raw = _request(title_payload, delivery="d-title")
+    assert handle_webhook(headers, raw, SECRET, store) == (202, {"status": "ignored"})
+    with sqlite3.connect(store.path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM review_jobs").fetchone()[0] == 2
+
+
+def test_repeated_base_branch_edits_queue_distinct_incarnations_1226(tmp_path):
+    """Regression #1226 review: the constant incarnation stamp does not
+    collapse repeated base edits — the partial head-key unique index only
+    covers received_at IS NULL, so each edit inserts its own queued row
+    and every incarnation is claimable (no ramp)."""
+    import sqlite3
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    headers, raw = _request(_payload("opened"), delivery="d-open")
+    assert handle_webhook(headers, raw, SECRET, store) == (202, {"status": "queued"})
+    for i in range(2, 5):
+        base_payload = _payload("edited")
+        base_payload["changes"] = {"base": {"ref": {"from": "release"}}}
+        headers, raw = _request(base_payload, delivery=f"d-base-{i}")
+        assert handle_webhook(headers, raw, SECRET, store) == (
+            202,
+            {"status": "queued"},
+        )
+    with sqlite3.connect(store.path) as conn:
+        rows = conn.execute(
+            "SELECT job_id, state, received_at FROM review_jobs ORDER BY rowid"
+        ).fetchall()
+    assert len(rows) == 4
+    assert len({r[0] for r in rows}) == 4
+    assert all(r[1] == "queued" for r in rows)
+    claims = [store.claim_next(worker_id="w") for _ in range(5)]
+    assert sum(1 for c in claims if c is not None) == 4
+
+
 def test_webhook_ignore_paths_without_delivery_id_are_ignored_847(tmp_path):
     """Regression #847: the GitHub delivery-id check sat above the
     action/draft/comment ignore paths, so ignored payloads without an
