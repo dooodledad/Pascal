@@ -764,6 +764,15 @@ tr:hover td{background:rgba(34,211,238,.05)}
 """
 
 
+def _access_log_level(code: object) -> int:
+    """Severity for an HTTP access-log line: 4xx/5xx are WARNING (#752)."""
+    try:
+        status = int(code)
+    except (TypeError, ValueError):
+        return logging.INFO
+    return logging.WARNING if status >= 400 else logging.INFO
+
+
 def _sanitize_log_text(value: object) -> str:
     """Replace control characters (except tab) so untrusted request lines
     cannot inject ANSI escapes, NULs, or forged log lines."""
@@ -1323,7 +1332,10 @@ def create_server(
             # #753: keep the request line; the old log_message kept only
             # args[1] (the status), making every entry identical.
             # Request bodies, signatures, and credentials are never logged.
-            logger.info(
+            # #752: 4xx/5xx (401 auth failures, 404 path probes) log at
+            # WARNING so they separate from routine intake by level.
+            logger.log(
+                _access_log_level(code),
                 "webhook %s %s",
                 _sanitize_log_text(getattr(self, "requestline", "-")),
                 code,
@@ -1332,12 +1344,13 @@ def create_server(
         def log_error(self, format, *args) -> None:
             # send_error routes here with (code, message) args; log the
             # formatted message with its real status instead of letting
-            # reason text land in a status slot (#753).
+            # reason text land in a status slot (#753). This is always an
+            # error path, so log at WARNING (#752).
             try:
                 text = format % args
             except Exception:
                 text = format
-            logger.info(
+            logger.warning(
                 "webhook %s %s",
                 _sanitize_log_text(getattr(self, "requestline", "-")),
                 _sanitize_log_text(text),

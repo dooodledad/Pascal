@@ -2291,6 +2291,60 @@ def _raw_request_1510(port, data):
     return response.partition(b"\r\n\r\n")
 
 
+def test_access_log_warns_on_error_statuses_752(tmp_path):
+    """Regression #752: every access-log line (200/401/404) was emitted
+    at INFO, so auth failures and path probes were indistinguishable
+    from successful intake by severity. Status >= 400 must log at
+    WARNING while routine 2xx/3xx stays INFO."""
+    import logging
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    records = []
+
+    class Capture(logging.Handler):
+        def emit(self, record):
+            records.append((record.levelno, record.getMessage()))
+
+    handler = Capture(level=logging.INFO)
+    logger = server_module.logger
+    logger.addHandler(handler)
+    old_level = logger.level
+    logger.setLevel(logging.INFO)
+    try:
+        ok, _ = _get(server, "/api/status", secret_header=SECRET)
+        missing, _ = _get(server, "/no-such-path")
+        bad, _ = _get(server, "/api/status", secret_header="wrong-secret")
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(old_level)
+        server.server_close()
+    assert (ok.status, missing.status, bad.status) == (200, 404, 401)
+
+    ok_lines = [
+        (level, message)
+        for level, message in records
+        if "/api/status" in message and "200" in message
+    ]
+    assert ok_lines, records
+    assert all(level == logging.INFO for level, _ in ok_lines), ok_lines
+    for status in ("404", "401"):
+        error_lines = [
+            (level, message)
+            for level, message in records
+            if status in message and "webhook" in message
+        ]
+        assert error_lines, records
+        assert all(level >= logging.WARNING for level, _ in error_lines), (
+            status,
+            error_lines,
+        )
+    assert not any(
+        level == logging.INFO and ("401" in message or "404" in message)
+        for level, message in records
+    ), records
+
+
 def test_post_transfer_encoding_with_content_length_rejected_1510(tmp_path):
     """Regression #1510: TE + CL together was processed (CL wins);
     RFC 7230 §3.3.3 requires 400 + close on both POST routes."""
