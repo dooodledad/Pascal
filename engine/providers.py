@@ -86,6 +86,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, Overflow, ROUND_CEILING
@@ -940,13 +941,19 @@ def estimate_prompt_tokens(messages: list[dict]) -> int:
 
 
 def _check_provider_sequence(value, name: str) -> None:
-    """Reject str/bytes where a sequence of provider slugs is
-    annotated (#865): iterating a string yields its characters,
-    silently degrading an allowlist into a char set (fail-open
-    pin) or a batch pin into single letters. Real sequences
-    (list/tuple/set) and None pass through untouched."""
-    if isinstance(value, (str, bytes)):
+    """Reject str/bytes, mappings, and non-iterables where a sequence of
+    provider slugs is annotated (#865, #2497): iterating a string yields
+    its characters, iterating a dict yields its keys, and a truthy
+    non-iterable crashes raw inside comprehensions. Real iterables
+    (list/tuple/set/generator) and None pass through untouched."""
+    if value is None:
+        return
+    if isinstance(value, (str, bytes, bytearray)):
         raise TypeError(f"{name} must be a sequence of provider slugs, not a string")
+    if isinstance(value, Mapping) or not isinstance(value, Iterable):
+        raise TypeError(
+            f"{name} must be a sequence of provider slugs, got {type(value).__name__}"
+        )
 
 
 def _endpoint_candidates(

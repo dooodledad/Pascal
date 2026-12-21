@@ -2957,3 +2957,25 @@ def test_inline_spend_facts_still_rejects_bad_costs_283():
             response, "https://openrouter.ai/api/v1"
         )
         assert "total_cost" not in facts, bad
+
+
+@pytest.mark.parametrize("bad", [123, True, {"Provider": 1}, object()])
+def test_check_provider_sequence_rejects_non_iterable_and_mapping_2497(bad):
+    """Regression #2497: non-iterables and dicts passed as allowed_providers
+    must raise the named TypeError instead of crashing raw or treating
+    dict keys as an allowlist."""
+    with pytest.raises(
+        TypeError, match=r"allowed_providers must be a sequence of provider slugs"
+    ):
+        providers._endpoint_candidates([], None, bad)
+
+    with pytest.raises(
+        TypeError, match=r"allowed_providers must be a sequence of provider slugs"
+    ):
+        providers.provider_cost_bounds(
+            "https://openrouter.ai/api/v1",
+            "m/x",
+            "Pinned",
+            "k",
+            allowed_providers=bad,
+        )
