@@ -728,9 +728,7 @@ def _rule_scope_text(text: str) -> str | None:
     stripped = text.removeprefix("\ufeff")
     lines = stripped.split("\n")
     if lines and lines[0].strip() == "---":
-        end = next(
-            (i for i in range(1, len(lines)) if lines[i].strip() == "---"), None
-        )
+        end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
         if end is not None:
             return "\n".join(lines[: end + 1]) + "\nx"
     return None
