@@ -365,6 +365,52 @@ def _clear(key: str) -> None:
         )
 
 
+def _tombstone(key: str, claim: dict | None = None) -> None:
+    """Mark a purged (410) claim dead in place, keeping the file (#179).
+
+    The claim must stay so the never-resubmit invariant holds (the batch
+    billed), but re-polling a 410 on every reconcile/chat pass grows
+    without bound as the ledger ages. Record ``dead: true`` atomically;
+    reconcile and call() skip dead claims without an HTTP poll. FS faults
+    are logged and never raised: the claim stays, and the next pass
+    retries the tombstone.
+    """
+    data = dict(claim) if isinstance(claim, dict) else (_read_claim(key) or {})
+    data.setdefault("custom_id", key)
+    data["dead"] = True
+    data["dead_at"] = time.time()
+    try:
+        LEDGER_DIR.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f"{_claim_path(key).stem}-", suffix=".tmp", dir=LEDGER_DIR
+        )
+        tmp = Path(tmp_name)
+        try:
+            try:
+                f = os.fdopen(fd, "w")
+            except BaseException:
+                os.close(fd)
+                raise
+            with f:
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+                f.write(json.dumps(data))
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, _claim_path(key))
+        finally:
+            try:
+                tmp.unlink()
+            except FileNotFoundError:
+                pass
+        _fsync_dir(LEDGER_DIR)
+    except OSError as e:
+        logger.warning(
+            "batch claim tombstone failed for %s (%s) — next pass will retry",
+            key,
+            e,
+        )
+
+
 def _safe_id(value) -> str:
     """str() for a batch/custom id that cannot escape BatchError (#1952)."""
     try:
@@ -489,6 +535,11 @@ def call(
             f"not {_describe(owner)} — refusing cross-pin adoption; delete "
             f"{_claim_path(custom_id)} to reset if intended"
         )
+    if claim is not None and claim.get("dead") is True:
+        # #179: a purged (410) claim was tombstoned in place. Keep the
+        # file (the batch billed — never resubmit) but never poll it
+        # again; it can never produce an answer.
+        raise BatchError(f"batch {claim.get('batch_id')} results are gone (410)")
     if claim is not None and not claim.get("batch_id"):
         # Unresolved crash window (or a concurrent claimant mid-submit):
         # the fate of a previous POST may be unknown, and the list
@@ -606,7 +657,9 @@ def call(
             )
         if status == 410:
             # Results purged after retention: the batch billed, so a
-            # resubmit would be a repeat — keep the claim forever.
+            # resubmit would be a repeat — keep the claim, tombstoned so
+            # later passes stop polling it (#179).
+            _tombstone(custom_id, claim)
             raise BatchError(f"batch {batch_id} results are gone (410)")
         s = _status_of(status, body)
         if s == "completed":
@@ -729,6 +782,10 @@ def reconcile(base_url: str, api_key: str) -> list[str]:
         if cache.read(key) is not None:
             _clear(key)  # already filed — drop the claim
             continue
+        if claim.get("dead") is True:
+            # #179: a purged (410) claim tombstoned earlier can never
+            # produce an answer; skip the poll forever.
+            continue
         try:
             status, body = _http("GET", base_url, api_key, f"/batches/{batch_id}")
         except Exception as e:  # noqa: BLE001 — next pass retries
@@ -742,7 +799,10 @@ def reconcile(base_url: str, api_key: str) -> list[str]:
             )
             continue
         if status == 410:
-            logger.warning("batch %s results are gone (410) — claim kept", batch_id)
+            logger.warning(
+                "batch %s results are gone (410) — claim tombstoned", batch_id
+            )
+            _tombstone(key, claim)
             continue
         s = _status_of(status, body)
         if s in _FINAL_DEAD:

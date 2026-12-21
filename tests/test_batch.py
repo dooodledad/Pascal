@@ -808,6 +808,53 @@ def test_purged_results_keep_claim(tmp_path, monkeypatch):
     assert (tmp_path / "data" / "batch" / f"{KEY}.json").exists()
 
 
+def test_purged_results_tombstone_claim_and_never_repoll_179(tmp_path, monkeypatch):
+    """Regression #179: a 410-purged claim is tombstoned in place (dead:
+    true, file kept so it is never resubmitted) and neither call() nor
+    reconcile() polls it again — no unbounded repeated GETs."""
+    monkeypatch.chdir(tmp_path)
+    fake = _install(
+        monkeypatch, [_submitted("b-179"), (410, {"error": {"message": "gone"}})]
+    )
+    with pytest.raises(batch.BatchError, match="410"):
+        batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
+    p = tmp_path / "data" / "batch" / f"{KEY}.json"
+    assert p.exists()
+    tomb = json.loads(p.read_text())
+    assert tomb["dead"] is True and tomb["batch_id"] == "b-179"
+    assert len(fake.calls) == 2
+
+    # A later call refuses from the tombstone without any HTTP poll.
+    with pytest.raises(batch.BatchError, match="410"):
+        batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=0)
+    assert len(fake.calls) == 2
+
+    # Reconcile likewise skips the dead claim with no GET.
+    assert batch.reconcile(OR, "k") == []
+    assert len(fake.calls) == 2
+
+
+def test_reconcile_tombstones_410_claim_so_next_pass_skips_it_179(
+    tmp_path, monkeypatch
+):
+    """Regression #179: reconcile's 410 arm tombstones the claim; a second
+    reconcile makes no HTTP call at all."""
+    monkeypatch.chdir(tmp_path)
+    key = "e" * 40
+    _claim_file(tmp_path, key, "b-dead")
+    fake = _install(monkeypatch, [(410, {"error": {"message": "gone"}})])
+    assert batch.reconcile(OR, "k") == []
+    assert len(fake.calls) == 1
+    p = tmp_path / "data" / "batch" / f"{key}.json"
+    assert p.exists()
+    tomb = json.loads(p.read_text())
+    assert tomb["dead"] is True and tomb["batch_id"] == "b-dead"
+
+    # No script left: any extra poll raises AssertionError inside the fake.
+    assert batch.reconcile(OR, "k") == []
+    assert len(fake.calls) == 1
+
+
 def test_reconcile_files_clears_and_leaves_open(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     key_a, key_b, key_c, key_d = "a" * 40, "b" * 40, "c" * 40, "d" * 40
