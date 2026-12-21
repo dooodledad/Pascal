@@ -233,11 +233,18 @@ _RETENTION_INTERVAL_S = 3600.0
 # degrades to webhook-only behavior instead of a hot loop.
 _RECONCILE_INTERVAL_S = 300.0
 _RECONCILE_FAILURE_RETRY_S = 60.0
-# Per-sweep bounds: repos rescanned, open heads examined, and PRs
-# enqueued per pass, so a huge install cannot monopolize a tick (the
-# next pass continues). Examined counts already-delivered heads too: a
-# busy repo returning thousands of open PRs must not turn a pass into
-# thousands of store checks (#1813).
+# Per-sweep bounds: repos rescanned, open heads examined PER REPO,
+# and PRs enqueued per pass, so a huge install cannot monopolize a
+# tick (the next pass continues). Examined counts already-delivered
+# heads too: a busy repo returning thousands of open PRs must not turn
+# a pass into thousands of store checks (#1813). The examined bound
+# is per-repo, not one global budget: known_repos() is ordered
+# most-recently-active first, so a single global budget is burned by
+# the busiest repo every pass and later repos (and that repo's own
+# PRs past the first slice) are never swept — a lost webhook then
+# strands their heads outside the queue indefinitely (#2178). Writes
+# stay capped globally by enqueues; the per-repo pull cursor resumes
+# a truncated listing on the next pass.
 _RECONCILE_MAX_REPOS = 20
 _RECONCILE_MAX_ENQUEUES = 100
 _RECONCILE_MAX_EXAMINED = 200
@@ -1341,7 +1348,6 @@ class DeliveryWorker:
                 )
             known = kept
         enqueued = 0
-        examined = 0
         failed = False
         # Rotating window (Pascal, PR #1774): the scan bound is
         # per-pass, not a permanent cut-off — advance a cursor over
@@ -1385,13 +1391,11 @@ class DeliveryWorker:
         truncated_repo: tuple[str, int] | None = None
         failed_repos: list[tuple[str, int]] = []
         for repo, installation_id in window:
-            # Enqueue or examined budget spent: stop listing further
-            # repos too, not just enqueueing from them (each list_open
-            # is paginated).
-            if (
-                enqueued >= _RECONCILE_MAX_ENQUEUES
-                or examined >= _RECONCILE_MAX_EXAMINED
-            ):
+            # Enqueue budget spent: stop listing further repos too,
+            # not just enqueueing from them (each list_open is
+            # paginated). The examined bound is per-repo (below), so
+            # it no longer stops the sweep from reaching later repos.
+            if enqueued >= _RECONCILE_MAX_ENQUEUES:
                 break
             pair = (repo, installation_id)
             # #1791: a permanently dead (repo, installation_id) pair (e.g.
@@ -1434,11 +1438,14 @@ class DeliveryWorker:
                     pos if last_processed_pos is None else max(last_processed_pos, pos)
                 )
             # #2178: resume the listing after the last PR examined by
-            # the previous pass's examined cap so PRs past the cap are
-            # reached. The cursor holds the PR number (not an index) so
-            # entries shifting when another PR closes cannot be skipped;
-            # if that PR is gone, rescan from the start (dedupe makes
-            # the rescan cheap and nothing is missed).
+            # the previous pass's per-repo examined cap so PRs past the
+            # cap are reached. The cursor holds the PR number (not an
+            # index) so entries shifting when another PR closes cannot
+            # be skipped; if that PR is gone, rescan from the start
+            # (dedupe makes the rescan cheap and nothing is missed).
+            # The cap is per-repo: every repo in the window is examined
+            # each pass, and a truncated repo's cursor lets the next
+            # pass pick up where this one stopped.
             cursor_number = self._reconcile_pull_cursor.get(pair)
             start = 0
             if cursor_number is not None:
@@ -1454,10 +1461,9 @@ class DeliveryWorker:
             last_examined: int | None = None
             truncated = False
             for pull in ordered_pulls:
-                if examined >= _RECONCILE_MAX_EXAMINED:
+                if examined_here >= _RECONCILE_MAX_EXAMINED:
                     truncated = True
                     break
-                examined += 1
                 examined_here += 1
                 if isinstance(pull, dict) and isinstance(pull.get("number"), int):
                     last_examined = pull["number"]
