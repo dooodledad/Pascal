@@ -7159,3 +7159,102 @@ def test_direct_openai_rate_cap_uses_high_context_tier_342():
     assert small_bounds.max_prompt_tokens <= small_bounds.high_context_threshold
     _m, _s, small_rate = client_mod._resolve_target(route, small, budget=object())
     assert small_rate == pytest.approx(3e-7)  # $0.30/Mtok base blend
+
+
+def test_review_budget_translates_store_unresolved_spend_attempt_1372(tmp_path):
+    """Regression #1372: the store's UnresolvedSpendAttempt escaped
+    reserve()/request_response() untranslated, so chat() fell back to
+    the next route and the worker misclassified it as a generic retry."""
+    from delivery.store import UnresolvedSpendAttempt
+
+    class _Ledger:
+        def __init__(self):
+            self.reserve_calls = 0
+
+        def reserve_attempt(self, *a, **k):
+            self.reserve_calls += 1
+            raise UnresolvedSpendAttempt(
+                "a possibly billed attempt must be settled before retry or fallback"
+            )
+
+        def request_response(self, job_id, fingerprint):
+            raise UnresolvedSpendAttempt(
+                "a possibly billed attempt must be settled before retry or fallback"
+            )
+
+    ledger = _Ledger()
+    budget = ReviewBudget(ledger=ledger, job_id="job-1", max_completion_tokens=100)
+    with pytest.raises(SpendAttemptUnsettled) as excinfo:
+        budget.reserve("a1", Decimal("0.01"))
+    assert excinfo.value.recoverable is False
+    with pytest.raises(SpendAttemptUnsettled) as excinfo:
+        budget.request_response("f" * 64)
+    assert excinfo.value.recoverable is False
+    assert ledger.reserve_calls == 1
+
+
+def test_chat_does_not_fall_back_on_store_unresolved_spend_attempt_1372(
+    tmp_path, monkeypatch
+):
+    """Regression #1372: from a two-route OpenRouter chain, a store
+    UnresolvedSpendAttempt from reserve must raise the typed
+    SpendAttemptUnsettled immediately with a single reserve call —
+    never "trying next route" and a second reserve."""
+    from delivery.store import UnresolvedSpendAttempt
+
+    monkeypatch.chdir(tmp_path)
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = store.enqueue_review(
+        delivery_id="delivery-1372",
+        payload_sha256="c" * 64,
+        repo="owner/repo",
+        number=1,
+        head_sha="d" * 40,
+        installation_id=1,
+        prompt_version="v5",
+    )
+    store.set_review_budget(job.job_id, "0.10")
+    reserve_calls = []
+    real_reserve = store.reserve_attempt
+
+    def reserve_raises(*args, **kwargs):
+        reserve_calls.append(args)
+        raise UnresolvedSpendAttempt(
+            "a possibly billed attempt must be settled before retry or fallback"
+        )
+
+    monkeypatch.setattr(store, "reserve_attempt", reserve_raises)
+    budget = ReviewBudget(ledger=store, job_id=job.job_id, max_completion_tokens=100)
+    route = Route(
+        provider="openrouter",
+        base_url="https://openrouter.ai/api/v1",
+        api_key="key",
+        models=("model-x",),
+        allowed_providers=("ProviderX",),
+    )
+    routes = (route, route)
+    settings = Settings(
+        base_url=route.base_url,
+        api_key="key",
+        model=route.model,
+        min_confidence=0.5,
+        allow_nits=False,
+        routes=routes,
+        max_blended_rate=10.0,
+    )
+    quote = _bound(served_model_names=("model-x-20260826",))
+    monkeypatch.setattr(client_mod.batch, "reconcile", lambda *a, **k: None)
+    monkeypatch.setattr(
+        client_mod.providers,
+        "select_target",
+        lambda *a, **kw: ("model-x", "ProviderX", 0.0000015),
+    )
+    monkeypatch.setattr(
+        client_mod.providers, "provider_cost_bounds", lambda *a, **kw: quote
+    )
+    messages = [{"role": "user", "content": "hi"}]
+    with pytest.raises(SpendAttemptUnsettled) as excinfo:
+        client_mod.chat(messages, settings, "v5", budget=budget)
+    assert excinfo.value.recoverable is False
+    assert len(reserve_calls) == 1
+    monkeypatch.setattr(store, "reserve_attempt", real_reserve)
