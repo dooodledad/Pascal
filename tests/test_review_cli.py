@@ -2344,3 +2344,35 @@ def test_main_fix_rejects_empty_check_command_at_parse_time_1432(monkeypatch, ca
     assert excinfo.value.code == 2
     assert "non-empty" in capsys.readouterr().err
     assert called == []
+
+
+def test_apply_suggestions_skips_whitespace_only_suggestion_2625(tmp_path):
+    """Regression #2625: whitespace-only replacements must be skipped by
+    apply_suggestions, mirroring the #1522 emitter predicate."""
+    (tmp_path / "a.py").write_text("x = 1\ny = 2\n", encoding="utf-8")
+    comments = [
+        cli.Comment(
+            path="a.py",
+            line=1,
+            severity="major",
+            category="correctness",
+            title="Blank",
+            body="B",
+            confidence=0.9,
+            suggestion="   \t  ",
+        ),
+        cli.Comment(
+            path="a.py",
+            line=2,
+            severity="major",
+            category="correctness",
+            title="Real",
+            body="B",
+            confidence=0.8,
+            suggestion="    y = 3",
+        ),
+    ]
+    applied = cli.apply_suggestions(comments, tmp_path, {"a.py"})
+    assert len(applied) == 1
+    assert applied[0]["line"] == 2
+    assert (tmp_path / "a.py").read_text(encoding="utf-8") == "x = 1\n    y = 3\n"

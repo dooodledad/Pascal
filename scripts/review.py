@@ -683,7 +683,7 @@ def apply_suggestions(
                 # TypeError, and a bool line passed 1 <= True and edited
                 # line 1.
                 isinstance(c.suggestion, str)
-                and c.suggestion
+                and c.suggestion.strip()
                 and "\n" not in c.suggestion
                 and "\r" not in c.suggestion
                 and isinstance(c.line, int)
