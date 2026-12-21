@@ -10165,7 +10165,23 @@ def test_reconcile_examined_cap_bounds_heads_per_pass(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     store.known_repos = lambda: [("owner/a", 3), ("owner/b", 3)]
     cap = worker_module._RECONCILE_MAX_EXAMINED
-    pulls = [_open_pull(i, f"{i:040x}") for i in range(1, cap + 51)]
+    pulls = []
+    for number in range(1, cap + 51):
+        sha = f"{number:040x}"
+        pulls.append(_open_pull(number, sha))
+        # Already delivered (the steady state): these heads dedupe to
+        # no-ops, so they burn examined budget but no enqueue budget.
+        delivery_id = f"reconcile:owner/a#{number}:{sha}:{PROMPT_VERSION}"
+        store.enqueue_review(
+            delivery_id=delivery_id,
+            payload_sha256=hashlib.sha256(delivery_id.encode("utf-8")).hexdigest(),
+            repo="owner/a",
+            number=number,
+            head_sha=sha,
+            installation_id=3,
+            prompt_version=PROMPT_VERSION,
+            pass_mode="single",
+        )
     github = _ListFakeGitHub(
         {
             "owner/a": pulls,
@@ -10188,9 +10204,13 @@ def test_reconcile_examined_cap_bounds_heads_per_pass(tmp_path):
 
     worker._reconcile_candidate = counting_candidate
     worker._maybe_reconcile(time.time())
-    assert github.list_calls == [("owner/a", 3)]
-    # Exactly cap heads were considered, not all cap+50.
-    assert len(examined) == cap
+    # #2178 follow-up: the examined cap is per-repo, so owner/b is
+    # still listed and examined in the same pass even though owner/a
+    # filled its own slice. The bound still holds per repo: owner/a
+    # contributed exactly cap heads, not all cap+50.
+    assert github.list_calls == [("owner/a", 3), ("owner/b", 3)]
+    assert len([e for e in examined if e[0] == "owner/a"]) == cap
+    assert len(examined) == cap + 1
     assert worker._last_reconcile_at is not None
 
 
@@ -11151,8 +11171,9 @@ def test_reconcile_examined_cap_does_not_skip_later_repos_2178(tmp_path):
     )
     t0 = time.time()
     worker._maybe_reconcile(t0)
-    assert github.list_calls == [("owner/a", 3)]
-    worker._maybe_reconcile(t0 + 1000.0)
+    # Per-repo examined cap: owner/b is reached in the SAME pass, not
+    # only after owner/a's listing resumes on a later pass.
+    assert github.list_calls == [("owner/a", 3), ("owner/b", 3)]
     with sqlite3.connect(store.path) as conn:
         assert (
             conn.execute(
@@ -11204,6 +11225,62 @@ def test_reconcile_examined_cap_cursor_stays_absolute_with_offset_2178(tmp_path)
     worker._maybe_reconcile(t0)
     # absolute index 5 (owner/r05), not rotated position 10
     assert worker._reconcile_cursor == 5
+
+
+def test_reconcile_every_repo_swept_despite_busy_first_repo_2178(tmp_path):
+    """Regression #2178 (deployment shape): known_repos() is ordered
+    most-recently-active first, so the busiest repo (Pascal, >cap open
+    PRs) is first every pass. A single global examined budget was
+    burned by that repo every pass — and the per-repo pull cursor is
+    in-memory, lost on every worker restart — so later repos and the
+    busiest repo's own tail were never swept and a lost webhook
+    stranded their heads outside the queue. The examined cap is now
+    per-repo: every known repo is examined every pass, starting from
+    a fresh worker (empty cursor)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    store.known_repos = lambda: [("owner/busy", 3), ("owner/small", 3)]
+    cap = worker_module._RECONCILE_MAX_EXAMINED
+    pulls = []
+    for number in range(1, cap + 51):
+        sha = f"{number:040x}"
+        pulls.append(_open_pull(number, sha))
+        # Already delivered (the deployment steady state): Pascal's
+        # open heads all have jobs, so they dedupe to no-ops and burn
+        # examined budget only — the global enqueue cap never binds.
+        delivery_id = f"reconcile:owner/busy#{number}:{sha}:{PROMPT_VERSION}"
+        store.enqueue_review(
+            delivery_id=delivery_id,
+            payload_sha256=hashlib.sha256(delivery_id.encode("utf-8")).hexdigest(),
+            repo="owner/busy",
+            number=number,
+            head_sha=sha,
+            installation_id=3,
+            prompt_version=PROMPT_VERSION,
+            pass_mode="single",
+        )
+    github = _ListFakeGitHub(
+        {
+            "owner/busy": pulls,
+            "owner/small": [_open_pull(999, "f" * 40)],
+        }
+    )
+    # Fresh worker: empty in-memory pull cursor, as after a restart.
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    worker._maybe_reconcile(time.time())
+    assert github.list_calls == [("owner/busy", 3), ("owner/small", 3)]
+    with sqlite3.connect(store.path) as conn:
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM review_jobs WHERE repo = 'owner/small' AND number = 999"
+            ).fetchone()[0]
+            == 1
+        )
 
 
 def test_reconcile_examined_cap_cursor_survives_list_shift_2178(tmp_path):
