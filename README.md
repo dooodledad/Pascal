@@ -72,7 +72,9 @@ python -m delivery.server
 ```bash
 unset PYTHONPATH
 python -m delivery.worker --once   # process one job and exit
-# or omit --once to poll continuously
+# or omit --once to poll continuously; run N review jobs in parallel with:
+python -m delivery.worker --concurrency 4
+# or set REVIEW_WORKER_CONCURRENCY=4 in .env
 ```
 
 ### 6. Deploy with Docker (one command)
@@ -196,6 +198,11 @@ close that gap:
   `worker_last_seen_at`. A heartbeat older than 60s reads
   `worker_alive: false` — alert on that. An idle live worker keeps
   ticking, so there is no false positive on an empty queue.
+- **Concurrency:** one worker process can run several review jobs in
+  parallel via `REVIEW_WORKER_CONCURRENCY=N` (or `--concurrency N`,
+  1–64). Each slot is an independent worker loop claiming atomic jobs
+  from the shared ledger; use enough slots to cover upstream latency
+  and your provider's rate limits.
 - **Supervision (act on death):**
   - *Container:* the entrypoint now supervises **both** children — whichever
     exits first tears the container down with that child's exit code, so
@@ -312,6 +319,7 @@ Pascal uses a **route chain** — each entry in `engine/config.py:ROUTES` define
 | `REVIEW_REASONING` | — | Reasoning effort forwarded to providers that accept it (`low` \| `medium` \| `high` \| `none`; unset = provider default) |
 | `REVIEW_MAX_REVIEW_COST_USD` | — | Hard cap per review (worker) |
 | `REVIEW_MAX_COMPLETION_TOKENS` | — | Max output tokens (worker) |
+| `REVIEW_WORKER_CONCURRENCY` | 1 | Parallel review jobs per worker process (1–64); each worker claims an independent job, primary runs reconcile sweep |
 | `GITHUB_WEBHOOK_HOST` | 127.0.0.1 | Webhook bind address |
 | `GITHUB_WEBHOOK_PORT` | 8765 | Webhook port |
 | `REVIEW_DELIVERY_DB` | data/delivery.sqlite3 | SQLite ledger path |

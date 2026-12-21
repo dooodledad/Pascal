@@ -282,8 +282,8 @@ def test_both_loopback_curls_bypass_proxy():
     assert "effective_webhook_port" in dockerfile
     entrypoint = (REPO_ROOT / "delivery/entrypoint.sh").read_text()
     assert (
-        'curl -fsS --noproxy "*" "http://${_PROBE_HOST}:${GITHUB_WEBHOOK_PORT:-8765}/healthz"'
-        in entrypoint
+        'curl -fsS --noproxy "*" --connect-timeout 2 --max-time 3 '
+        '"http://${_PROBE_HOST}:${GITHUB_WEBHOOK_PORT:-8765}/healthz"' in entrypoint
     )
 
 

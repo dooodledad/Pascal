@@ -97,6 +97,55 @@ def test_read_bounded_enforces_cap_and_exact_boundary():
     assert github._read_bounded(_Chunky(b""), cap=cap) == b""
 
 
+def test_read_bounded_keeps_partial_on_incomplete_chunked_read():
+    """Regression #1494: github/gitlab _api_json uses the same reader;
+    an IncompleteRead with a decoded .partial must yield those bytes
+    (capped) instead of discarding a complete JSON body."""
+    import http.client as _hc
+
+    class _PartialReader:
+        chunked = True
+
+        def __init__(self, chunks, partial):
+            self._chunks = list(chunks)
+            self._partial = partial
+
+        def read(self, size=-1):
+            if self._chunks:
+                return self._chunks.pop(0)
+            raise _hc.IncompleteRead(self._partial)
+
+    payload = b'{"ok": true}'
+    assert github._read_bounded(_PartialReader([], payload), cap=100) == payload
+    assert (
+        github._read_bounded(_PartialReader([b'{"o'], b'k":1}'), cap=100) == b'{"ok":1}'
+    )
+    with pytest.raises(ValueError, match="exceeds 5 byte cap"):
+        github._read_bounded(_PartialReader([], b"xxxxxx"), cap=5)
+
+
+def test_read_bounded_reraise_incomplete_read_on_content_length_truncation():
+    """Regression #2674 twin: only chunked responses may recover .partial;
+    a Content-Length body cut short must still raise IncompleteRead."""
+    import http.client as _hc
+
+    class _CutShort:
+        chunked = False
+
+        def read(self, size=-1):
+            raise _hc.IncompleteRead(b'{"ok": true}', 1000)
+
+    with pytest.raises(_hc.IncompleteRead):
+        github._read_bounded(_CutShort(), cap=1000)
+
+    class _Bare:
+        def read(self, size=-1):
+            raise _hc.IncompleteRead(b"prefix", 1000)
+
+    with pytest.raises(_hc.IncompleteRead):
+        github._read_bounded(_Bare(), cap=1000)
+
+
 def test_read_bounded_slow_drip_times_out():
     """#547: same total-deadline contract as providers.read_bounded.
 

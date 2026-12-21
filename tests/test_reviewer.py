@@ -367,6 +367,95 @@ def test_review_pr_experts_below_quorum_success_propagates_failure(monkeypatch):
         reviewer.review_pr(_expert_pr(), _settings(pass_mode="experts"))
 
 
+def test_review_pr_experts_garbage_output_is_a_failed_pass_406(monkeypatch):
+    """Regression #406: an expert pass returning unparseable prose was
+    counted as a successful pass, letting a below-quorum review return a
+    false-clean []. Garbage must count as that pass failing, so quorum
+    logic propagates the failure (reproduction: 2 categories, one valid
+    finding + one 'not json at all')."""
+    import pytest
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        system = messages[0]["content"]
+        if "specializing in CORRECTNESS" in system:
+            return _finding(10, "lone finding", 0.9)
+        return "not json at all"
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    settings = _settings(
+        pass_mode="experts", expert_categories=("correctness", "security")
+    )
+    with pytest.raises(ValueError, match="unparseable"):
+        reviewer.review_pr_experts(_expert_pr(), settings)
+
+
+def test_review_pr_experts_garbage_above_quorum_does_not_sink_review_406(monkeypatch):
+    """#406 control: when two other experts meet the agreement quorum, a
+    third expert's garbage output is just its pass failing and the
+    agreed finding still posts."""
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        system = messages[0]["content"]
+        if "specializing in CORRECTNESS" in system:
+            return _finding(10, "same bug", 0.9)
+        if "specializing in SECURITY" in system:
+            return _finding(10, "same bug", 0.85)
+        return "not json at all"
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    out = reviewer.review_pr_experts(
+        _expert_pr(),
+        _settings(
+            pass_mode="experts",
+            expert_categories=("correctness", "security", "performance"),
+        ),
+    )
+    assert [(c.title, c.expert_origin) for c in out] == [("same bug", "correctness")]
+
+
+def test_review_pr_experts_parseable_empty_and_envelope_count_as_success_406(
+    monkeypatch,
+):
+    """#406 boundary: parseable '[]' and a valid v15 envelope with an
+    empty findings list are clean passes (quorum met), unlike garbage."""
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        system = messages[0]["content"]
+        if "specializing in CORRECTNESS" in system:
+            return "[]"
+        return '{"summary": "clean", "findings": []}'
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    settings = _settings(
+        pass_mode="experts", expert_categories=("correctness", "security")
+    )
+    assert reviewer.review_pr_experts(_expert_pr(), settings) == []
+
+
+def test_review_pr_experts_scalar_bracket_prose_is_a_failed_pass_406(monkeypatch):
+    """Regression #406 review: bracketed scalars in prose ("upstream
+    timeout [500]", "lines [10, 20]") parsed as a JSON list and counted
+    as a clean findings pass — the exact false-clean this PR fixes.
+    Only finding-shaped lists (dict items) and envelopes carrying a
+    findings list may count as a parsed pass."""
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        system = messages[0]["content"]
+        if "specializing in CORRECTNESS" in system:
+            return "upstream timeout [500]"
+        return '{"summary": "clean"}'
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    settings = _settings(
+        pass_mode="experts", expert_categories=("correctness", "security")
+    )
+    assert reviewer._has_parseable_expert_output("issues at lines [10, 20]") is False
+    assert reviewer._has_parseable_expert_output('{"summary": "clean"}') is False
+    assert reviewer._has_parseable_expert_output("[]") is True
+    with __import__("pytest").raises(ValueError, match="unparseable"):
+        reviewer.review_pr_experts(_expert_pr(), settings)
+
+
 def test_review_pr_experts_all_failures_propagate(monkeypatch):
     from delivery.store import BudgetExceeded
 
@@ -1531,6 +1620,55 @@ def test_review_pr_blank_finding_is_not_a_false_clean_blocker(monkeypatch):
     assert out == []
 
 
+def test_parse_findings_ignores_bracketed_prose_around_payload_220():
+    """Regression #220: first-bracket-to-last-bracket slicing broke on
+    any bracketed prose outside the JSON payload (citations before,
+    markers after), turning a real review into a false-clean []."""
+    payload = '[{"path": "a.py", "line": 1, "confidence": 0.9}]'
+    assert reviewer.parse_findings("See [1] " + payload) == [
+        {"path": "a.py", "line": 1, "confidence": 0.9}
+    ]
+    assert reviewer.parse_findings(payload + " done [ok]") == [
+        {"path": "a.py", "line": 1, "confidence": 0.9}
+    ]
+    assert reviewer.parse_findings("See [1] " + payload + " done [ok]") == [
+        {"path": "a.py", "line": 1, "confidence": 0.9}
+    ]
+    # A genuinely empty review still parses cleanly after prose.
+    assert reviewer.parse_findings("See [1] []") == []
+
+    pr = {"files": [{"path": "a.py", "patch": "@@ -1 +1 @@\n+x"}]}
+    finding = {
+        "path": "a.py",
+        "line": 1,
+        "severity": "major",
+        "category": "correctness",
+        "confidence": 0.9,
+        "evidence_quote": "x",
+    }
+    import json as _json
+
+    v7_payload = _json.dumps([finding], separators=(",", ":"))
+    assert reviewer.parse_findings_v7("See [1] " + v7_payload, pr) == [finding]
+    assert reviewer.parse_findings_v7(v7_payload + " [ok]", pr) == [finding]
+    assert reviewer.parse_findings_v8("See [1] " + v7_payload, pr) == [finding]
+    assert reviewer.parse_findings_v8(v7_payload + " [ok]", pr) == [finding]
+
+    envelope = _json.dumps(
+        {"summary": "s", "findings": [finding]}, separators=(",", ":")
+    )
+    summary, raw, _extras = reviewer.parse_review_v15("cite [1] " + envelope, pr)
+    assert summary == "s"
+    assert raw == [finding]
+    summary, raw, _extras = reviewer.parse_review_v15(envelope + " [ok]", pr)
+    assert summary == "s"
+    assert raw == [finding]
+    # Bare array fallback after bracketed prose also recovers findings.
+    summary, raw, _extras = reviewer.parse_review_v15("See [1] " + v7_payload, pr)
+    assert summary == ""
+    assert raw == [finding]
+
+
 def test_review_parsers_tolerate_deep_and_huge_int_model_output():
     """Regression #1240: json.loads on model output raised raw
     RecursionError (deep nesting) / ValueError (>4300-digit int)
@@ -2276,6 +2414,32 @@ def test_files_junk_entries_skipped_everywhere_163():
     ) == [{"evidence_quote": "x = 1"}]
     assert reviewer.parse_findings_v8('[{"x": 1}]', {"files": junk}) == [{"x": 1}]
     assert reviewer._group_files_for_review(junk) == [[junk[-1]]]
+
+
+def test_malformed_file_entries_never_crash_prompt_or_grouping_722():
+    """Regression #722: non-dict entries, non-string patch/context values
+    and a missing path must not crash payload building, per-file grouping
+    or the prompt builders (one bad entry shouldn't sink every pass)."""
+    from engine.prompt import build_payload_files, build_messages_expert
+    from engine.prompt import EXPERT_SYSTEMS
+    from engine.reviewer import _group_files_for_review
+
+    assert build_payload_files(["junk"]) == []
+    assert _group_files_for_review(["junk"]) == []
+    assert _group_files_for_review([{"patch": 123}]) == []
+    assert _group_files_for_review([None, "junk", {"patch": 123}]) == []
+    # Non-string context is ignored for sizing and dropped from the payload.
+    mixed = [{"filename": "a.py", "patch": "x = 1", "context": 123}]
+    assert _group_files_for_review(mixed) == [mixed]
+    assert build_payload_files(mixed)[0]["path"] == "a.py"
+    assert "source_context" not in build_payload_files(mixed)[0]
+    # Missing path/filename is dropped rather than emitting path: None.
+    assert build_payload_files([{"patch": "@@ -1 +1 @@\n+x"}]) == []
+    # Experts-mode prompt assembly tolerates all of the above shapes.
+    category = next(iter(EXPERT_SYSTEMS))
+    for files in (["junk"], [{"patch": 123}], mixed, [{"patch": "@@ -1 +1 @@\n+x"}]):
+        messages = build_messages_expert("t", "b", files, category)
+        assert messages
 
 
 def test_review_files_batch_tolerates_files_none_163(monkeypatch):

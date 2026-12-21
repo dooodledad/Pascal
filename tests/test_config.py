@@ -566,6 +566,34 @@ def test_explicit_base_url_keyless_refuses_instead_of_empty_key(tmp_path, monkey
     assert s.routes[0].api_key == ""
 
 
+def test_explicit_base_url_never_borrows_another_routes_key_174(tmp_path, monkeypatch):
+    """Regression #174: an explicit REVIEW_BASE_URL with no REVIEW_API_KEY
+    must not present another provider's key to the operator-typed host.
+    Only an exact same-endpoint keyed route's key may be used; with none,
+    #728 refuses the keyless route instead (never NVIDIA/OpenRouter/first)."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.setenv("NVIDIA_API_KEY", "nv-secret-123")
+    monkeypatch.setenv("REVIEW_BASE_URL", "https://example.com/v1")
+    with pytest.raises(ValueError, match="REVIEW_API_KEY") as excinfo:
+        Settings.from_env()
+    assert "nv-secret-123" not in str(excinfo.value)
+
+    # The OpenRouter key is likewise never handed to an unrelated host...
+    _clear_route_env(monkeypatch)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-secret")
+    monkeypatch.setenv("REVIEW_BASE_URL", "https://example.com/v1")
+    with pytest.raises(ValueError, match="REVIEW_API_KEY") as excinfo:
+        Settings.from_env()
+    assert "or-secret" not in str(excinfo.value)
+
+    # ...while the same endpoint's own keyed route is still matched.
+    monkeypatch.setenv("REVIEW_BASE_URL", "https://openrouter.ai/api/v1")
+    s = Settings.from_env()
+    assert s.routes[0].api_key == "or-secret"
+
+
 def test_explicit_hatch_without_model_defaults_to_endpoint_routestable_model(
     tmp_path, monkeypatch
 ):
@@ -1299,6 +1327,55 @@ def test_install_dir_dotenv_anchors_load(tmp_path, monkeypatch):
         os.environ.update(saved_env)
 
 
+def test_install_dir_dotenv_anchor_loads_install_value_824(tmp_path, monkeypatch):
+    """Regression #824: positive assertion of the install-.env anchor
+    depth. The .env beside the engine package (the Pascal install root)
+    must actually be read — its value loads — while the cwd tree .env
+    is ignored. Mutation-verified: changing parent.parent to parent in
+    _install_dotenv_path loads engine/.env and loses the planted
+    install marker.
+
+    The anchor is exercised against a fake install tree by pointing
+    ``config.__file__`` at ``tmp_path/install/engine/config.py`` so the
+    real repo-root .env is never written or overwritten (#824 review)."""
+    import engine.config as config_mod
+
+    install_root = tmp_path / "install"
+    engine_dir = install_root / "engine"
+    engine_dir.mkdir(parents=True)
+    fake_config_file = engine_dir / "config.py"
+    fake_config_file.write_text("")
+    monkeypatch.setattr(config_mod, "__file__", str(fake_config_file))
+
+    # The fake install: the anchor is the parent of the engine package.
+    install_env = install_root / ".env"
+    install_env.write_text(
+        "REVIEW_BASE_URL=https://install-marker.example/v1\nPASCAL_TEST_824=loaded\n"
+    )
+    # A .env one level too deep (inside engine/) must NOT be loaded; it
+    # carries a distinct marker so a wrong anchor is visible.
+    (engine_dir / ".env").write_text("PASCAL_TEST_824=wrong-anchor\n")
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    (tree / ".env").write_text("REVIEW_BASE_URL=https://from-tree.example/v1\n")
+    saved_env = dict(os.environ)
+    try:
+        monkeypatch.chdir(tree)
+        for var in (
+            "REVIEW_BASE_URL",
+            "REVIEW_MODEL",
+            "REVIEW_API_KEY",
+            "PASCAL_TEST_824",
+        ):
+            os.environ.pop(var, None)
+        load_dotenv(install_dir=True)
+        assert os.environ.get("REVIEW_BASE_URL") == "https://install-marker.example/v1"
+        assert os.environ.get("PASCAL_TEST_824") == "loaded"
+    finally:
+        os.environ.clear()
+        os.environ.update(saved_env)
+
+
 def test_local_route_trails_cloud_chain_as_last_fallback(tmp_path, monkeypatch):
     """With LOCAL_API_KEY set, the local route is appended AFTER the
     keyed cloud chain (OpenRouter -> CrowLLM -> local), reached only
@@ -1434,6 +1511,41 @@ def test_readme_prerequisites_list_all_required_permissions():
         "**Webhooks: Active**",
     ):
         assert permission in prereq, permission
+
+
+def test_env_example_and_landing_page_list_all_app_permissions():
+    """Regression #765: the .env.example GitHub App credentials comment and
+    the landing page quick-start line only mentioned Pull requests and
+    Contents, omitting Commit statuses (pascal/review status) and Issues
+    (@pascal replies) that the README's permission list requires. An
+    operator following either list creates an under-permissioned App."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    env_lines = (root / ".env.example").read_text().splitlines()
+    start = next(
+        i for i, line in enumerate(env_lines) if "GitHub App credentials" in line
+    )
+    env_block = "\n".join(env_lines[start : start + 6])
+    for permission in (
+        "Pull requests",
+        "Contents",
+        "Commit statuses",
+        "Issues",
+        "Webhooks",
+    ):
+        assert permission in env_block, permission
+
+    landing = (root / "index.html").read_text()
+    line = next(line for line in landing.splitlines() if "GitHub App with" in line)
+    for permission in (
+        "Pull requests",
+        "Contents",
+        "Commit statuses",
+        "Issues",
+        "Webhooks",
+    ):
+        assert permission in line, permission
 
 
 def test_readme_local_model_prerequisite_uses_model_port_not_webhook_port():

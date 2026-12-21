@@ -443,7 +443,13 @@ def fetch_diff(
     (#1658): external diff drivers and textconv filters transform the
     diff content into a different coordinate space than the working-
     tree file, so `--fix` applying a suggestion by line number would
-    write to the wrong line (or overwrite a binary file)."""
+    write to the wrong line (or overwrite a binary file).
+
+    `--no-relative` is pinned on every surface (#693): a repo with
+    `diff.relative=true` emits cwd-relative paths when run from a
+    subdirectory, so `allowed_paths` would be cwd-relative while
+    `--fix` applies at the worktree toplevel — writing the wrong file.
+    """
     if base:
         args = [
             "git",
@@ -451,6 +457,7 @@ def fetch_diff(
             "--submodule=short",
             "--no-ext-diff",
             "--no-textconv",
+            "--no-relative",
             f"{base}...HEAD",
         ]
     elif staged:
@@ -460,6 +467,7 @@ def fetch_diff(
             "--submodule=short",
             "--no-ext-diff",
             "--no-textconv",
+            "--no-relative",
             "--staged",
         ]
     else:
@@ -475,6 +483,7 @@ def fetch_diff(
             "--submodule=short",
             "--no-ext-diff",
             "--no-textconv",
+            "--no-relative",
             target,
         ]
     return _run_git_diff(args, cwd=cwd, runner=runner)
@@ -541,7 +550,39 @@ HARD_MAX_FIX_ITERATIONS = 5
 MAX_FIX_FILE_BYTES = 4 * 1024 * 1024
 
 
-def _snapshot_working_tree(paths) -> dict[str, list[str]]:
+def _repo_root(runner=subprocess.run, cwd: str | Path | None = None) -> Path | None:
+    """Git worktree root for --fix path resolution (#693).
+
+    `git diff` emits repo-root-relative filenames regardless of the cwd
+    it ran in, so applying suggestions from a subdirectory must be
+    rooted at the toplevel. Rooting at cwd silently missed the diff's
+    file and could overwrite an unrelated colliding path under the
+    subdirectory instead. Returns None outside a git worktree (tests
+    stub fetch_diff) so callers can fall back to cwd.
+    """
+    try:
+        probe = runner(
+            ["git", "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            cwd=str(cwd) if cwd is not None else None,
+            check=False,
+            timeout=_FETCH_DIFF_TIMEOUT_S,
+            stdin=subprocess.DEVNULL,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    if probe.returncode != 0:
+        return None
+    raw = (probe.stdout or "").strip()
+    return Path(raw) if raw else None
+
+
+def _snapshot_working_tree(
+    paths, *, root: str | Path | None = None
+) -> dict[str, list[str]]:
     """Capture the reviewed working-tree content for the given paths (#1618).
 
     `--fix` applies each suggestion to the file *as it exists at apply
@@ -550,7 +591,7 @@ def _snapshot_working_tree(paths) -> dict[str, list[str]]:
     `(path, line)` whose current text no longer matches, instead of
     overwriting an unrelated concurrent edit at that line number.
     """
-    root = Path.cwd()
+    root = Path.cwd() if root is None else Path(root)
     root_resolved = root.resolve()
     snapshot: dict[str, list[str]] = {}
     for path in paths:
@@ -1177,6 +1218,11 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--check-command requires --fix")
         if args.max_fix_iterations is not None:
             parser.error("--max-fix-iterations requires --fix")
+    # #1432: an explicit empty --check-command is not "no check": it was
+    # silently falsy in _run_fix_loop, skipping the verification gate while
+    # exiting 0. Reject it at parse time like other invalid option values.
+    if args.fix and args.check_command == "":
+        parser.error("--check-command requires a non-empty command")
     if args.max_fix_iterations is None:
         args.max_fix_iterations = 2
     if args.fix and not 1 <= args.max_fix_iterations <= HARD_MAX_FIX_ITERATIONS:
@@ -1239,6 +1285,10 @@ def _run_fix_loop(args) -> int:
     last_check_returncode: int | None = None
     last_check_output = ""
     comments: list[Comment] = []
+    # #693: git diff filenames are repo-root-relative; resolve the
+    # toplevel once so snapshot and apply never root at a subdirectory
+    # (where a colliding relative path would overwrite the wrong file).
+    repo_root = _repo_root() or Path.cwd()
     # Settings resolve lazily on the first non-empty diff: an empty
     # tree must not require model keys to report "no changes".
     settings = None
@@ -1266,7 +1316,7 @@ def _run_fix_loop(args) -> int:
         # authored against; a concurrent edit during the call makes the
         # target line text differ, so apply_suggestions skips it.
         try:
-            reviewed_snapshot = _snapshot_working_tree(allowed_paths)
+            reviewed_snapshot = _snapshot_working_tree(allowed_paths, root=repo_root)
         except Exception:  # noqa: BLE001 — fail closed to no snapshot
             reviewed_snapshot = {}
         try:
@@ -1281,7 +1331,7 @@ def _run_fix_loop(args) -> int:
             break
         applied = apply_suggestions(
             comments,
-            Path.cwd(),
+            repo_root,
             allowed_paths=allowed_paths,
             reviewed_snapshot=reviewed_snapshot,
         )

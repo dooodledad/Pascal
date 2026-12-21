@@ -16,7 +16,7 @@ import pytest
 from delivery.github import GitHubApp
 from delivery.store import DeliveryStore
 from delivery import worker as worker_module
-from delivery.worker import DeliveryWorker, run_worker_loop
+from delivery.worker import DeliveryWorker, run_worker_loop, run_worker_pool
 from engine.budget import RpcBudgetExceeded, SpendAttemptUnsettled
 from engine.providers import OverBudgetError
 from engine.config import Route, Settings
@@ -1818,6 +1818,73 @@ def test_worker_loop_accepts_poll_seconds_at_bounds(monkeypatch):
     with pytest.raises(KeyboardInterrupt):
         run_worker_loop(FakeWorker(), poll_seconds=3600)
     assert calls == [False]
+
+
+def test_worker_pool_runs_each_worker_concurrently_and_stops_on_interrupt():
+    """A pool runs one loop per worker concurrently: reviews must not
+    serialise behind a single claim/review/post tick."""
+    count = 4
+    barrier = threading.Barrier(count)
+    lock = threading.Lock()
+    peak = 0
+    active = 0
+
+    class FakeWorker:
+        def run_once(self, *, once=False):
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            try:
+                barrier.wait(timeout=5)
+            finally:
+                with lock:
+                    active -= 1
+            raise KeyboardInterrupt
+
+    run_worker_pool([FakeWorker() for _ in range(count)], poll_seconds=0.01)
+    assert peak == count
+
+
+def test_worker_pool_rejects_empty_worker_list():
+    with pytest.raises(ValueError, match="workers"):
+        run_worker_pool([])
+
+
+def test_worker_pool_propagates_worker_failure(monkeypatch):
+    class BoomWorker:
+        def run_once(self, *, once=False):
+            raise RuntimeError("boom")
+
+    class EmptyWorker:
+        def run_once(self, *, once=False):
+            return None
+
+    sleeps = []
+    monkeypatch.setattr("delivery.worker.time.sleep", sleeps.append)
+    with pytest.raises(RuntimeError, match="boom"):
+        run_worker_pool([BoomWorker(), EmptyWorker()], poll_seconds=5.0)
+
+
+def test_secondary_worker_skips_reconcile_sweep(tmp_path, monkeypatch):
+    """Only the primary pool worker runs the expensive open-PR sweep;
+    the other concurrent workers still claim and review jobs."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    github = ReconcilingGitHub([_open_pull(99, "c" * 40)])
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+        reconcile=False,
+    )
+    result = worker.run_once(worker_id="secondary", now=time.time())
+    assert result is not None
+    assert github.list_calls == []
 
 
 def test_worker_fetches_repo_context_when_flag_enabled(tmp_path, monkeypatch):
@@ -9829,6 +9896,68 @@ def test_main_explicit_argv_once_flag_reaches_loop(monkeypatch, tmp_path):
     monkeypatch.setattr(worker_module, "GitHubApp", _StubApp)
     assert worker_module.main(["--once", "--poll-seconds", "7"]) == 0
     assert seen == {"once": True, "poll_seconds": 7.0}
+
+
+def test_main_concurrency_env_builds_worker_pool(monkeypatch, tmp_path):
+    """REVIEW_WORKER_CONCURRENCY builds one independent worker per
+    concurrent review, with the reconcile sweep on the primary only."""
+    _main_env(monkeypatch, tmp_path, REVIEW_WORKER_CONCURRENCY="3")
+    seen = {}
+
+    def fake_pool(workers, *, once, poll_seconds):
+        workers = list(workers)
+        seen["workers"] = workers
+        seen["once"] = once
+        seen["poll_seconds"] = poll_seconds
+        seen["reconcile"] = [w.reconcile_enabled for w in workers]
+
+    monkeypatch.setattr(worker_module, "run_worker_pool", fake_pool)
+
+    class _StubApp:
+        def __init__(self, **kwargs):
+            pass
+
+    monkeypatch.setattr(worker_module, "GitHubApp", _StubApp)
+    assert worker_module.main() == 0
+    assert len(seen["workers"]) == 3
+    assert seen["reconcile"] == [True, False, False]
+    assert seen["once"] is False
+    assert seen["poll_seconds"] == 5.0
+
+
+def test_main_cli_concurrency_overrides_env(monkeypatch, tmp_path):
+    _main_env(monkeypatch, tmp_path, REVIEW_WORKER_CONCURRENCY="4")
+    seen = {}
+
+    def fake_pool(workers, *, once, poll_seconds):
+        seen["workers"] = list(workers)
+
+    monkeypatch.setattr(worker_module, "run_worker_pool", fake_pool)
+
+    class _StubApp:
+        def __init__(self, **kwargs):
+            pass
+
+    monkeypatch.setattr(worker_module, "GitHubApp", _StubApp)
+    assert worker_module.main(["--concurrency", "2"]) == 0
+    assert len(seen["workers"]) == 2
+
+
+@pytest.mark.parametrize("bad", ["0", "65", "-1", "abc", "1.5", "true", "9" * 5000])
+def test_main_bad_concurrency_exits_cleanly_before_creating_ledger(
+    monkeypatch, tmp_path, bad
+):
+    _main_env(monkeypatch, tmp_path, REVIEW_WORKER_CONCURRENCY=bad)
+    db_path = tmp_path / "delivery.sqlite3"
+    with pytest.raises(SystemExit, match="concurrency"):
+        worker_module.main()
+    assert not db_path.exists()
+
+
+def test_main_once_rejects_concurrency_above_one(monkeypatch, tmp_path):
+    _main_env(monkeypatch, tmp_path)
+    with pytest.raises(SystemExit, match="--once"):
+        worker_module.main(["--once", "--concurrency", "2"])
 
 
 def test_changed_symbols_splits_patch_on_lf_only():

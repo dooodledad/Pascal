@@ -540,14 +540,15 @@ def _resolve_routes(
 
     if base_url:
         _validate_base_url(base_url, "REVIEW_BASE_URL")
-        # Explicit single-route override; the key may come from REVIEW_API_KEY
-        # or fall back to the per-route env var already resolved.
+        # Explicit single-route override. The key comes from REVIEW_API_KEY
+        # or from a keyed route serving this exact endpoint; never from a
+        # different route (#174) — presenting NVIDIA/OpenRouter/first-keyed
+        # credentials to an operator-typed host leaks the key on a typo or
+        # hostile URL.
         key = (api_key or "").strip()
-        if not key and keyed:
-            match = next((r for r in keyed if r.base_url == base_url), None)
-            key = match.api_key if match else keyed[0].api_key
         if not key:
-            key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+            match = next((r for r in keyed if r.base_url == base_url), None)
+            key = match.api_key if match else ""
         # #728: never return an explicit route with an empty key — the
         # client substitutes "missing-key" and sends a doomed
         # unauthenticated RPC, surfacing a provider 401 instead of a

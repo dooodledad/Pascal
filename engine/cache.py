@@ -37,6 +37,10 @@ _UNUSABLE_CACHE_DESTINATION = (
 
 _MAX_CACHE_FILES = 10_000_000
 _MAX_CACHE_AGE_DAYS = 36500
+# Aged cache temp files left by a crash between mkstemp and replace are
+# swept by prune (#788); fresh ones may belong to an in-flight writer.
+_TMP_ORPHAN_AGE_S = 3600.0
+_TMP_SUFFIX_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789_"
 
 
 def _env_positive_int(name: str, default: int, maximum: int | None = None) -> int:
@@ -104,6 +108,25 @@ def _is_cache_owned(path: Path) -> bool:
     return _is_cache_owned_name(path.name)
 
 
+def _is_cache_tmp_name(name: str) -> bool:
+    """True iff `name` is a temp file cache.write could have left behind.
+
+    cache.write uses mkstemp(prefix=f".{key}.", suffix=".tmp"), so only
+    that exact shape is owned: `.<40-hex-key>.<random>.tmp` (#788).
+    Unrelated *.tmp files in a shared REVIEW_CACHE_DIR are never touched.
+    """
+    if not (name.startswith(".") and name.endswith(".tmp")):
+        return False
+    stem, dot, suffix = name[1:-4].rpartition(".")
+    return (
+        dot == "."
+        and len(stem) == 40
+        and all(c in "0123456789abcdef" for c in stem)
+        and bool(suffix)
+        and all(c in _TMP_SUFFIX_CHARS for c in suffix)
+    )
+
+
 def _prune_cache_dir(
     directory: Path,
     max_files: int,
@@ -121,8 +144,11 @@ def _prune_cache_dir(
     to it on later writes. Skipping keep does not consume an
     eviction slot (#1037): the required number of other oldest
     survivors is removed, so the directory still ends at max_files."""
-    cutoff = (time.time() if now is None else now) - max_age_s
+    now_ref = time.time() if now is None else now
+    cutoff = now_ref - max_age_s
+    tmp_cutoff = now_ref - _TMP_ORPHAN_AGE_S
     aged: list[tuple[float, Path]] = []
+    tmp_orphans: list[Path] = []
     # os.scandir + filename-shape filter before any stat (#2258): the
     # old Path.glob("*.json") + is_file() + _is_cache_owned() path did
     # a stat() on every *.json (including non-Pascal files) and then
@@ -132,6 +158,17 @@ def _prune_cache_dir(
     try:
         with os.scandir(directory) as scanner:
             for entry in scanner:
+                if _is_cache_tmp_name(entry.name):
+                    # #788: unlink aged crash-window temp orphans; a
+                    # concurrent writer's fresh tmp is inside the grace.
+                    try:
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        if entry.stat(follow_symlinks=False).st_mtime < tmp_cutoff:
+                            tmp_orphans.append(Path(entry.path))
+                    except OSError:
+                        continue
+                    continue
                 if not _is_cache_owned_name(entry.name):
                     continue
                 try:
@@ -147,6 +184,11 @@ def _prune_cache_dir(
                     continue
     except OSError:
         return
+    for orphan in tmp_orphans:
+        try:
+            orphan.unlink()
+        except OSError:
+            pass
     aged.sort(key=lambda item: item[0])
     # Count capacity against the SURVIVORS of age eviction, and never
     # award the newest/oldest slot to the protected `keep` entry and
@@ -288,7 +330,9 @@ def read(key: str) -> str | None:
     except OSError:
         # Missing, directory, or unreadable entry is a cache miss (#180).
         return None
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        # #426: JSONDecodeError plus the int-digit-limit ValueError and
+        # deeply-nested RecursionError are all corrupt-entry misses.
         return None
     if not isinstance(payload, dict):
         return None

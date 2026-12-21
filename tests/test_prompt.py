@@ -1306,6 +1306,46 @@ def test_payload_canonical_path_malformed_filename_defers_to_path():
     assert out[0]["path"] == file_path_key(f) == "a.py"
 
 
+def test_payload_drops_overlong_paths_and_bounds_path_chars_1661():
+    """Regression #1661: every file path was emitted verbatim with no
+    length cap, so long paths alone could dwarf the patch budget."""
+    at_cap = "a" * 497 + ".py"  # 500 bytes: kept
+    over_cap = "a" * 498 + ".py"  # 501 bytes: dropped
+    payload = build_payload_files(
+        [
+            {"path": "ok.py", "patch": "+x"},
+            {"path": at_cap, "patch": "+y"},
+            {"path": over_cap, "patch": "+z"},
+        ]
+    )
+    assert [f["path"] for f in payload] == ["ok.py", at_cap]
+    # Non-ASCII measured in UTF-8 bytes: 251 x 2-byte chars > 500.
+    cjk = "中" * 251
+    assert build_payload_files([{"path": cjk, "patch": "+x"}]) == []
+    # Aggregate cap: 1000 files x ~200-byte paths would be ~200KB of
+    # paths alone; the payload keeps only as many as fit the budget.
+    from engine.prompt import MAX_TOTAL_PATH_CHARS
+
+    files = [{"path": f"{'d' * 190}/{i:05d}.py", "patch": "+x"} for i in range(1000)]
+    payload = build_payload_files(files)
+    total_path_bytes = sum(len(f["path"].encode()) for f in payload)
+    assert total_path_bytes <= MAX_TOTAL_PATH_CHARS
+    assert 0 < len(payload) < 1000
+
+
+def test_payload_path_budget_skips_patchless_entries_2502():
+    """Regression #2502 finding: patchless entries must not consume the
+    aggregate path budget and starve later patched files."""
+    from engine.prompt import MAX_TOTAL_PATH_CHARS, build_payload_files
+
+    # 300 x 200-byte paths exactly exhaust the 60,000 budget on patchless
+    # entries, leaving no room for the patched file below.
+    patchless = [{"path": f"{'d' * 191}/{i:05d}.py", "patch": ""} for i in range(300)]
+    payload = build_payload_files(patchless + [{"path": "real.py", "patch": "+x"}])
+    assert [f["path"] for f in payload] == ["real.py"]
+    assert sum(len(f["path"].encode()) for f in payload) < MAX_TOTAL_PATH_CHARS
+
+
 def test_payload_pathless_patched_file_dropped():
     """#152 arm: patched files with neither usable path nor filename
     are dropped from the payload (they consumed caps and could

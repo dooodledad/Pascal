@@ -86,10 +86,13 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import random
 import time
 import uuid
+from datetime import timezone
 from decimal import Decimal, InvalidOperation, ROUND_DOWN
+from email.utils import parsedate_to_datetime
 
 from . import batch, cache, providers
 from .budget import ReviewBudget, SpendAttemptUnsettled, SpendBreachError
@@ -333,6 +336,81 @@ def _pin_slug(
     return only[0] if only else ""
 
 
+# #718: bounded provider Retry-After hint (seconds) honored by both
+# engine retry loops — long enough for a real rate-limit window,
+# bounded so a corrupt header cannot wedge a review.
+_MAX_RETRY_AFTER_S = 120.0
+
+
+def _retry_after_seconds(error, *, now: float | None = None) -> float | None:
+    """Parse a provider Retry-After/X-RateLimit-Reset hint (#718).
+
+    Supports delta-seconds and HTTP-date Retry-After from either the
+    exception's own headers or its response's headers (OpenAI SDK
+    errors carry ``response.headers``). Returns seconds clamped to
+    [0, _MAX_RETRY_AFTER_S], or None when absent/unparseable.
+    """
+    # Check BOTH the exception's own headers and its response's headers
+    # (#718 review): an error object can expose a non-None but empty/partial
+    # ``headers`` mapping while the hint lives on ``error.response.headers``.
+    candidates = []
+    own = getattr(error, "headers", None)
+    if own is not None:
+        candidates.append(own)
+    response = getattr(error, "response", None)
+    resp_headers = getattr(response, "headers", None)
+    if resp_headers is not None and resp_headers is not own:
+        candidates.append(resp_headers)
+    if not candidates:
+        return None
+
+    def header(name: str):
+        for headers in candidates:
+            try:
+                value = headers.get(name)
+            except Exception:  # noqa: BLE001 — malformed header mapping
+                continue
+            if value is None:
+                try:
+                    value = headers.get(name.lower())
+                except Exception:  # noqa: BLE001
+                    continue
+            if value is not None:
+                return value
+        return None
+
+    current = time.time() if now is None else now
+    retry_after = header("Retry-After")
+    if retry_after is not None and str(retry_after).strip():
+        delay = None
+        try:
+            parsed = float(str(retry_after).strip())
+            if math.isfinite(parsed):
+                delay = parsed
+        except ValueError:
+            try:
+                retry_at = parsedate_to_datetime(str(retry_after))
+                if retry_at.tzinfo is None:
+                    retry_at = retry_at.replace(tzinfo=timezone.utc)
+                delay = retry_at.timestamp() - current
+                if not math.isfinite(delay):
+                    delay = None
+            except (TypeError, ValueError, OverflowError):
+                delay = None
+        if delay is not None:
+            return min(max(delay, 0.0), _MAX_RETRY_AFTER_S)
+
+    reset = header("X-RateLimit-Reset")
+    if reset is not None and str(reset).strip():
+        try:
+            delay = float(str(reset).strip()) - current
+        except (TypeError, ValueError):
+            delay = None
+        if delay is not None and math.isfinite(delay):
+            return min(max(delay, 0.0), _MAX_RETRY_AFTER_S)
+    return None
+
+
 def _route_cache_identity(route, model: str, reasoning: str | None) -> str:
     """Cache-key route component (#982).
 
@@ -479,7 +557,10 @@ def _call_route(
                 )
                 if not retryable or retry == attempts - 1:
                     raise
-                time.sleep(min(2**retry, 30) + random.random())
+                delay = min(2**retry, 30) + random.random()
+                if exc.retry_after_s is not None:
+                    delay = max(delay, min(exc.retry_after_s, _MAX_RETRY_AFTER_S))
+                time.sleep(delay)
         raise RuntimeError("no route attempts")
 
     client = None
@@ -580,7 +661,11 @@ def _call_route(
                 last_err = e
                 if attempt == attempts - 1:
                     raise
-                time.sleep(min(2**attempt, 30) + random.random())
+                delay = min(2**attempt, 30) + random.random()
+                retry_after = _retry_after_seconds(e)
+                if retry_after is not None:
+                    delay = max(delay, retry_after)
+                time.sleep(delay)
         raise (
             last_err
             if last_err
@@ -1393,6 +1478,7 @@ def _call_budgeted_route(
             recoverable=recoverable,
             status_code=status,
             not_sent_proof=not_sent_proof,
+            retry_after_s=_retry_after_seconds(e),
         ) from None
     finally:
         try:

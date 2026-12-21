@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import http.client
 import json
 import re
 import threading
@@ -85,7 +86,33 @@ def _read_bounded(
     chunks: list[bytes] = []
     total = 0
     while True:
-        chunk = response.read(65536)
+        try:
+            chunk = response.read(65536)
+        except http.client.IncompleteRead as exc:
+            # #1494: a chunked body missing only its terminating zero-
+            # length chunk makes http.client raise IncompleteRead with
+            # the fully decoded payload in .partial. Discarding it lost
+            # complete JSON (and wedged an ambiguous-fate batch claim).
+            # Keep the received bytes under the same cap/deadline.
+            # #2674: a Content-Length body cut short ALSO raises
+            # IncompleteRead, but .partial is then only a prefix of a
+            # truncated body; accepting it silently returned corrupted
+            # data to callers that do not json.loads the bytes. Only
+            # chunked responses are recoverable; re-raise otherwise.
+            if not getattr(response, "chunked", False):
+                raise
+            chunk = exc.partial or b""
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > cap:
+                raise ValueError(f"API response exceeds {cap} byte cap")
+            chunks.append(chunk)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"API response exceeded {timeout_s}s total read deadline"
+                )
+            break
         if not chunk:
             break
         total += len(chunk)

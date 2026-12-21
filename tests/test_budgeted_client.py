@@ -2056,7 +2056,10 @@ def test_budgeted_rate_limit_releases_the_reservation_402_retains_it(
 
     def respond_429(request):
         return httpx2.Response(
-            429, request=request, json={"error": {"message": "synthetic rate limit"}}
+            429,
+            request=request,
+            headers={"Retry-After": "60"},
+            json={"error": {"message": "synthetic rate limit"}},
         )
 
     default_client = openai.DefaultHttpxClient
@@ -2083,6 +2086,7 @@ def test_budgeted_rate_limit_releases_the_reservation_402_retains_it(
     assert exc_info.value.status_code == 429
     assert exc_info.value.recoverable is True
     assert exc_info.value.not_sent_proof is not None
+    assert exc_info.value.retry_after_s == 60.0
     assert "synthetic rate limit" not in str(exc_info.value)
 
     state = store.spend_state(job.job_id)
@@ -6584,6 +6588,74 @@ def test_budgeted_deterministic_not_sent_status_falls_through_without_retry(
     )
     assert calls == [(0, "bad-model", "local"), (1, "good-model", "GoodProvider")]
     assert sleeps == []
+
+
+def test_budgeted_retry_honors_retry_after_on_unsettled_718(tmp_path, monkeypatch):
+    """Regression #718: the budgeted retry loop ignored Retry-After on
+    SpendAttemptUnsettled. It must sleep max(backoff, retry_after)."""
+    monkeypatch.chdir(tmp_path)
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = store.enqueue_review(
+        delivery_id="retry-after-718",
+        payload_sha256="a" * 64,
+        repo="owner/repo",
+        number=1,
+        head_sha="b" * 40,
+        installation_id=1,
+        prompt_version="v5",
+    )
+    store.set_review_budget(job.job_id, "0.01")
+    budget = ReviewBudget(ledger=store, job_id=job.job_id, max_completion_tokens=100)
+    route = Route(
+        provider="openrouter",
+        base_url="https://openrouter.ai/api/v1",
+        api_key="key",
+        models=("model-x",),
+    )
+    settings = Settings(
+        base_url=route.base_url,
+        api_key=route.api_key,
+        model=route.model,
+        min_confidence=0.5,
+        allow_nits=False,
+        routes=(route,),
+        max_blended_rate=10.0,
+    )
+    monkeypatch.setattr(
+        client_mod.providers,
+        "select_target",
+        lambda _base, models, *_a, **_kw: ("model-x", "ProviderX", 0.000001),
+    )
+    monkeypatch.setattr(
+        client_mod.providers, "provider_cost_bounds", lambda *a, **kw: _bound()
+    )
+    calls = {"n": 0}
+
+    def fake_budgeted_route(
+        route, messages, settings_, model, slug, prompt_version, budget_, route_index
+    ):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise SpendAttemptUnsettled(
+                "rate limited",
+                recoverable=True,
+                status_code=429,
+                not_sent_proof="RateLimitError status=429",
+                retry_after_s=60.0,
+            )
+        return "ok"
+
+    sleeps = []
+    monkeypatch.setattr(client_mod, "_call_budgeted_route", fake_budgeted_route)
+    monkeypatch.setattr(client_mod.time, "sleep", lambda s: sleeps.append(s))
+    assert (
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], settings, "v5", budget=budget
+        )
+        == "ok"
+    )
+    assert len(sleeps) == 1
+    assert sleeps[0] >= 60.0
 
 
 def test_budgeted_429_still_retries_same_route_before_falling_through(

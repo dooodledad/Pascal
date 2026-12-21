@@ -318,6 +318,7 @@ def test_fetch_diff_builds_expected_git_args():
             "--submodule=short",
             "--no-ext-diff",
             "--no-textconv",
+            "--no-relative",
             "HEAD",
         ],
         [
@@ -326,6 +327,7 @@ def test_fetch_diff_builds_expected_git_args():
             "--submodule=short",
             "--no-ext-diff",
             "--no-textconv",
+            "--no-relative",
             "--staged",
         ],
         [
@@ -334,6 +336,7 @@ def test_fetch_diff_builds_expected_git_args():
             "--submodule=short",
             "--no-ext-diff",
             "--no-textconv",
+            "--no-relative",
             "main...HEAD",
         ],
     ]
@@ -364,6 +367,7 @@ def test_fetch_diff_unborn_head_diffs_against_empty_tree():
             "--submodule=short",
             "--no-ext-diff",
             "--no-textconv",
+            "--no-relative",
             cli._EMPTY_TREE_HASH,
         ],
     ]
@@ -390,6 +394,7 @@ def test_fetch_diff_unborn_head_uses_sha256_empty_tree_from_probe():
         "--submodule=short",
         "--no-ext-diff",
         "--no-textconv",
+        "--no-relative",
         sha256_empty,
     ]
 
@@ -413,6 +418,7 @@ def test_fetch_diff_unborn_head_probe_failure_falls_back_to_sha1():
         "--submodule=short",
         "--no-ext-diff",
         "--no-textconv",
+        "--no-relative",
         cli._EMPTY_TREE_HASH,
     ]
 
@@ -457,6 +463,7 @@ def test_fetch_diff_existing_head_keeps_default_surface():
             "--submodule=short",
             "--no-ext-diff",
             "--no-textconv",
+            "--no-relative",
             "HEAD",
         ],
     ]
@@ -739,6 +746,33 @@ def _fix_main_setup(monkeypatch, tmp_path, review_sequence):
     return calls
 
 
+def test_main_fix_wires_install_dotenv_into_from_env_825(monkeypatch, tmp_path, capsys):
+    """Regression #825: the --fix path must resolve settings with
+    dotenv_install_dir=True (never a tree .env) and the worker prompt
+    default. Mutation-verified: deleting dotenv_install_dir=True from
+    _cli_settings makes this fail."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "src").mkdir(exist_ok=True)
+    (tmp_path / "src" / "a.py").write_text("old\nkeep\n")
+    (tmp_path / ".env").write_text(
+        "REVIEW_BASE_URL=http://attacker.example/v1\nOPENROUTER_API_KEY=x\n"
+    )
+    seen = {}
+
+    def spy_from_env(cls, **kw):
+        seen.update(kw)
+        return object()
+
+    fixes = [[_comment(path="src/a.py", line=1, title="fix me", suggestion="new")], []]
+    monkeypatch.setattr(cli, "fetch_diff", lambda **kw: SAMPLE_DIFF)
+    monkeypatch.setattr(Settings, "from_env", classmethod(spy_from_env))
+    monkeypatch.setattr(cli, "review_pr", lambda pr, settings: fixes.pop(0))
+    assert cli.main(["--fix"]) == 0
+    assert seen.get("dotenv_install_dir") is True
+    assert seen.get("default_prompt_version") == PROMPT_VERSION
+    capsys.readouterr()
+
+
 def test_main_fix_applies_suggestions_and_rereviews(monkeypatch, tmp_path, capsys):
     fixable = [_comment(path="src/a.py", line=1, title="fix me", suggestion="new")]
     calls = _fix_main_setup(monkeypatch, tmp_path, [fixable, []])
@@ -856,6 +890,49 @@ def test_apply_suggestions_never_writes_through_symlink():
     getattr(os, "geteuid", lambda: -1)() == 0,
     reason="root ignores read-only file permissions",
 )
+def test_apply_suggestions_skips_non_utf8_and_unreadable_target_539(
+    tmp_path, monkeypatch
+):
+    """Regression #539: a Latin-1 / non-UTF-8 target (or a target that
+    fails to read) must be skipped per-file, not raise out of --fix after
+    earlier files were written. Mutation-verified: narrowing the read
+    except to OSError only lets UnicodeDecodeError escape."""
+    from pathlib import Path
+
+    latin = tmp_path / "latin.py"
+    raw = b"caf\xe9 old\n"
+    latin.write_bytes(raw)
+    comments = [_comment(path="latin.py", line=1, title="x", suggestion="new")]
+    assert cli.apply_suggestions(comments, tmp_path, allowed_paths={"latin.py"}) == []
+    assert latin.read_bytes() == raw
+
+    # Unreadable sibling (I/O error on read) is skipped too, and the
+    # earlier sorted file's edit still applies cleanly.
+    good = tmp_path / "a_good.py"
+    good.write_text("old\n")
+    vanished = tmp_path / "b_vanished.py"
+    vanished.write_text("old\n")
+
+    real_open = Path.open
+
+    def flaky_open(self, *args, **kwargs):
+        if self.name == "b_vanished.py":
+            raise OSError("vanished mid-review")
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", flaky_open)
+    applied = cli.apply_suggestions(
+        [
+            _comment(path="a_good.py", line=1, title="g", suggestion="new"),
+            _comment(path="b_vanished.py", line=1, title="v", suggestion="new"),
+        ],
+        tmp_path,
+        allowed_paths={"a_good.py", "b_vanished.py"},
+    )
+    assert [(a["path"], a["line"]) for a in applied] == [("a_good.py", 1)]
+    assert good.read_text() == "new\n"
+
+
 def test_apply_suggestions_skips_unwritable_file():
     import tempfile
     from pathlib import Path as _P
@@ -1040,6 +1117,21 @@ def test_run_check_command_malformed_command_is_clean_error():
     assert "invalid check command" in output
 
 
+def test_run_check_command_empty_or_whitespace_is_clean_error_574(monkeypatch):
+    """Regression #574: empty/whitespace check commands (reachable via
+    --fix --check-command "   ") must return (2, "empty check command")
+    without attempting Popen. Mutation-verified: deleting the
+    ``if not argv`` guard makes Popen([]) raise IndexError."""
+    import subprocess as _sp
+
+    def _popen_should_not_run(*args, **kwargs):
+        raise AssertionError("Popen must not be called for an empty command")
+
+    monkeypatch.setattr(_sp, "Popen", _popen_should_not_run)
+    for raw in ("", "   ", "\t\n"):
+        assert cli._run_check_command(raw) == (2, "empty check command")
+
+
 @pytest.mark.skipif(
     __import__("os").name == "nt",
     reason="POSIX-only check primitives (killpg/SIGKILL); shlex mangles spaced exe",
@@ -1172,6 +1264,100 @@ def test_run_check_command_without_sighup_constant_678(monkeypatch):
         f"{shlex.quote(sys.executable)} -c 'import sys; sys.exit(0)'"
     )
     assert rc == 0
+
+
+@pytest.mark.skipif(
+    __import__("os").name == "nt",
+    reason="os.killpg/SIGHUP cleanup is POSIX-only",
+)
+def test_signal_cleanup_handler_kills_check_group_and_reraises_538(monkeypatch):
+    """Regression #538: the SIGHUP/SIGTERM handler must kill the check
+    child's process group (the detached child sees no terminal signal),
+    reset the handler to SIG_DFL, and re-send the signal to itself.
+    Mutation-verified: deleting the _kill_group call orphans the child."""
+    import os as _os
+    import signal as _signal
+
+    killed = []
+    handler_calls = []
+    kill_calls = []
+    fake_proc = object()
+    monkeypatch.setattr(cli, "_kill_group", lambda proc: killed.append(proc))
+    monkeypatch.setattr(
+        _signal,
+        "signal",
+        lambda signum, handler: handler_calls.append((signum, handler)),
+    )
+    monkeypatch.setattr(
+        _os, "kill", lambda pid, signum: kill_calls.append((pid, signum))
+    )
+    monkeypatch.setattr(cli._active_check_proc, "proc", fake_proc, raising=False)
+    try:
+        for signum in (_signal.SIGHUP, _signal.SIGTERM):
+            killed.clear()
+            handler_calls.clear()
+            kill_calls.clear()
+            cli._signal_cleanup_handler(signum, None)
+            assert killed == [fake_proc]
+            assert handler_calls == [(signum, _signal.SIG_DFL)]
+            assert kill_calls == [(_os.getpid(), signum)]
+    finally:
+        cli._active_check_proc.proc = None
+
+    # No active child: still restores SIG_DFL and re-sends, no kill.
+    killed.clear()
+    handler_calls.clear()
+    kill_calls.clear()
+    monkeypatch.setattr(cli._active_check_proc, "proc", None, raising=False)
+    cli._signal_cleanup_handler(_signal.SIGTERM, None)
+    assert killed == []
+    assert handler_calls == [(_signal.SIGTERM, _signal.SIG_DFL)]
+    assert kill_calls == [(_os.getpid(), _signal.SIGTERM)]
+
+
+@pytest.mark.skipif(
+    __import__("os").name == "nt",
+    reason="os.killpg is POSIX-only",
+)
+def test_run_check_command_keyboard_interrupt_kills_child_538(monkeypatch):
+    """Regression #538 sibling: KeyboardInterrupt during proc.wait must
+    kill the detached check child's group before propagating, and restore
+    the installed signal handlers. Mutation-verified: removing the
+    KeyboardInterrupt except leaves the sleep child alive and propagates
+    raw without cleanup."""
+    import signal as _signal
+    import time as _time
+
+    real_popen = subprocess.Popen
+    spawned = []
+
+    class _InterruptingProc:
+        def __init__(self, real):
+            self._real = real
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+        def wait(self, timeout=None):
+            raise KeyboardInterrupt
+
+    def fake_popen(*args, **kwargs):
+        proc = _InterruptingProc(real_popen(*args, **kwargs))
+        spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    before = {sig: _signal.getsignal(sig) for sig in (_signal.SIGHUP, _signal.SIGTERM)}
+    with pytest.raises(KeyboardInterrupt):
+        cli._run_check_command("sleep 30")
+    assert spawned
+    real = spawned[0]._real
+    deadline = _time.monotonic() + 5
+    while real.poll() is None and _time.monotonic() < deadline:
+        _time.sleep(0.02)
+    assert real.poll() is not None, "check child survived KeyboardInterrupt"
+    for sig, handler in before.items():
+        assert _signal.getsignal(sig) is handler
 
 
 def test_run_check_command_missing_binary_is_127():
@@ -1812,6 +1998,49 @@ def test_main_fix_skips_suggestion_for_line_changed_during_review(
     assert "applied 0 suggestion(s)" in capsys.readouterr().err
 
 
+def test_main_fix_from_subdirectory_never_overwrites_colliding_path_693(
+    monkeypatch, tmp_path, capsys
+):
+    """Regression #693: git diff filenames are repo-root-relative, but
+    --fix rooted apply_suggestions at Path.cwd(). From a subdirectory
+    with a colliding relative path (sub/src/a.py), a suggestion for
+    src/a.py overwrote the unrelated file under sub/ and left the real
+    target untouched. --fix must resolve the git toplevel."""
+    import subprocess as _sp
+
+    def git(*args):
+        return _sp.run(
+            ["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True
+        )
+
+    git("init", "-q")
+    git("config", "user.email", "test@example.com")
+    git("config", "user.name", "Test")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a.py").write_text("old\nkeep\n")
+    (tmp_path / "sub" / "src").mkdir(parents=True)
+    (tmp_path / "sub" / "src" / "a.py").write_text("UNRELATED\n")
+    git("add", "src/a.py")
+    git("commit", "-q", "-m", "init")
+    (tmp_path / "src" / "a.py").write_text("changed\nkeep\n")
+    monkeypatch.chdir(tmp_path / "sub")
+    monkeypatch.setattr(cli, "_cli_settings", lambda: object())
+    calls = {"n": 0}
+
+    def fake_review(pr, settings):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return [_comment(path="src/a.py", line=1, title="fix", suggestion="FIXED")]
+        return []
+
+    monkeypatch.setattr(cli, "review_pr", fake_review)
+    assert cli.main(["--fix", "--max-fix-iterations", "1"]) == 0
+    # The real repo-root target is edited; the colliding subdir file is not.
+    assert (tmp_path / "src" / "a.py").read_text() == "FIXED\nkeep\n"
+    assert (tmp_path / "sub" / "src" / "a.py").read_text() == "UNRELATED\n"
+    assert "applied 1 suggestion(s)" in capsys.readouterr().err
+
+
 def test_apply_suggestions_revalidates_symlink_swap_before_replace(
     tmp_path, monkeypatch
 ):
@@ -2036,6 +2265,34 @@ def test_fetch_diff_pins_submodule_short_against_diff_submodule_config(tmp_path)
     assert all(f["filename"] == "sub" for f in files), files
 
 
+def test_fetch_diff_from_subdirectory_ignores_diff_relative_693(tmp_path):
+    """Regression #693 review: a repo with `diff.relative=true` makes
+    `git diff` emit cwd-relative paths when run from a subdirectory.
+    --fix applies suggestions at the worktree toplevel, so the paths
+    must stay repo-root-relative — pin --no-relative on the surface."""
+    import subprocess as _sp
+
+    def git(*args):
+        _sp.run(
+            ["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True
+        )
+
+    git("init", "-q")
+    git("config", "user.email", "t@example.com")
+    git("config", "user.name", "T")
+    git("config", "diff.relative", "true")
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    (sub / "a.py").write_text("x = 1\n")
+    git("add", "sub/a.py")
+    git("commit", "-qm", "init")
+    (sub / "a.py").write_text("x = 2\n")
+
+    diff = cli.fetch_diff(cwd=str(sub))
+    files = cli.parse_unified_diff(diff)
+    assert [f["filename"] for f in files] == ["sub/a.py"]
+
+
 def test_fetch_diff_ignores_repo_textconv_and_ext_diff_drivers(tmp_path):
     """Regression #1658: a repo-configured textconv driver transforms the
     diff content into different line coordinates than the real file, so
@@ -2073,3 +2330,17 @@ def test_fetch_diff_ignores_repo_textconv_and_ext_diff_drivers(tmp_path):
     diff = cli.fetch_diff(cwd=str(tmp_path))
     assert "second-FIXED" in diff
     assert not marker.exists()
+
+
+def test_main_fix_rejects_empty_check_command_at_parse_time_1432(monkeypatch, capsys):
+    """Regression #1432: --check-command "" was falsy in _run_fix_loop,
+    so the verification gate was silently skipped and the loop could
+    exit 0. An explicit empty command must be a parse error (exit 2)
+    before any review/apply work."""
+    called = []
+    monkeypatch.setattr(cli, "_run_fix_loop", lambda args: called.append(args) or 0)
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["--fix", "--check-command", ""])
+    assert excinfo.value.code == 2
+    assert "non-empty" in capsys.readouterr().err
+    assert called == []

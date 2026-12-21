@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Protocol
@@ -62,11 +64,23 @@ class SpendAttemptUnsettled(RuntimeError):
         recoverable: bool = True,
         status_code: int | None = None,
         not_sent_proof: str | None = None,
+        retry_after_s: float | None = None,
     ):
         super().__init__(message)
         self.recoverable = recoverable
         self.status_code = status_code
         self.not_sent_proof = not_sent_proof
+        # #718: provider Retry-After hint (seconds), surfaced so the
+        # budgeted retry loop can wait out an explicit rate-limit
+        # window instead of firing its blind exponential backoff.
+        if (
+            isinstance(retry_after_s, bool)
+            or not isinstance(retry_after_s, (int, float))
+            or not math.isfinite(retry_after_s)
+            or retry_after_s < 0
+        ):
+            retry_after_s = None
+        self.retry_after_s = float(retry_after_s) if retry_after_s is not None else None
 
 
 class RpcBudgetExceeded(RuntimeError):

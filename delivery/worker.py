@@ -773,6 +773,7 @@ class DeliveryWorker:
         attempt_hold_s: float | None = None,
         takeover_ramp_s: float | None = None,
         app_slug: str | None = None,
+        reconcile: bool = True,
     ):
         budget = self._validate_budget(budget_usd)
         if (
@@ -784,6 +785,8 @@ class DeliveryWorker:
             raise ValueError("max_completion_tokens must be a positive integer")
         if not isinstance(dry_run, bool):
             raise ValueError("dry_run must be a boolean")
+        if not isinstance(reconcile, bool):
+            raise ValueError("reconcile must be a boolean")
         if (
             isinstance(lease_seconds, bool)
             or not isinstance(lease_seconds, (int, float))
@@ -813,6 +816,11 @@ class DeliveryWorker:
         self.budget_usd = budget
         self.max_completion_tokens = max_completion_tokens
         self.dry_run = dry_run
+        # A multi-worker pool runs the expensive open-PR reconcile sweep
+        # on one worker only: duplicate sweeps would multiply GitHub
+        # list calls without enqueueing anything extra (dedupe is in
+        # the store), while every worker still drains commands/claims.
+        self.reconcile_enabled = reconcile
         if attempt_hold_s is not None and (
             isinstance(attempt_hold_s, bool)
             or not isinstance(attempt_hold_s, (int, float))
@@ -940,8 +948,9 @@ class DeliveryWorker:
         # #1822: a one-shot `--once` tick is "process one job and exit";
         # the reconciliation sweep's throttle is per-process, so every
         # short-lived process would incur a full repo listing/enqueue
-        # pass before its one claim. Only continuous workers sweep.
-        if not once:
+        # pass before its one claim. Only continuous workers sweep, and
+        # in a parallel pool only the primary worker enables it.
+        if not once and self.reconcile_enabled:
             self._maybe_reconcile(current)
         # #1612: the command drain is best-effort like the heartbeat and
         # retention sweeps; a transient store error (e.g. database is
@@ -4354,7 +4363,9 @@ def _parse_dry_run_env() -> bool:
     raise SystemExit(f"REVIEW_DRY_RUN must be true/false, got {raw!r}")
 
 
-def _sleep_poll_slice(worker, poll_seconds: float) -> None:
+def _sleep_poll_slice(
+    worker, poll_seconds: float, stop_event: threading.Event | None = None
+) -> None:
     """Sleep between ticks in heartbeat-fresh slices (#568 review).
 
     The staleness threshold is a fixed 60s but poll intervals up to
@@ -4365,9 +4376,12 @@ def _sleep_poll_slice(worker, poll_seconds: float) -> None:
     (test fakes) simply sleep. KeyboardInterrupt propagates."""
     refresh = getattr(worker, "_record_heartbeat", None)
     remaining = poll_seconds
-    while remaining > 0:
+    while remaining > 0 and (stop_event is None or not stop_event.is_set()):
         step = min(remaining, _HEARTBEAT_REFRESH_S)
-        time.sleep(step)
+        if stop_event is None:
+            time.sleep(step)
+        elif stop_event.wait(step):
+            return
         remaining -= step
         if refresh is not None:
             # run_worker_loop ticks under run_once's default worker_id.
@@ -4375,7 +4389,11 @@ def _sleep_poll_slice(worker, poll_seconds: float) -> None:
 
 
 def run_worker_loop(
-    worker, *, once: bool = False, poll_seconds: float = 5.0
+    worker,
+    *,
+    once: bool = False,
+    poll_seconds: float = 5.0,
+    stop_event: threading.Event | None = None,
 ) -> dict | None:
     """Run a queue worker continuously, or process exactly one item."""
     if not isinstance(once, bool):
@@ -4386,7 +4404,7 @@ def run_worker_loop(
         or not _poll_seconds_plausible(poll_seconds)
     ):
         raise ValueError("poll_seconds must be finite, positive, and <= 3600")
-    while True:
+    while stop_event is None or not stop_event.is_set():
         try:
             result = worker.run_once(once=True) if once else worker.run_once()
         except sqlite3.Error as exc:
@@ -4395,7 +4413,7 @@ def run_worker_loop(
             logger.warning("worker tick skipped (%s)", exc)
             if once:
                 return None
-            _sleep_poll_slice(worker, poll_seconds)
+            _sleep_poll_slice(worker, poll_seconds, stop_event)
             continue
         if result is None:
             logger.debug("delivery queue empty")
@@ -4415,7 +4433,93 @@ def run_worker_loop(
             "post_uncertain",
             "post_claim_unavailable",
         }:
-            _sleep_poll_slice(worker, poll_seconds)
+            _sleep_poll_slice(worker, poll_seconds, stop_event)
+    return None
+
+
+def run_worker_pool(
+    workers,
+    *,
+    once: bool = False,
+    poll_seconds: float = 5.0,
+) -> None:
+    """Run several single-job workers concurrently, one loop per worker.
+
+    Each thread owns a distinct DeliveryWorker instance because the
+    worker keeps per-tick handles (attempt gate, follow-up queue, lease
+    renewal) on ``self``; the shared DeliveryStore uses short-lived
+    SQLite connections and atomic claims, and the GitHub client guards
+    its token cache with locks. One thread per worker lets reviews run
+    truly in parallel instead of serialising the whole queue behind a
+    single claim/review/post tick.
+    """
+    workers = list(workers)
+    if not workers:
+        raise ValueError("workers must not be empty")
+    if len(workers) == 1:
+        return run_worker_loop(workers[0], once=once, poll_seconds=poll_seconds)
+    stop_event = threading.Event()
+    errors: list[BaseException] = []
+    errors_lock = threading.Lock()
+
+    def run_one(worker) -> None:
+        try:
+            run_worker_loop(
+                worker,
+                once=once,
+                poll_seconds=poll_seconds,
+                stop_event=stop_event,
+            )
+        except KeyboardInterrupt:
+            stop_event.set()
+        except BaseException as exc:  # noqa: BLE001 — re-raised on the caller
+            with errors_lock:
+                errors.append(exc)
+            stop_event.set()
+
+    threads = [
+        threading.Thread(target=run_one, args=(worker,), daemon=True)
+        for worker in workers
+    ]
+    for thread in threads:
+        thread.start()
+    try:
+        while True:
+            alive = [thread for thread in threads if thread.is_alive()]
+            if not alive:
+                break
+            alive[0].join(timeout=0.2)
+    except KeyboardInterrupt:
+        stop_event.set()
+        raise
+    if errors:
+        raise errors[0]
+
+
+def _resolve_worker_concurrency(cli_value, env_value) -> int:
+    """Parse --concurrency / REVIEW_WORKER_CONCURRENCY fail-closed."""
+    raw = env_value if cli_value is None else cli_value
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return 1
+    if isinstance(raw, bool):
+        raise SystemExit("worker concurrency must be an integer between 1 and 64")
+    if isinstance(raw, int):
+        value = raw
+    else:
+        text = str(raw).strip()
+        if not re.fullmatch(r"[0-9]+", text):
+            raise SystemExit(
+                f"worker concurrency must be an integer between 1 and 64, got {raw!r}"
+            )
+        # Strip leading zeros before int() so an absurdly long env value
+        # cannot raise ValueError from Python's int-string digit limit.
+        digits = text.lstrip("0") or "0"
+        value = int(digits) if len(digits) <= 2 else 65
+    if value < 1 or value > 64:
+        raise SystemExit(
+            f"worker concurrency must be an integer between 1 and 64, got {value}"
+        )
+    return value
 
 
 def main(argv=None) -> int:
@@ -4432,10 +4536,22 @@ def main(argv=None) -> int:
         default=5.0,
         help="sleep interval when the queue is empty or deferred",
     )
+    parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=None,
+        help="parallel review workers in this process (default: "
+        "REVIEW_WORKER_CONCURRENCY or 1; max 64)",
+    )
     args = parser.parse_args(argv)
     if not _poll_seconds_plausible(args.poll_seconds):
         parser.error("--poll-seconds must be finite, positive, and <= 3600")
     load_dotenv()
+    concurrency = _resolve_worker_concurrency(
+        args.concurrency, os.environ.get("REVIEW_WORKER_CONCURRENCY")
+    )
+    if args.once and concurrency != 1:
+        raise SystemExit("--once cannot be combined with worker concurrency > 1")
     configure_logging(
         log_to=log_file("worker")
     )  # without this every worker INFO log is dropped (#386); after dotenv so REVIEW_DELIVERY_DB from .env anchors the log dir
@@ -4498,10 +4614,7 @@ def main(argv=None) -> int:
     comment_body = os.environ.get(
         "REVIEW_COMMENT_BODY", "Pascal at your service 🐶\n\n"
     )
-    worker = DeliveryWorker(
-        store,
-        app,
-        settings,
+    worker_kwargs = dict(
         budget_usd=budget_usd,
         max_completion_tokens=max_tokens,
         dry_run=dry_run,
@@ -4509,8 +4622,26 @@ def main(argv=None) -> int:
         comment_body=comment_body,
         retention_days=retention_days,
     )
+    if concurrency == 1:
+        worker = DeliveryWorker(store, app, settings, **worker_kwargs)
+        try:
+            run_worker_loop(worker, once=args.once, poll_seconds=args.poll_seconds)
+        except KeyboardInterrupt:
+            logger.info("delivery worker stopped")
+        return 0
+    workers = [
+        DeliveryWorker(
+            store,
+            app,
+            settings,
+            reconcile=(index == 0),
+            **worker_kwargs,
+        )
+        for index in range(concurrency)
+    ]
+    logger.info("delivery worker pool starting concurrency=%d", concurrency)
     try:
-        run_worker_loop(worker, once=args.once, poll_seconds=args.poll_seconds)
+        run_worker_pool(workers, once=args.once, poll_seconds=args.poll_seconds)
     except KeyboardInterrupt:
         logger.info("delivery worker stopped")
     return 0

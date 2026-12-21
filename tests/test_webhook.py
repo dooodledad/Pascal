@@ -932,3 +932,27 @@ def test_comment_user_without_login_is_ignored_1442(tmp_path):
         {"status": "command_queued"},
     )
     assert [c["actor"] for c in store.pending_commands()] == ["alice"]
+
+
+def test_hyphen_glued_verb_suffix_is_ignored_1444(tmp_path):
+    """Regression #1444: a hyphen after the verb is not a separator —
+    `review-foo` spent a paid review and `explain-1` lost its number.
+    Word-char and hyphen-glued suffixes must not match a command."""
+    for text in (
+        "@pascal review-foo",
+        "@pascal review-2",
+        "@pascal explain-1",
+        "@pascal explain-x",
+    ):
+        assert parse_pascal_command(text) is None, text
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    headers, raw = _request(
+        _comment_payload(body="@pascal review-foo"),
+        delivery="hyphen-glued",
+        event="issue_comment",
+    )
+    assert handle_webhook(headers, raw, SECRET, store) == (202, {"status": "ignored"})
+    assert store.pending_commands() == []
+    # Controls: punctuation/space boundaries still parse.
+    assert parse_pascal_command("@pascal review, now") == ("review", None)
+    assert parse_pascal_command("@pascal explain 1") == ("explain", "1")

@@ -200,9 +200,19 @@ def _claim_path(key: str) -> Path:
 
 def _read_claim(key: str) -> dict | None:
     try:
-        return json.loads(_claim_path(key).read_text())
-    except (OSError, ValueError):
+        data = json.loads(_claim_path(key).read_text())
+    except (OSError, ValueError, RecursionError):
+        # #688: deeply nested JSON raises RecursionError (not ValueError);
+        # treat it as an unreadable claim so call() stands down instead of
+        # raising a raw RecursionError that escapes the BatchError contract.
         return None
+    # #688 residual: a claim file must hold a JSON object. A parser that
+    # accepts depth 5000 (newer CPython C decoders do) returns the nested
+    # array instead of raising, and any other non-object body parses
+    # cleanly too — either would reach claim.get(...) in call() and
+    # escape the BatchError contract as an AttributeError. reconcile()
+    # already skips non-dict claims; match it here.
+    return data if isinstance(data, dict) else None
 
 
 def _describe(value: object) -> str:
@@ -687,7 +697,9 @@ def reconcile(base_url: str, api_key: str) -> list[str]:
     for p in sorted(ledger.glob("*.json")):
         try:
             claim = json.loads(p.read_text())
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
+            # #688: one deeply nested claim file used to abort every
+            # reconcile pass with RecursionError before later claims ran.
             continue
         if not isinstance(claim, dict):
             continue

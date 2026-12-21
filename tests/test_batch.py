@@ -834,6 +834,57 @@ def test_reconcile_files_clears_and_leaves_open(tmp_path, monkeypatch):
     assert len(fake.calls) == 3  # unresolved claim: no GET
 
 
+def test_deeply_nested_claim_does_not_break_reconcile_688(tmp_path, monkeypatch):
+    """Regression #688: json.loads of a deeply nested claim raises
+    RecursionError, which reconcile only caught as ValueError — one poison
+    file aborted every pass before later claims could be filed."""
+    monkeypatch.chdir(tmp_path)
+    d = tmp_path / "data" / "batch"
+    d.mkdir(parents=True, exist_ok=True)
+    # Sorted first: with the bug it aborts before zzz is reached.
+    (d / "aaa.json").write_text("[" * 5000 + "]" * 5000)
+    _claim_file(tmp_path, KEY, "b-zzz")
+    fake = _install(monkeypatch, [_completed(KEY, "answer-zzz")])
+    assert batch.reconcile(OR, "k") == [KEY]
+    assert cache.read(KEY) == "answer-zzz"
+    assert len(fake.calls) == 1
+
+
+def test_deeply_nested_claim_does_not_escape_batch_call_688(tmp_path, monkeypatch):
+    """Regression #688: a deeply nested claim made _read_claim raise
+    RecursionError out of batch.call() instead of treating the claim as
+    unreadable. The unreadable file still blocks a new claim (the O_EXCL
+    invariant), so call() must stand down with the documented BatchError,
+    never a raw RecursionError, and never submit."""
+    monkeypatch.chdir(tmp_path)
+    path = batch._claim_path(KEY)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("[" * 5000 + "]" * 5000)
+    fake = _install(monkeypatch, [])
+    assert batch._read_claim(KEY) is None
+    with pytest.raises(batch.BatchError):
+        batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
+    assert fake.calls == []
+
+
+def test_non_dict_claim_json_is_unreadable_688(tmp_path, monkeypatch):
+    """Regression #688 residual: a claim file holding valid JSON that is
+    not an object (a deep array a newer CPython parses instead of raising
+    RecursionError, or any list/string/number) must read as unreadable so
+    call() stands down with BatchError instead of AttributeError."""
+    monkeypatch.chdir(tmp_path)
+    path = batch._claim_path(KEY)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    for body in ("[]", "[1, 2]", '"x"', "3"):
+        path.write_text(body)
+        assert batch._read_claim(KEY) is None, body
+    fake = _install(monkeypatch, [])
+    path.write_text('["not", "an", "object"]')
+    with pytest.raises(batch.BatchError):
+        batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
+    assert fake.calls == []
+
+
 def test_reconcile_ignores_tmp_orphans(tmp_path, monkeypatch):
     """Regression #1918: _record's temp name is <key>.tmp, so reconcile's
     *.json scan never sees it (and the old p.suffix == ".tmp" guard was

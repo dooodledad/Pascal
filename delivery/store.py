@@ -552,9 +552,15 @@ CREATE TABLE IF NOT EXISTS review_jobs (
     -- the spawn time; a retired incarnation keeps the time it was
     -- superseded. Rows with a value live outside the per-head unique
     -- tuple, so a spawn can never collide with the row it replaces.
-    received_at     REAL,
-    UNIQUE (repo, number, head_sha, prompt_version, pass_mode)
+    received_at     REAL
 );
+-- #2272: the per-head uniqueness is the #2101 PARTIAL index (delivery
+-- rows only), created here so a fresh database never enters the
+-- #2101 rebuild migration. Spawn rows carry received_at and live
+-- outside the tuple; delivery rows (received_at IS NULL) still dedupe.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_review_jobs_head
+    ON review_jobs(repo, number, head_sha, prompt_version, pass_mode)
+    WHERE received_at IS NULL;
 CREATE TABLE IF NOT EXISTS webhook_deliveries (
     delivery_id    TEXT PRIMARY KEY,
     payload_sha256 TEXT NOT NULL,
@@ -568,6 +574,11 @@ CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_received
     ON webhook_deliveries(received_at);
 CREATE INDEX IF NOT EXISTS idx_review_jobs_claim
     ON review_jobs(state, lease_until, created_at);
+-- #773: the queued candidate is claimed oldest-first without temp-sorting
+-- the whole backlog; this covering-order index turns ORDER BY created_at,
+-- job_id LIMIT 1 into one ordered seek. IF NOT EXISTS migrates old DBs.
+CREATE INDEX IF NOT EXISTS idx_review_jobs_queued_order
+    ON review_jobs(state, created_at, job_id);
 -- known_repos() aggregates MAX(updated_at) per (repo, installation_id)
 -- every sweep (#1793): a covering index lets that GROUP BY stream
 -- without scanning the whole ledger or building a temp B-tree.
@@ -671,6 +682,52 @@ CREATE TABLE IF NOT EXISTS worker_heartbeats (
 """
 
 
+_CLAIM_COLS = (
+    "job_id, repo, number, head_sha, installation_id, "
+    "prompt_version, pass_mode, attempt_count, allow_draft, created_at"
+)
+_CLAIM_RAMP_FILTER = (
+    " AND (received_at IS NULL OR received_at <= ? "
+    "OR job_id IN (SELECT value FROM json_each(?)))"
+)
+
+
+def _claim_queued_sql(ignore_takeover_ramp: bool) -> str:
+    """Oldest queued candidate query (#773).
+
+    Per-branch LIMIT 1 keeps the queued scan a single ordered index seek
+    (idx_review_jobs_queued_order) instead of temp-sorting the entire
+    backlog under BEGIN IMMEDIATE; claim_next compares this candidate
+    with the expired-processing candidate to preserve global oldest-first.
+    """
+    sql = f"SELECT {_CLAIM_COLS} FROM review_jobs WHERE state = 'queued'"
+    if not ignore_takeover_ramp:
+        sql += _CLAIM_RAMP_FILTER
+    return sql + " ORDER BY created_at, job_id LIMIT 1"
+
+
+def _claim_expired_sql(ignore_takeover_ramp: bool) -> str:
+    """Oldest expired-processing candidate query (#773)."""
+    sql = (
+        f"SELECT {_CLAIM_COLS} FROM review_jobs "
+        "WHERE state = 'processing' AND lease_until <= ?"
+    )
+    if not ignore_takeover_ramp:
+        sql += _CLAIM_RAMP_FILTER
+    return sql + " ORDER BY created_at, job_id LIMIT 1"
+
+
+def _older_claim_row(queued_row, expired_row):
+    """Pick the oldest candidate by (created_at, job_id) (#773)."""
+    if queued_row is None:
+        return expired_row
+    if expired_row is None:
+        return queued_row
+    if (expired_row[9], expired_row[0]) < (queued_row[9], queued_row[0]):
+        return expired_row
+    return queued_row
+
+
 def _set_wal_mode(conn: sqlite3.Connection, *, timeout_s: float = 10.0) -> None:
     deadline = time.monotonic() + timeout_s
     while True:
@@ -765,6 +822,21 @@ def _rescue_indexed_columns(conn: sqlite3.Connection) -> None:
     columns = {row[1] for row in conn.execute("PRAGMA table_info(pascal_commands)")}
     if columns and "processed_at" not in columns:
         conn.execute("ALTER TABLE pascal_commands ADD COLUMN processed_at REAL")
+    # #2272: _SCHEMA's partial per-head index over (repo, number,
+    # head_sha, prompt_version, pass_mode) references these columns;
+    # add any legacy-missing ones before the schema runs. SQLite fills
+    # existing rows with the DEFAULT when adding a NOT NULL column, so
+    # pass_mode='single' (matching the #969 ALTER) cannot fail on a
+    # populated legacy table; received_at stays NULL for legacy
+    # live-incarnation rows.
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(review_jobs)")}
+    if columns and "pass_mode" not in columns:
+        conn.execute(
+            "ALTER TABLE review_jobs "
+            "ADD COLUMN pass_mode TEXT NOT NULL DEFAULT 'single'"
+        )
+    if columns and "received_at" not in columns:
+        conn.execute("ALTER TABLE review_jobs ADD COLUMN received_at REAL")
 
 
 def _marker_text(marker) -> str:
@@ -1703,11 +1775,24 @@ class DeliveryStore:
         # per-head dedup guarantee moves to idx_review_jobs_head.
         with closing(self._connect()) as conn:
             columns = [row[1] for row in conn.execute("PRAGMA table_info(review_jobs)")]
-            has_partial = any(
-                row[1] == "idx_review_jobs_head"
-                for row in conn.execute("PRAGMA index_list(review_jobs)")
+            index_rows = list(conn.execute("PRAGMA index_list(review_jobs)"))
+            has_partial = any(row[1] == "idx_review_jobs_head" for row in index_rows)
+            # #2272: _SCHEMA creates the partial index before this
+            # migration runs, so its presence alone no longer proves the
+            # table was rebuilt. A legacy table-level 5-col UNIQUE still
+            # blocks spawn rows and must be rebuilt away.
+            has_table_unique = any(
+                row[3] == "u"
+                and [
+                    r[0]
+                    for r in conn.execute(
+                        "SELECT name FROM pragma_index_info(?)", (row[1],)
+                    )
+                ]
+                == ["repo", "number", "head_sha", "prompt_version", "pass_mode"]
+                for row in index_rows
             )
-            if columns and not has_partial:
+            if columns and (not has_partial or has_table_unique):
                 # The 5-col UNIQUE predicates below are replaced by the
                 # partial index, so none of them may be replayed.
                 index_sql = [
@@ -2775,34 +2860,30 @@ class DeliveryStore:
         try:
             conn.execute("BEGIN IMMEDIATE")
             while True:
+                # #773: fetch one candidate per branch (queued via the
+                # ordered index, expired-processing via the lease index)
+                # and pick the older in Python. The single OR query used
+                # to temp-sort the entire queued backlog on every claim
+                # (43ms @100k queued) while holding BEGIN IMMEDIATE.
                 if ignore_takeover_ramp:
-                    row = conn.execute(
-                        "SELECT job_id, repo, number, head_sha, installation_id, "
-                        "prompt_version, pass_mode, attempt_count, allow_draft "
-                        "FROM review_jobs WHERE state = 'queued' OR "
-                        "(state = 'processing' AND lease_until <= ?) "
-                        "ORDER BY created_at, job_id LIMIT 1",
-                        (current,),
+                    queued_row = conn.execute(_claim_queued_sql(True)).fetchone()
+                    expired_row = conn.execute(
+                        _claim_expired_sql(True), (current,)
                     ).fetchone()
                 else:
-                    row = conn.execute(
-                        "SELECT job_id, repo, number, head_sha, installation_id, "
-                        "prompt_version, pass_mode, attempt_count, allow_draft "
-                        "FROM review_jobs WHERE (state = 'queued' OR "
-                        "(state = 'processing' AND lease_until <= ?)) "
-                        "AND (received_at IS NULL OR received_at <= ? "
-                        "OR job_id IN (SELECT value FROM json_each(?))) "
-                        "ORDER BY created_at, job_id LIMIT 1",
-                        (
-                            current,
-                            current
-                            if takeover_not_before is None
-                            else takeover_not_before,
-                            # The head's own takeover rows never wait
-                            # for their ramp.
-                            json.dumps(sorted(ignore_takeover_ramp_rows or [])),
-                        ),
+                    ramp_cutoff = (
+                        current if takeover_not_before is None else takeover_not_before
+                    )
+                    # The head's own takeover rows never wait for their ramp.
+                    ramp_rows = json.dumps(sorted(ignore_takeover_ramp_rows or []))
+                    queued_row = conn.execute(
+                        _claim_queued_sql(False), (ramp_cutoff, ramp_rows)
                     ).fetchone()
+                    expired_row = conn.execute(
+                        _claim_expired_sql(False),
+                        (current, ramp_cutoff, ramp_rows),
+                    ).fetchone()
+                row = _older_claim_row(queued_row, expired_row)
                 if row is None:
                     conn.commit()
                     return None
@@ -3815,8 +3896,13 @@ class DeliveryStore:
 
     def spend_cap_state(self, cap_id: str) -> dict[str, str | bool]:
         """Summarize charges and outstanding reservations across a shared cap."""
-        if not isinstance(cap_id, str):
-            raise KeyError(f"unknown shared spend cap {cap_id!r}")
+        # #677: same cap-id validator as register_spend_cap/close_spend_cap
+        # so a bad id raises ValueError uniformly instead of a raw sqlite
+        # binding error or an inconsistent KeyError.
+        if not isinstance(cap_id, str) or not cap_id.strip() or len(cap_id) > 128:
+            raise ValueError(
+                "spend cap id must be a non-empty string of at most 128 chars"
+            )
         conn = self._connect()
         try:
             cap = conn.execute(
@@ -5063,7 +5149,23 @@ class DeliveryStore:
                     amount = Decimal(actual)
                 except InvalidOperation:
                     continue
-                if not amount.is_finite() or amount < 0:
+                if (
+                    not amount.is_finite()
+                    or amount.is_signed()
+                    or amount >= _MAX_SANE_STORED_USD
+                ):
+                    continue
+                # #1462: require canonical writer text (_money_text output,
+                # a pure `format(value, "f")` with no quantisation — so
+                # `0.00`/`0.20` round-trip exactly; Pascal #1462 review)
+                # so exponent/plus/leading-dot/zero-padded spellings
+                # (1e2, +1.50, .5, 00.50) never silently skew settled totals.
+                # Bound the exponent BEFORE formatting (Pascal review):
+                # _money_text expands the full fixed-point form, so a
+                # finite, unsigned '1e-999999999' below _MAX_SANE_STORED_USD
+                # would materialise a ~1GB string here before the equality
+                # check rejected it.
+                if amount.adjusted() < -1000 or _money_text(amount) != actual:
                     continue
                 total_cost += amount
                 if repo_name in repos:

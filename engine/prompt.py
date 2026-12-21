@@ -1541,6 +1541,20 @@ Output ONLY a JSON array — no prose, no markdown fences:
 
 # ── Prompt builders ───────────────────────────────────────────────────────────
 
+# Prompt-boundary cap for the per-file `path` identity string (#1661):
+# siblings (memory path, contract source, rule paths) all cap identity
+# strings at 500 bytes, but the file path was emitted verbatim for every
+# file — at the 3000-file bound, path length alone could dwarf the whole
+# patch budget. An over-cap path is dropped (not truncated: truncation
+# breaks finding anchoring), mirroring _contracts_payload's drop-invalid
+# validation.
+MAX_PAYLOAD_PATH_CHARS = 500
+# Aggregate path-byte budget for one payload (#1661): even under the
+# per-path cap, 3000 deep-monorepo paths (~200 chars each) would add
+# ~620KB to every prompt. Once the budget is spent later entries are
+# dropped (never truncated) so paths can never dwarf the patch budget.
+MAX_TOTAL_PATH_CHARS = 60_000
+
 
 def _payload_entry(file: object) -> dict | None:
     """One file as the payload holds it, or None when it is not usable.
@@ -1567,6 +1581,10 @@ def _payload_entry(file: object) -> dict | None:
 
     path = file_path_key(file)
     if path is None:
+        return None
+    if _utf8_len(path) > MAX_PAYLOAD_PATH_CHARS:
+        # #1661: drop over-cap paths instead of letting them blow the
+        # prompt budget (truncating would break finding anchoring).
         return None
     return {
         "path": path,
@@ -1599,6 +1617,20 @@ def build_payload_files(
         return []
     entries = [_payload_entry(f) for f in files]
     with_patch = [e for e in entries if e is not None and e["patch"]]
+    entries = [_payload_entry(f) for f in files or []]
+    kept_entries: list[dict] = []
+    path_total = 0
+    for entry in entries:
+        # #2502 finding: patchless entries never reach the payload, so they
+        # must not consume the aggregate path budget and starve patched files.
+        if entry is None or not entry["patch"]:
+            continue
+        cost = _utf8_len(entry["path"])
+        if path_total + cost > MAX_TOTAL_PATH_CHARS:
+            continue
+        path_total += cost
+        kept_entries.append(entry)
+    with_patch = [e for e in kept_entries if e["patch"]]
     with_context = [e for e in with_patch if e["context"]]
     _line_caps, _ctx_char_caps, _ctx_texts = _context_allocation_with_texts(
         with_context, context_char_budget, line_budget=context_line_budget

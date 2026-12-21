@@ -202,6 +202,121 @@ def _install_failing_openai(monkeypatch, store, fail_n):
     monkeypatch.setitem(sys.modules, "openai", fake_openai)
 
 
+def test_legacy_retry_honors_retry_after_718(tmp_path, monkeypatch):
+    """Regression #718: the legacy retry loop slept a blind exponential
+    backoff and ignored the provider's Retry-After: 60, re-sending
+    billed calls inside the rate-limit window."""
+    monkeypatch.chdir(tmp_path)
+    sleeps: list[float] = []
+    monkeypatch.setattr(client_mod.time, "sleep", lambda s: sleeps.append(s))
+    monkeypatch.setattr(client_mod.random, "random", lambda: 0.0)
+
+    class RateLimited(RuntimeError):
+        def __init__(self):
+            self.response = types.SimpleNamespace(headers={"Retry-After": "60"})
+
+    calls = {"n": 0}
+
+    class RateLimitedCompletions:
+        def create(self, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RateLimited()
+            return types.SimpleNamespace(
+                choices=[
+                    types.SimpleNamespace(message=types.SimpleNamespace(content="[]"))
+                ]
+            )
+
+    fake_openai = types.ModuleType("openai")
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            self.chat = types.SimpleNamespace(completions=RateLimitedCompletions())
+
+        def close(self):
+            pass
+
+    fake_openai.OpenAI = FakeClient
+    monkeypatch.setitem(sys.modules, "openai", fake_openai)
+    out = client_mod.chat([{"role": "user", "content": "hi"}], _settings(), "v1")
+    assert out == "[]"
+    assert len(sleeps) == 1
+    assert sleeps[0] >= 60.0
+
+
+def test_retry_after_seconds_parser_718():
+    """#718: parse delta seconds, HTTP-date, response.headers, and clamp
+    the hint to the bounded cap; invalid values return None."""
+    import datetime
+    from email.utils import format_datetime
+
+    assert (
+        client_mod._retry_after_seconds(
+            types.SimpleNamespace(headers={"Retry-After": "60"})
+        )
+        == 60.0
+    )
+    assert (
+        client_mod._retry_after_seconds(
+            types.SimpleNamespace(headers={"retry-after": "5"})
+        )
+        == 5.0
+    )
+    assert (
+        client_mod._retry_after_seconds(
+            types.SimpleNamespace(
+                response=types.SimpleNamespace(headers={"Retry-After": "9999"})
+            )
+        )
+        == client_mod._MAX_RETRY_AFTER_S
+    )
+    when = datetime.datetime(2026, 1, 1, 0, 1, 0, tzinfo=datetime.timezone.utc)
+    header = format_datetime(when, usegmt=True)
+    assert (
+        client_mod._retry_after_seconds(
+            types.SimpleNamespace(headers={"Retry-After": header}),
+            now=when.timestamp() - 30,
+        )
+        == 30.0
+    )
+    assert (
+        client_mod._retry_after_seconds(
+            types.SimpleNamespace(headers={"Retry-After": "soon"})
+        )
+        is None
+    )
+    # #718 review: a non-None but empty error.headers must not hide the
+    # hint carried on error.response.headers.
+    assert (
+        client_mod._retry_after_seconds(
+            types.SimpleNamespace(
+                headers={},
+                response=types.SimpleNamespace(headers={"Retry-After": "7"}),
+            )
+        )
+        == 7.0
+    )
+    assert (
+        client_mod._retry_after_seconds(
+            types.SimpleNamespace(
+                headers={"X-Other": "1"},
+                response=types.SimpleNamespace(headers={"X-RateLimit-Reset": "1060"}),
+            ),
+            now=1000.0,
+        )
+        == 60.0
+    )
+    assert client_mod._retry_after_seconds(RuntimeError("boom")) is None
+    assert (
+        client_mod._retry_after_seconds(
+            types.SimpleNamespace(headers={"X-RateLimit-Reset": "1060"}),
+            now=1000.0,
+        )
+        == 60.0
+    )
+
+
 def test_route_failure_falls_through_to_next_route(tmp_path, monkeypatch):
     """A dead primary must not kill the run: the next route answers and the
     answer is cached under ITS model, never the dead primary's."""

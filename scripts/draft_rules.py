@@ -73,6 +73,13 @@ def draft_rule_text(cluster: dict) -> str:
 
 @quiet_broken_pipe
 def main(argv: list[str] | None = None) -> int:
+    # #1487: a Unicode --out-dir path must not crash the per-file print
+    # under an ascii stdout locale after earlier drafts were written;
+    # guarded for streams without reconfigure() (pytest capsys).
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except (AttributeError, ValueError):
+        pass
     parser = argparse.ArgumentParser(
         prog="draft_rules",
         description="Generate DRAFT review rules from posted-finding history.",
