@@ -720,7 +720,15 @@ def to_comment(d: dict) -> Comment | None:
         # newlines/CRs break that contract, the local --fix applier
         # silently skips them, and they post as mangled multi-line
         # blocks, so drop them here alongside fence injection.
-        if "```" in suggestion or "\n" in suggestion or "\r" in suggestion:
+        # Whitespace-only replacements (#1633, #2629) are dropped at the
+        # trust boundary too: the emitter skips them (#1522), so keeping
+        # one alive with blank title/body would emit a bare header.
+        if (
+            "```" in suggestion
+            or "\n" in suggestion
+            or "\r" in suggestion
+            or not suggestion.strip()
+        ):
             suggestion = ""
 
     # Present-but-non-str text fields degrade like ``suggestion``

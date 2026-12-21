@@ -2847,3 +2847,37 @@ def test_to_comment_drops_multiline_suggestions_298(suggestion):
         }
     )
     assert ok is not None and ok.suggestion == "    return x"
+
+
+def test_to_comment_drops_blank_finding_with_whitespace_suggestion_2629():
+    """Regression #2629: a whitespace-only suggestion must not keep a
+    blank title/body finding alive to post a bare header."""
+    dropped = reviewer.to_comment(
+        {
+            "path": "a.py",
+            "line": 1,
+            "severity": "blocker",
+            "category": "correctness",
+            "title": "",
+            "body": "",
+            "confidence": 0.99,
+            "suggestion": "   \t  ",
+        }
+    )
+    assert dropped is None
+
+    # Non-blank indented suggestion preserves its leading indentation.
+    kept = reviewer.to_comment(
+        {
+            "path": "a.py",
+            "line": 1,
+            "severity": "major",
+            "category": "correctness",
+            "title": "Fix indent",
+            "body": "",
+            "confidence": 0.9,
+            "suggestion": "\n    return x\n",
+        }
+    )
+    assert kept is not None
+    assert kept.suggestion == "    return x"
