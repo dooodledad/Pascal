@@ -2597,3 +2597,35 @@ def test_search_code_validates_repo_qualifier_306(tmp_path, monkeypatch):
     q = parse_qs(urlsplit(seen[0]).query)["q"][0]
     assert q == "sym repo:Own_er/re.po-name"
     assert seen[0].startswith("/search/code?")
+
+
+def test_list_pull_files_invalid_filename_on_counted_change_is_omitted_1359(
+    tmp_path, monkeypatch
+):
+    """Regression #1359: a counted change with a non-str/missing filename
+    was passed through and normalized to "", then dropped downstream —
+    a silently unreviewed change. It must fail closed like a withheld
+    patch, while zero-count entries still normalize to "" unmarked."""
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    monkeypatch.setattr(app, "_api_text", _raise_no_diff)
+    malformed = [
+        {"filename": 123, "additions": 1, "deletions": 0, "patch": "@@ -0,0 +1 @@\n+x"},
+        {"additions": 2, "deletions": 0, "patch": "@@ -0,0 +1 @@\n+x"},
+        {"filename": "", "additions": 0, "deletions": 1, "patch": "@@ -1 +0,0 @@\n-x"},
+    ]
+    monkeypatch.setattr(app, "_api_json", lambda *a, **k: [dict(f) for f in malformed])
+    out = app.list_pull_files("owner/repo", 17, 3)
+    assert len(out) == 3, out
+    for row in out:
+        assert row["filename"] == ""
+        assert row.get("patch_omitted") is True
+    # Zero-count malformed filename stays unmarked (existing contract).
+    monkeypatch.setattr(
+        app,
+        "_api_json",
+        lambda *a, **k: [
+            {"filename": 42, "patch": None, "additions": 0, "deletions": 0}
+        ],
+    )
+    assert app.list_pull_files("owner/repo", 17, 3) == [{"filename": "", "patch": ""}]
