@@ -2180,3 +2180,13 @@ def test_category_thresholds_empty_json_array_warns_non_object_2518(
         monkeypatch.setenv("REVIEW_CATEGORY_THRESHOLDS", '{"style": 0.5, "style": 0.3}')
         assert _parse_category_thresholds() == {"style": 0.5}
         assert caplog.records == []
+
+
+def test_env_positive_int_rejects_over_digit_limit_with_named_error(monkeypatch):
+    """Regression #2504: >4300-digit decimal strings must raise the named
+    env-var ValueError rather than CPython's raw digit-limit message."""
+    from engine.config import _env_positive_int
+
+    monkeypatch.setenv("X_LIMIT", "9" * 4301)
+    with pytest.raises(ValueError, match=r"^X_LIMIT must be a positive integer, got "):
+        _env_positive_int("X_LIMIT", 5)

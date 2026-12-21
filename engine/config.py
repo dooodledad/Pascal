@@ -276,7 +276,12 @@ def _env_positive_int(name: str, default: int) -> int:
     # configured count.
     if not (stripped.isascii() and stripped.isdecimal()):
         raise ValueError(f"{name} must be a positive integer, got {raw!r}")
-    value = int(stripped)
+    try:
+        value = int(stripped)
+    except ValueError as exc:
+        raise ValueError(
+            f"{name} must be a positive integer, got {bounded_repr(raw)}"
+        ) from exc
     if value <= 0:
         raise ValueError(f"{name} must be a positive integer, got {raw!r}")
     return value

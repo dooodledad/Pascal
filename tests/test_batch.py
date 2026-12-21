@@ -1441,3 +1441,44 @@ def test_reconcile_mismatched_claim_is_skipped_without_polling_424(
     assert bad.exists()
     assert cache.read("xyz") is None
     assert fake.calls == []
+
+
+@pytest.mark.parametrize("payload", ["123", "null", '"x"', "[1, 2]"])
+def test_non_dict_claim_raises_batch_error_in_call_172(tmp_path, monkeypatch, payload):
+    """Regression #172: valid JSON that is not an object crashed call()
+    with AttributeError; it must surface as an unresolved-claim BatchError
+    and never resubmit."""
+    monkeypatch.chdir(tmp_path)
+    d = tmp_path / "data" / "batch"
+    d.mkdir(parents=True, exist_ok=True)
+    p = d / f"{KEY}.json"
+    p.write_text(payload)
+    fake = _install(monkeypatch, [])
+    with pytest.raises(batch.BatchError, match="unresolved|corrupt"):
+        batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=1)
+    assert fake.calls == []
+    assert p.read_text() == payload
+
+
+def test_reconcile_skips_non_dict_claim_and_processes_later_claims_172(
+    tmp_path, monkeypatch
+):
+    """Regression #172: a non-dict claim aborted reconcile before later
+    valid claims were processed; it must be skipped."""
+    monkeypatch.chdir(tmp_path)
+    d = tmp_path / "data" / "batch"
+    d.mkdir(parents=True, exist_ok=True)
+    bad_scalar = "a" * 40
+    bad_null = "b" * 40
+    (d / f"{bad_scalar}.json").write_text("123")
+    (d / f"{bad_null}.json").write_text("null")
+    other = "c" * 40
+    _claim_file(tmp_path, other, "b-good")
+    fake = _install(monkeypatch, [_completed(other, "good-answer")])
+
+    assert batch.reconcile(OR, "k") == [other]
+    assert cache.read(other) == "good-answer"
+    assert fake.calls and fake.calls[0][1] == "/batches/b-good"
+    # Corrupt claim files are left untouched.
+    assert (d / f"{bad_scalar}.json").read_text() == "123"
+    assert (d / f"{bad_null}.json").read_text() == "null"

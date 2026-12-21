@@ -175,11 +175,18 @@ def _claim_path(key: str) -> Path:
     return LEDGER_DIR / f"{key}.json"
 
 
-def _read_claim(key: str) -> dict | None:
+# Sentinel for a claim file that parsed as valid JSON but is not an object
+# (#172) — kept distinct from None (missing/unreadable) so call() reports an
+# unresolved-claim BatchError instead of adopting or resubmitting.
+_CORRUPT_CLAIM = object()
+
+
+def _read_claim(key: str) -> dict | object | None:
     try:
-        return json.loads(_claim_path(key).read_text())
+        claim = json.loads(_claim_path(key).read_text())
     except (OSError, ValueError):
         return None
+    return claim if isinstance(claim, dict) else _CORRUPT_CLAIM
 
 
 def _describe(value: object) -> str:
@@ -443,6 +450,15 @@ def call(
     if cached is not None:
         return cached
     claim = _read_claim(custom_id)
+    if claim is _CORRUPT_CLAIM or (claim is not None and not isinstance(claim, dict)):
+        # #172: valid JSON that is not an object (scalar/list/null, partial
+        # or corrupt write) must not crash on .get(); treat it like an
+        # unresolved claim and never resubmit.
+        raise BatchError(
+            f"unresolved batch claim for {custom_id} — the claim file is "
+            f"corrupt (not a JSON object); refusing to resubmit. Delete "
+            f"{_claim_path(custom_id)} to reset if you know it failed."
+        )
     if claim is not None and claim.get("owner") not in (None, owner):
         # #983: a claim made under a different provider pin/base_url
         # must not be adopted — polling it would bill the wrong route.
