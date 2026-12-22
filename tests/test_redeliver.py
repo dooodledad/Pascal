@@ -241,3 +241,128 @@ def test_redeliver_skips_wrong_typed_rows_and_traversal_ids_1433():
     )
     assert redeliver_failed(dup_app) == 1
     assert dup_app.posted == ["10"]
+
+
+def test_redeliver_follows_link_pagination_to_older_failed_deliveries_1530():
+    """Regression #1530: only the newest 100 deliveries were fetched, so
+    older failed deliveries in the same cron interval never resent.
+    Follow the Link rel="next" cursor across pages (bounded)."""
+
+    class PagedResponse(io.BytesIO):
+        def __init__(self, body, headers=None):
+            super().__init__(body)
+            self.headers = headers or {}
+
+    class PagedApp(FakeApp):
+        def __init__(self, pages, total):
+            super().__init__([])
+            self._pages = pages
+            self._total = total
+            self._gets = 0
+
+        def _make_jwt(self):
+            return "jwt"
+
+        def open(self, request, timeout):
+            if request.get_method() == "POST":
+                delivery_id = request.full_url.split("/")[-2]
+                self.posted.append(delivery_id)
+                return PagedResponse(b"{}")
+            page = self._gets
+            self._gets += 1
+            start = self._total - page * 100 - 99
+            end = self._total - page * 100
+            items = [
+                {"id": i, "guid": f"g{i}", "status": "failed"}
+                for i in range(max(start, 1), end + 1)
+            ][::-1]
+            headers = {}
+            if page + 1 < self._pages:
+                headers["Link"] = (
+                    f"<https://api.github.com/app/hook/deliveries"
+                    f'?per_page=100&page={page + 2}>; rel="next", '
+                    f"<https://api.github.com/app/hook/deliveries"
+                    f'?per_page=100&page={self._pages}>; rel="last"'
+                )
+            return PagedResponse(json.dumps(items).encode(), headers)
+
+    app = PagedApp(pages=2, total=150)
+    assert redeliver_failed(app) == 150
+    assert len(app.posted) == 150
+    assert "1" in app.posted and "150" in app.posted
+
+
+def test_redeliver_ignores_off_origin_link_cursor_1530():
+    """Regression #1530 (Pascal review): a hostile/compromised Link
+    header must not make the JWT-bearing listing follow a URL on another
+    host (or cleartext http); the cursor is ignored and only the same-API
+    page is requested."""
+
+    class Resp(io.BytesIO):
+        def __init__(self, body, headers=None):
+            super().__init__(body)
+            self.headers = headers or {}
+
+    class HostileApp(FakeApp):
+        def __init__(self):
+            super().__init__([])
+            self.urls = []
+
+        def _make_jwt(self):
+            return "jwt"
+
+        def open(self, request, timeout):
+            self.urls.append(request.full_url)
+            if request.get_method() == "POST":
+                self.posted.append(request.full_url.split("/")[-2])
+                return Resp(b"{}")
+            return Resp(
+                json.dumps([{"id": 1, "guid": "g1", "status": "failed"}]).encode(),
+                {"Link": '<https://evil.example/steal?page=2>; rel="next"'},
+            )
+
+    app = HostileApp()
+    assert redeliver_failed(app) == 1
+    assert app.urls
+    assert all(url.startswith("https://api.github.com/") for url in app.urls), app.urls
+    assert not any("evil.example" in url for url in app.urls)
+
+
+def test_redeliver_keeps_fetched_deliveries_when_later_page_fails_1530():
+    """Regression #1530 (Pascal review): a transient failure on page 2+
+    must not discard page 1's failed deliveries — they are still resent
+    in this run."""
+
+    class Resp(io.BytesIO):
+        def __init__(self, body, headers=None):
+            super().__init__(body)
+            self.headers = headers or {}
+
+    class SecondPageFailsApp(FakeApp):
+        def __init__(self):
+            super().__init__([])
+            self.gets = 0
+
+        def _make_jwt(self):
+            return "jwt"
+
+        def open(self, request, timeout):
+            if request.get_method() == "POST":
+                self.posted.append(request.full_url.split("/")[-2])
+                return Resp(b"{}")
+            self.gets += 1
+            if self.gets == 1:
+                return Resp(
+                    json.dumps([{"id": 5, "guid": "g5", "status": "failed"}]).encode(),
+                    {
+                        "Link": (
+                            "<https://api.github.com/app/hook/deliveries"
+                            '?per_page=100&page=2>; rel="next"'
+                        )
+                    },
+                )
+            raise OSError("transient network failure on page 2")
+
+    app = SecondPageFailsApp()
+    assert redeliver_failed(app) == 1
+    assert app.posted == ["5"]

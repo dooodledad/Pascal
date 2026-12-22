@@ -94,6 +94,20 @@ def test_finding_clusters_threshold_and_repo_filter(tmp_path):
     assert store.finding_clusters(repo="other/repo", min_occurrences=1) == []
 
 
+def test_finding_clusters_skips_wrong_shape_comments_rows_802(tmp_path):
+    """Regression #802: a valid-JSON result whose comments field (or one
+    entry in it) has the wrong shape must be skipped like a truncated-JSON
+    row, not crash finding_clusters with TypeError/AttributeError.
+    Mutation-verified: deleting either shape guard makes this raise."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _posted_result(store, delivery="d-int", head="a" * 40, comments=123)
+    _posted_result(store, delivery="d-list", head="b" * 40, comments=[123, "x"])
+    _posted_result(store, delivery="d-str", head="c" * 40, comments="nope")
+
+    reader = DeliveryStore(tmp_path / "delivery.sqlite3", read_only=True)
+    assert reader.finding_clusters(repo="owner/repo", min_occurrences=1) == []
+
+
 def test_finding_clusters_parse_multiline_titles(tmp_path):
     """Regression #991: titles spanning lines must cluster; ]/** inside
     the title must not truncate it. (A ] inside the *category* is no
@@ -170,6 +184,36 @@ def test_finding_clusters_rejects_bool_and_negative_lines(tmp_path):
     assert clusters["src/neg.py"]["last_line"] == 7
 
 
+def test_slug_digest_distinguishes_same_title_clusters_647():
+    """Regression #647: same-title clusters in different paths/repos must
+    get distinct draft filenames (the digest suffix is the only
+    differentiator), and the same cluster must slug stably.
+    Mutation-verified: dropping the digest suffix collapses all three
+    filenames to the same name.
+
+    The suffix is 16 hex chars, not the 8 the issue text quotes: #1430
+    widened it (32 bits collided on legal paths/titles), so the regex
+    below pins the current implementation width."""
+    import re
+
+    cluster = {
+        "repo": "owner/repo",
+        "path": "src/a.py",
+        "title": "Missing null check",
+        "severity": "major",
+        "occurrences": 3,
+        "reviews": 2,
+        "last_line": 1,
+    }
+    a = draft_rules._slug(cluster)
+    other_path = draft_rules._slug({**cluster, "path": "src/b.py"})
+    other_repo = draft_rules._slug({**cluster, "repo": "other/repo"})
+
+    assert len({a, other_path, other_repo}) == 3
+    assert draft_rules._slug(dict(cluster)) == a
+    assert re.fullmatch(r"missing-null-check-[0-9a-f]{16}\.md", a)
+
+
 def test_draft_rules_cli_writes_draft_files(tmp_path, capsys):
     db_path = _seed(tmp_path)
     out_dir = tmp_path / "drafts"
@@ -191,6 +235,33 @@ def test_draft_rules_cli_writes_draft_files(tmp_path, capsys):
     assert "severity: major" in text
     assert "Never auto-enabled" in text
     assert str(files[0]) in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("flag", "raw", "message"),
+    [
+        ("--limit", "0", "--limit must be >= 1"),
+        ("--limit", "-1", "--limit must be >= 1"),
+        ("--min-occurrences", "0", "--min-occurrences must be >= 1"),
+        ("--min-occurrences", "-2", "--min-occurrences must be >= 1"),
+    ],
+)
+def test_draft_rules_cli_rejects_nonpositive_bounds_680(
+    tmp_path, capsys, flag, raw, message
+):
+    """Regression #680: --limit < 1 and --min-occurrences < 1 must be
+    parser usage errors (exit 2), not silently write zero drafts and
+    exit 0 with a misleading 'raise --limit' summary if the guards are
+    deleted."""
+    db_path = _seed(tmp_path)
+    out_dir = tmp_path / "drafts"
+    with pytest.raises(SystemExit) as exc:
+        draft_rules.main(["--db", str(db_path), flag, raw, "--out-dir", str(out_dir)])
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert message in err
+    assert "Traceback" not in err
+    assert not out_dir.exists()
 
 
 def test_draft_rules_cli_limit_truncation_is_reported(tmp_path, capsys):
@@ -215,6 +286,19 @@ def test_draft_rules_cli_limit_truncation_is_reported(tmp_path, capsys):
     assert rc == 0
     assert len(list(out_dir.glob("*.md"))) == 1
     assert "more qualifying clusters omitted" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_draft_rules_cli_blank_out_dir_is_parser_error_573(blank, capsys):
+    """Regression #573: an explicitly empty/whitespace --out-dir must be
+    rejected with a parser error, not resolve to Path('.') and write
+    draft files into the CWD. Mutation-verified: dropping the blank
+    check lets it proceed into the ledger-open path instead of exiting
+    2 from argparse."""
+    with pytest.raises(SystemExit) as exc:
+        draft_rules.main(["--db", "unused.sqlite3", "--out-dir", blank])
+    assert exc.value.code == 2
+    assert "--out-dir" in capsys.readouterr().err
 
 
 def test_draft_rules_cli_missing_db_is_clean_error(tmp_path, capsys):
@@ -329,6 +413,42 @@ def test_draft_rules_survive_lone_surrogates(tmp_path):
     assert "bad" in text and "a" in text
 
 
+def test_draft_rules_cli_preserves_existing_hand_edited_draft_unless_force_208(
+    tmp_path, capsys
+):
+    """Regression #208: re-running draft_rules unconditionally overwrote
+    a draft a human had edited. Existing files are skipped by default
+    (with a notice) and only --force overwrites them."""
+    db_path = _seed(tmp_path)
+    out_dir = tmp_path / "drafts"
+    base = [
+        "--db",
+        str(db_path),
+        "--repo",
+        "owner/repo",
+        "--out-dir",
+        str(out_dir),
+    ]
+    assert draft_rules.main(base) == 0
+    files = list(out_dir.glob("*.md"))
+    assert len(files) == 1
+    hand_edited = '--- paths: ["src/a.py"] ---\n# my careful edit\n'
+    files[0].write_text(hand_edited, encoding="utf-8")
+    capsys.readouterr()
+
+    assert draft_rules.main(base) == 0
+    captured = capsys.readouterr()
+    assert files[0].read_text(encoding="utf-8") == hand_edited
+    assert "skipped" in captured.err and "--force" in captured.err
+    assert "wrote 0 draft rule(s)" in captured.err
+
+    assert draft_rules.main(base + ["--force"]) == 0
+    regenerated = files[0].read_text(encoding="utf-8")
+    assert regenerated != hand_edited
+    assert "Never auto-enabled" in regenerated
+    assert "wrote 1 draft rule(s)" in capsys.readouterr().err
+
+
 def test_draft_rules_refuses_same_run_slug_collision_and_uses_long_digest_1430(
     tmp_path, capsys, monkeypatch
 ):
@@ -385,3 +505,30 @@ def test_finding_clusters_tolerates_corrupt_created_at_1387(tmp_path):
     assert len(clusters) == 1
     assert isinstance(clusters[0]["last_seen"], float)
     assert clusters[0]["occurrences"] == 3
+
+
+def test_draft_rules_cli_unicode_output_under_ascii_stdout_1487(tmp_path, monkeypatch):
+    """Regression #1487: printing a Unicode --out-dir path crashed
+    UnicodeEncodeError mid-run under an ascii stdout locale."""
+    import io
+    import sys
+
+    db_path = _seed(tmp_path)
+    out_dir = tmp_path / "café-drafts"
+    buf = io.BytesIO()
+    fake = io.TextIOWrapper(buf, encoding="ascii", errors="strict")
+    monkeypatch.setattr(sys, "stdout", fake)
+    rc = draft_rules.main(
+        [
+            "--db",
+            str(db_path),
+            "--repo",
+            "owner/repo",
+            "--out-dir",
+            str(out_dir),
+        ]
+    )
+    fake.flush()
+    assert rc == 0
+    assert len(list(out_dir.glob("*.md"))) == 1
+    assert "café-drafts" in buf.getvalue().decode("utf-8")

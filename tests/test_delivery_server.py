@@ -226,6 +226,44 @@ def test_dashboard_backup_model_persists_to_env(tmp_path):
         server.server_close()
 
 
+def test_post_routes_accept_query_strings_277(tmp_path):
+    """Regression #277: do_POST compared raw self.path, so any query
+    string 404ed the webhook and backup-model routes."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    env_path = tmp_path / ".env"
+    env_path.write_text("REVIEW_MODEL=model-a\n")
+    server, _thread = _serve(
+        store, SECRET, settings=_dashboard_settings(), env_path=env_path
+    )
+    try:
+        headers, body = _request()
+        connection = http.client.HTTPConnection("127.0.0.1", server.server_port)
+        connection.request("POST", "/github/webhook?x=1", body=body, headers=headers)
+        response = connection.getresponse()
+        payload = response.read()
+        connection.close()
+        assert response.status == 202, payload
+        assert json.loads(payload) == {"status": "queued"}
+
+        connection = http.client.HTTPConnection("127.0.0.1", server.server_port)
+        connection.request(
+            "POST",
+            "/api/backup-model?x=1",
+            json.dumps({"model": "model-b"}),
+            headers={
+                "X-Pascal-Secret": SECRET,
+                "Content-Type": "application/json",
+            },
+        )
+        response = connection.getresponse()
+        payload = response.read()
+        connection.close()
+        assert response.status == 200, payload
+        assert env_path.read_text() == "REVIEW_MODEL=model-b\n"
+    finally:
+        server.server_close()
+
+
 def test_dashboard_backup_model_rejects_truncated_body(tmp_path):
     """Regression #348: Content-Length promises more than the client
     sends before half-closing; the route must 400 truncated_body
@@ -480,6 +518,42 @@ def test_server_bounds_active_handler_threads(monkeypatch):
         second_peer.close()
 
 
+def test_process_request_releases_slot_on_spawn_failure_785(monkeypatch):
+    """Regression #785: when thread.start() raises synchronously (e.g.
+    can't start new thread under load), process_request must release the
+    acquired request slot and forget the thread; otherwise 32 such
+    failures leak every slot and the webhook is silently wedged.
+    Mutation-verified: deleting the release() makes the slot check fail."""
+    monkeypatch.setattr(server_module, "_MAX_ACTIVE_REQUESTS", 1, raising=False)
+    server = server_module._DeliveryHTTPServer(
+        ("127.0.0.1", 0), server_module.BaseHTTPRequestHandler
+    )
+    first, first_peer = socket.socketpair()
+    real_start = threading.Thread.start
+
+    def boom(self):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading.Thread, "start", boom)
+    try:
+        try:
+            server.process_request(first, ("local", 1))
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("expected the spawn RuntimeError to propagate")
+        # The slot is back: it can be acquired again, and no stale
+        # thread stays tracked for drain_handlers.
+        assert server._request_slots.acquire(blocking=False)
+        server._request_slots.release()
+        assert server._handler_threads == set()
+    finally:
+        monkeypatch.setattr(threading.Thread, "start", real_start)
+        first_peer.close()
+        first.close()
+        server.server_close()
+
+
 def test_shutdown_drains_inflight_handler_bounded(monkeypatch):
     """Regression #1665: daemon_threads=True keeps stdlib block_on_close
     from tracking handlers, so server_close() returned while a handler
@@ -627,6 +701,50 @@ def test_dashboard_api_handles_non_json_error_responses(tmp_path):
         server.server_close()
 
 
+def test_healthz_surfaces_worker_liveness_674(tmp_path):
+    """Regression #674: /healthz (the unauthenticated endpoint used by
+    Docker HEALTHCHECK, entrypoint probes and monitors) omitted the
+    worker liveness signal, so a dead worker still read green. It must
+    carry the liveness fields without requiring the dashboard secret."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+        body = json.loads(_get(server, "/healthz")[1])
+        assert body["status"] == "ok"
+        assert body["worker_alive"] is False
+        assert body["worker_last_seen_age_s"] is None
+        assert body["worker_last_seen_at"] is None
+        store.record_worker_heartbeat("worker-1")
+        body = json.loads(_get(server, "/healthz")[1])
+        assert body["status"] == "ok"
+        assert body["worker_alive"] is True
+        assert body["worker_last_seen_at"] is not None
+        assert 0 <= body["worker_last_seen_age_s"] < 60
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_dashboard_html_renders_worker_liveness_674(tmp_path):
+    """Regression #674: the dashboard JS ignored the worker liveness
+    fields from /api/status, so operators could not see a dead worker
+    in the shipped HTML either. Pin the rendered panel + JS wiring."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+        _response, body = _get(server, "/")
+        html = body.decode() if isinstance(body, (bytes, bytearray)) else str(body)
+        assert 'id="worker"' in html
+        assert "status.worker_alive" in html
+        assert "status.worker_last_seen_age_s" in html
+        assert "Worker: alive" in html
+        assert "Worker: dead" in html
+        assert "is-dead" in html
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_status_surfaces_worker_liveness(tmp_path):
     """Regression #568: /api/status reports worker liveness so a dead
     worker is a first-class, alertable signal instead of silence."""
@@ -644,6 +762,62 @@ def test_status_surfaces_worker_liveness(tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_sweep_env_tmp_orphans_removes_only_aged_env_temps_788(tmp_path):
+    """Regression #788: a crash between mkstemp and replace in
+    _set_env_model leaves .env.<random>.tmp behind forever. The server
+    startup sweep removes aged env-writer temps while keeping fresh
+    (possibly in-flight) temps and unrelated files."""
+    import time
+
+    env_path = tmp_path / ".env"
+    env_path.write_text("REVIEW_MODEL=m\n")
+    aged = tmp_path / ".env.abc12345.tmp"
+    aged.write_text("old")
+    fresh = tmp_path / ".env.def67890.tmp"
+    fresh.write_text("fresh")
+    unrelated = tmp_path / ".env.backup.tmp"
+    unrelated.write_text("keep")
+    other = tmp_path / ".other.abc12345.tmp"
+    other.write_text("keep")
+
+    now = time.time()
+    for path, mtime in (
+        (aged, now - 7200),
+        (fresh, now),
+        (unrelated, now - 7200),
+        (other, now - 7200),
+    ):
+        os.utime(path, (mtime, mtime))
+
+    server_module._sweep_env_tmp_orphans(env_path, now=now)
+
+    assert not aged.exists()
+    assert fresh.exists() and unrelated.exists() and other.exists()
+    assert env_path.exists()
+
+
+def test_main_sweeps_env_tmp_orphans_on_startup_788(tmp_path, monkeypatch):
+    """Regression #788: main() must run the .env temp-orphan sweep
+    before serving (after logging is configured)."""
+    import pytest
+
+    monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", "test-secret-for-main")
+    monkeypatch.setenv("GITHUB_WEBHOOK_PORT", "65342")
+    monkeypatch.setenv("REVIEW_DELIVERY_DB", str(tmp_path / "delivery.sqlite3"))
+    calls = []
+    monkeypatch.setattr(
+        server_module, "_sweep_env_tmp_orphans", lambda *a, **k: calls.append(1)
+    )
+
+    def stop(**kwargs):
+        raise OSError(98, "Address already in use")
+
+    monkeypatch.setattr(server_module, "create_server", stop)
+    with pytest.raises(SystemExit):
+        server_module.main()
+    assert calls == [1]
 
 
 def test_set_env_model_strips_bom_and_rewrites_first_line(tmp_path, monkeypatch):
@@ -791,6 +965,46 @@ def test_set_env_model_fsyncs_file_before_replace_and_dir_after(tmp_path, monkey
     assert events == ["fsync:file", "replace", "fsync:dir"], events
 
 
+def test_set_env_model_chmod_precedes_file_fsync_818(tmp_path, monkeypatch):
+    """Regression #818: the preserved-mode chmod ran after the temp
+    file's fsync, so a crash could lose the mode (directory fsync only
+    persists the rename). chmod must land before the file fsync so the
+    mode is durable with the data."""
+    import delivery.server as server_module
+
+    events = []
+    real_fsync = server_module.os.fsync
+    real_chmod = server_module.os.chmod
+    real_replace = server_module.os.replace
+
+    def recording_fsync(fd):
+        import stat as _stat
+
+        kind = "dir" if _stat.S_ISDIR(server_module.os.fstat(fd).st_mode) else "file"
+        events.append(f"fsync:{kind}")
+        return real_fsync(fd)
+
+    def recording_chmod(path, mode, *args, **kwargs):
+        events.append(f"chmod:{oct(mode)}")
+        return real_chmod(path, mode, *args, **kwargs)
+
+    def recording_replace(src, dst):
+        events.append("replace")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(server_module.os, "fsync", recording_fsync)
+    monkeypatch.setattr(server_module.os, "chmod", recording_chmod)
+    monkeypatch.setattr(server_module.os, "replace", recording_replace)
+    env_path = tmp_path / ".env"
+    env_path.write_text("OTHER=keep\nREVIEW_MODEL=model-a\n")
+    env_path.chmod(0o640)
+    events.clear()
+    server_module._set_env_model(env_path, "model-b")
+    assert env_path.read_text() == "OTHER=keep\nREVIEW_MODEL=model-b\n"
+    assert events == ["chmod:0o640", "fsync:file", "replace", "fsync:dir"], events
+    assert env_path.stat().st_mode & 0o777 == 0o640
+
+
 def test_access_log_includes_request_line_and_splits_error_path(tmp_path):
     """Regression #753: log_message kept only args[1] (the status),
     discarding the request line, and send_error's reason text landed
@@ -813,11 +1027,11 @@ def test_access_log_includes_request_line_and_splits_error_path(tmp_path):
     try:
         # Accepted request (404): log must carry the request line.
         _get(server, "/no-such-path")
-        # HEAD has no do_HEAD -> send_error(501) path.
+        # PUT has no do_PUT -> send_error(501) path.
         import http.client as _hc
 
         conn = _hc.HTTPConnection("127.0.0.1", server.server_port)
-        conn.request("HEAD", "/healthz")
+        conn.request("PUT", "/healthz", body=b"x")
         resp = conn.getresponse()
         resp.read()
         conn.close()
@@ -831,9 +1045,9 @@ def test_access_log_includes_request_line_and_splits_error_path(tmp_path):
     assert "501" in joined, records
     # Reason text must not sit in the status slot on its own line.
     assert not any(
-        r.strip() == "webhook HTTP Unsupported method ('HEAD')" for r in records
+        r.strip() == "webhook HTTP Unsupported method ('PUT')" for r in records
     ), records
-    assert "HEAD /healthz" in joined, records
+    assert "PUT /healthz" in joined, records
 
 
 def test_history_limit_is_clamped_to_bounds(tmp_path):
@@ -1049,6 +1263,43 @@ def test_backup_model_content_length_statuses_mirror_webhook(tmp_path):
         assert b" 413 " in head, head
         assert body == {"status": "body_too_large"}
         # .env never touched by any framing failure.
+        assert env_path.read_text() == "REVIEW_MODEL=model-a\n"
+    finally:
+        server.server_close()
+
+
+def test_backup_model_malformed_json_depth_and_bigint_return_400_272(tmp_path):
+    """Regression #272: deeply nested JSON and >4300-digit ints raise
+    RecursionError/ValueError out of json.loads and escaped the route,
+    dropping the connection instead of answering 400 invalid_json."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    env_path = tmp_path / ".env"
+    env_path.write_text("REVIEW_MODEL=model-a\n")
+    server, _thread = _serve(
+        store, SECRET, settings=_dashboard_settings(), env_path=env_path
+    )
+    try:
+        for payload in (
+            b'{"model":' + b"[" * 20000 + b"]" * 20000 + b"}",
+            b'{"model":' + b"9" * 5000 + b"}",
+        ):
+            request = (
+                b"POST /api/backup-model HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"X-Pascal-Secret: " + SECRET.encode() + b"\r\n"
+                b"Content-Length: " + str(len(payload)).encode() + b"\r\n"
+                b"Connection: close\r\n\r\n" + payload
+            )
+            with socket.create_connection(("127.0.0.1", server.server_port)) as sock:
+                sock.sendall(request)
+                sock.settimeout(10)
+                response = b""
+                while chunk := sock.recv(4096):
+                    response += chunk
+            assert response, "connection dropped with no response"
+            head, _, body = response.partition(b"\r\n\r\n")
+            assert b" 400 " in head, head
+            assert json.loads(body) == {"status": "invalid_json"}
         assert env_path.read_text() == "REVIEW_MODEL=model-a\n"
     finally:
         server.server_close()
@@ -1311,7 +1562,10 @@ def test_create_server_binds_ipv6_loopback(tmp_path):
             conn.request("GET", "/healthz")
             resp = conn.getresponse()
             assert resp.status == 200
-            assert json.loads(resp.read()) == {"status": "ok"}
+            body = json.loads(resp.read())
+            # #674: /healthz now also carries worker liveness fields.
+            assert body["status"] == "ok"
+            assert body["worker_alive"] is False
             conn.close()
         finally:
             server.shutdown()
@@ -1338,6 +1592,19 @@ def test_resolve_bind_address_localhost_prefers_ipv4_over_ipv6_first(monkeypatch
     cls, addr = server_module._resolve_bind_address("localhost", 8765)
     assert cls is server_module._DeliveryHTTPServer
     assert addr[0] == "127.0.0.1"
+
+
+def test_delivery_http_server_listen_backlog_covers_request_slots():
+    """Regression #735: _DeliveryHTTPServer inherited socketserver.TCPServer's
+    request_queue_size of 5 while the handler semaphore admits 32 requests,
+    so a burst overflowed the kernel accept queue (RST, no log line) before
+    the semaphore was consulted. The listen backlog must be at least the
+    semaphore capacity."""
+    for cls in (
+        server_module._DeliveryHTTPServer,
+        server_module._DeliveryHTTPServerV6,
+    ):
+        assert cls.request_queue_size >= server_module._MAX_ACTIVE_REQUESTS
 
 
 def test_resolve_bind_address_ipv6_literal_stays_ipv6():
@@ -1547,6 +1814,39 @@ def test_history_unserializable_response_returns_structured_500(tmp_path, monkey
         server.server_close()
 
 
+def test_pre_request_log_methods_do_not_crash_without_requestline(tmp_path, caplog):
+    """Regression #816: log_error/log_message/log_request dereferenced
+    self.requestline, which is unset when a socket times out before the
+    request line is parsed. They must fall back to '-' instead of raising
+    AttributeError inside the handler's error path."""
+    import logging
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server = create_server(store=store, secret=SECRET, port=0)
+    try:
+        Handler = server.RequestHandlerClass
+
+        class PreRequest:
+            log_request = Handler.log_request
+            log_error = Handler.log_error
+            log_message = Handler.log_message
+
+        handler = PreRequest()
+        assert not hasattr(handler, "requestline")
+        with caplog.at_level(logging.INFO, logger="delivery.server"):
+            handler.log_error("Request timed out")
+            handler.log_message("some message %s", "x")
+            handler.log_request("400", "-")
+        messages = [
+            rec.getMessage() for rec in caplog.records if rec.name == "delivery.server"
+        ]
+        assert any("webhook - Request timed out" in m for m in messages), messages
+        assert any("webhook - some message x" in m for m in messages), messages
+        assert any("webhook - 400" in m for m in messages), messages
+    finally:
+        server.server_close()
+
+
 def test_server_sanitizes_control_chars_in_logged_requestline(tmp_path, caplog):
     """Regression #1513: raw ESC/NUL/newlines in the HTTP request line
     must be sanitized before logging in log_request/log_error."""
@@ -1716,6 +2016,7 @@ def test_dashboard_authorized_non_latin1_header_returns_false_1410(tmp_path):
         server.server_close()
 
 
+<<<<<<< HEAD
 def test_post_absolute_form_target_routes_like_origin_form_1512(tmp_path):
     """Regression #1512: RFC 7230 §5.3.1 absolute-form POST targets hit
     exact-string comparisons and 404'd; both GET and POST now parse the
@@ -1744,3 +2045,69 @@ def test_post_absolute_form_target_routes_like_origin_form_1512(tmp_path):
         assert json.loads(rbody) == {"status": "not_found"}
     finally:
         server.server_close()
+=======
+def test_head_healthz_returns_200_headers_without_body(tmp_path):
+    """Regression #418: HEAD /healthz must answer 200 (headers only)
+    so external HEAD health monitors see a healthy server."""
+    import http.client as _hc
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+        conn = _hc.HTTPConnection("127.0.0.1", server.server_port)
+        conn.request("HEAD", "/healthz")
+        resp = conn.getresponse()
+        body = resp.read()
+        conn.close()
+        assert resp.status == 200
+        assert body == b""
+        assert resp.getheader("Content-Type") == "application/json"
+        head_length = int(resp.getheader("Content-Length"))
+        assert resp.getheader("X-Content-Type-Options") == "nosniff"
+
+        get_resp, get_body = _get(server, "/healthz")
+        assert get_resp.status == 200
+        # #674: the probe body carries worker liveness next to the ok.
+        assert json.loads(get_body) == {
+            "status": "ok",
+            "worker_alive": False,
+            "worker_last_seen_at": None,
+            "worker_last_seen_age_s": None,
+        }
+        # #2856: HEAD advertises the byte length GET answers with.
+        assert head_length == len(get_body)
+
+        conn = _hc.HTTPConnection("127.0.0.1", server.server_port)
+        conn.request("HEAD", "/no-such-path")
+        other = conn.getresponse()
+        other_body = other.read()
+        conn.close()
+        assert other.status == 404 and other_body == b""
+    finally:
+        server.server_close()
+
+
+def test_main_out_of_range_port_keeps_accurate_message_1310(tmp_path, monkeypatch):
+    """Regression #1310: GITHUB_WEBHOOK_PORT=70000 exited with 'must be
+    an integer', discarding _env_port's 'must be in 1..65535, got 70000'.
+    Non-integers keep the integer message."""
+    import pytest
+
+    import delivery.server as server_module
+
+    monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", "test-secret-for-main")
+    monkeypatch.setenv("REVIEW_DELIVERY_DB", str(tmp_path / "delivery.sqlite3"))
+    monkeypatch.setattr(server_module, "load_dotenv", lambda: None)
+    monkeypatch.setattr(server_module, "configure_logging", lambda log_to=None: None)
+
+    monkeypatch.setenv("GITHUB_WEBHOOK_PORT", "70000")
+    with pytest.raises(SystemExit) as excinfo:
+        server_module.main()
+    message = str(excinfo.value)
+    assert "1..65535" in message and "70000" in message, message
+
+    monkeypatch.setenv("GITHUB_WEBHOOK_PORT", "not-a-port")
+    with pytest.raises(SystemExit) as excinfo:
+        server_module.main()
+    assert str(excinfo.value) == "GITHUB_WEBHOOK_PORT must be an integer"
+>>>>>>> origin/main

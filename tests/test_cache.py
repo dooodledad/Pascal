@@ -73,6 +73,25 @@ def test_write_prunes_overflow(tmp_path, monkeypatch):
     assert cache.read(k2) == "v2"
 
 
+def test_write_prune_exception_is_swallowed_800(tmp_path, monkeypatch):
+    """Regression #800: a prune failure after the entry was stored must
+    never break write(). Mutation-verified: unwrapping the
+    _prune_cache_dir try/except lets this OverflowError escape after a
+    successful os.replace, losing the caller's billed answer."""
+    monkeypatch.setenv("REVIEW_CACHE_DIR", str(tmp_path))
+    k = cache.cache_key("m", "v6", None, [{"role": "user", "content": "1"}])
+    calls = []
+
+    def boom(*args, **kwargs):
+        calls.append((args, kwargs))
+        raise OverflowError("int too large to convert to float")
+
+    monkeypatch.setattr(cache, "_prune_cache_dir", boom)
+    assert cache.write(k, "hello") is True
+    assert cache.read(k) == "hello"
+    assert calls
+
+
 def test_write_directory_destination_degrades_without_raising(tmp_path, monkeypatch):
     """#1892: a directory at the entry path (or a file where the cache dir
     belongs) must not crash write() nor leak the temp file."""
@@ -191,6 +210,27 @@ def test_write_prune_never_evicts_just_written_entry(tmp_path, monkeypatch):
     assert cache.read(newkey) == "hello"
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [[1, 2], {"content": 123}, {"content": None}, {"content": ["x"]}],
+)
+def test_read_rejects_non_dict_payload_and_non_string_content_777(
+    tmp_path, monkeypatch, payload
+):
+    """Regression #777: a cache file holding a JSON list (or other non-dict)
+    must read as a miss, not crash chat() with AttributeError; and a dict
+    whose content is not a string (123, null, list) must also miss rather
+    than return a non-str from the str-returning reader. Mutation-verified:
+    deleting either the isinstance(payload, dict) or the isinstance(content,
+    str) guard returns the bad value and fails."""
+    import json as _json
+
+    monkeypatch.setenv("REVIEW_CACHE_DIR", str(tmp_path))
+    key = "a" * 40
+    (tmp_path / f"{key}.json").write_text(_json.dumps(payload))
+    assert cache.read(key) is None
+
+
 def test_read_directory_entry_is_a_miss(tmp_path, monkeypatch):
     """#180: an entry path that is a directory (or otherwise unreadable)
     is a cache miss instead of raising out of read()."""
@@ -306,6 +346,28 @@ def test_prune_skips_stat_for_non_owned_json(tmp_path, monkeypatch):
     assert not owned_old.exists()
     assert owned_new.exists() and settings.exists()
     assert statted == []
+
+
+def test_prune_sweeps_aged_cache_tmp_orphans_only_788(tmp_path):
+    """Regression #788: a crash between mkstemp and replace leaves
+    .<40hex>.<random>.tmp orphans that pruning never saw (it only
+    matched *.json). Aged cache-owned temps are swept; fresh temps
+    (possibly from an in-flight write) and unrelated files survive."""
+    now = 1_000_000.0
+    key = "a" * 40
+    aged_tmp = _write_file(tmp_path, f".{key}.abc12345.tmp", now - 7200)
+    fresh_tmp = _write_file(tmp_path, f".{key}.def67890.tmp", now - 10)
+    unrelated_tmp = _write_file(tmp_path, "operator.tmp", now - 7200)
+    other_dot_tmp = _write_file(tmp_path, ".settings.abc12345.tmp", now - 7200)
+    fresh_json = _write_file(tmp_path, "b" * 40 + ".json", now)
+
+    cache._prune_cache_dir(tmp_path, max_files=10, max_age_s=10**9, now=now)
+
+    assert not aged_tmp.exists()
+    assert fresh_tmp.exists()
+    assert unrelated_tmp.exists()
+    assert other_dot_tmp.exists()
+    assert fresh_json.exists()
 
 
 def test_cache_key_lone_surrogates_raise_unkeyable_not_encode_error():
@@ -430,3 +492,21 @@ def test_write_rejects_non_str_content_1523(tmp_path, monkeypatch):
         assert cache.read(key) is None
     assert cache.write(key, "ok") is True
     assert cache.read(key) == "ok"
+
+
+def test_read_huge_int_and_deep_nesting_json_are_misses_426(tmp_path, monkeypatch):
+    """Regression #426: int-digit ValueError and deep-nesting RecursionError
+    from json.loads must be cache misses, not crashes."""
+    monkeypatch.setenv("REVIEW_CACHE_DIR", str(tmp_path))
+    huge_key = "c" * 40
+    deep_key = "d" * 40
+    (tmp_path / f"{huge_key}.json").write_text('{"content": ' + "1" * 5000 + "}")
+    assert cache.read(huge_key) is None
+    (tmp_path / f"{deep_key}.json").write_text(
+        '{"content": ' + "[" * 5000 + "]" * 5000 + "}"
+    )
+    assert cache.read(deep_key) is None
+    # control
+    ok_key = "e" * 40
+    assert cache.write(ok_key, "answer") is True
+    assert cache.read(ok_key) == "answer"
