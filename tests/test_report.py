@@ -359,6 +359,20 @@ def test_report_cli_huge_since_days_is_clean_error(tmp_path, capsys):
     assert "Traceback" not in err
 
 
+@pytest.mark.parametrize("raw", ["-1", "-365"])
+def test_report_cli_negative_since_days_is_usage_error_680(tmp_path, capsys, raw):
+    """Regression #680: --since-days < 0 must be rejected as a parser
+    usage error (exit 2), not silently produce an empty future-dated
+    report with exit 0 if the guard is deleted."""
+    db_path = _seed(tmp_path)
+    with pytest.raises(SystemExit) as exc:
+        report_mod.main(["--db", str(db_path), "--since-days", raw])
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "--since-days must be >= 0" in err
+    assert "Traceback" not in err
+
+
 def test_report_cli_since_days_filter(tmp_path, capsys):
     db_path = _seed(tmp_path)
     assert report_mod.main(["--db", str(db_path), "--since-days", "10"]) == 0

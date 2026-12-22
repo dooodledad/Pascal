@@ -27,16 +27,23 @@ Pascal is designed with strict trust boundaries. The key invariants (from
 [REVIEW.md](REVIEW.md)):
 
 - **Never bill an unchosen provider** — a route whose key env var is unset is
-  skipped entirely; `REVIEW_MODEL` outside the flattened model set is refused
+  skipped entirely; `REVIEW_MODEL` outside the flattened model set is refused,
+  unless the operator explicitly sets `REVIEW_BASE_URL`/`REVIEW_API_KEY` (and
+  optionally `REVIEW_MODEL`), which is the deliberate single-route escape hatch
+  that pins an arbitrary route by design
 - **The cost cap gates the RPC, not the cache** — a known over-cap blended
   rate refuses the route (`OverBudgetError`); an unmeasurable price degrades
   to an unpinned call (cost control is best-effort only where it cannot
   measure); cached answers bill nothing and are never discarded for today's
   price
 - **Delivery's per-review cap is fail-closed and separate** — a budgeted job
-  requires a pinned OpenRouter provider, complete price/capacity bounds, and a
-  token-limit parameter advertised across every eligible provider variant;
-  missing data refuses the RPC
+  requires complete price/capacity bounds and a token-limit parameter
+  advertised across every eligible provider variant. OpenRouter routes must
+  resolve to a pinned priced provider; direct routes are admitted only when
+  `direct_cost_bounds` has a verified bound for the exact provider, endpoint
+  and model (OpenAI's verified price policy, free NVIDIA NIM models, Nous's
+  fixed rate, and local `localhost`/`host.docker.internal` endpoints), and
+  anything else raises `UnpriceableRoute`; missing data refuses the RPC
 - **Answers cache under the model that produced them** — never under the
   primary's id
 - **The provider pin rides in `extra_body`**, never as a top-level kwarg
@@ -44,6 +51,11 @@ Pascal is designed with strict trust boundaries. The key invariants (from
   queue wedge presents as a live run making zero progress
 - **Never two batch submissions for one review request** — the batch ledger
   claims each response-cache key once with an atomic `O_EXCL` create
+- **Reaction feedback memory is untrusted prompt context** — 👍/👎 counts come
+  from GitHub's aggregate summaries, which include the PR author and
+  sockpuppets on public repos, and carry a model-generated finding title. It
+  is advisory calibration only: it never changes routing, budgets, or the
+  precision gate, and operators must not treat it as a trusted signal
 
 ## Secrets & Configuration
 
