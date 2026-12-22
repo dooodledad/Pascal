@@ -7687,7 +7687,10 @@ def _local_completion_job(tmp_path, monkeypatch, finish_reasons):
                 "choices": [
                     {
                         "index": 0,
-                        "message": {"role": "assistant", "content": f"answer-{len(sends)}"},
+                        "message": {
+                            "role": "assistant",
+                            "content": f"answer-{len(sends)}",
+                        },
                         "finish_reason": finish,
                     }
                 ],
@@ -7752,7 +7755,9 @@ def test_budgeted_zero_bound_always_truncated_blocks_but_sweep_can_retry(
     assert len(sends) == 3
     assert store.finish(claim.job_id, claim.lease_token, state="blocked")
 
-    later = delivery_store.time.time() + delivery_store.RESURRECTION_ORPHAN_MIN_AGE_S + 1
+    later = (
+        delivery_store.time.time() + delivery_store.RESURRECTION_ORPHAN_MIN_AGE_S + 1
+    )
     monkeypatch.setattr(delivery_store.time, "time", lambda: later)
     store.enqueue_review(
         delivery_id="reconcile:owner/repo#1@" + "b" * 40,

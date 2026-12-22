@@ -2556,6 +2556,8 @@ def test_http11_requests_require_one_valid_host_header_1511(tmp_path):
             assert b" 200 " in head, (good, head)
     finally:
         server.server_close()
+
+
 def test_dashboard_authorized_non_latin1_header_returns_false_1410(tmp_path):
     """Regression #1410: a header value whose latin-1 encode raises
     (direct handler call with a stub header mapping carrying a non-latin-1
