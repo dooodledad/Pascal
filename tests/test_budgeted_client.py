@@ -5263,6 +5263,79 @@ def test_cached_response_fails_closed_on_non_dict_settled_details():
             _budget_with_details("settled", bad).cached_response()
 
 
+class _BudgetProxy:
+    def __init__(self, inner, *, reserve=None, request_response=None):
+        self._inner = inner
+        self._reserve = reserve
+        self._request_response = request_response
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    def reserve(self, *args, **kwargs):
+        if self._reserve is not None:
+            return self._reserve(*args, **kwargs)
+        return self._inner.reserve(*args, **kwargs)
+
+    def request_response(self, *args, **kwargs):
+        if self._request_response is not None:
+            return self._request_response(*args, **kwargs)
+        return self._inner.request_response(*args, **kwargs)
+
+
+def _install_close_boom_openai(monkeypatch):
+    class CloseBoom:
+        def __init__(self, **kwargs):
+            pass
+
+        def close(self):
+            raise RuntimeError("close boom")
+
+    fake_openai = types.ModuleType("openai")
+    fake_openai.OpenAI = CloseBoom
+    fake_openai.DefaultHttpxClient = lambda **kwargs: object()
+    monkeypatch.setitem(__import__("sys").modules, "openai", fake_openai)
+
+
+def test_budgeted_cached_return_survives_close_failure_422(tmp_path, monkeypatch):
+    """Regression #422: a close() error on the cached-return path must not
+    discard the $0 cached answer."""
+    store, job, budget, settings, sent = _openrouter_harness(
+        monkeypatch, tmp_path, generation_stats=_unavailable_generation_record
+    )
+    budget = _BudgetProxy(
+        budget,
+        reserve=lambda *a, **kw: False,
+        request_response=lambda fp: "CACHED",
+    )
+    _install_close_boom_openai(monkeypatch)
+    assert (
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], settings, "v5", budget=budget
+        )
+        == "CACHED"
+    )
+    assert sent.get("calls", 0) == 0
+
+
+def test_budgeted_reserve_error_survives_close_failure_422(tmp_path, monkeypatch):
+    """Regression #422: close() failure inside the reserve except block must
+    not mask the original reserve exception."""
+    store, job, budget, settings, sent = _openrouter_harness(
+        monkeypatch, tmp_path, generation_stats=_unavailable_generation_record
+    )
+
+    def boom(*a, **kw):
+        raise RuntimeError("reserve boom")
+
+    budget = _BudgetProxy(budget, reserve=boom)
+    _install_close_boom_openai(monkeypatch)
+    with pytest.raises(RuntimeError, match="reserve boom"):
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], settings, "v5", budget=budget
+        )
+
+
 def test_cached_response_fails_closed_on_non_dict_reserved_details():
     """Regression #864 (reserved branch): the recoverable probe
     details.get("generation_id") crashed the same way. Non-dict

@@ -100,6 +100,16 @@ from .config import Route, Settings
 
 logger = logging.getLogger(__name__)
 
+
+def _safe_close(client, label: str) -> None:
+    """Close a model client without letting a cleanup error replace the
+    outcome (#422): closing cannot undo a settled or failed request."""
+    try:
+        client.close()
+    except Exception as e:  # noqa: BLE001 — best-effort cleanup
+        logger.warning("%s close failed (%s)", label, e)
+
+
 MAX_ATTEMPTS = 6
 
 
@@ -697,7 +707,7 @@ def _call_route(
         )
     finally:
         if client is not None:
-            client.close()
+            _safe_close(client, "legacy model client")
 
 
 def _record_token_count(value) -> int | None:
@@ -1153,10 +1163,13 @@ def _call_budgeted_route(
                     "matching request was already recorded without a reusable response",
                     recoverable=False,
                 )
-            client.close()
+            # #422: closing cannot undo a settled response; a close failure
+            # on this $0 cached answer must not discard it.
+            _safe_close(client, "budgeted model client")
             return cached
     except Exception:
-        client.close()
+        # #422: guard the close so it cannot mask the original reserve error.
+        _safe_close(client, "budgeted model client")
         raise
 
     kwargs = {
