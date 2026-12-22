@@ -4265,11 +4265,15 @@ class DeliveryStore:
     def release_attempt(self, job_id: str, attempt_id: str, *, proof: str) -> bool:
         """Release only after a transport-level proof the request was not sent."""
         self._ensure_writable()
-        if not isinstance(proof, str) or not proof.strip():
-            raise ValueError("proof is required before releasing a spend reservation")
+        if not isinstance(proof, str) or not proof.strip() or len(proof) > 2000:
+            # #265: cap the proof like every sibling reason field so a
+            # caller cannot bloat the ledger with megabyte marker text.
+            raise ValueError(
+                "proof is required before releasing a spend reservation "
+                "(at most 2000 characters)"
+            )
         if not isinstance(job_id, str) or not isinstance(attempt_id, str):
             raise KeyError("unknown spend attempt")
-        proof_json = json.dumps({"not_sent_proof": proof}, sort_keys=True)
         now = time.time()
         conn = self._connect()
         try:
@@ -4281,13 +4285,24 @@ class DeliveryStore:
             ).fetchone()
             if row is None:
                 raise KeyError("unknown spend attempt")
-            if row[0] == "not_sent" and row[1] == proof_json:
+            prior_details = _loads_spend_details(row[1])
+            if row[0] == "not_sent" and prior_details.get("not_sent_proof") == proof:
                 conn.commit()
                 return False
             if row[0] != "reserved":
                 raise SpendSettlementConflict(
                     "only an unresolved reservation can be released"
                 )
+            # #265: merge the proof into the existing details so the
+            # reserved request_fingerprint (and any response identity)
+            # survives release for audit and recovery.
+            combined_details = prior_details | {"not_sent_proof": proof}
+            proof_json = json.dumps(
+                combined_details,
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            )
             conn.execute(
                 "UPDATE spend_attempts SET actual_usd = '0', state = 'not_sent', "
                 "details_json = ?, settled_at = ? WHERE job_id = ? AND attempt_id = ?",

@@ -8703,3 +8703,35 @@ def test_worker_heartbeat_heals_corrupt_text_and_inf_rows_2447(tmp_path):
         live = store.worker_liveness(now=3001.0)
         assert live["worker_last_seen_at"] == 3000.0, bad
         assert live["worker_alive"] is True
+
+
+def test_release_attempt_caps_proof_and_preserves_fingerprint_265(tmp_path):
+    """Regression #265: the not-sent proof was unbounded and replaced
+    details_json wholesale, wiping the reserved request fingerprint."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    store.set_review_budget(job.job_id, "0.50")
+    fp = "a" * 64
+    assert (
+        store.reserve_attempt(job.job_id, "attempt-1", "0.20", request_fingerprint=fp)
+        is True
+    )
+    with pytest.raises(ValueError, match="proof"):
+        store.release_attempt(job.job_id, "attempt-1", proof="x" * 200001)
+    assert store.spend_attempts(job.job_id)[0]["state"] == "reserved"
+
+    assert (
+        store.release_attempt(job.job_id, "attempt-1", proof="request never sent")
+        is True
+    )
+    attempt = store.spend_attempts(job.job_id)[0]
+    assert attempt["state"] == "not_sent"
+    assert attempt["details"]["request_fingerprint"] == fp
+    assert attempt["details"]["not_sent_proof"] == "request never sent"
+    # Exact replay is still idempotent; a different proof conflicts.
+    assert (
+        store.release_attempt(job.job_id, "attempt-1", proof="request never sent")
+        is False
+    )
+    with pytest.raises(SpendSettlementConflict):
+        store.release_attempt(job.job_id, "attempt-1", proof="different proof")
