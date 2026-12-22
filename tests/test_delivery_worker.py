@@ -9901,6 +9901,40 @@ def test_resolve_gitlab_api_url_blank_falls_back_to_default(monkeypatch, blank):
     assert worker_module._resolve_gitlab_api_url() == ("https://gitlab.com/api/v4")
 
 
+def test_lgtm_marker_hashes_long_repo_path_1561(tmp_path):
+    """Regression #1561 (Pascal review): a GitLab repo path long enough
+    to push the marker past 2048 chars must still produce a short,
+    deterministic, head-stable marker the store accepts (never a
+    ValueError dead-letter)."""
+    from delivery.store import DeliveryStore
+    from delivery.worker import _lgtm_marker
+
+    repo = "group" * 100 + "/" + "project" * 100
+    head_sha = "a" * 40
+    marker = _lgtm_marker(repo, 17, head_sha)
+    assert len(marker) <= 256
+    assert marker == _lgtm_marker(repo, 17, head_sha)
+    assert marker.startswith("<!-- pascal:lgtm:sha256-")
+    assert marker.endswith(f"#17:{head_sha} -->")
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = store.enqueue_review(
+        delivery_id="delivery-1561",
+        payload_sha256="a" * 64,
+        repo=repo,
+        number=17,
+        head_sha=head_sha,
+        installation_id=3,
+        prompt_version=PROMPT_VERSION,
+    )
+    assert store.save_review_result(job.job_id, marker, {"comments": []}) is True
+    # Short repo paths keep the readable marker shape.
+    assert (
+        _lgtm_marker("owner/repo", 17, head_sha)
+        == f"<!-- pascal:lgtm:owner/repo#17:{head_sha} -->"
+    )
+
+
 @pytest.mark.parametrize(
     "bad", ["gitlab.com/api/v4", "ftp://gitlab.com/api/v4", "https://", "https://g p"]
 )

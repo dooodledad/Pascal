@@ -83,6 +83,23 @@ def _reason_ended(reason) -> bool:
     return text.split(":", 1)[0].strip() in _NOT_HANDED_ON_REASONS
 
 
+# Clean-PR LGTM markers interpolate the repo path; GitLab paths are not
+# length-capped (#1561). Keep the readable marker while it fits under the
+# historical 256-char store bound, else hash the repo segment into a
+# deterministic, head-stable short form the store and the workflow gate
+# both accept.
+_LGTM_MARKER_READABLE_MAX = 256
+
+
+def _lgtm_marker(repo: str, number: int, head_sha: str) -> str:
+    """Deterministic clean-review marker for one head (#1561)."""
+    marker = f"<!-- pascal:lgtm:{repo}#{number}:{head_sha} -->"
+    if len(marker) <= _LGTM_MARKER_READABLE_MAX:
+        return marker
+    digest = hashlib.sha256(repo.encode("utf-8")).hexdigest()
+    return f"<!-- pascal:lgtm:sha256-{digest}#{number}:{head_sha} -->"
+
+
 def _follow_from(
     claim,
     *,
@@ -2853,9 +2870,7 @@ class DeliveryWorker:
             and self.bot_login is not None
             and not isinstance(self.github, GitLabClient)
         ):
-            lgtm_marker = (
-                f"<!-- pascal:lgtm:{claim.repo}#{claim.number}:{claim.head_sha} -->"
-            )
+            lgtm_marker = _lgtm_marker(claim.repo, claim.number, claim.head_sha)
             try:
                 remote_reviews = self.github.list_reviews(
                     claim.repo, claim.number, claim.installation_id
@@ -3305,7 +3320,7 @@ class DeliveryWorker:
         # never accumulates multiple approvals. Finding-bearing PRs keep the
         # per-job marker so each push posts its own review.
         marker = (
-            f"<!-- pascal:lgtm:{claim.repo}#{claim.number}:{claim.head_sha} -->"
+            _lgtm_marker(claim.repo, claim.number, claim.head_sha)
             if not inline
             else f"<!-- pascal:{claim.job_id} -->"
         )
