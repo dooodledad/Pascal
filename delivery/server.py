@@ -840,6 +840,19 @@ def create_server(
             except (UnicodeEncodeError, TypeError):
                 return False
 
+        def _parsed_target(self) -> ParseResult | None:
+            """Normalize the request target for every method (#1512).
+
+            Absolute-form ("POST http://host/path") is proxy-emitted and
+            valid per RFC 7230 §5.3.1; urlparse extracts its path. A
+            malformed absolute (bad IPv6 literal) yields None so the
+            caller answers a clean 404 instead of raising.
+            """
+            try:
+                return urlparse(self.path)
+            except ValueError:
+                return None
+
         def _healthz_payload(self) -> dict:
             """The /healthz body shared by GET and HEAD.
 
@@ -864,15 +877,19 @@ def create_server(
             # #418: external HEAD health monitors must see 200 for
             # /healthz; headers only, and the advertised Content-Length
             # must be the one GET answers with (#2856: HEAD used to
-            # advertise the pre-liveness body length).
-            parsed = urlparse(self.path)
-            if parsed.path == "/healthz":
+            # advertise the pre-liveness body length). #1512: the target
+            # is parsed like GET/POST so absolute-form probes route too.
+            parsed = self._parsed_target()
+            if parsed is not None and parsed.path == "/healthz":
                 self._send(200, self._healthz_payload(), head_only=True)
             else:
                 self._send(404, {"status": "not_found"}, head_only=True)
 
         def do_GET(self) -> None:
-            parsed = urlparse(self.path)
+            parsed = self._parsed_target()
+            if parsed is None:
+                self._send(404, {"status": "not_found"})
+                return
             if parsed.path == "/healthz":
                 self._send(200, self._healthz_payload())
             elif parsed.path == "/":
@@ -990,9 +1007,13 @@ def create_server(
             return False
 
         def do_POST(self) -> None:
-            # #277: ignore any query string like do_GET does; proxies may
-            # append parameters and the raw self.path comparison 404ed.
-            path = urlparse(self.path).path
+            # #1512: parse the target like GET so an absolute-form
+            # ("POST http://host/path", RFC 7230 §5.3.1) request routes to
+            # the same handler; #277: the parsed path also drops any query
+            # string proxies may append. A malformed absolute (bad IPv6
+            # literal) parses to None and falls through to the 404 below.
+            parsed = self._parsed_target()
+            path = parsed.path if parsed is not None else None
             if path == "/api/backup-model":
                 if self._reject_ambiguous_framing():
                     return
