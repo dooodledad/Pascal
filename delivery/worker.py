@@ -50,6 +50,7 @@ from engine.budget import (
     SpendAttemptUnsettled,
     SpendBreachError,
 )
+from . import restore_child_signal_dispositions
 from .github import GitHubApp
 from .gitlab import GitLabClient
 from .platform import DeliveryClient, PageBoundExceeded
@@ -4967,6 +4968,9 @@ def _resolve_worker_concurrency(cli_value, env_value) -> int:
 
 def main(argv=None) -> int:
     """Run the delivery worker (live posting by default; set REVIEW_DRY_RUN=true for dry-run)."""
+    # #1504: the entrypoint spawns us as an async shell child, so
+    # SIGINT/SIGQUIT inherit SIG_IGN; restore default handling first.
+    restore_child_signal_dispositions()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--once",

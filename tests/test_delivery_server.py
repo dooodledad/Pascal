@@ -895,6 +895,68 @@ def test_set_env_model_preserves_line_terminators_byte_for_byte(tmp_path):
     assert env_path.read_bytes() == b"A=1\nREVIEW_MODEL=model-b\n"
 
 
+def test_entrypoint_children_restore_int_and_quit_dispositions_1504(monkeypatch):
+    """Regression #1504: async shell children inherit SIGINT/SIGQUIT as
+    SIG_IGN, so the server/worker mains' KeyboardInterrupt cleanup was
+    dead code in the container deployment. The helper must restore
+    Python's SIGINT default handler and SIG_DFL for SIGQUIT, and both
+    mains must call it."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from delivery import server as server_mod
+    from delivery import worker as worker_mod
+
+    root = Path(__file__).resolve().parent.parent
+    probe = (
+        "import signal\n"
+        "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+        "signal.signal(signal.SIGQUIT, signal.SIG_IGN)\n"
+        "from delivery import restore_child_signal_dispositions\n"
+        "restore_child_signal_dispositions()\n"
+        "print(signal.getsignal(signal.SIGINT) is signal.default_int_handler, "
+        "signal.getsignal(signal.SIGQUIT) == signal.SIG_DFL)\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        capture_output=True,
+        text=True,
+        cwd=root,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "True True"
+
+    calls = []
+
+    def record():
+        calls.append(True)
+
+    monkeypatch.setattr(server_mod, "restore_child_signal_dispositions", record)
+    monkeypatch.setattr(worker_mod, "restore_child_signal_dispositions", record)
+    # Both mains call the helper first, before configuration validation
+    # can raise SystemExit.
+    monkeypatch.delenv("GITHUB_WEBHOOK_SECRET", raising=False)
+    import pytest
+
+    with pytest.raises(SystemExit):
+        server_mod.main([])
+    assert len(calls) == 1
+    for var in (
+        "GITHUB_APP_ID",
+        "GITHUB_APP_PRIVATE_KEY_PATH",
+        "REVIEW_MAX_REVIEW_COST_USD",
+        "REVIEW_MAX_COMPLETION_TOKENS",
+        "GITLAB_TOKEN",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("PASCAL_PLATFORM", "github")
+    with pytest.raises(SystemExit):
+        worker_mod.main([])
+    assert len(calls) == 2
+
+
 def test_set_env_model_round_trips_through_load_dotenv(tmp_path, monkeypatch):
     """#1873: for every separator shape, the model _set_env_model
     persists is the model load_dotenv reads back. Exotic separators
