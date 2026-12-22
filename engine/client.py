@@ -581,7 +581,7 @@ def _call_route(
                     provably_not_sent
                     and exc.status_code in _DETERMINISTIC_REFUSAL_STATUSES
                 )
-                retryable = (
+                retryable = exc.free_resend or (
                     provably_not_sent
                     and not deterministic_not_sent
                     and (
@@ -1429,6 +1429,11 @@ def _call_budgeted_route(
             # resurrected by cached_response/recovery as a valid review.
             details = dict(details)
             details["attestation_valid"] = False
+            if maximum_charge == 0:
+                # Nothing was billed, so this answer need not stand for the
+                # job: superseded rows are skipped by recovery and attestation,
+                # allow a resend, and let the sweep revive an aged block.
+                details["resurrection_superseded"] = True
         budget.settle(attempt_id, actual_cost, details=details)
         if unusable:
             if truncated:
@@ -1443,6 +1448,7 @@ def _call_budgeted_route(
             raise SpendAttemptUnsettled(
                 f"{reason}; spend settled, review refused",
                 recoverable=False,
+                free_resend=maximum_charge == 0,
             )
         if not details["attestation_valid"]:
             if details.get("cost_basis") == COST_SOURCES_DISAGREE_BASIS:
