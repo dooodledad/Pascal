@@ -8122,6 +8122,79 @@ def test_save_posted_review_result_rejects_int64_overflow(tmp_path):
     )
 
 
+def test_enqueue_normalizes_repo_and_head_sha_case_736(tmp_path):
+    """Regression #736: uppercase hex SHA and repo casing created a
+    second job for the same head because the unique key is bytewise."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    first = _enqueue(
+        store, delivery_id="dd1", digest="b" * 64, repo="Owner/Repo", head_sha="A" * 40
+    )
+    second = _enqueue(
+        store, delivery_id="dd2", digest="c" * 64, repo="owner/repo", head_sha="a" * 40
+    )
+    assert first.created is True
+    assert second.created is False
+    assert second.job_id == first.job_id
+    jobs = store.recent_jobs(limit=10)
+    assert [j["job_id"] for j in jobs] == [first.job_id]
+    assert jobs[0]["repo"] == "owner/repo"
+    assert jobs[0]["head_sha"] == "a" * 40
+
+
+def test_case_insensitive_lookups_and_commands_736(tmp_path):
+    """Regression #736: readers and commands split review history and
+    commands by repo/head casing. All normalize to lowercase."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    old = _enqueue(
+        store,
+        delivery_id="d-old",
+        digest="b" * 64,
+        head_sha="c" * 40,
+        prompt_version="v1",
+    )
+    new = _enqueue(
+        store,
+        delivery_id="d-new",
+        digest="c" * 64,
+        head_sha="d" * 40,
+        prompt_version="v2",
+    )
+    _save_posted(store, old, "marker-old", {"comments": [{"body": "old"}]})
+    _save_posted(store, new, "marker-new", {"comments": [{"body": "new"}]})
+
+    assert store.latest_review_comments("OWNER/REPO", 17) == [{"body": "new"}]
+    assert (
+        store.previous_review_result("Owner/Repo", 17, exclude_head_sha="D" * 40)[
+            "head_sha"
+        ]
+        == "c" * 40
+    )
+    assert store.has_other_prompt_version_jobs("Owner/Repo", 17, "D" * 40, "v3")
+
+    store.record_command(
+        repo="Owner/Repo",
+        number=17,
+        installation_id=3,
+        command="review",
+        source_comment_id=9,
+    )
+    pending = store.pending_commands()
+    assert pending and pending[0]["repo"] == "owner/repo"
+
+    store.record_feedback(
+        repo="Owner/Repo",
+        number=17,
+        comment_id=99,
+        sentiment="positive",
+        reaction_count=2,
+        finding_key="k",
+        path="a.py",
+        finding_title="t",
+    )
+    memory = store.feedback_memory("OWNER/REPO", min_total=2)
+    assert len(memory) == 1 and memory[0]["finding_key"] == "k"
+
+
 def test_parse_reconcile_head_key_rejects_non_ascii_digits(tmp_path):
     """Regression #2347: the parser's contract is None for a malformed
     id, but `str.isdigit()` accepted characters `int()` rejects ('²'
