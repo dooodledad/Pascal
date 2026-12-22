@@ -1924,8 +1924,32 @@ class DeliveryStore:
                         conn.execute(
                             "ALTER TABLE review_jobs ADD COLUMN received_at REAL"
                         )
+                    spawn_columns = [
+                        "job_id",
+                        "repo",
+                        "number",
+                        "head_sha",
+                        "installation_id",
+                        "prompt_version",
+                        "pass_mode",
+                        "state",
+                        "created_at",
+                        "updated_at",
+                        "attempt_count",
+                        "lease_owner",
+                        "lease_token",
+                        "lease_until",
+                        "allow_draft",
+                        "received_at",
+                    ]
+                    # #2199: intersect legacy columns with the fixed
+                    # review_jobs_spawn schema — an extra legacy column
+                    # otherwise made the INSERT fail with "no column named"
+                    # inside every init.
                     columns = [
-                        row[1] for row in conn.execute("PRAGMA table_info(review_jobs)")
+                        row[1]
+                        for row in conn.execute("PRAGMA table_info(review_jobs)")
+                        if row[1] in spawn_columns
                     ]
                     column_list = ", ".join(columns)
                     # #2220: project every constrained column to a valid
@@ -2029,7 +2053,21 @@ class DeliveryStore:
                     conn.execute("DROP TABLE review_jobs")
                     conn.execute("ALTER TABLE review_jobs_spawn RENAME TO review_jobs")
                     for sql in index_sql:
-                        conn.execute(sql)
+                        try:
+                            conn.execute(sql)
+                        except sqlite3.OperationalError as exc:
+                            # #2199: an index over a dropped extra legacy
+                            # column must not wedge init after the rebuild;
+                            # any other failure (duplicates, lock) must
+                            # still surface rather than silently dropping
+                            # a uniqueness constraint.
+                            if "no such column" not in str(exc):
+                                raise
+                            logger.warning(
+                                "skipping legacy review_jobs index over "
+                                "dropped column during #2101 rebuild: %s",
+                                exc,
+                            )
                     conn.execute(
                         "CREATE UNIQUE INDEX IF NOT EXISTS idx_review_jobs_head "
                         "ON review_jobs(repo, number, head_sha, prompt_version, "
