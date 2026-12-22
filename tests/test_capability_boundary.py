@@ -341,13 +341,17 @@ _ALLOWED_SUBPROCESS: dict[str, frozenset[str]] = {
 }
 
 _PINNED_SUBPROCESS_REFS: dict[str, dict[str, int]] = {
-    "engine/executor.py": {"Popen": 1},
-    # run: exactly 1 reference — the runner=subprocess.run default
-    # in fetch_diff. Real run CALLS are pinned at 0 by this count:
-    # any added call makes it 2 and fails.
-    # Popen: 2 references — the _run_check_command call plus the
-    # `proc: subprocess.Popen` type annotation on _kill_group.
-    "scripts/review.py": {"run": 1, "Popen": 2},
+    # Popen: 2 references — the run_check call plus the
+    # `proc: subprocess.Popen` type annotation on _kill_group (#726).
+    "engine/executor.py": {"Popen": 2},
+    # run: exactly 2 references — the runner=subprocess.run defaults in
+    # fetch_diff and _repo_root (the #693 git rev-parse --show-toplevel
+    # probe). Real run CALLS stay pinned by this count: any added third
+    # reference fails.
+    # Popen: 3 references — the streaming git diff call (#225), the
+    # _run_check_command call, plus the `proc: subprocess.Popen` type
+    # annotation on _kill_group.
+    "scripts/review.py": {"run": 2, "Popen": 3},
 }
 
 
@@ -822,6 +826,26 @@ def test_installation_token_requests_only_minimum_permissions(tmp_path, monkeypa
     assert body.get("permissions") == _ALLOWED_TOKEN_PERMISSIONS, body
 
 
+def test_security_doc_python_pin_matches_dockerfile_2208():
+    """Regression #2208: SECURITY.md advertised a Python 3.12 image pin
+    while the Dockerfile shipped python:3.15-slim, and CI only tests
+    3.12. The doc must name the Dockerfile's tag and say CI runs 3.12."""
+    security = (ROOT / "SECURITY.md").read_text(encoding="utf-8")
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    match = re.search(r"^FROM python:([0-9.]+)-slim@sha256:", dockerfile, re.M)
+    assert match, "Dockerfile must pin python by digest"
+    tag = f"{match.group(1)}-slim"
+    assert tag in security, f"SECURITY.md must name the shipped image pin {tag}"
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    ci_versions = set(re.findall(r'python-version:\s*"([0-9.]+)"', ci))
+    assert ci_versions, "ci.yml must declare python-version"
+    for version in ci_versions:
+        assert f"run on Python {version}" in security, (
+            f"SECURITY.md must state the CI-tested Python version {version}"
+        )
+    assert "Python 3.12 pinned" not in security
+
+
 def test_gitlab_token_expectation_documented():
     """The GitLab side has no in-code scope request (operator token);
     the SECURITY.md expectation must stay documented so a future
@@ -1004,6 +1028,26 @@ def test_ci_smoke_healthz_curls_bypass_proxy():
         assert '--noproxy "127.0.0.1"' in line, line
 
 
+def test_ci_smoke_healthz_curls_are_bounded():
+    """Regression #330: the CI docker smoke-test curl calls had no
+    --max-time, so an accepted-but-silent listener hung until the
+    15-minute job timeout instead of failing in ~30s. Every healthz
+    curl in the workflow must bound the request."""
+    import re
+
+    ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    curls = [
+        line.strip()
+        for line in ci.splitlines()
+        if "curl" in line and "127.0.0.1" in line and "healthz" in line
+    ]
+    assert len(curls) == 2, curls
+    for line in curls:
+        match = re.search(r"--max-time\s+([0-9]+(?:\.[0-9]+)?)", line)
+        assert match is not None, line
+        assert float(match.group(1)) > 0
+
+
 def test_security_md_lists_redelivery_post():
     """Regression #1449: SECURITY.md's exhaustive POST inventory
     omitted the redelivery POST its own capability allowlist pins
@@ -1018,3 +1062,20 @@ def test_security_md_lists_redelivery_post():
     for endpoint in sorted(redeliver_posts):
         assert endpoint in flat
     assert "scripts/redeliver.py" in flat
+
+
+def test_ci_test_job_pins_node_for_index_html_probes_1559():
+    """Regression #1559: seven copy-script probes in test_index_html.py
+    shell out to `node` and skip wholesale when it is missing. The CI
+    test job set up only Python, relying on runner-image trivia for
+    node; it must pin actions/setup-node at a full SHA and a node
+    version so the probes run by contract, not by accident."""
+    import re
+
+    ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    test_job = ci.split("\n  test:\n", 1)[1]
+    pins = re.findall(r"uses:\s*actions/setup-node@([0-9a-f]{40})\s*#\s*v\S+", test_job)
+    assert pins, "CI test job must pin actions/setup-node at a full commit SHA"
+    assert re.search(r"node-version:\s*['\"]?[\d.]+", test_job), (
+        "CI test job must pin a node-version for the index.html probes"
+    )

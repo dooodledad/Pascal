@@ -112,6 +112,26 @@ def test_blended_rate_unpriced_returns_none(pricing):
     assert providers.blended_rate(pricing) is None
 
 
+@pytest.mark.parametrize(
+    "pricing",
+    [
+        {"prompt": "-0.001", "completion": "-0.001"},
+        {"prompt": "-0.001", "completion": "0.001"},
+        {"prompt": "0.001", "completion": "-0.001"},
+        {"prompt": True, "completion": True},
+        {"prompt": True, "completion": "0.001"},
+        {"prompt": "0.001", "completion": False},
+    ],
+)
+def test_blended_rate_rejects_negative_and_bool_prices_177(pricing):
+    """Regression #177: negative catalog prices must not produce a negative
+    blended rate (they would win cheapest selection and pass any cap), and
+    JSON booleans must not coerce via float(True)==1.0. Both are unusable
+    pricing → None. Mutation-verified: without the <0 / bool guards the
+    negative rows return a negative rate and bool rows return 1.0."""
+    assert providers.blended_rate(pricing) is None
+
+
 @pytest.mark.parametrize("rate", ["NaN", "Infinity", "-Infinity", 10**400])
 def test_blended_rate_rejects_non_finite_and_overflow(rate):
     """NaN compares false against everything, so a NaN-priced candidate
@@ -357,6 +377,23 @@ def test_unusable_capacity_field_treated_as_unstated(capacity):
     assert providers._capacity_fits(ep, 10**6)
 
 
+def test_huge_capacity_integer_does_not_overflow_240():
+    """Regression #240: capacity * CAPACITY_MARGIN converted a huge JSON
+    int (10**400) to float and raised OverflowError, killing provider
+    selection instead of treating the capacity as ample."""
+    huge = 10**400
+    for ep in (
+        _ep("HugePrompt", "0.0000001", "0.0000001", max_prompt_tokens=huge),
+        _ep("HugeContext", "0.0000001", "0.0000001", context_length=huge),
+    ):
+        assert providers._capacity_fits(ep, 1000) is True
+        assert providers.cheapest_provider_slug([ep], est_prompt_tokens=1000)
+    # Normal boundary semantics are unchanged (10000 * 0.9 == 9000).
+    normal = _ep("Normal", "0.0000001", "0.0000001", context_length=10000)
+    assert providers._capacity_fits(normal, 9000) is True
+    assert providers._capacity_fits(normal, 9001) is False
+
+
 def test_capacity_boundary_at_margin():
     ep = _ep("A", "0.00000001", "0.00000001", context_length=10000)
     assert providers._capacity_fits(ep, 9000)  # 10000 * 0.9 == 9000
@@ -553,6 +590,8 @@ def test_is_openrouter_requires_the_official_https_host(base_url, expected):
         (12, 12.0),
         (0, 0.0),
         (None, None),
+        (True, None),
+        (False, None),
         ("x", None),
         ("NaN", None),
         ("-1", None),
@@ -582,9 +621,25 @@ def test_allowlist_restricts_candidates_case_insensitively():
     assert providers.cheapest_provider_slug(eps, allowed_providers=("Nobody",)) is None
 
 
-def test_allowlist_blank_entries_mean_no_restriction():
-    eps = [_ep("A", "0.0000001", "0.0000001")]
-    assert providers.cheapest_provider_slug(eps, allowed_providers=("", "  ")) == "A"
+def test_allowlist_blank_only_fails_closed_290():
+    """Regression #290: a non-empty allowlist that filters to nothing
+    (blank/None entries) used to become unrestricted, failing open to any
+    provider. It now names no provider, so nothing is eligible."""
+    eps = [_ep("Evil", "0.0000001", "0.0000001")]
+    for blank in (("", "  "), ("", None), ("\t",), [" "]):
+        assert providers.cheapest_provider_slug(eps, allowed_providers=blank) is None
+        assert providers._endpoint_candidates(eps, allowed_providers=blank) == []
+    # No restriction passed at all remains unrestricted.
+    assert providers.cheapest_provider_slug(eps, allowed_providers=()) == "Evil"
+    assert providers.cheapest_provider_slug(eps) == "Evil"
+    # Blank entries alongside a real slug still restrict to that slug.
+    assert (
+        providers.cheapest_provider_slug(eps, allowed_providers=("", "evil")) == "Evil"
+    )
+    assert (
+        providers._endpoint_candidates(eps, allowed_providers=("", "evil"))[0][3]
+        == "Evil"
+    )
 
 
 # ── price cap ─────────────────────────────────────────────────────────
@@ -648,6 +703,31 @@ def test_equal_price_and_latency_breaks_on_higher_throughput():
         _ep("Faster", "0.0000001", "0.0000001", latency=1.0, throughput=80.0),
     ]
     assert providers.cheapest_provider_slug(eps) == "Faster"
+
+
+def test_boolean_metadata_never_wins_tie_break_691():
+    """Regression #691 (and #241): JSON booleans in latency/throughput
+    metadata passed float() (True->1.0, False->0.0), making a False row
+    look instant and win every equal-price tie-break. Booleans are not
+    numbers here and must read as absent."""
+    for endpoint in (
+        {"latency": False},
+        {"latency": True},
+        {"latency_last_30m": {"p50": False}},
+        {"latency_last_30m": {"p50": True}},
+    ):
+        assert providers._endpoint_latency(endpoint) is None, endpoint
+    for endpoint in (
+        {"throughput": False},
+        {"throughput": True},
+        {"throughput_last_30m": {"p50": False}},
+        {"throughput_last_30m": {"p50": True}},
+    ):
+        assert providers._endpoint_throughput(endpoint) is None, endpoint
+
+    bool_row = _ep("BoolRow", "0.0000001", "0.0000001", latency=False, throughput=False)
+    honest = _ep("Honest", "0.0000001", "0.0000001", latency=5000.0, throughput=10.0)
+    assert providers.cheapest_provider_slug([bool_row, honest]) == "Honest"
 
 
 def test_unreported_metadata_ranks_last():
@@ -791,6 +871,74 @@ def test_read_bounded_boundary():
     with pytest.raises(ValueError, match="exceeds 100 byte cap"):
         providers.read_bounded(_Chunky(b"x" * (cap + 1)), cap=cap)
     assert providers.read_bounded(_Chunky(b""), cap=cap) == b""
+
+
+def test_read_bounded_keeps_parseable_partial_on_incomplete_chunked_read():
+    """Regression #1494: a chunked body missing only its terminal chunk
+    raised IncompleteRead from response.read() and discarded the complete
+    JSON payload in .partial. Keep it (still capped) so callers parse it."""
+    import http.client as _hc
+
+    class _PartialReader:
+        chunked = True
+
+        def __init__(self, chunks, partial, cap=None):
+            self._chunks = list(chunks)
+            self._partial = partial
+
+        def read(self, size=-1):
+            if self._chunks:
+                return self._chunks.pop(0)
+            raise _hc.IncompleteRead(self._partial)
+
+    payload = b'{"ok": true, "value": 1}'
+    # Payload arrives entirely in the .partial (one read raised).
+    assert providers.read_bounded(_PartialReader([], payload), cap=1000) == payload
+    # Earlier chunks plus the partial are combined.
+    assert (
+        providers.read_bounded(_PartialReader([b'{"ok":'], b" true}"), cap=1000)
+        == b'{"ok": true}'
+    )
+    # An empty partial still ends the read as b"".
+    assert providers.read_bounded(_PartialReader([], b""), cap=1000) == b""
+    # The cap still applies to the partial.
+    with pytest.raises(ValueError, match="exceeds 10 byte cap"):
+        providers.read_bounded(_PartialReader([], b"x" * 11), cap=10)
+    # A partial with nothing beyond an early EOF still returns what arrived.
+    assert providers.read_bounded(_PartialReader([b"a", b"b"], b"c"), cap=4) == b"abc"
+
+
+def test_read_bounded_reraise_incomplete_read_on_content_length_truncation():
+    """Regression #2674: a non-chunked (Content-Length) body cut short
+    also raises IncompleteRead, but its .partial is only a prefix of a
+    truncated body — not recoverable decoded payload. It must surface as
+    an error rather than being returned as a successful short read. A
+    real-like response without .chunked (or chunked=False) must raise."""
+    import http.client as _hc
+
+    class _CutShort:
+        chunked = False
+
+        def __init__(self, partial):
+            self._partial = partial
+            self._raised = False
+
+        def read(self, size=-1):
+            if not self._raised:
+                self._raised = True
+                raise _hc.IncompleteRead(self._partial, 1000)
+            return b""
+
+    with pytest.raises(_hc.IncompleteRead):
+        providers.read_bounded(_CutShort(b'{"ok": true}'), cap=1000)
+
+    # No chunked attribute at all is treated as non-chunked too.
+    class _Bare:
+        def read(self, size=-1):
+            raise _hc.IncompleteRead(b"prefix", 1000)
+
+    with pytest.raises(_hc.IncompleteRead):
+        providers.read_bounded(_Bare(), cap=1000)
 
 
 def test_read_bounded_slow_drip_times_out():
@@ -1225,10 +1373,10 @@ def test_cost_bound_refuses_endpoint_without_supported_parameter_list(monkeypatc
 
 
 def test_cost_bound_refuses_provider_outside_route_allowlist(monkeypatch):
-    """#900: a pinned provider not in the route allowlist is refused by
+    """#900/#290: a pinned provider not in the route allowlist is refused by
     provider_cost_bounds itself (the last-line guard after upstream
-    filtering); an allowlist entry matching case-insensitively, or a
-    blank-only allowlist (no restriction), still prices."""
+    filtering); an allowlist entry matching case-insensitively still
+    prices, while a blank-only allowlist fails closed (#290)."""
     endpoint = _ep(
         "Pinned",
         "0.000001",
@@ -1259,12 +1407,20 @@ def test_cost_bound_refuses_provider_outside_route_allowlist(monkeypatch):
     )
     assert bounds.prompt_rate == Decimal("0.000001")
     providers._catalog_cache.clear()
+    for blank in (("", None), ("  ",)):
+        with pytest.raises(providers.UnpriceableRoute, match="allowlist"):
+            providers._catalog_cache.clear()
+            providers.provider_cost_bounds(
+                "https://openrouter.ai/api/v1",
+                "m/x",
+                "Pinned",
+                "k",
+                allowed_providers=blank,
+            )
+    # No allowlist passed at all still prices.
+    providers._catalog_cache.clear()
     bounds = providers.provider_cost_bounds(
-        "https://openrouter.ai/api/v1",
-        "m/x",
-        "Pinned",
-        "k",
-        allowed_providers=("", None),
+        "https://openrouter.ai/api/v1", "m/x", "Pinned", "k"
     )
     assert bounds.prompt_rate == Decimal("0.000001")
 
@@ -1457,6 +1613,113 @@ def test_generation_stats_waits_within_its_budget_for_a_slow_record(monkeypatch)
     # The first read plus the 2s and 4s retries; the 8s retry would exceed
     # the 4s budget.
     assert len(attempts) == 2
+
+
+def _raise_http_error_with_fp(fp, headers=None, code=500):
+    import email.message
+    import urllib.error
+
+    hdrs = headers if headers is not None else email.message.Message()
+
+    def raiser(request, *, timeout):
+        raise urllib.error.HTTPError(request.full_url, code, "error", hdrs, fp)
+
+    return raiser
+
+
+def test_fetch_endpoints_closes_http_error_body_789(monkeypatch):
+    """Regression #789: fetch_endpoints catches an HTTPError without
+    closing its response body, leaking the socket until GC."""
+    import io
+
+    fp = io.BytesIO(b'{"error":"boom"}')
+    monkeypatch.setattr(
+        providers, "open_no_redirect", _raise_http_error_with_fp(fp, code=500)
+    )
+    assert providers.fetch_endpoints("https://openrouter.ai/api/v1", "m/x", "k") == []
+    assert fp.closed
+
+
+def test_canonical_model_slug_closes_http_error_body_789(monkeypatch):
+    """Regression #789: canonical_model_slug catches an HTTPError without
+    closing its response body."""
+    import io
+
+    fp = io.BytesIO(b'{"error":"boom"}')
+    monkeypatch.setattr(
+        providers, "open_no_redirect", _raise_http_error_with_fp(fp, code=503)
+    )
+    assert (
+        providers.canonical_model_slug(
+            "https://openrouter.ai/api/v1", "close-789/model", "close-789-key"
+        )
+        is None
+    )
+    assert fp.closed
+
+
+def test_generation_stats_closes_http_error_body_789(monkeypatch):
+    """Regression #789: get_generation_stats retains/raises HTTPError
+    objects without closing their response bodies (404 wait loop and
+    immediate non-404 raise)."""
+    import email.message
+    import io
+    import urllib.error
+
+    for code in (404, 500):
+        headers = email.message.Message()
+        headers["X-Probe"] = "1"
+        fp = io.BytesIO(b'{"error":"boom"}')
+        monkeypatch.setattr(
+            providers,
+            "open_no_redirect",
+            _raise_http_error_with_fp(fp, headers=headers, code=code),
+        )
+        with pytest.raises(urllib.error.HTTPError) as excinfo:
+            providers.get_generation_stats(
+                "https://openrouter.ai/api/v1", "secret-test", "gen-abc", wait_s=0
+            )
+        assert excinfo.value.code == code
+        assert excinfo.value.headers["X-Probe"] == "1"
+        assert fp.closed
+
+
+def test_generation_stats_charges_request_time_against_wait_s_222(monkeypatch):
+    """Regression #222: wait_s only charged the sleep schedule, so a slow
+    endpoint answering 404 (up to 30s per request) could stretch a 62s
+    wait to ~236s. Each attempt's duration must count against wait_s."""
+    attempts = []
+    clock = [0.0]
+
+    class SlowFakeOpener:
+        def open(self, request, timeout):
+            attempts.append(request)
+            clock[0] += 29.0  # slow 404 endpoint
+            raise urllib.error.HTTPError(
+                url=request.full_url,
+                code=404,
+                msg="not found",
+                hdrs=email.message.Message(),
+                fp=None,
+            )
+
+    monkeypatch.setattr(
+        providers.urllib.request, "build_opener", lambda *_: SlowFakeOpener()
+    )
+    monkeypatch.setattr(providers.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        providers.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s)
+    )
+
+    with pytest.raises(urllib.error.HTTPError):
+        providers.get_generation_stats(
+            "https://openrouter.ai/api/v1", "secret-test", "gen-abc", wait_s=62.0
+        )
+
+    # Attempt 1: 0-29s, sleep 2 -> 31, attempt 2: 31-60s. The 4s sleep would
+    # take spent time to 64 > 62, so polling stops after two attempts.
+    assert len(attempts) == 2
+    assert clock[0] <= 62.0
 
 
 def test_fetch_endpoints_does_not_forward_credentials_on_redirect():
@@ -1831,6 +2094,30 @@ def test_provider_reserve_prices_actual_prompt_not_capacity(monkeypatch):
     assert reserve < bounds.prompt_rate * 1_000_000 / 100
 
 
+def test_reserve_prompt_tokens_is_capped_at_max_prompt_tokens_827(monkeypatch):
+    """Regression #827: an oversized prompt's serialized bound must be
+    capped at the endpoint's max_prompt_tokens (the attestation capacity
+    bound). Mutation-verified: dropping min(..., max_prompt_tokens) lets a
+    20k-char prompt reserve ~24x the capacity bound."""
+    eps = [
+        _ep(
+            "Pinned",
+            "0.00000059",
+            "0.00000001",
+            context_length=1000,
+            max_prompt_tokens=1000,
+            supported_parameters=["max_completion_tokens"],
+        )
+    ]
+    monkeypatch.setattr(providers, "fetch_endpoints", lambda *a: eps)
+    messages = [{"role": "user", "content": "x" * 20_000}]
+    bounds = providers.provider_cost_bounds(
+        "https://openrouter.ai/api/v1", "m/x", "Pinned", "k", messages=messages
+    )
+    assert bounds.max_prompt_tokens == 1000
+    assert bounds.reserve_prompt_tokens == bounds.max_prompt_tokens
+
+
 def test_cap_docs_name_worst_row_not_cheapest_endpoint():
     """Regression #772: README/.env.example described the blended-rate
     cap as a cheapest-endpoint test, but the code prices each slug at
@@ -1862,6 +2149,24 @@ def test_local_route_cost_bounds_cover_docker_hostnames():
         bounds = providers.direct_cost_bounds("local", base_url, "model-a", messages)
         assert bounds.maximum_charge(1024) == 0
         assert bounds.price_policy_id == "local-free-local-model"
+
+
+def test_local_free_bound_requires_the_local_provider_conjunct_829():
+    """Regression #829: the $0 local-free bound is for the ``local``
+    provider only. A different provider pointed at a localhost / docker-host
+    URL must not be priced at $0 (that would reserve nothing and never
+    charge the spend cap). Mutation-verified: deleting ``provider ==
+    "local" and`` from direct_cost_bounds makes this test fail."""
+    messages = [{"role": "user", "content": "hi"}]
+    for provider in ("hatch", "nvidia", "nous", "explicit"):
+        for base_url in (
+            "http://localhost:8080/v1",
+            "http://localhost:11434/v1",
+            "http://host.docker.internal:8080/v1",
+            "http://host.docker.internal:11434/v1",
+        ):
+            with pytest.raises(providers.UnpriceableRoute):
+                providers.direct_cost_bounds(provider, base_url, "model-a", messages)
 
 
 def test_serialized_prompt_bound_refuses_deeply_nested_messages():
@@ -1978,6 +2283,37 @@ def test_catalog_single_flight_waiters_share_one_fetch(monkeypatch):
     assert out["waiter"] == [{"model": "a/model"}]
     assert out["other"] == [{"model": "b/model"}]
     assert counts == {"a/model": 1, "b/model": 1}
+
+
+def test_conservative_rates_refuse_unquantizable_amounts_169():
+    """Regression #169: a finite non-negative rate too large for the
+    default decimal context to scale/quantize to million-token quanta
+    leaked decimal.InvalidOperation (or Overflow at absurd exponents)
+    out of maximum_charge/upper_charge/max_price_per_mtok. The pricing
+    bound must refuse with UnpriceableRoute instead."""
+    for raw in ("1e30", "1e308", "1e999999"):
+        bounds = providers.ProviderCostBounds(
+            Decimal(raw),
+            Decimal(raw),
+            1000,
+            price_policy_id="test:price-policy",
+            quantization="not-reported",
+        )
+        with pytest.raises(providers.UnpriceableRoute):
+            bounds.maximum_charge(10)
+        with pytest.raises(providers.UnpriceableRoute):
+            bounds.upper_charge(100, 10)
+        with pytest.raises(providers.UnpriceableRoute):
+            _ = bounds.max_price_per_mtok
+    # Control: ordinary rates still price.
+    ok = providers.ProviderCostBounds(
+        Decimal("0.000001"),
+        Decimal("0.000002"),
+        1000,
+        price_policy_id="test:price-policy",
+        quantization="not-reported",
+    )
+    assert ok.maximum_charge(1000) == Decimal("0.003000")
 
 
 def test_maximum_charge_rejects_non_positive_tokens():
@@ -2553,3 +2889,93 @@ def test_cost_bound_refuses_discount_at_or_above_one_1407(monkeypatch, discount)
         "https://openrouter.ai/api/v1", "m/x", "Pinned", "k"
     )
     assert bounds.prompt_rate > 0
+
+
+@pytest.mark.parametrize(
+    "base_url, expected",
+    [
+        ("https://openrouter.ai:8443/api/v1", False),
+        ("https://openrouter.ai:443/api/v1", True),
+        ("https://user:pass@openrouter.ai/api/v1", False),
+        ("https://user@openrouter.ai/api/v1", False),
+        ("https://openrouter.ai/api/v1?x=1", False),
+        ("https://openrouter.ai/api/v1#frag", False),
+        ("https://OPENROUTER.AI:443/api/v1", True),
+    ],
+)
+def test_is_openrouter_rejects_non_official_url_components_1408(base_url, expected):
+    """Regression #1408: port, userinfo, query and fragment conjuncts
+    must be pinned; dropping them accepted non-official URLs as official."""
+    assert providers.is_openrouter(base_url) is expected
+
+
+def test_inline_spend_facts_accepts_decimal_cost_and_dict_usage_283():
+    """Regression #283: inline spend facts dropped Decimal usage.cost and
+    read token fields via getattr only (missing dict-shaped usage), which
+    overstated spend and falsely refused valid reviews."""
+    import types as _types
+    from decimal import Decimal
+
+    response = _types.SimpleNamespace(
+        usage=_types.SimpleNamespace(
+            cost=Decimal("0.01"), prompt_tokens=5, completion_tokens=6
+        ),
+        provider="ProviderX",
+        openrouter_metadata=None,
+    )
+    facts = providers.openrouter_inline_spend_facts(
+        response, "https://openrouter.ai/api/v1"
+    )
+    assert facts["total_cost"] == Decimal("0.01")
+    assert facts["inline_prompt_tokens"] == 5
+    assert facts["inline_completion_tokens"] == 6
+
+    response = _types.SimpleNamespace(
+        usage={"cost": 0.01, "prompt_tokens": 7, "completion_tokens": 8},
+        provider="ProviderX",
+        openrouter_metadata=None,
+    )
+    facts = providers.openrouter_inline_spend_facts(
+        response, "https://openrouter.ai/api/v1"
+    )
+    assert facts["total_cost"] == Decimal("0.01")
+    assert facts["inline_prompt_tokens"] == 7
+    assert facts["inline_completion_tokens"] == 8
+
+
+def test_inline_spend_facts_still_rejects_bad_costs_283():
+    import types as _types
+    from decimal import Decimal
+
+    for bad in (True, Decimal("-0.01"), Decimal("NaN"), Decimal("Infinity")):
+        response = _types.SimpleNamespace(
+            usage={"cost": bad, "prompt_tokens": 1, "completion_tokens": 2},
+            provider="ProviderX",
+            openrouter_metadata=None,
+        )
+        facts = providers.openrouter_inline_spend_facts(
+            response, "https://openrouter.ai/api/v1"
+        )
+        assert "total_cost" not in facts, bad
+
+
+@pytest.mark.parametrize("bad", [123, True, {"Provider": 1}, object()])
+def test_check_provider_sequence_rejects_non_iterable_and_mapping_2497(bad):
+    """Regression #2497: non-iterables and dicts passed as allowed_providers
+    must raise the named TypeError instead of crashing raw or treating
+    dict keys as an allowlist."""
+    with pytest.raises(
+        TypeError, match=r"allowed_providers must be a sequence of provider slugs"
+    ):
+        providers._endpoint_candidates([], None, bad)
+
+    with pytest.raises(
+        TypeError, match=r"allowed_providers must be a sequence of provider slugs"
+    ):
+        providers.provider_cost_bounds(
+            "https://openrouter.ai/api/v1",
+            "m/x",
+            "Pinned",
+            "k",
+            allowed_providers=bad,
+        )

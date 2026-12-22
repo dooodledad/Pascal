@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import http.client
 import json
 import re
 import threading
@@ -26,6 +27,26 @@ GITHUB_API = "https://api.github.com"
 GITHUB_API_VERSION = "2022-11-28"
 _TOKEN_SKEW_S = 60.0
 _MAX_TOKEN_LOCKS = 256
+
+
+def _cached_token_valid(cached, now: float, monotonic_now: float) -> bool:
+    """True when a cached installation token is usable in BOTH senses (#492).
+
+    The wall expiry (``cached[1]``) rejects a forward clock step (GitHub
+    may already consider the token expired), while the monotonic deadline
+    (``cached[2]``) rejects a backward clock step: a wall clock moved back
+    makes the wall comparison think a truly-expired token is still fresh,
+    but elapsed monotonic time keeps advancing. Entries without the
+    monotonic slot (legacy/hand-seeded tuples) fail closed and refetch.
+    """
+    return (
+        cached is not None
+        and len(cached) >= 3
+        and cached[1] > now + _TOKEN_SKEW_S
+        and cached[2] > monotonic_now + _TOKEN_SKEW_S
+    )
+
+
 _JWT_TTL_S = 540
 _MAX_PAGES = 30
 # Max bytes of one file's contents fetched for review source context; the
@@ -65,7 +86,33 @@ def _read_bounded(
     chunks: list[bytes] = []
     total = 0
     while True:
-        chunk = response.read(65536)
+        try:
+            chunk = response.read(65536)
+        except http.client.IncompleteRead as exc:
+            # #1494: a chunked body missing only its terminating zero-
+            # length chunk makes http.client raise IncompleteRead with
+            # the fully decoded payload in .partial. Discarding it lost
+            # complete JSON (and wedged an ambiguous-fate batch claim).
+            # Keep the received bytes under the same cap/deadline.
+            # #2674: a Content-Length body cut short ALSO raises
+            # IncompleteRead, but .partial is then only a prefix of a
+            # truncated body; accepting it silently returned corrupted
+            # data to callers that do not json.loads the bytes. Only
+            # chunked responses are recoverable; re-raise otherwise.
+            if not getattr(response, "chunked", False):
+                raise
+            chunk = exc.partial or b""
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > cap:
+                raise ValueError(f"API response exceeds {cap} byte cap")
+            chunks.append(chunk)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"API response exceeded {timeout_s}s total read deadline"
+                )
+            break
         if not chunk:
             break
         total += len(chunk)
@@ -174,11 +221,20 @@ class GitHubApp:
 
     def _make_jwt(self) -> str:
         now = int(time.time())
-        return jwt.encode(
-            {"iat": now - 60, "exp": now + _JWT_TTL_S, "iss": self.app_id},
-            self._private_key,
-            algorithm="RS256",
-        )
+        try:
+            return jwt.encode(
+                {"iat": now - 60, "exp": now + _JWT_TTL_S, "iss": self.app_id},
+                self._private_key,
+                algorithm="RS256",
+            )
+        except ValueError:
+            raise
+        except (TypeError, AttributeError, jwt.exceptions.InvalidKeyError) as exc:
+            # #1498: jwt.encode raises InvalidKeyError/TypeError/AttributeError
+            # for bad keys; normalize to ValueError so the worker's terminal
+            # blocked path fires instead of burning attempts to dead-letter.
+            # Anything else keeps its existing retry semantics.
+            raise ValueError(f"GitHub App private key is not usable: {exc}") from exc
 
     def installation_token(self, installation_id: int) -> str:
         if (
@@ -188,9 +244,10 @@ class GitHubApp:
         ):
             raise ValueError("installation_id must be a positive integer")
         now = time.time()
+        monotonic_now = time.monotonic()
         with self._lock:
             cached = self._tokens.get(installation_id)
-            if cached and cached[1] > now + _TOKEN_SKEW_S:
+            if _cached_token_valid(cached, now, monotonic_now):
                 return cached[0]
             install_lock = self._token_locks.get(installation_id)
             if install_lock is None:
@@ -205,10 +262,15 @@ class GitHubApp:
         if self._token_wait_hook is not None:
             self._token_wait_hook(installation_id)
         with install_lock:
+            # #797: the outer `now` was sampled before possibly waiting
+            # behind a leader's fetch. Refresh it for the inner cache
+            # recheck so a token that has entered its final skew window
+            # during the wait is not handed out.
+            now = time.time()
             waited = False
             with self._lock:
                 cached = self._tokens.get(installation_id)
-                if cached and cached[1] > now + _TOKEN_SKEW_S:
+                if _cached_token_valid(cached, now, monotonic_now):
                     return cached[0]
                 failure = self._token_failures.get(installation_id)
                 if failure is not None and failure[0] == generation:
@@ -258,8 +320,14 @@ class GitHubApp:
                 "X-GitHub-Api-Version": GITHUB_API_VERSION,
             },
         )
-        with self._opener.open(request, timeout=self._timeout_s) as response:
-            payload = json.loads(_read_bounded(response, timeout_s=self._timeout_s))
+        try:
+            with self._opener.open(request, timeout=self._timeout_s) as response:
+                payload = json.loads(_read_bounded(response, timeout_s=self._timeout_s))
+        except urllib.error.HTTPError as exc:
+            # #789: open() raises before any with-block; close the error
+            # response body, keeping code/headers for the caller.
+            exc.close()
+            raise
         token = payload.get("token") if isinstance(payload, dict) else None
         expires = payload.get("expires_at") if isinstance(payload, dict) else None
         if not isinstance(token, str) or not token:
@@ -273,6 +341,9 @@ class GitHubApp:
             expiry = expiry_dt.timestamp()
         except (ValueError, OverflowError) as exc:
             raise ValueError("GitHub returned an invalid token expiry") from exc
+        # #797: refresh the clock after the HTTP fetch so a slow fetch
+        # cannot cache a token that is already inside the skew window.
+        now = time.time()
         # #1628: the local clock is not authoritative for a token GitHub
         # just issued. After a forward wall-clock step, `now` can be past
         # GitHub's own expiry while GitHub still honors the token; raising
@@ -281,6 +352,10 @@ class GitHubApp:
         # expiry authority and a genuinely dead token simply 401s on
         # first use.
         cacheable = expiry > now + _TOKEN_SKEW_S
+        # #492: pair the wall expiry with a monotonic deadline so a
+        # backward clock step cannot keep serving a token GitHub has
+        # already expired; validity requires both checks.
+        monotonic_deadline = time.monotonic() + (expiry - now)
         with self._lock:
             # Success clears any stale failure record for this
             # installation (#1711 review): a delayed follower holding
@@ -298,7 +373,7 @@ class GitHubApp:
             if cacheable:
                 existing = self._tokens.get(installation_id)
                 if existing is None or expiry > existing[1]:
-                    self._tokens[installation_id] = (token, expiry)
+                    self._tokens[installation_id] = (token, expiry, monotonic_deadline)
         return token
 
     @staticmethod
@@ -358,8 +433,12 @@ class GitHubApp:
                 **({"Content-Type": "application/json"} if body is not None else {}),
             },
         )
-        with self._opener.open(request, timeout=self._timeout_s) as response:
-            raw = _read_bounded(response, timeout_s=self._timeout_s)
+        try:
+            with self._opener.open(request, timeout=self._timeout_s) as response:
+                raw = _read_bounded(response, timeout_s=self._timeout_s)
+        except urllib.error.HTTPError as exc:
+            exc.close()  # #789
+            raise
         if not raw:
             return None
         return json.loads(raw)
@@ -387,8 +466,12 @@ class GitHubApp:
                 "X-GitHub-Api-Version": GITHUB_API_VERSION,
             },
         )
-        with self._opener.open(request, timeout=self._timeout_s) as response:
-            raw = _read_bounded(response, timeout_s=self._timeout_s)
+        try:
+            with self._opener.open(request, timeout=self._timeout_s) as response:
+                raw = _read_bounded(response, timeout_s=self._timeout_s)
+        except urllib.error.HTTPError as exc:
+            exc.close()  # #789
+            raise
         return raw.decode("utf-8")
 
     def _fetch_pull_diff(self, repo: str, number: int, installation_id: int) -> str:
@@ -586,24 +669,32 @@ class GitHubApp:
             for f in result:
                 patch = f.get("patch")
                 projected = self._project_file(f, patch)
-                if not isinstance(patch, str) or not patch.strip():
 
-                    def _count(key, _f=f):
-                        # #1575: absent counts mean a legitimately
-                        # patchless entry (binary/rename/mode-only);
-                        # a present but malformed count (float/str/
-                        # bool/negative) must fail closed as counted.
-                        if key not in _f:
-                            return 0
-                        v = _f.get(key)
-                        if isinstance(v, int) and not isinstance(v, bool) and v == 0:
-                            return 0
-                        return 1
+                def _count(key, _f=f):
+                    # #1575: absent counts mean a legitimately
+                    # patchless entry (binary/rename/mode-only);
+                    # a present but malformed count (float/str/
+                    # bool/negative) must fail closed as counted.
+                    if key not in _f:
+                        return 0
+                    v = _f.get(key)
+                    if isinstance(v, int) and not isinstance(v, bool) and v == 0:
+                        return 0
+                    return 1
 
-                    if _count("additions") + _count(
-                        "deletions"
-                    ) > 0 and not path_skipped(f, skip_globs):
-                        projected["patch_omitted"] = True
+                counted = _count("additions") + _count("deletions") > 0 and (
+                    not path_skipped(f, skip_globs)
+                )
+                # #1359: a counted change with a non-str/empty filename
+                # used to pass through raw, project to "", and silently
+                # vanish from the review. Fail closed like a withheld
+                # patch (the worker blocks naming <unknown path>).
+                filename_invalid = not isinstance(f.get("filename"), str) or not f.get(
+                    "filename"
+                )
+                patch_missing = not isinstance(patch, str) or not patch.strip()
+                if counted and (patch_missing or filename_invalid):
+                    projected["patch_omitted"] = True
                 files.append(projected)
             if len(result) < 100:
                 break
@@ -661,8 +752,25 @@ class GitHubApp:
         )
         if not isinstance(result, dict) or not isinstance(result.get("files"), list):
             raise ValueError("GitHub returned an invalid compare record")
+        # #725: GitHub's compare endpoint silently caps `files` at 300
+        # with no truncation flag; `total_files` is the only signal.
+        # Returning the partial list would make _update_scope treat it
+        # as the authoritative incremental scope and miss every file
+        # past the cap. Fail loud so the worker degrades to full-PR
+        # scope; an absent/non-int total_files follows the old mapping.
+        raw_files = result["files"]
+        total_files = result.get("total_files")
+        if (
+            isinstance(total_files, int)
+            and not isinstance(total_files, bool)
+            and total_files > len(raw_files)
+        ):
+            raise ValueError(
+                f"GitHub compare result truncated at {len(raw_files)} of "
+                f"{total_files} files"
+            )
         files = []
-        for f in result["files"]:
+        for f in raw_files:
             if not isinstance(f, dict):
                 raise ValueError("GitHub returned an invalid compare record")
             filename = f.get("filename")
@@ -860,6 +968,11 @@ class GitHubApp:
         """
         if not isinstance(query, str) or not query.strip():
             raise ValueError("search query is required")
+        # #306: validate the repo like every sibling method before the
+        # repo: qualifier is interpolated — an unvalidated string could
+        # inject extra search qualifiers (e.g. "user:org") or silently
+        # search the wrong repo ("None", non-owner/name strings).
+        self._repo_path(repo)
         search_query = f"{query.strip()} repo:{repo}"
         # text_matches fragments are only returned with this media type.
         result = self._api_json(

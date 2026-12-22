@@ -408,6 +408,29 @@ def test_numeric_env_vars_name_the_variable_on_parse_error(tmp_path, monkeypatch
         Settings.from_env()
 
 
+@pytest.mark.parametrize(
+    "var,attr,default",
+    [
+        ("REVIEW_MIN_CONFIDENCE", "min_confidence", 0.7),
+        ("REVIEW_TIMEOUT_S", "timeout_s", 1200.0),
+        ("REVIEW_MAX_BLENDED_RATE", "max_blended_rate", 0.3),
+        ("REVIEW_BATCH_WAIT_S", "batch_wait_s", 1800.0),
+    ],
+)
+def test_blank_numeric_env_vars_fall_back_to_default(
+    tmp_path, monkeypatch, var, attr, default
+):
+    """Regression #576: a blank-but-set numeric env var (templated .env
+    line like the *_API_KEY= entries) must default like every other knob,
+    not abort Settings.from_env with 'must be a number, got '' '."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("NVIDIA_API_KEY", "nv")
+    monkeypatch.setenv(var, "")
+    settings = Settings.from_env()
+    assert getattr(settings, attr) == default
+
+
 def test_default_chain_is_the_keyed_hermes_routes_in_order(tmp_path, monkeypatch):
     """No pin: every keyed Hermes route, config order, first is primary."""
     _clear_route_env(monkeypatch)
@@ -517,6 +540,60 @@ def test_explicit_base_url_pins_single_route(tmp_path, monkeypatch):
     assert len(s.routes) == 1
 
 
+def test_explicit_base_url_keyless_refuses_instead_of_empty_key(tmp_path, monkeypatch):
+    """Regression #728: an explicit REVIEW_BASE_URL with no key configured
+    anywhere resolved to Route(api_key=''), so the client substituted a
+    placeholder key and made a doomed unauthenticated call. Match the
+    other keyless paths and refuse at startup naming REVIEW_API_KEY."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("REVIEW_BASE_URL", "https://example.invalid/v1")
+    monkeypatch.setenv("REVIEW_MODEL", "m")
+    with pytest.raises(ValueError, match="REVIEW_BASE_URL.*REVIEW_API_KEY"):
+        Settings.from_env()
+
+    # Control: REVIEW_API_KEY resolves the hatch as before.
+    monkeypatch.setenv("REVIEW_API_KEY", "k")
+    s = Settings.from_env()
+    assert s.routes[0].api_key == "k"
+
+    # Control: an endpoint that is keyless by design in ROUTES (key_env="")
+    # still resolves keyless through the hatch.
+    monkeypatch.delenv("REVIEW_API_KEY", raising=False)
+    monkeypatch.setenv("REVIEW_BASE_URL", "https://ai-gateway.kilo.ai/api/v1")
+    s = Settings.from_env()
+    assert s.routes[0].api_key == ""
+
+
+def test_explicit_base_url_never_borrows_another_routes_key_174(tmp_path, monkeypatch):
+    """Regression #174: an explicit REVIEW_BASE_URL with no REVIEW_API_KEY
+    must not present another provider's key to the operator-typed host.
+    Only an exact same-endpoint keyed route's key may be used; with none,
+    #728 refuses the keyless route instead (never NVIDIA/OpenRouter/first)."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.setenv("NVIDIA_API_KEY", "nv-secret-123")
+    monkeypatch.setenv("REVIEW_BASE_URL", "https://example.com/v1")
+    with pytest.raises(ValueError, match="REVIEW_API_KEY") as excinfo:
+        Settings.from_env()
+    assert "nv-secret-123" not in str(excinfo.value)
+
+    # The OpenRouter key is likewise never handed to an unrelated host...
+    _clear_route_env(monkeypatch)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-secret")
+    monkeypatch.setenv("REVIEW_BASE_URL", "https://example.com/v1")
+    with pytest.raises(ValueError, match="REVIEW_API_KEY") as excinfo:
+        Settings.from_env()
+    assert "or-secret" not in str(excinfo.value)
+
+    # ...while the same endpoint's own keyed route is still matched.
+    monkeypatch.setenv("REVIEW_BASE_URL", "https://openrouter.ai/api/v1")
+    s = Settings.from_env()
+    assert s.routes[0].api_key == "or-secret"
+
+
 def test_explicit_hatch_without_model_defaults_to_endpoint_routestable_model(
     tmp_path, monkeypatch
 ):
@@ -546,6 +623,32 @@ def test_explicit_hatch_without_model_defaults_to_first_routestable_model_offtab
     s = Settings.from_env()
     assert s.model == config._models_of(config.ROUTES[0])[0]
     assert s.model != "z-ai/glm-5.3"
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "https://crowllm.com/v1/",
+        "https://crowllm.com:443/v1",
+        "https://CROWLLM.COM/v1",
+        "https://CrowLLM.com/v1/",
+    ],
+)
+def test_explicit_hatch_normalizes_endpoint_for_default_model_817(
+    tmp_path, monkeypatch, base_url
+):
+    """Regression #817: the hatch's ROUTES match was exact-string, so a
+    trailing slash, default port or host casing missed its own route and
+    inherited the chain head's model (an OpenRouter id sent to another
+    provider's endpoint)."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("REVIEW_BASE_URL", base_url)
+    monkeypatch.setenv("REVIEW_API_KEY", "k")
+    s = Settings.from_env()
+    crowllm = next(spec for spec in config.ROUTES if spec.provider == "crowllm")
+    assert s.model == config._models_of(crowllm)[0]
+    assert s.model != config._models_of(config.ROUTES[0])[0]
 
 
 def test_settings_scalar_overrides(tmp_path, monkeypatch):
@@ -897,6 +1000,58 @@ def test_env_example_documents_gitlab_delivery_settings():
     assert "Must match on both the" in text
 
 
+def test_security_and_review_docs_describe_direct_budgeted_bounds_321():
+    """Regression #321: SECURITY.md and REVIEW.md claimed a budgeted job
+    required a pinned OpenRouter provider, but engine.client._resolve_target
+    admits non-OpenRouter (direct) routes through providers.direct_cost_bounds
+    (verified OpenAI/NVIDIA/Nous/local bounds) with the same fail-closed
+    bounds/token-limit requirements. Docs must describe both paths."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    for name in ("SECURITY.md", "REVIEW.md"):
+        text = (root / name).read_text()
+        assert "requires a pinned OpenRouter provider" not in text, name
+        assert "direct_cost_bounds" in text, name
+        assert "direct" in text.lower(), name
+
+
+def test_readme_documents_expert_categories_fallback_327(monkeypatch):
+    """Regression #327: README described REVIEW_EXPERT_CATEGORIES as a
+    "subset" of the six specialists, but unknown/duplicate entries are
+    dropped and fewer than two valid entries falls back to the core
+    correctness/security/performance trio (the agreement gate needs >=2
+    specialists to pass). Document that behavior like .env.example does."""
+    from pathlib import Path
+
+    from engine.config import _parse_expert_categories
+
+    root = Path(__file__).resolve().parent.parent
+    readme = (root / "README.md").read_text()
+    row = next(
+        line
+        for line in readme.splitlines()
+        if line.startswith("| `REVIEW_EXPERT_CATEGORIES` |")
+    )
+    assert "fewer than two" in row.lower()
+    assert "fall" in row.lower()
+
+    monkeypatch.setenv("REVIEW_EXPERT_CATEGORIES", "security")
+    assert _parse_expert_categories() == (
+        "correctness",
+        "security",
+        "performance",
+    )
+    monkeypatch.setenv("REVIEW_EXPERT_CATEGORIES", "bogus,security")
+    assert _parse_expert_categories() == (
+        "correctness",
+        "security",
+        "performance",
+    )
+    monkeypatch.setenv("REVIEW_EXPERT_CATEGORIES", "security,performance,bogus")
+    assert _parse_expert_categories() == ("security", "performance")
+
+
 def test_env_example_model_examples_name_served_models():
     """Regression #771: .env.example advertised kimi-k3 / nemotron-3-ultra
     examples that the router refuses as not in the Hermes model set.
@@ -952,8 +1107,29 @@ def test_local_model_pin_resolves_to_local_route(tmp_path, monkeypatch):
     assert s.base_url == "http://localhost:11434/v1"
     assert s.api_key == "local-key"
     assert s.routes[0].provider == "local"
-    # No cloud key is set, so only the keyless Kilo route trails local.
-    assert [r.provider for r in s.routes] == ["local", "kilo"]
+    # #815: an explicit non-Hermes pin resolves ONLY to the local route —
+    # no cloud/keyless tail may silently take over if local fails.
+    assert [r.provider for r in s.routes] == ["local"]
+
+
+def test_pinned_local_model_refuses_cloud_fallbacks_815(tmp_path, monkeypatch):
+    """Regression #815: with LOCAL_API_KEY and cloud keys all present, a
+    typo'd/non-Hermes REVIEW_MODEL resolved to (local, *keyed), so a
+    local 404 fell through and billed a cloud provider. An explicit
+    non-Hermes pin must resolve to the local route alone."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("LOCAL_API_KEY", "local-key")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
+    monkeypatch.setenv("NVIDIA_API_KEY", "nv-key")
+    monkeypatch.setenv("REVIEW_MODEL", "z-ai/glm-5.3-flas")
+
+    s = Settings.from_env()
+
+    assert [r.provider for r in s.routes] == ["local"], s.routes
+    assert s.routes[0].model == "z-ai/glm-5.3-flas"
+    assert s.model == "z-ai/glm-5.3-flas"
+    assert s.api_key == "local-key"
 
 
 def test_local_auto_model_uses_local_default_base_url(tmp_path, monkeypatch):
@@ -969,6 +1145,32 @@ def test_local_auto_model_uses_local_default_base_url(tmp_path, monkeypatch):
 
     assert s.routes[0].provider == "local"
     assert s.base_url == config.DEFAULT_LOCAL_BASE_URL
+    assert s.api_key == "local-key"
+
+
+def test_local_only_no_pin_branch_serves_local_without_keyless_entries_823(
+    tmp_path, monkeypatch
+):
+    """Regression #823: with no REVIEW_MODEL and no keyed Hermes routes,
+    LOCAL_API_KEY alone must resolve to the sole local route. The shipped
+    ROUTES includes a keyless Kilo entry (which takes the chain path), so
+    remove keyless entries and disable the trailing-fallback flag to pin
+    the local-only branch itself. Mutation-verified: deleting the
+    ``if not keyed`` local branch loses the sole route."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("LOCAL_API_KEY", "local-key")
+    monkeypatch.setenv("REVIEW_LOCAL_BASE_URL", "http://localhost:11434/v1")
+    monkeypatch.setenv("REVIEW_LOCAL_FALLBACK", "0")
+    monkeypatch.setattr(config, "ROUTES", [s for s in config.ROUTES if s.key_env])
+
+    s = Settings.from_env()
+
+    assert [r.provider for r in s.routes] == ["local"]
+    assert s.routes[0].base_url == "http://localhost:11434/v1"
+    assert s.routes[0].model == "auto"
+    assert s.base_url == "http://localhost:11434/v1"
     assert s.api_key == "local-key"
 
 
@@ -1008,6 +1210,23 @@ def test_readme_docker_example_has_restart_policy_1555():
 
     text = (Path(__file__).resolve().parent.parent / "README.md").read_text()
     assert "docker run -d --restart unless-stopped" in text
+
+
+def test_readme_docker_example_hardens_container_1327():
+    """Regression #1327: the documented docker run example omitted the
+    standard isolation flags — drop all caps, no-new-privileges, and a
+    read-only rootfs with only data/ and /tmp writable."""
+    from pathlib import Path
+
+    text = (Path(__file__).resolve().parent.parent / "README.md").read_text()
+    block = text.split("docker run -d --restart unless-stopped", 1)[1].split("```", 1)[
+        0
+    ]
+    assert "--cap-drop=ALL" in block
+    assert "--security-opt=no-new-privileges" in block
+    assert "--read-only" in block
+    assert "--tmpfs /tmp" in block
+    assert "-v pascal-data:/app/data" in block
 
 
 def test_readme_docker_example_publishes_webhook_to_loopback_only_1556():
@@ -1103,6 +1322,55 @@ def test_install_dir_dotenv_anchors_load(tmp_path, monkeypatch):
     try:
         load_dotenv(install_dir=True)
         assert os.environ.get("REVIEW_BASE_URL") != "from-tree"
+    finally:
+        os.environ.clear()
+        os.environ.update(saved_env)
+
+
+def test_install_dir_dotenv_anchor_loads_install_value_824(tmp_path, monkeypatch):
+    """Regression #824: positive assertion of the install-.env anchor
+    depth. The .env beside the engine package (the Pascal install root)
+    must actually be read — its value loads — while the cwd tree .env
+    is ignored. Mutation-verified: changing parent.parent to parent in
+    _install_dotenv_path loads engine/.env and loses the planted
+    install marker.
+
+    The anchor is exercised against a fake install tree by pointing
+    ``config.__file__`` at ``tmp_path/install/engine/config.py`` so the
+    real repo-root .env is never written or overwritten (#824 review)."""
+    import engine.config as config_mod
+
+    install_root = tmp_path / "install"
+    engine_dir = install_root / "engine"
+    engine_dir.mkdir(parents=True)
+    fake_config_file = engine_dir / "config.py"
+    fake_config_file.write_text("")
+    monkeypatch.setattr(config_mod, "__file__", str(fake_config_file))
+
+    # The fake install: the anchor is the parent of the engine package.
+    install_env = install_root / ".env"
+    install_env.write_text(
+        "REVIEW_BASE_URL=https://install-marker.example/v1\nPASCAL_TEST_824=loaded\n"
+    )
+    # A .env one level too deep (inside engine/) must NOT be loaded; it
+    # carries a distinct marker so a wrong anchor is visible.
+    (engine_dir / ".env").write_text("PASCAL_TEST_824=wrong-anchor\n")
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    (tree / ".env").write_text("REVIEW_BASE_URL=https://from-tree.example/v1\n")
+    saved_env = dict(os.environ)
+    try:
+        monkeypatch.chdir(tree)
+        for var in (
+            "REVIEW_BASE_URL",
+            "REVIEW_MODEL",
+            "REVIEW_API_KEY",
+            "PASCAL_TEST_824",
+        ):
+            os.environ.pop(var, None)
+        load_dotenv(install_dir=True)
+        assert os.environ.get("REVIEW_BASE_URL") == "https://install-marker.example/v1"
+        assert os.environ.get("PASCAL_TEST_824") == "loaded"
     finally:
         os.environ.clear()
         os.environ.update(saved_env)
@@ -1245,6 +1513,41 @@ def test_readme_prerequisites_list_all_required_permissions():
         assert permission in prereq, permission
 
 
+def test_env_example_and_landing_page_list_all_app_permissions():
+    """Regression #765: the .env.example GitHub App credentials comment and
+    the landing page quick-start line only mentioned Pull requests and
+    Contents, omitting Commit statuses (pascal/review status) and Issues
+    (@pascal replies) that the README's permission list requires. An
+    operator following either list creates an under-permissioned App."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    env_lines = (root / ".env.example").read_text().splitlines()
+    start = next(
+        i for i, line in enumerate(env_lines) if "GitHub App credentials" in line
+    )
+    env_block = "\n".join(env_lines[start : start + 6])
+    for permission in (
+        "Pull requests",
+        "Contents",
+        "Commit statuses",
+        "Issues",
+        "Webhooks",
+    ):
+        assert permission in env_block, permission
+
+    landing = (root / "index.html").read_text()
+    line = next(line for line in landing.splitlines() if "GitHub App with" in line)
+    for permission in (
+        "Pull requests",
+        "Contents",
+        "Commit statuses",
+        "Issues",
+        "Webhooks",
+    ):
+        assert permission in line, permission
+
+
 def test_readme_local_model_prerequisite_uses_model_port_not_webhook_port():
     """Regression #2061: the Quick Start Prerequisites line told
     operators to run the local model on localhost:8765 — the webhook
@@ -1281,6 +1584,18 @@ def test_readme_documents_live_posting_as_default_dry_run_opt_in():
     quick = next(line for line in text.splitlines() if "Check the PR: Pascal" in line)
     assert "dry-run by default" not in quick
     assert "REVIEW_DRY_RUN=true" in quick
+
+
+def test_index_html_does_not_claim_dry_run_default_197():
+    """Regression #197: the landing page still promised reviews start in
+    dry-run mode, contradicting the worker (unset/false posts live) and
+    the README after #2063."""
+    from pathlib import Path
+
+    text = (Path(__file__).resolve().parent.parent / "index.html").read_text()
+    assert "start in dry-run mode" not in text
+    assert "dry-run by default" not in text
+    assert "REVIEW_DRY_RUN=true" in text
 
 
 def test_readme_webhook_table_lists_comment_created_and_edited():
@@ -2107,3 +2422,75 @@ def test_category_thresholds_empty_json_array_warns_non_object_2518(
         monkeypatch.setenv("REVIEW_CATEGORY_THRESHOLDS", '{"style": 0.5, "style": 0.3}')
         assert _parse_category_thresholds() == {"style": 0.5}
         assert caplog.records == []
+
+
+def test_env_positive_int_rejects_over_digit_limit_with_named_error(monkeypatch):
+    """Regression #2504: >4300-digit decimal strings must raise the named
+    env-var ValueError rather than CPython's raw digit-limit message."""
+    from engine.config import _env_positive_int
+
+    monkeypatch.setenv("X_LIMIT", "9" * 4301)
+    with pytest.raises(ValueError, match=r"^X_LIMIT must be a positive integer, got "):
+        _env_positive_int("X_LIMIT", 5)
+
+
+@pytest.mark.parametrize(
+    ("name", "field"),
+    [
+        ("REVIEW_ALLOW_NITS", "allow_nits"),
+        ("REVIEW_REPO_CONTEXT", "repo_context"),
+        ("REVIEW_VERIFY", "verify"),
+    ],
+)
+def test_bool_env_switches_strip_and_reject_unrecognised_288(
+    tmp_path, monkeypatch, name, field
+):
+    """Regression #288: padded boolean env values (' true') silently
+    disabled features because the raw value was compared without stripping,
+    and unrecognised spellings were silently False. Accept the common
+    true/false spellings stripped/case-insensitively and fail loudly on
+    anything else."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    for raw in (" true ", "TRUE", "1", "yes", "on"):
+        monkeypatch.setenv(name, raw)
+        assert getattr(Settings.from_env(), field) is True, raw
+    for raw in (" false ", "FALSE", "0", "no", "off", ""):
+        monkeypatch.setenv(name, raw)
+        assert getattr(Settings.from_env(), field) is False, raw
+    monkeypatch.setenv(name, "tru")
+    with pytest.raises(ValueError, match=name):
+        Settings.from_env()
+
+
+def test_review_category_thresholds_env_reaches_settings_and_gate_432(monkeypatch):
+    """Regression #432: pin REVIEW_CATEGORY_THRESHOLDS parsing through
+    Settings.from_env into the gate so a raised per-category bar applies."""
+    from engine.gate import passes_gate
+    from engine.schema import Comment
+
+    monkeypatch.setenv("REVIEW_CATEGORY_THRESHOLDS", '{"correctness": 0.99}')
+    settings = Settings.from_env()
+    assert settings.category_thresholds == {"correctness": 0.99}
+
+    comment = Comment(
+        path="a.py",
+        line=1,
+        severity="major",
+        category="correctness",
+        title="t",
+        body="b",
+        confidence=0.8,
+    )
+    assert (
+        passes_gate(
+            comment,
+            min_confidence=0.1,
+            allow_nits=True,
+            category_thresholds=settings.category_thresholds,
+        )
+        is False
+    )
+    # Without the env var no category bar is configured.
+    monkeypatch.delenv("REVIEW_CATEGORY_THRESHOLDS", raising=False)
+    assert Settings.from_env().category_thresholds is None

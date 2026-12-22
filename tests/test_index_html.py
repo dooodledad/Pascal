@@ -255,6 +255,60 @@ def test_quick_start_copy_range_selection_shows_ctrl_c_hint():
     assert data["appended"] is False  # primary path; no textarea created
 
 
+def test_landing_page_a11y_skip_link_live_region_and_focusable_pre_681():
+    """Regression #681: three WCAG gaps — no skip link past the nav
+    (2.4.1), copy feedback never announced (4.1.3), and scrollable
+    diff/terminal <pre> regions not keyboard-focusable (2.1.1)."""
+    html = PAGE.read_text(encoding="utf-8")
+    # Skip link targets <main id="main"> and is the FIRST focusable element.
+    # tabindex="-1" makes the target programmatically focusable so activating
+    # the link actually moves keyboard focus past the header (#681 review).
+    assert '<main id="main" tabindex="-1">' in html
+    assert re.search(r'<a class="skip" href="#main">', html)
+    body = html.split("<body>", 1)[1]
+    # First focusable element in the document (before header/nav/links).
+    assert body.lstrip().startswith('<a class="skip" href="#main">')
+    assert ".skip:focus{" in html
+    # Live region for copy status, wired to the button and updated by reset().
+    status = re.search(
+        r'<span id="copy-status"[^>]*aria-live="polite"[^>]*></span>', html
+    )
+    assert status is not None
+    # Both scrollable pre regions are keyboard-focusable.
+    assert re.search(r'<pre class="diff" tabindex="0">', html)
+    assert re.search(r"<pre tabindex=\"0\"><code id=\"cmd\">", html)
+
+
+def test_copy_status_live_region_announces_result_681():
+    """#681: reset() must write the copy label into the aria-live status
+    span so assistive tech hears Copied / Press Ctrl+C."""
+    script = _script()
+    probe = """
+const listeners = {};
+const code = { innerText: 'cmd-text' };
+const status = { textContent: '' };
+const button = { textContent: 'Copy', addEventListener: (ev, fn) => { listeners[ev] = fn; } };
+global.document = {
+  querySelector: () => button,
+  getElementById: (id) => (id === 'cmd' ? code : (id === 'copy-status' ? status : null)),
+  createRange: () => ({ selectNodeContents: function(n) { this.node = n; } }),
+  body: { appendChild: function() {}, removeChild: function() {} },
+};
+Object.defineProperty(globalThis, 'navigator', { value: { clipboard: { writeText: (t) => Promise.resolve() } }, configurable: true });
+global.window = { getSelection: () => ({ removeAllRanges: function() {}, addRange: function() {} }) };
+__SCRIPT__
+listeners['click']({ currentTarget: button });
+setTimeout(() => {
+  console.log(JSON.stringify({ text: button.textContent, status: status.textContent }));
+  process.exit(0);
+}, 10);
+"""
+    out = _run_node(probe.replace("__SCRIPT__", script))
+    data = json.loads(out)
+    assert data["text"] == "Copied"
+    assert data["status"] == "Copied"
+
+
 def test_mobile_nav_links_stay_visible_at_small_widths() -> None:
     """Regression #884: at ≤860px the in-page nav links (#why/#how/
     #start) were `display:none` — removed from tab order and the AT —
@@ -341,3 +395,89 @@ def test_quick_start_terminal_clears_copy_button_on_small_widths():
     # Copy button bottom edge is ~38px from the block top; line 1 must
     # start below it.
     assert int(pad.group(1)) >= 40
+
+
+def test_hero_ships_responsive_webp_variants_with_png_fallback():
+    """Regression #1668: the hero was a fixed 1200w/133KB PNG at every
+    viewport. It must be a <picture> with 600w/1200w WebP sources and
+    sizes, with the PNG kept as fallback (og:image stays on the PNG)."""
+    html = PAGE.read_text(encoding="utf-8")
+    root = PAGE.parent
+    picture = re.search(
+        r"<figure class=\"banner\">\s*<picture>(.*?)</picture>", html, re.S
+    )
+    assert picture is not None, "hero must be wrapped in <picture>"
+    inner = picture.group(1)
+    source = re.search(r"<source[^>]*>", inner)
+    assert source is not None
+    srcset = re.search(r'srcset="([^"]*)"', source.group(0)).group(1)
+    assert "pascal-hero-600.webp 600w" in srcset
+    assert "pascal-hero-1200.webp 1200w" in srcset
+    assert 'sizes="' in source.group(0)
+    assert 'src="assets/pascal-hero.png"' in inner
+
+    # The referenced WebP files must exist, at the declared widths, and
+    # be real WebP (RIFF....WEBP). Dimensions are read from the VP8
+    # start code (width/height little-endian at bytes 26..30) or VP8X
+    # canvas (bytes 24..30), with no image library dependency.
+    def webp_size(data: bytes) -> tuple[int, int]:
+        assert data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+        chunk = data[12:16]
+        if chunk == b"VP8 ":
+            assert data[23:26] == b"\x9d\x01\x2a"
+            return (
+                int.from_bytes(data[26:28], "little") & 0x3FFF,
+                int.from_bytes(data[28:30], "little") & 0x3FFF,
+            )
+        if chunk == b"VP8X":
+            return (
+                1 + int.from_bytes(data[24:27], "little"),
+                1 + int.from_bytes(data[27:30], "little"),
+            )
+        raise AssertionError(f"unexpected WebP chunk {chunk!r}")
+
+    for name, width in (
+        ("pascal-hero-600.webp", 600),
+        ("pascal-hero-1200.webp", 1200),
+    ):
+        path = root / "assets" / name
+        assert path.exists(), name
+        w, h = webp_size(path.read_bytes())
+        assert (w, h) == (width, width // 2), (name, w, h)
+    # og:image stays on the raster PNG for social crawlers.
+    assert (
+        'property="og:image" content="https://pascal.alexyy.com/assets/pascal-hero.png"'
+        in html
+    )
+
+
+def test_social_share_meta_declares_image_details_and_twitter_fields():
+    """Regression #1670: og:image carried no alt/dimensions/type and only
+    twitter:card existed, so shared links had no alt text and crawlers got
+    no declared image size."""
+    html = PAGE.read_text(encoding="utf-8")
+    head = html.split("</head>", 1)[0]
+    for prop in (
+        'property="og:image:type" content="image/png"',
+        'property="og:image:width" content="1200"',
+        'property="og:image:height" content="600"',
+        'property="og:image:alt" content="Pascal, the project’s hero image featuring a dog"',
+        'name="twitter:card" content="summary_large_image"',
+        'name="twitter:title" content="Pascal – Precision-first AI code review"',
+        'name="twitter:image" content="https://pascal.alexyy.com/assets/pascal-hero.png"',
+        'name="twitter:image:alt" content="Pascal, the project’s hero image featuring a dog"',
+    ):
+        assert prop in head, prop
+    # Descriptions must carry real text, and the image alts must match
+    # the on-page hero alt rather than merely declaring the tag.
+    for name in ("og:description", "twitter:description"):
+        meta = (
+            re.search(rf'<meta property="{name}" content="([^"]*)"', head)
+            if name.startswith("og:")
+            else re.search(rf'<meta name="{name}" content="([^"]*)"', head)
+        )
+        assert meta and meta.group(1).strip(), name
+    hero = re.search(r'<img [^>]*src="assets/pascal-hero\.png"[^>]*alt="([^"]*)"', html)
+    assert hero, "hero image alt missing"
+    assert f'property="og:image:alt" content="{hero.group(1)}"' in head
+    assert f'name="twitter:image:alt" content="{hero.group(1)}"' in head
