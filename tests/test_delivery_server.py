@@ -2016,7 +2016,6 @@ def test_dashboard_authorized_non_latin1_header_returns_false_1410(tmp_path):
         server.server_close()
 
 
-<<<<<<< HEAD
 def test_post_absolute_form_target_routes_like_origin_form_1512(tmp_path):
     """Regression #1512: RFC 7230 §5.3.1 absolute-form POST targets hit
     exact-string comparisons and 404'd; both GET and POST now parse the
@@ -2045,7 +2044,8 @@ def test_post_absolute_form_target_routes_like_origin_form_1512(tmp_path):
         assert json.loads(rbody) == {"status": "not_found"}
     finally:
         server.server_close()
-=======
+
+
 def test_head_healthz_returns_200_headers_without_body(tmp_path):
     """Regression #418: HEAD /healthz must answer 200 (headers only)
     so external HEAD health monitors see a healthy server."""
@@ -2110,4 +2110,3 @@ def test_main_out_of_range_port_keeps_accurate_message_1310(tmp_path, monkeypatc
     with pytest.raises(SystemExit) as excinfo:
         server_module.main()
     assert str(excinfo.value) == "GITHUB_WEBHOOK_PORT must be an integer"
->>>>>>> origin/main
