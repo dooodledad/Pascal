@@ -2832,9 +2832,6 @@ class DeliveryStore:
           history, not a reservation.
         - ``has_reserved``: whether any attempt is still ``reserved``, so
           a reservation may still stand and be priced later (#2224).
-        - ``blocked_no_result``: whether some incarnation of the head is
-          blocked without a stored result (the worker refuses to spawn
-          then, so the #1904/#1953 supersede rules keep their reach).
 
         A ``not_sent`` row stays ``reserved`` when the process dies
         between the provider's refusal and ``release_attempt``; the
@@ -2849,10 +2846,11 @@ class DeliveryStore:
         if not isinstance(pass_mode, str) or pass_mode not in KNOWN_PASS_MODES:
             raise ValueError(f"unknown pass_mode {pass_mode!r}")
         with closing(self._connect()) as conn:
+            # #2454: the unused blocked_no_result field (and its per-job
+            # result subquery) was removed; the worker only consumes
+            # has_reserved and None.
             jobs = conn.execute(
-                "SELECT job_id, state, "
-                "(SELECT COUNT(*) FROM review_results r WHERE r.job_id = j.job_id) "
-                "FROM review_jobs j "
+                "SELECT job_id FROM review_jobs j "
                 "WHERE repo = ? AND number = ? AND LOWER(j.head_sha) = ? "
                 "AND pass_mode = ?",
                 (repo, number, head_sha, pass_mode),
@@ -2862,7 +2860,7 @@ class DeliveryStore:
             released = 0
             has_reserved = False
             spent = False
-            for job_id, _state, _results in jobs:
+            for (job_id,) in jobs:
                 for attempt_state in conn.execute(
                     "SELECT state FROM spend_attempts WHERE job_id = ?", (job_id,)
                 ):
@@ -2876,9 +2874,6 @@ class DeliveryStore:
         return {
             "released_attempts": released,
             "has_reserved": has_reserved,
-            "blocked_no_result": any(
-                state == "blocked" and results == 0 for _job_id, state, results in jobs
-            ),
         }
 
     def claim_next(
