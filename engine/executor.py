@@ -28,6 +28,8 @@ being run against anything outside the workspace.
 from __future__ import annotations
 
 import contextlib
+import math
+import numbers
 import os
 import shlex
 import signal
@@ -42,6 +44,11 @@ from engine.schema import is_finite_number
 
 DEFAULT_TIMEOUT_S = 120.0
 MAX_OUTPUT_CHARS = 4000
+# Bound on the post-kill wait (#566): the SIGKILL above can be refused
+# (PermissionError against a uid-dropping check) or not take effect at
+# once (a child in uninterruptible sleep), and an unbounded `wait()`
+# then wedges the worker forever. Mirrors scripts/review.py's 30s cap.
+KILL_WAIT_TIMEOUT_S = 30.0
 
 
 @dataclass(frozen=True)
@@ -125,6 +132,28 @@ def _drain_stream(stream, sink: dict, key: str) -> None:
     sink[key] = "".join(chunks)[-MAX_OUTPUT_CHARS:]
 
 
+def _kill_group(proc: subprocess.Popen) -> None:
+    """Kill the child's process group, never raising (#726).
+
+    ``os.killpg`` and ``SIGKILL`` are POSIX-only: on Windows (or any
+    build lacking ``killpg``) ``start_new_session`` is a no-op and the
+    group kill does not exist, so fall back to killing just the child
+    rather than escaping ``run_check``'s never-raises contract with an
+    AttributeError on every invocation. The scripts/review.py twin already
+    carries this guard.
+    """
+    if os.name == "nt" or not hasattr(os, "killpg"):
+        try:
+            proc.kill()
+        except (OSError, ValueError):
+            pass
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError, AttributeError):
+        pass
+
+
 def _usable_timeout(value: object) -> bool:
     """True for a timeout that bounds the wait: a finite number above zero.
 
@@ -132,7 +161,18 @@ def _usable_timeout(value: object) -> bool:
     from the deadline arithmetic and escapes the never-raises contract (#1284).
     An int too large for a float (`10**400`) is refused by the same guard the
     schema uses, because `math.isfinite` raises `OverflowError` on it.
+    `numbers.Rational` values such as `Fraction` were accepted before the
+    whitelist fix (#1481): convert via float() under the same guards so
+    `proc.wait` gets a numeric bound and absurd magnitudes stay refused.
     """
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, numbers.Rational):
+        try:
+            numeric = float(value)
+        except (TypeError, OverflowError, ValueError):
+            return False
+        return math.isfinite(numeric) and value > 0
     return is_finite_number(value) and value > 0
 
 
@@ -178,6 +218,33 @@ def run_check(
             False,
             f"timeout_s must be a finite number above zero, got {_describe(timeout_s)}",
         )
+    # #1437: validate the workspace shape before spawn. None silently
+    # ran the check in the worker's cwd; int escaped the never-raises
+    # contract as TypeError; bytes was stringified with a literal "b'"
+    # into HOME/cwd. Require str/PathLike and absolutise so HOME resolves
+    # to the workspace itself, not <cwd>/<relative> inside the child.
+    if isinstance(workspace, (bytes, bytearray)) or not isinstance(
+        workspace, (str, os.PathLike)
+    ):
+        return ExecutionResult(
+            returncode=None,
+            stdout_tail="",
+            stderr_tail="",
+            timed_out=False,
+            error=f"workspace must be a path, got {_describe(workspace)}",
+        )
+    try:
+        if isinstance(workspace, str) and not workspace:
+            raise ValueError("empty workspace path")
+        workspace = Path(workspace).resolve()
+    except (TypeError, ValueError, OSError) as exc:
+        return ExecutionResult(
+            returncode=None,
+            stdout_tail="",
+            stderr_tail="",
+            timed_out=False,
+            error=f"invalid workspace: {exc}",
+        )
     try:
         proc = subprocess.Popen(
             argv,
@@ -210,18 +277,21 @@ def run_check(
         returncode = proc.wait(timeout=timeout_s)
     except subprocess.TimeoutExpired:
         timed_out = True
+        _kill_group(proc)
+        # #566: never wait unbounded here. A refused or ineffective
+        # SIGKILL leaves a live child, and a bare wait() would block
+        # this worker thread forever (the scripts/review.py twin
+        # already bounds the same wait). On expiry the check is still
+        # reported as timed out — the reader joins below stop waiting
+        # shortly after on their own bounds.
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, OSError):
-            pass
-        returncode = proc.wait()
+            returncode = proc.wait(timeout=KILL_WAIT_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            returncode = None
     # Kill the group on BOTH paths: a child that exits while leaving a
     # background descendant holding the pipes would otherwise block the
     # readers forever and leak the descendant past the check.
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
-        pass
+    _kill_group(proc)
     for reader in readers:
         reader.join(timeout=5)
     # A setsid descendant that escaped the kill can keep the pipes
@@ -287,6 +357,12 @@ def ephemeral_workspace(files: dict[str, str]):
     # prefixes against seen_targets (a file used as its directory) and
     # itself against seen_dirs (it is a directory of an existing file).
     seen_dirs: dict[str, str] = {}
+    # Case-folded mirrors (#235): on case-insensitive filesystems
+    # (APFS/NTFS) A.txt and a.txt are the same target, so writing both
+    # silently lost one file's content. Refuse case-folded file/file and
+    # file/dir collisions up front with the documented ValueError.
+    seen_targets_fold: dict[str, str] = {}
+    seen_dirs_fold: dict[str, str] = {}
     for relative, content in files.items():
         if (
             not isinstance(relative, str)
@@ -295,19 +371,49 @@ def ephemeral_workspace(files: dict[str, str]):
             or any(part in ("", ".", "..") for part in relative.split("/"))
         ):
             raise ValueError(f"unsafe workspace path {_describe(relative)}")
+        # #1273: validate content up front in this same pass so non-str
+        # or non-UTF-8-encodable content raises the documented
+        # ValueError before the temp dir is created or any file is
+        # written (a raw TypeError/UnicodeEncodeError used to escape
+        # mid-population).
+        if not isinstance(content, str):
+            raise ValueError(f"workspace content for {_describe(relative)} must be str")
+        try:
+            content.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ValueError(
+                f"workspace content for {_describe(relative)} is not UTF-8 encodable"
+            ) from None
         if relative in seen_dirs:
             raise ValueError(
                 f"workspace path {_describe(relative)} collides with file {_describe(seen_dirs[relative])}"
             )
+        folded = relative.casefold()
+        if folded in seen_dirs_fold:
+            raise ValueError(
+                f"workspace path {_describe(relative)} collides with file "
+                f"{_describe(seen_dirs_fold[folded])} (case-insensitive)"
+            )
+        if folded in seen_targets_fold and seen_targets_fold[folded] != relative:
+            raise ValueError(
+                f"workspace path {_describe(relative)} collides with file "
+                f"{_describe(seen_targets_fold[folded])} (case-insensitive)"
+            )
         parts = relative.split("/")
         for i in range(1, len(parts)):
             prefix = "/".join(parts[:i])
-            if prefix in seen_targets:
+            prefix_fold = prefix.casefold()
+            if prefix in seen_targets or prefix_fold in seen_targets_fold:
+                other = (
+                    prefix if prefix in seen_targets else seen_targets_fold[prefix_fold]
+                )
                 raise ValueError(
-                    f"workspace path {_describe(relative)} collides with file {_describe(prefix)}"
+                    f"workspace path {_describe(relative)} collides with file {_describe(other)}"
                 )
             seen_dirs.setdefault(prefix, relative)
+            seen_dirs_fold.setdefault(prefix_fold, relative)
         seen_targets.add(relative)
+        seen_targets_fold[folded] = relative
         validated.append((relative, content))
     with tempfile.TemporaryDirectory(prefix="pascal-exec-") as tmp:
         root = Path(tmp).resolve()
