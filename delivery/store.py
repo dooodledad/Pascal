@@ -779,6 +779,48 @@ def _older_claim_row(queued_row, expired_row):
     return queued_row
 
 
+# Writers retry BEGIN IMMEDIATE on 'database is locked' for this long
+# (#1483): busy_timeout=10000 alone left a hard cliff at 10s whenever a
+# long holder (e.g. a backlog prune) exceeded it.
+_WRITE_LOCK_RETRY_TOTAL_S = 60.0
+_WRITE_LOCK_BACKOFF_S = (0.05, 0.1, 0.2, 0.4, 0.8, 1.0)
+
+
+def _begin_write(
+    conn: sqlite3.Connection,
+    *,
+    total_s: float | None = None,
+    clock=time.monotonic,
+    sleep=time.sleep,
+) -> None:
+    """Acquire a write transaction, retrying 'database is locked' (#1483).
+
+    A failed BEGIN IMMEDIATE leaves no transaction open, so retrying it
+    after a bounded backoff is safe. Retries until ``total_s`` (default
+    ``_WRITE_LOCK_RETRY_TOTAL_S``) has elapsed, then re-raises the
+    original OperationalError. Non-lock errors propagate immediately.
+    """
+    budget = _WRITE_LOCK_RETRY_TOTAL_S if total_s is None else float(total_s)
+    deadline = clock() + budget
+    attempt = 0
+    while True:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            return
+        except sqlite3.OperationalError as exc:
+            message = str(exc).lower()
+            if "locked" not in message and "busy" not in message:
+                raise
+            if clock() >= deadline:
+                raise
+            delay = _WRITE_LOCK_BACKOFF_S[min(attempt, len(_WRITE_LOCK_BACKOFF_S) - 1)]
+            # Clamp the sleep to the remaining budget so the total wait
+            # never overshoots the documented bounded window (Pascal
+            # review): the next attempt then sees clock() >= deadline.
+            sleep(min(delay, max(0.0, deadline - clock())))
+            attempt += 1
+
+
 def _set_wal_mode(conn: sqlite3.Connection, *, timeout_s: float = 10.0) -> None:
     deadline = time.monotonic() + timeout_s
     while True:
@@ -2467,7 +2509,7 @@ class DeliveryStore:
             row_clock = ramp_origin
         conn = self._connect()
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            _begin_write(conn)
             # #2101: the sweep, and a redelivery carrying the SAME head,
             # may resurrect a job whose block was transient; a
             # redelivery of a different head always supersedes the old
@@ -2919,7 +2961,7 @@ class DeliveryStore:
                 # must be one atomic write transaction, or a concurrent
                 # resurrection + reserve_attempt can slip between them and
                 # have its fresh in-flight row settled at zero.
-                conn.execute("BEGIN IMMEDIATE")
+                _begin_write(conn)
                 live = conn.execute(
                     "SELECT state FROM review_jobs WHERE job_id = ?",
                     (dead.job_id,),
@@ -3136,7 +3178,7 @@ class DeliveryStore:
             )
         conn = self._connect()
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            _begin_write(conn)
             # #1376: sample the clock *after* acquiring the write lock
             # (when not pinned by a caller-supplied now). A lock wait
             # longer than lease_seconds used to return an already-expired
@@ -3304,7 +3346,7 @@ class DeliveryStore:
             # transaction (when not pinned by a caller-supplied now). If the
             # lock wait outlasted the lease, the old pre-lock `now` would
             # commit an already-expired lease_until and still return True.
-            conn.execute("BEGIN IMMEDIATE")
+            _begin_write(conn)
             current = time.time() if requested_now is None else requested_now
             expiry = current + lease_seconds
             if not _is_finite(expiry):
@@ -3463,7 +3505,7 @@ class DeliveryStore:
         limit = _money(limit_usd)
         conn = self._connect()
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            _begin_write(conn)
             prior = conn.execute(
                 "SELECT limit_usd, status FROM spend_caps WHERE cap_id = ?", (cap_id,)
             ).fetchone()
@@ -3526,7 +3568,7 @@ class DeliveryStore:
             )
         conn = self._connect()
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            _begin_write(conn)
             prior = conn.execute(
                 "SELECT scope_sha256, status FROM benchmark_spend_experiments "
                 "WHERE experiment_id = ?",
@@ -3587,7 +3629,7 @@ class DeliveryStore:
             )
         conn = self._connect()
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            _begin_write(conn)
             row = conn.execute(
                 "SELECT status FROM spend_caps WHERE cap_id = ?", (cap_id,)
             ).fetchone()
@@ -3686,7 +3728,7 @@ class DeliveryStore:
             )
         conn = self._connect()
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            _begin_write(conn)
             if (
                 conn.execute(
                     "SELECT 1 FROM review_jobs WHERE job_id = ?", (job_id,)
@@ -3810,7 +3852,7 @@ class DeliveryStore:
         now = time.time()
         conn = self._connect()
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            _begin_write(conn)
             budget = conn.execute(
                 "SELECT limit_usd, benchmark_experiment_id FROM review_budgets "
                 "WHERE job_id = ?",
@@ -4017,7 +4059,7 @@ class DeliveryStore:
         conn = self._connect()
         overrun = False
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            _begin_write(conn)
             row = conn.execute(
                 "SELECT reserved_usd, actual_usd, state, details_json FROM spend_attempts "
                 "WHERE job_id = ? AND attempt_id = ?",
@@ -4096,7 +4138,7 @@ class DeliveryStore:
             raise KeyError("unknown spend attempt")
         conn = self._connect()
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            _begin_write(conn)
             row = conn.execute(
                 "SELECT state, details_json FROM spend_attempts "
                 "WHERE job_id = ? AND attempt_id = ?",
@@ -4212,7 +4254,7 @@ class DeliveryStore:
         now = time.time()
         conn = self._connect()
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            _begin_write(conn)
             row = conn.execute(
                 "SELECT state, details_json FROM spend_attempts "
                 "WHERE job_id = ? AND attempt_id = ?",
@@ -4365,7 +4407,7 @@ class DeliveryStore:
         now = time.time()
         conn = self._connect()
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            _begin_write(conn)
             if (
                 conn.execute(
                     "SELECT 1 FROM review_jobs WHERE job_id = ?", (job_id,)
@@ -4437,7 +4479,7 @@ class DeliveryStore:
         now = time.time()
         conn = self._connect()
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            _begin_write(conn)
             if (
                 conn.execute(
                     "SELECT 1 FROM review_jobs WHERE job_id = ?", (job_id,)
@@ -4506,7 +4548,7 @@ class DeliveryStore:
             raise KeyError("review result does not exist")
         conn = self._connect()
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            _begin_write(conn)
             row = conn.execute(
                 "SELECT marker, state FROM review_results WHERE job_id = ?",
                 (job_id,),
@@ -4560,7 +4602,7 @@ class DeliveryStore:
             raise KeyError("review job or result does not exist")
         conn = self._connect()
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            _begin_write(conn)
             result = conn.execute(
                 "SELECT marker, state FROM review_results WHERE job_id = ?",
                 (job_id,),
@@ -4692,7 +4734,7 @@ class DeliveryStore:
             raise KeyError("review result does not exist")
         conn = self._connect()
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            _begin_write(conn)
             row = conn.execute(
                 "SELECT marker, state, reason FROM review_results WHERE job_id = ?",
                 (job_id,),
@@ -4743,7 +4785,7 @@ class DeliveryStore:
             raise KeyError("review result does not exist")
         conn = self._connect()
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            _begin_write(conn)
             row = conn.execute(
                 "SELECT marker, state, review_id FROM review_results WHERE job_id = ?",
                 (job_id,),

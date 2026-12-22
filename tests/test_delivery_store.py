@@ -7477,6 +7477,76 @@ def test_recent_jobs_rejects_overflowing_result_json_float_1544(tmp_path):
     assert store.get_review_result(job.job_id)["result"] is None
 
 
+def _fast_busy_connect(monkeypatch, busy_ms=50):
+    """Force writers to hit 'database is locked' quickly instead of waiting
+    the production 10s busy_timeout per attempt."""
+    orig_connect = DeliveryStore._connect
+
+    def fast_connect(self):
+        conn = orig_connect(self)
+        conn.execute(f"PRAGMA busy_timeout={busy_ms}")
+        return conn
+
+    monkeypatch.setattr(DeliveryStore, "_connect", fast_connect)
+
+
+def test_writer_retries_locked_begin_until_peer_releases_1483(tmp_path, monkeypatch):
+    """Regression #1483: all writer methods failed with 'database is locked'
+    at the 10s busy_timeout cliff when a long holder (e.g. backlog prune)
+    exceeded it. The store-level writer must retry BEGIN IMMEDIATE with
+    bounded backoff and succeed once the peer releases."""
+    import threading
+    import time
+
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    holder = sqlite3.connect(path, timeout=0.05, check_same_thread=False)
+    holder.execute("BEGIN IMMEDIATE")
+    _fast_busy_connect(monkeypatch)
+
+    def release():
+        time.sleep(0.3)
+        holder.rollback()
+        holder.close()
+
+    releaser = threading.Thread(target=release)
+    releaser.start()
+    try:
+        job = _enqueue(
+            store,
+            delivery_id="lock-retry-1",
+            digest="b" * 64,
+            repo="owner/repo",
+            number=18,
+            head_sha="b" * 40,
+            prompt_version="v5",
+        )
+    finally:
+        releaser.join(timeout=5)
+    assert job is not None
+
+
+def test_writer_lock_retry_gives_up_after_budget_1483(tmp_path, monkeypatch):
+    """When the lock is held past the retry budget, the writer re-raises the
+    original OperationalError (bounded — never retries forever)."""
+    import time
+
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    holder = sqlite3.connect(path, timeout=0.05, check_same_thread=False)
+    holder.execute("BEGIN IMMEDIATE")
+    _fast_busy_connect(monkeypatch)
+    monkeypatch.setattr(_store_module, "_WRITE_LOCK_RETRY_TOTAL_S", 0.25)
+    started = time.monotonic()
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            _enqueue(store, delivery_id="lock-timeout-1", digest="c" * 64)
+    finally:
+        holder.rollback()
+        holder.close()
+    assert time.monotonic() - started < 5.0
+
+
 @pytest.mark.parametrize("expr", ["?", "CAST(x'fffe' AS TEXT)"])
 def test_recent_jobs_survives_blob_or_bad_utf8_result_json(tmp_path, expr):
     """Regression #1643: BLOB / invalid-UTF-8 result_json must not crash
