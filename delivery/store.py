@@ -4024,13 +4024,16 @@ class DeliveryStore:
                 if cap[2] != "open":
                     raise BudgetExceeded("shared spend cap is closed")
                 cap_rows = self._cap_attempt_rows(conn, cap[0])
-                if any(state == "breach" for state, _, _ in cap_rows):
-                    raise BudgetExceeded("shared spend cap has a settled overrun")
+                # #398: one job's per-attempt overrun (breach) is that
+                # job's problem — it stays blocked on its own next
+                # reserve above. For the shared cap the breach actual is
+                # simply part of what was charged, so the cap blocks only
+                # when its own limit is exhausted.
                 cap_used = sum(
                     (
                         _finite_money_text(reserved if state == "reserved" else actual)
                         for state, reserved, actual in cap_rows
-                        if state in {"reserved", "settled"}
+                        if state in {"reserved", "settled", "breach"}
                     ),
                     Decimal("0"),
                 )
@@ -4411,10 +4414,10 @@ class DeliveryStore:
             "limit_usd": cap[0],
             "charged_usd": _money_text(charged),
             "reserved_usd": _money_text(reserved),
-            "blocked": (
-                any(state == "breach" for state, _, _ in rows)
-                or charged + reserved >= limit
-            ),
+            # #398: breach actuals are already in `charged`; the shared
+            # cap is blocked only when it is actually exhausted (the
+            # per-job breach block lives in reserve_attempt).
+            "blocked": charged + reserved >= limit,
             "closed": cap[1] == "closed",
         }
 

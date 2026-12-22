@@ -8136,6 +8136,52 @@ def test_save_review_result_idempotency_includes_reason(tmp_path):
         store.save_review_result(job.job_id, "marker-1", result, state="blocked")
 
 
+def test_reservation_breach_only_blocks_the_overrunning_job_398(tmp_path):
+    """Regression #398: one job overrunning its own reservation by a cent
+    permanently blocked every other job sharing the spend cap, even with
+    most of the cap unspent, and spend_cap_state misreported it as
+    blocked. Breach actuals now count toward the cap's charged total and
+    the cap blocks only when genuinely exhausted; the per-job breach
+    block stays."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    store.register_spend_cap("cap1", "10.00")
+    jobs = [_enqueue(store, delivery_id=f"delivery-{n}", number=n) for n in (1, 2)]
+    for job in jobs:
+        store.set_review_budget(job.job_id, "5.00", spend_cap_id="cap1")
+
+    j1, j2 = jobs
+    assert store.reserve_attempt(j1.job_id, "att1", "1.00") is True
+    with pytest.raises(BudgetExceeded, match="reserved maximum"):
+        store.settle_attempt(j1.job_id, "att1", "1.01", details={})
+
+    # The breach charge counts toward the cap, but $8.99 remains: the cap
+    # is not blocked and another job can still reserve.
+    state = store.spend_cap_state("cap1")
+    assert state["charged_usd"] == "1.01"
+    assert state["reserved_usd"] == "0"
+    assert state["blocked"] is False
+    assert store.reserve_attempt(j2.job_id, "att2", "1.00") is True
+    assert store.settle_attempt(j2.job_id, "att2", "1.00", details={}) is True
+
+    # The overrunning job stays blocked for its own future sends.
+    with pytest.raises(BudgetExceeded, match="exceeded its spend reservation"):
+        store.reserve_attempt(j1.job_id, "att3", "0.01")
+
+    # A breach that truly exhausts the cap still blocks other jobs.
+    store.register_spend_cap("cap2", "2.00")
+    j3, j4 = [_enqueue(store, delivery_id=f"cap2-{n}", number=n) for n in (3, 4)]
+    for job in (j3, j4):
+        store.set_review_budget(job.job_id, "2.00", spend_cap_id="cap2")
+    assert store.reserve_attempt(j3.job_id, "att1", "1.99") is True
+    with pytest.raises(BudgetExceeded, match="reserved maximum"):
+        store.settle_attempt(j3.job_id, "att1", "2.01", details={})
+    state2 = store.spend_cap_state("cap2")
+    assert state2["charged_usd"] == "2.01"
+    assert state2["blocked"] is True
+    with pytest.raises(BudgetExceeded, match="shared spend cap"):
+        store.reserve_attempt(j4.job_id, "att2", "0.01")
+
+
 def test_save_posted_review_result_rejects_int64_overflow(tmp_path):
     """Regression #2325: review_id > INT64_MAX must raise ValueError at the
     boundary instead of SQLite OverflowError during INSERT."""
