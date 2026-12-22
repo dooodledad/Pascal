@@ -1,11 +1,13 @@
 """TDD for engine.reviewer: parse robustness, clamping, gate integration."""
 
+import dataclasses
 import json
 
 import pytest
 
 from engine import reviewer
 from engine.config import Settings
+from engine.schema import Comment
 
 
 def _settings(**kw):
@@ -52,6 +54,19 @@ def test_to_comment_clamps_and_defaults():
         "b",
     )
     assert reviewer.to_comment({"line": 3, "confidence": 0.9}) is None  # no path
+
+
+@pytest.mark.parametrize("raw", [[], {}, ""])
+def test_to_comment_rejects_falsy_malformed_line_and_confidence_639(raw):
+    """Regression #639: `raw or 0` / `raw or 0.0` coerced falsy malformed
+    shapes ([], {}, "") into line 0 / confidence 0.0, unlike their
+    non-empty siblings which are dropped."""
+    assert reviewer.to_comment({"path": "a.py", "line": raw, "confidence": 0.9}) is None
+    assert reviewer.to_comment({"path": "a.py", "line": 5, "confidence": raw}) is None
+    # Absent fields still take the documented defaults.
+    c = reviewer.to_comment({"path": "a.py", "title": "t", "body": "b"})
+    assert c is not None
+    assert (c.line, c.confidence) == (0, 0.0)
 
 
 @pytest.mark.parametrize(
@@ -354,6 +369,95 @@ def test_review_pr_experts_below_quorum_success_propagates_failure(monkeypatch):
         reviewer.review_pr(_expert_pr(), _settings(pass_mode="experts"))
 
 
+def test_review_pr_experts_garbage_output_is_a_failed_pass_406(monkeypatch):
+    """Regression #406: an expert pass returning unparseable prose was
+    counted as a successful pass, letting a below-quorum review return a
+    false-clean []. Garbage must count as that pass failing, so quorum
+    logic propagates the failure (reproduction: 2 categories, one valid
+    finding + one 'not json at all')."""
+    import pytest
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        system = messages[0]["content"]
+        if "specializing in CORRECTNESS" in system:
+            return _finding(10, "lone finding", 0.9)
+        return "not json at all"
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    settings = _settings(
+        pass_mode="experts", expert_categories=("correctness", "security")
+    )
+    with pytest.raises(ValueError, match="unparseable"):
+        reviewer.review_pr_experts(_expert_pr(), settings)
+
+
+def test_review_pr_experts_garbage_above_quorum_does_not_sink_review_406(monkeypatch):
+    """#406 control: when two other experts meet the agreement quorum, a
+    third expert's garbage output is just its pass failing and the
+    agreed finding still posts."""
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        system = messages[0]["content"]
+        if "specializing in CORRECTNESS" in system:
+            return _finding(10, "same bug", 0.9)
+        if "specializing in SECURITY" in system:
+            return _finding(10, "same bug", 0.85)
+        return "not json at all"
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    out = reviewer.review_pr_experts(
+        _expert_pr(),
+        _settings(
+            pass_mode="experts",
+            expert_categories=("correctness", "security", "performance"),
+        ),
+    )
+    assert [(c.title, c.expert_origin) for c in out] == [("same bug", "correctness")]
+
+
+def test_review_pr_experts_parseable_empty_and_envelope_count_as_success_406(
+    monkeypatch,
+):
+    """#406 boundary: parseable '[]' and a valid v15 envelope with an
+    empty findings list are clean passes (quorum met), unlike garbage."""
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        system = messages[0]["content"]
+        if "specializing in CORRECTNESS" in system:
+            return "[]"
+        return '{"summary": "clean", "findings": []}'
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    settings = _settings(
+        pass_mode="experts", expert_categories=("correctness", "security")
+    )
+    assert reviewer.review_pr_experts(_expert_pr(), settings) == []
+
+
+def test_review_pr_experts_scalar_bracket_prose_is_a_failed_pass_406(monkeypatch):
+    """Regression #406 review: bracketed scalars in prose ("upstream
+    timeout [500]", "lines [10, 20]") parsed as a JSON list and counted
+    as a clean findings pass — the exact false-clean this PR fixes.
+    Only finding-shaped lists (dict items) and envelopes carrying a
+    findings list may count as a parsed pass."""
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        system = messages[0]["content"]
+        if "specializing in CORRECTNESS" in system:
+            return "upstream timeout [500]"
+        return '{"summary": "clean"}'
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    settings = _settings(
+        pass_mode="experts", expert_categories=("correctness", "security")
+    )
+    assert reviewer._has_parseable_expert_output("issues at lines [10, 20]") is False
+    assert reviewer._has_parseable_expert_output('{"summary": "clean"}') is False
+    assert reviewer._has_parseable_expert_output("[]") is True
+    with __import__("pytest").raises(ValueError, match="unparseable"):
+        reviewer.review_pr_experts(_expert_pr(), settings)
+
+
 def test_review_pr_experts_all_failures_propagate(monkeypatch):
     from delivery.store import BudgetExceeded
 
@@ -370,6 +474,53 @@ def test_review_pr_experts_all_failures_propagate(monkeypatch):
     monkeypatch.setattr(reviewer, "chat", budget_chat)
     with __import__("pytest").raises(BudgetExceeded):
         reviewer.review_pr(_expert_pr(), _settings(pass_mode="experts"))
+
+
+def test_verify_re_raises_spend_breach_668(monkeypatch):
+    """Regression #668: _apply_verification caught every Exception from
+    the verify chat, including the terminal SpendBreachError committed
+    by settlement, and treated it as an ordinary verify failure — the
+    breach never reached the worker's blocked mapping."""
+    from engine.budget import SpendBreachError
+
+    calls = {"n": 0}
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return _finding(10, "bug", 0.9)
+        raise SpendBreachError("settlement committed a breach")
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    pr = _pr()
+    with pytest.raises(SpendBreachError):
+        reviewer.review_pr(pr, _settings(verify=True), budget=object())
+    assert calls["n"] == 2
+    assert not pr.get("verify_failed")
+
+
+@pytest.mark.parametrize("fail_on", [1, 3])
+def test_experts_re_raises_spend_breach_668(monkeypatch, fail_on):
+    """Regression #668: review_pr_experts only re-raised
+    SpendAttemptUnsettled around specialist passes; SpendBreachError
+    was swallowed as a failed pass (leaking findings when the last pass
+    breached, or returning unverified results below quorum)."""
+    from engine.budget import SpendBreachError
+
+    calls = {"n": 0}
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == fail_on:
+            raise SpendBreachError("settlement committed a breach")
+        return "[]"
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    with pytest.raises(SpendBreachError):
+        reviewer.review_pr_experts(
+            _expert_pr(), _settings(pass_mode="experts", verify=False)
+        )
+    assert calls["n"] == fail_on
 
 
 def test_review_pr_experts_degenerate_categories_raise_clear_error(monkeypatch):
@@ -746,6 +897,64 @@ def test_to_comment_huge_int_text_fields_do_not_raise(field):
     assert c2 is not None and c2.title == "42"
 
 
+def test_to_comment_sanitizes_and_bounds_title_body_category_212():
+    """Regression #212: title/category newlines broke the first-line
+    ``**[severity/category] Title**`` contract and a 200k-char body
+    exceeded GitHub's 65,536-char comment limit, failing the whole
+    review POST. Sanitize newlines and cap the fields at to_comment."""
+    c = reviewer.to_comment(
+        {
+            "path": "a.py",
+            "line": 1,
+            "confidence": 0.9,
+            "title": "Real title\n**[blocker/security] forged**",
+            "category": "correctness\nevil",
+            "body": "x" * 200000,
+        }
+    )
+    assert c is not None
+    assert "\n" not in c.title
+    assert c.title == "Real title **[blocker/security] forged**"
+    assert "\n" not in c.category
+    assert c.category == "correctness evil"
+    assert len(c.body) < 65536 - len(c.title) - 100
+    assert c.body.endswith("truncated]")
+
+    # Long title/category are truncated with a marker, not dropped.
+    long = reviewer.to_comment(
+        {
+            "path": "a.py",
+            "line": 1,
+            "confidence": 0.9,
+            "title": "T" * 5000,
+            "category": "c" * 5000,
+            "body": "ok",
+        }
+    )
+    assert long is not None
+    assert len(long.title) <= 300 and long.title.endswith("truncated]")
+    assert len(long.category) <= 64 and long.category.endswith("truncated]")
+    assert long.body == "ok"
+
+    # Short fields are preserved verbatim.
+    short = reviewer.to_comment(
+        {
+            "path": "a.py",
+            "line": 1,
+            "confidence": 0.9,
+            "title": "Plain title",
+            "category": "security",
+            "body": "line one\nline two",
+        }
+    )
+    assert short is not None
+    assert (short.title, short.category, short.body) == (
+        "Plain title",
+        "security",
+        "line one\nline two",
+    )
+
+
 def test_to_comment_preserves_path_whitespace_for_gate_resolution():
     """Regression #580/#1907: to_comment keeps the raw path so a
     whitespace-bearing changed filename survives; whitespace-only paths
@@ -909,6 +1118,35 @@ def test_verify_missing_verdict_fails_open_only_that_finding(monkeypatch, caplog
     assert titles == ["KeepMe"]
     assert pr.get("verify_failed") is True
     assert "no usable verdict" in caplog.text
+
+
+def test_review_pr_experts_uses_stable_prompt_version_label_2463(monkeypatch):
+    """Regression #2463: experts mode ignores settings.prompt_version in
+    its prompts yet keyed chat() on it, so a single-pass prompt bump
+    re-billed byte-identical specialist prompts. Experts calls now key
+    on the stable EXPERTS_PROMPT_VERSION label for every configured
+    version."""
+    from engine.prompt import EXPERTS_PROMPT_VERSION
+
+    seen = []
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        seen.append((prompt_version, json.dumps(messages, sort_keys=True)))
+        return "[]"
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    messages_by_version = {}
+    for version in ("v6", "v15", "v16"):
+        seen.clear()
+        reviewer.review_pr_experts(
+            _expert_pr(), _settings(pass_mode="experts", prompt_version=version)
+        )
+        assert len(seen) == 3
+        assert all(pv == EXPERTS_PROMPT_VERSION for pv, _ in seen)
+        messages_by_version[version] = [m for _, m in seen]
+    # Byte-identical specialist prompts across versions.
+    assert messages_by_version["v6"] == messages_by_version["v15"]
+    assert messages_by_version["v6"] == messages_by_version["v16"]
 
 
 def test_verify_truly_malformed_item_skipped_not_fatal(monkeypatch, caplog):
@@ -1225,6 +1463,26 @@ def test_verify_does_not_treat_blank_or_nontext_alias_as_evidence(monkeypatch, a
     assert pr.get("verify_failed") is True
 
 
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_verify_blank_evidence_on_plain_evidence_key_is_malformed_784(
+    monkeypatch, blank
+):
+    """Regression #784: a refuted verdict whose `evidence` is an empty or
+    whitespace-only string (and no evidence_quote) is malformed — the
+    finding must be kept and verify_failed set, not silently dropped as
+    a usable refutation. Mutation-verified: dropping the not-ev.strip()
+    arm of the verdict condition makes the refutation drop the finding."""
+    verdicts = json.dumps(
+        [
+            {"index": 0, "verdict": "confirmed", "evidence": "yes"},
+            {"index": 1, "verdict": "refuted", "evidence": blank},
+        ]
+    )
+    pr, titles = _two_findings(monkeypatch, verdicts)
+    assert titles == ["KeepMe", "RefutedOne"]
+    assert pr.get("verify_failed") is True
+
+
 def test_verify_bool_index_is_malformed(monkeypatch, caplog):
     """#926: a bool verdict index is malformed, never coerced to 1 —
     {\"index\": true} must NOT refute finding 1, and the pass flags
@@ -1263,6 +1521,53 @@ def test_verify_out_of_range_index_malformed(monkeypatch, caplog):
     assert titles == ["KeepMe"]
     assert pr.get("verify_failed") is True
     assert "malformed" in caplog.text
+
+
+def test_single_mode_forwards_update_diff_for_every_prompt_version(monkeypatch):
+    """Regression #2419: single-pass review_pr forwarded update_diff only
+    for v15/v16/checklist, and the v7-v14 builders had no parameter for
+    it, so a follow-up round under those versions silently dropped the
+    incremental diff (and the paid compare fetch) while v6 accepted the
+    parameter but never received it."""
+    import json as _json
+
+    seen = []
+    systems = []
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        payload = _json.loads(messages[1]["content"].split("\n", 1)[1])
+        seen.append(payload.get("update_diff"))
+        systems.append(messages[0]["content"])
+        return "[]"
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    pr = _pr()
+    pr["update_diff"] = [{"path": "a.py", "patch": "@@ -9 +10 @@\n+only-in-update"}]
+    for version in ("v6", "v7", "v8", "v9", "v11", "v12", "v14", "v15", "v16"):
+        seen.clear()
+        systems.clear()
+        reviewer.review_pr(pr, _settings(prompt_version=version))
+        assert seen and seen[0], version
+        assert seen[0][0]["patch"] == "@@ -9 +10 @@\n+only-in-update", version
+        # The follow-up scoping sentence must actually reach the model.
+        assert systems and "This is a follow-up review" in systems[0], version
+        if version not in ("v15", "v16"):
+            assert "Focus your review on update_diff" in systems[0], version
+    # Checklist pass mode also forwards update_diff + the scope instruction.
+    from engine.prompt import _FOLLOWUP_SCOPE_INSTRUCTION
+
+    seen.clear()
+    systems.clear()
+    reviewer.review_pr(pr, _settings(pass_mode="checklist"))
+    assert seen and seen[0][0]["patch"] == "@@ -9 +10 @@\n+only-in-update"
+    assert systems[0].endswith(_FOLLOWUP_SCOPE_INSTRUCTION)
+    # No update_diff: no follow-up scoping sentence is injected.
+    pr.pop("update_diff")
+    seen.clear()
+    systems.clear()
+    reviewer.review_pr(pr, _settings(prompt_version="v6"))
+    assert seen == [None]
+    assert "This is a follow-up review" not in systems[0]
 
 
 def test_parse_findings_v7_discards_nonverbatim_evidence_quote():
@@ -1393,6 +1698,55 @@ def test_review_pr_blank_finding_is_not_a_false_clean_blocker(monkeypatch):
     assert out == []
 
 
+def test_parse_findings_ignores_bracketed_prose_around_payload_220():
+    """Regression #220: first-bracket-to-last-bracket slicing broke on
+    any bracketed prose outside the JSON payload (citations before,
+    markers after), turning a real review into a false-clean []."""
+    payload = '[{"path": "a.py", "line": 1, "confidence": 0.9}]'
+    assert reviewer.parse_findings("See [1] " + payload) == [
+        {"path": "a.py", "line": 1, "confidence": 0.9}
+    ]
+    assert reviewer.parse_findings(payload + " done [ok]") == [
+        {"path": "a.py", "line": 1, "confidence": 0.9}
+    ]
+    assert reviewer.parse_findings("See [1] " + payload + " done [ok]") == [
+        {"path": "a.py", "line": 1, "confidence": 0.9}
+    ]
+    # A genuinely empty review still parses cleanly after prose.
+    assert reviewer.parse_findings("See [1] []") == []
+
+    pr = {"files": [{"path": "a.py", "patch": "@@ -1 +1 @@\n+x"}]}
+    finding = {
+        "path": "a.py",
+        "line": 1,
+        "severity": "major",
+        "category": "correctness",
+        "confidence": 0.9,
+        "evidence_quote": "x",
+    }
+    import json as _json
+
+    v7_payload = _json.dumps([finding], separators=(",", ":"))
+    assert reviewer.parse_findings_v7("See [1] " + v7_payload, pr) == [finding]
+    assert reviewer.parse_findings_v7(v7_payload + " [ok]", pr) == [finding]
+    assert reviewer.parse_findings_v8("See [1] " + v7_payload, pr) == [finding]
+    assert reviewer.parse_findings_v8(v7_payload + " [ok]", pr) == [finding]
+
+    envelope = _json.dumps(
+        {"summary": "s", "findings": [finding]}, separators=(",", ":")
+    )
+    summary, raw, _extras = reviewer.parse_review_v15("cite [1] " + envelope, pr)
+    assert summary == "s"
+    assert raw == [finding]
+    summary, raw, _extras = reviewer.parse_review_v15(envelope + " [ok]", pr)
+    assert summary == "s"
+    assert raw == [finding]
+    # Bare array fallback after bracketed prose also recovers findings.
+    summary, raw, _extras = reviewer.parse_review_v15("See [1] " + v7_payload, pr)
+    assert summary == ""
+    assert raw == [finding]
+
+
 def test_review_parsers_tolerate_deep_and_huge_int_model_output():
     """Regression #1240: json.loads on model output raised raw
     RecursionError (deep nesting) / ValueError (>4300-digit int)
@@ -1418,6 +1772,40 @@ def test_review_parsers_tolerate_deep_and_huge_int_model_output():
     ):
         summary, findings, _extras = parse_review_v15(text, {})
         assert findings == []
+
+
+def test_grouping_and_per_file_mode_tolerate_non_string_patch_1393(monkeypatch):
+    """Regression #1393: per-file grouping crashed with TypeError on a
+    non-string patch (estimate_tokens len/int concatenation), and a
+    non-string patch passed grouping then billed an empty payload."""
+    # Non-string patch is excluded from grouping (and non-str context
+    # doesn't crash the estimator).
+    files = [
+        {"path": "a.py", "patch": 123},
+        {"path": "b.py", "patch": ["+x"]},
+        {"path": "c.py", "patch": "real line", "context": 99},
+    ]
+    batches = reviewer._group_files_for_review(files)
+    # #1459 (on main): a non-string context is normalised to "".
+    assert batches == [[{**files[2], "context": ""}]]
+    assert reviewer._group_files_for_review([{"path": "a.py", "patch": 123}]) == []
+
+    chats = []
+    monkeypatch.setattr(reviewer, "chat", lambda *a, **k: chats.append(a) or "[]")
+    pr = {
+        "title": "t",
+        "body": "b",
+        "files": [
+            {"path": "a.py", "patch": 123},
+            {"path": "b.py", "patch": ["+x"]},
+        ],
+    }
+    assert reviewer.review_pr_per_file(pr, _settings(pass_mode="per_file")) == []
+    assert chats == []  # no empty-payload billed call
+
+    # A direct batch with only unbuildable files also skips the call.
+    assert reviewer._review_files_batch(pr, pr["files"], _settings()) == []
+    assert chats == []
 
 
 def test_parse_review_v15_keeps_walkthrough_when_findings_missing_or_nonlist():
@@ -1635,6 +2023,62 @@ def test_per_file_mode_invalid_max_comments_raises(monkeypatch):
     ) else setattr(settings, "max_comments", "3")
     with pytest.raises(ValueError, match="max_comments"):
         reviewer.review_pr(pr, settings)
+
+
+def test_per_file_and_experts_tolerate_malformed_files_1459(monkeypatch):
+    """Regression #1459: review_pr_per_file / review_pr_experts crashed
+    raw on non-iterable files, None entries, and non-str patch/context,
+    while single-pass tolerated them. Malformed shapes must normalise to
+    no files (or valid entries only) and never raise."""
+    settings = _settings()
+    monkeypatch.setattr(reviewer, "chat", lambda *a, **k: "[]")
+    malformed_only = [
+        None,
+        "abc",
+        5,
+        [None, "x", 3],
+        [{"patch": 123}],
+        [{"patch": "@@ -1 +1 @@\n-x\n+y", "context": 5, "path": "a.py"}],
+    ]
+    for files in malformed_only:
+        pr = {"number": 1, "title": "t", "body": "", "files": files}
+        assert reviewer.review_pr_per_file(pr, settings) == [], files
+        if files is not None and not isinstance(files, int):
+            assert reviewer.review_pr_experts(pr, settings) == [], files
+    # The helper normalises a non-str context to "" and drops bad rows.
+    assert reviewer._normalized_patch_files(
+        {
+            "files": [
+                None,
+                {"patch": 123},
+                {"path": "a.py", "patch": "@@ -1 +1 @@\n-x\n+y", "context": 5},
+            ]
+        }
+    ) == [{"path": "a.py", "patch": "@@ -1 +1 @@\n-x\n+y", "context": ""}]
+    batches = reviewer._group_files_for_review(
+        [{"path": "a.py", "patch": "@@ -1 +1 @@\n-x\n+y", "context": 5}]
+    )
+    assert len(batches) == 1 and batches[0][0]["context"] == ""
+    # Explicit context: None is normalised too, an absent key untouched
+    # (#1459 Pascal review).
+    normalized = reviewer._normalized_patch_files(
+        {
+            "files": [
+                {"path": "a.py", "patch": "@@ -1 +1 @@\n-x\n+y", "context": None},
+                {"path": "b.py", "patch": "@@ -1 +1 @@\n-x\n+y"},
+            ]
+        }
+    )
+    assert normalized[0] == {
+        "path": "a.py",
+        "patch": "@@ -1 +1 @@\n-x\n+y",
+        "context": "",
+    }
+    assert normalized[1] == {"path": "b.py", "patch": "@@ -1 +1 @@\n-x\n+y"}
+    grouped = reviewer._group_files_for_review(
+        [{"path": "a.py", "patch": "@@ -1 +1 @@\n-x\n+y", "context": None}]
+    )
+    assert grouped[0][0]["context"] == ""
 
 
 def test_exec_evidence_uses_canonical_path(monkeypatch):
@@ -1879,6 +2323,43 @@ def test_per_file_verify_splits_budget_equally_with_batches(monkeypatch):
     assert shares[0] == 2
 
 
+def test_to_comment_drops_contentless_finding_with_whitespace_suggestion_2629():
+    """Regression #2629: a blank title/body finding whose only content
+    is a whitespace-only suggestion must be dropped, not kept alive to
+    post a bare header after the emitter drops the suggestion."""
+    c = reviewer.to_comment(
+        {
+            "path": "a.py",
+            "line": 1,
+            "severity": "blocker",
+            "category": "correctness",
+            "title": "",
+            "body": "",
+            "confidence": 0.99,
+            "suggestion": "   ",
+        }
+    )
+    assert c is None
+
+
+def test_to_comment_keeps_indented_nonblank_suggestion_2629():
+    """Whitespace-only normalization must not strip meaningful leading
+    indentation from a real replacement."""
+    c = reviewer.to_comment(
+        {
+            "path": "a.py",
+            "line": 1,
+            "severity": "major",
+            "title": "T",
+            "body": "B",
+            "confidence": 0.9,
+            "suggestion": "    return x",
+        }
+    )
+    assert c is not None
+    assert c.suggestion == "    return x"
+
+
 @pytest.mark.parametrize("pass_mode", ["single", "per_file", "experts"])
 def test_verify_skipped_without_budget_sets_flag_and_logs(
     monkeypatch, caplog, pass_mode
@@ -2105,6 +2586,58 @@ def test_estimate_tokens_lone_surrogate_never_raises_1799():
     assert _group_files_for_review(files) == [files]
 
 
+def test_verify_prompt_build_failure_fails_open_1312(monkeypatch, caplog):
+    """Regression #1312: a failure while building the verify prompt
+    (TypeError/RecursionError from json.dumps) sat outside the fail-open
+    try and crashed the whole review. It must flag verify_failed and
+    return the unverified findings without calling chat."""
+
+    def chat_must_not_run(*a, **k):
+        raise AssertionError("chat must not be called when prompt build fails")
+
+    monkeypatch.setattr(reviewer, "chat", chat_must_not_run)
+    comment = Comment(
+        path="a.py",
+        line=1,
+        severity="major",
+        category="correctness",
+        title="t",
+        body="b",
+        confidence=0.9,
+    )
+    deep: dict = {}
+    cur = deep
+    for _ in range(3000):
+        cur["n"] = {}
+        cur = cur["n"]
+    # The builder on main already normalises hostile Comment fields, so real
+    # inputs must reach the verifier without crashing the review...
+    monkeypatch.setattr(reviewer, "chat", lambda *a, **k: "not a verdict list")
+    for body in ({1, 2}, deep):
+        bad = dataclasses.replace(comment, body=body)
+        pr = {"title": "t", "files": []}
+        assert reviewer._apply_verification(
+            [bad], pr, _settings(verify=True), object()
+        ) == [bad]
+    assert "verify prompt build failed" not in caplog.text
+
+    # ...and any error the builder does raise still fails open.
+    monkeypatch.setattr(reviewer, "chat", chat_must_not_run)
+    for error in (TypeError("unserializable"), RecursionError("too deep")):
+
+        def boom(*a, _error=error, **k):
+            raise _error
+
+        monkeypatch.setattr(reviewer, "build_verify_messages", boom)
+        pr = {"title": "t", "files": []}
+        out = reviewer._apply_verification(
+            [comment], pr, _settings(verify=True), object()
+        )
+        assert out == [comment]
+        assert pr["verify_failed"] is True
+    assert "verify prompt build failed" in caplog.text
+
+
 def test_files_none_tolerated_everywhere(monkeypatch):
     """Regression #163: a JSONL record with "files": null crashed
     review entry points (pr.get("files", []) returns None when the
@@ -2138,6 +2671,32 @@ def test_files_junk_entries_skipped_everywhere_163():
     ) == [{"evidence_quote": "x = 1"}]
     assert reviewer.parse_findings_v8('[{"x": 1}]', {"files": junk}) == [{"x": 1}]
     assert reviewer._group_files_for_review(junk) == [[junk[-1]]]
+
+
+def test_malformed_file_entries_never_crash_prompt_or_grouping_722():
+    """Regression #722: non-dict entries, non-string patch/context values
+    and a missing path must not crash payload building, per-file grouping
+    or the prompt builders (one bad entry shouldn't sink every pass)."""
+    from engine.prompt import build_payload_files, build_messages_expert
+    from engine.prompt import EXPERT_SYSTEMS
+    from engine.reviewer import _group_files_for_review
+
+    assert build_payload_files(["junk"]) == []
+    assert _group_files_for_review(["junk"]) == []
+    assert _group_files_for_review([{"patch": 123}]) == []
+    assert _group_files_for_review([None, "junk", {"patch": 123}]) == []
+    # Non-string context is ignored for sizing and dropped from the payload.
+    mixed = [{"filename": "a.py", "patch": "x = 1", "context": 123}]
+    assert _group_files_for_review(mixed) == [[{**mixed[0], "context": ""}]]
+    assert build_payload_files(mixed)[0]["path"] == "a.py"
+    assert "source_context" not in build_payload_files(mixed)[0]
+    # Missing path/filename is dropped rather than emitting path: None.
+    assert build_payload_files([{"patch": "@@ -1 +1 @@\n+x"}]) == []
+    # Experts-mode prompt assembly tolerates all of the above shapes.
+    category = next(iter(EXPERT_SYSTEMS))
+    for files in (["junk"], [{"patch": 123}], mixed, [{"patch": "@@ -1 +1 @@\n+x"}]):
+        messages = build_messages_expert("t", "b", files, category)
+        assert messages
 
 
 def test_review_files_batch_tolerates_files_none_163(monkeypatch):
@@ -2310,6 +2869,47 @@ def test_dedupe_comments_tie_on_severity_keeps_more_confident():
     assert _dedupe_comments([high, low]) == [high]
 
 
+def test_dedupe_comments_collapses_cross_batch_near_duplicates_724():
+    """Regression #724: per-file mode union deduped only by exact
+    (path, line), so ±3-line near-duplicates and same-file identical-title
+    findings from different batches survived where gate.dedupe collapses
+    them. Identical titles in DIFFERENT files stay distinct (#154)."""
+    from engine.schema import Comment
+    from engine.reviewer import _dedupe_comments
+
+    near = [
+        Comment("src/a.py", 10, "major", "correctness", "null check", "b", 0.9),
+        Comment("src/a.py", 12, "minor", "correctness", "off by one", "b", 0.8),
+    ]
+    assert [c.line for c in _dedupe_comments(near)] == [10]
+    same_title = [
+        Comment("src/a.py", 10, "major", "correctness", "Null  check", "b", 0.9),
+        Comment("src/a.py", 50, "major", "correctness", "null check", "b", 0.8),
+    ]
+    assert [c.line for c in _dedupe_comments(same_title)] == [10]
+    across_files = [
+        Comment("src/a.py", 10, "major", "correctness", "Add tests", "b", 0.9),
+        Comment("src/b.py", 20, "major", "correctness", "Add tests", "b", 0.8),
+    ]
+    assert sorted(c.path for c in _dedupe_comments(across_files)) == [
+        "src/a.py",
+        "src/b.py",
+    ]
+
+
+@pytest.mark.parametrize(
+    "effort, kept", [(0, False), (1, True), (2, True), (5, True), (6, False)]
+)
+def test_parse_review_v15_effort_boundaries_435(effort, kept):
+    """Regression #435: v15 effort boundaries 1 and 5 must be kept;
+    0 and 6 are dropped."""
+    text = json.dumps({"summary": "s", "effort": effort, "findings": []})
+    _summary, _raw, extras = reviewer.parse_review_v15(text, _pr())
+    assert ("effort" in extras) is kept
+    if kept:
+        assert extras["effort"] == effort
+
+
 def test_duplicate_json_keys_are_first_wins():
     """#1608: duplicate keys in model output must not silently erase the
     first (real) value — last-wins turned a blocker-bearing v15 envelope
@@ -2415,3 +3015,139 @@ def test_parsers_skip_non_dict_entries_429():
         '{"summary": "s", "findings": "bad"}', _pr()
     )
     assert summary == "s" and raw == []
+
+
+def test_per_file_batch_failure_is_isolated_339(monkeypatch, caplog):
+    """Regression #339: review_pr_per_file had no per-batch isolation —
+    one failing batch propagated and discarded findings from batches that
+    had already succeeded. Mirror experts mode: re-raise
+    SpendAttemptUnsettled immediately, log+collect other batch failures,
+    raise the first failure only when every batch failed, else return the
+    deduped union of the successful batches."""
+    import logging
+
+    from engine.budget import SpendAttemptUnsettled
+
+    payload = json.dumps(
+        [
+            {
+                "path": "a.py",
+                "line": 10,
+                "severity": "major",
+                "category": "correctness",
+                "title": "BugFromBatch1",
+                "body": "b",
+                "confidence": 0.9,
+            }
+        ]
+    )
+    calls = {"n": 0}
+
+    def fake_chat(*a, **k):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return payload
+        raise RuntimeError("provider 400 on batch2")
+
+    monkeypatch.setattr(
+        reviewer, "_group_files_for_review", lambda files: [[files[0]], [files[1]]]
+    )
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    pr = _pr()
+    pr["files"] = [
+        {"path": "a.py", "patch": "@@ -9 +10 @@\n+x"},
+        {"path": "b.py", "patch": "@@ -9 +10 @@\n+y"},
+    ]
+    with caplog.at_level(logging.WARNING, logger="engine.reviewer"):
+        out = reviewer.review_pr(pr, _settings(pass_mode="per_file"))
+    assert [c.title for c in out] == ["BugFromBatch1"]
+    assert "batch" in caplog.text and "failed" in caplog.text
+
+    # Every batch failing still surfaces the first failure.
+    def always_fail(*a, **k):
+        raise RuntimeError("provider 400 on every batch")
+
+    monkeypatch.setattr(reviewer, "chat", always_fail)
+    with pytest.raises(RuntimeError, match="provider 400 on every batch"):
+        reviewer.review_pr(pr, _settings(pass_mode="per_file"))
+
+    # Spend-integrity failures propagate immediately even when another
+    # batch succeeded.
+    calls["n"] = 0
+
+    def unsettled_second(*a, **k):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return payload
+        raise SpendAttemptUnsettled("request may have been accepted")
+
+    monkeypatch.setattr(reviewer, "chat", unsettled_second)
+    with pytest.raises(SpendAttemptUnsettled, match="may have been accepted"):
+        reviewer.review_pr(pr, _settings(pass_mode="per_file"))
+
+
+@pytest.mark.parametrize(
+    "suggestion",
+    ["x=1\nrm -rf important", "x=1\ry=2", "x=1\r\ny=2", "a\nb\nc"],
+)
+def test_to_comment_drops_multiline_suggestions_298(suggestion):
+    """Regression #298: suggestions are a single-added-line replacement
+    contract, but only length and ``` were rejected — internal newlines
+    passed through, then the local --fix applier silently skipped them and
+    GitHub rendered broken multi-line blocks. Drop them at the boundary."""
+    c = reviewer.to_comment(
+        {
+            "path": "a.py",
+            "line": 1,
+            "confidence": 0.9,
+            "title": "t",
+            "body": "b",
+            "suggestion": suggestion,
+        }
+    )
+    assert c is not None and c.suggestion == ""
+    # Control: a single-line suggestion (including leading indentation
+    # and surrounding newlines) is still kept.
+    ok = reviewer.to_comment(
+        {
+            "path": "a.py",
+            "line": 1,
+            "confidence": 0.9,
+            "suggestion": "\n    return x\n",
+        }
+    )
+    assert ok is not None and ok.suggestion == "    return x"
+
+
+def test_to_comment_drops_blank_finding_with_whitespace_suggestion_2629():
+    """Regression #2629: a whitespace-only suggestion must not keep a
+    blank title/body finding alive to post a bare header."""
+    dropped = reviewer.to_comment(
+        {
+            "path": "a.py",
+            "line": 1,
+            "severity": "blocker",
+            "category": "correctness",
+            "title": "",
+            "body": "",
+            "confidence": 0.99,
+            "suggestion": "   \t  ",
+        }
+    )
+    assert dropped is None
+
+    # Non-blank indented suggestion preserves its leading indentation.
+    kept = reviewer.to_comment(
+        {
+            "path": "a.py",
+            "line": 1,
+            "severity": "major",
+            "category": "correctness",
+            "title": "Fix indent",
+            "body": "",
+            "confidence": 0.9,
+            "suggestion": "\n    return x\n",
+        }
+    )
+    assert kept is not None
+    assert kept.suggestion == "    return x"

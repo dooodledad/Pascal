@@ -1,7 +1,7 @@
 # Development-only dependencies (tests + lint), not needed at runtime.
 -r requirements.txt
 pytest>=9.2.0
-ruff==0.17.7
+ruff==0.17.8
 # Test-only HTTP fakes (MockTransport). Note openai 3.x itself depends on
 # httpx2 at runtime (SDK-3 renamed the transport from classic httpx), so
 # this line is a direct pin for tests, not an exclusive runtime claim

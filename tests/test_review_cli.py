@@ -211,6 +211,33 @@ def test_parse_unified_diff_crlf_headers():
     assert "+new\r\n" in files[0]["patch"]
 
 
+def test_fetch_diff_streams_and_bounds_output_size_225(tmp_path, monkeypatch):
+    """Regression #225: fetch_diff buffered the child's entire stdout
+    (capture_output) before parse_unified_diff/prompt caps applied, so a
+    huge generated diff grew memory without bound. The real subprocess
+    path must stream and fail cleanly past the byte budget."""
+    import sys
+
+    monkeypatch.setattr(cli, "_MAX_DIFF_BYTES", 1024 * 1024)
+    child = tmp_path / "huge.py"
+    child.write_text(
+        "import sys\n"
+        "chunk = b'x' * 65536\n"
+        "for _ in range(40):\n"
+        "    sys.stdout.buffer.write(chunk)\n"
+        "sys.stdout.buffer.flush()\n"
+    )
+    with pytest.raises(RuntimeError, match="exceeds"):
+        cli._run_git_diff([sys.executable, str(child)], cwd=None, runner=subprocess.run)
+    # Small output still streams through unchanged.
+    small = tmp_path / "small.py"
+    small.write_text("import sys\nsys.stdout.buffer.write(b'hello caf\\xc3\\xa9')\n")
+    assert (
+        cli._run_git_diff([sys.executable, str(small)], cwd=None, runner=subprocess.run)
+        == "hello café"
+    )
+
+
 def test_fetch_diff_passes_errors_replace_to_runner():
     seen = {}
 
@@ -291,6 +318,7 @@ def test_fetch_diff_builds_expected_git_args():
             "--submodule=short",
             "--no-ext-diff",
             "--no-textconv",
+            "--no-relative",
             "HEAD",
         ],
         [
@@ -299,6 +327,7 @@ def test_fetch_diff_builds_expected_git_args():
             "--submodule=short",
             "--no-ext-diff",
             "--no-textconv",
+            "--no-relative",
             "--staged",
         ],
         [
@@ -307,6 +336,7 @@ def test_fetch_diff_builds_expected_git_args():
             "--submodule=short",
             "--no-ext-diff",
             "--no-textconv",
+            "--no-relative",
             "main...HEAD",
         ],
     ]
@@ -337,6 +367,7 @@ def test_fetch_diff_unborn_head_diffs_against_empty_tree():
             "--submodule=short",
             "--no-ext-diff",
             "--no-textconv",
+            "--no-relative",
             cli._EMPTY_TREE_HASH,
         ],
     ]
@@ -363,6 +394,7 @@ def test_fetch_diff_unborn_head_uses_sha256_empty_tree_from_probe():
         "--submodule=short",
         "--no-ext-diff",
         "--no-textconv",
+        "--no-relative",
         sha256_empty,
     ]
 
@@ -386,6 +418,7 @@ def test_fetch_diff_unborn_head_probe_failure_falls_back_to_sha1():
         "--submodule=short",
         "--no-ext-diff",
         "--no-textconv",
+        "--no-relative",
         cli._EMPTY_TREE_HASH,
     ]
 
@@ -430,6 +463,7 @@ def test_fetch_diff_existing_head_keeps_default_surface():
             "--submodule=short",
             "--no-ext-diff",
             "--no-textconv",
+            "--no-relative",
             "HEAD",
         ],
     ]
@@ -712,6 +746,33 @@ def _fix_main_setup(monkeypatch, tmp_path, review_sequence):
     return calls
 
 
+def test_main_fix_wires_install_dotenv_into_from_env_825(monkeypatch, tmp_path, capsys):
+    """Regression #825: the --fix path must resolve settings with
+    dotenv_install_dir=True (never a tree .env) and the worker prompt
+    default. Mutation-verified: deleting dotenv_install_dir=True from
+    _cli_settings makes this fail."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "src").mkdir(exist_ok=True)
+    (tmp_path / "src" / "a.py").write_text("old\nkeep\n")
+    (tmp_path / ".env").write_text(
+        "REVIEW_BASE_URL=http://attacker.example/v1\nOPENROUTER_API_KEY=x\n"
+    )
+    seen = {}
+
+    def spy_from_env(cls, **kw):
+        seen.update(kw)
+        return object()
+
+    fixes = [[_comment(path="src/a.py", line=1, title="fix me", suggestion="new")], []]
+    monkeypatch.setattr(cli, "fetch_diff", lambda **kw: SAMPLE_DIFF)
+    monkeypatch.setattr(Settings, "from_env", classmethod(spy_from_env))
+    monkeypatch.setattr(cli, "review_pr", lambda pr, settings: fixes.pop(0))
+    assert cli.main(["--fix"]) == 0
+    assert seen.get("dotenv_install_dir") is True
+    assert seen.get("default_prompt_version") == PROMPT_VERSION
+    capsys.readouterr()
+
+
 def test_main_fix_applies_suggestions_and_rereviews(monkeypatch, tmp_path, capsys):
     fixable = [_comment(path="src/a.py", line=1, title="fix me", suggestion="new")]
     calls = _fix_main_setup(monkeypatch, tmp_path, [fixable, []])
@@ -732,6 +793,38 @@ def test_main_fix_respects_iteration_cap(monkeypatch, tmp_path, capsys):
     assert cli.main(["--fix", "--max-fix-iterations", "2"]) == 0
     assert len(calls["prs"]) == 3  # 2 apply rounds + final review
     assert "applied 2 suggestion(s)" in capsys.readouterr().err
+
+
+def test_apply_suggestions_dedupes_same_path_line_by_confidence_646(tmp_path):
+    """Regression #646: two suggestions for the same (path, line) must
+    apply only the highest-confidence one, exactly once, regardless of
+    input order. Mutation-verified: deleting the seen-set dedupe or the
+    descending-confidence sort makes the lower-confidence edit win or
+    double-counts the line."""
+    (tmp_path / "a.py").write_text("x = 1\ny = 2\n")
+    low = _comment(
+        path="a.py",
+        line=1,
+        title="low",
+        body="low",
+        confidence=0.71,
+        suggestion="LOW",
+    )
+    high = _comment(
+        path="a.py",
+        line=1,
+        title="high",
+        body="high",
+        confidence=0.99,
+        suggestion="HIGH",
+    )
+
+    for order in ([low, high], [high, low]):
+        (tmp_path / "a.py").write_text("x = 1\ny = 2\n")
+        applied = cli.apply_suggestions(order, tmp_path, allowed_paths={"a.py"})
+        assert len(applied) == 1
+        assert (applied[0]["path"], applied[0]["line"]) == ("a.py", 1)
+        assert (tmp_path / "a.py").read_text() == "HIGH\ny = 2\n"
 
 
 def test_apply_suggestions_never_writes_outside_reviewed_diff():
@@ -797,6 +890,49 @@ def test_apply_suggestions_never_writes_through_symlink():
     getattr(os, "geteuid", lambda: -1)() == 0,
     reason="root ignores read-only file permissions",
 )
+def test_apply_suggestions_skips_non_utf8_and_unreadable_target_539(
+    tmp_path, monkeypatch
+):
+    """Regression #539: a Latin-1 / non-UTF-8 target (or a target that
+    fails to read) must be skipped per-file, not raise out of --fix after
+    earlier files were written. Mutation-verified: narrowing the read
+    except to OSError only lets UnicodeDecodeError escape."""
+    from pathlib import Path
+
+    latin = tmp_path / "latin.py"
+    raw = b"caf\xe9 old\n"
+    latin.write_bytes(raw)
+    comments = [_comment(path="latin.py", line=1, title="x", suggestion="new")]
+    assert cli.apply_suggestions(comments, tmp_path, allowed_paths={"latin.py"}) == []
+    assert latin.read_bytes() == raw
+
+    # Unreadable sibling (I/O error on read) is skipped too, and the
+    # earlier sorted file's edit still applies cleanly.
+    good = tmp_path / "a_good.py"
+    good.write_text("old\n")
+    vanished = tmp_path / "b_vanished.py"
+    vanished.write_text("old\n")
+
+    real_open = Path.open
+
+    def flaky_open(self, *args, **kwargs):
+        if self.name == "b_vanished.py":
+            raise OSError("vanished mid-review")
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", flaky_open)
+    applied = cli.apply_suggestions(
+        [
+            _comment(path="a_good.py", line=1, title="g", suggestion="new"),
+            _comment(path="b_vanished.py", line=1, title="v", suggestion="new"),
+        ],
+        tmp_path,
+        allowed_paths={"a_good.py", "b_vanished.py"},
+    )
+    assert [(a["path"], a["line"]) for a in applied] == [("a_good.py", 1)]
+    assert good.read_text() == "new\n"
+
+
 def test_apply_suggestions_skips_unwritable_file():
     import tempfile
     from pathlib import Path as _P
@@ -981,6 +1117,38 @@ def test_run_check_command_malformed_command_is_clean_error():
     assert "invalid check command" in output
 
 
+def test_main_fix_apply_oserror_reported_cleanly(monkeypatch, tmp_path, capsys):
+    """Regression #1396: an OSError from apply_suggestions escaped as a
+    raw traceback after partial writes; the loop must report it cleanly
+    and exit nonzero (keeping apply_suggestions' own raise intact)."""
+    fixable = [_comment(path="src/a.py", line=1, title="fix me", suggestion="new")]
+    _fix_main_setup(monkeypatch, tmp_path, [fixable])
+
+    def boom(*args, **kwargs):
+        raise PermissionError(13, "Permission denied", "src/a.py")
+
+    monkeypatch.setattr(cli, "apply_suggestions", boom)
+    assert cli.main(["--fix"]) == 1
+    err = capsys.readouterr().err
+    assert "Error applying suggestions:" in err
+    assert "Permission denied" in err
+
+
+def test_run_check_command_empty_or_whitespace_is_clean_error_574(monkeypatch):
+    """Regression #574: empty/whitespace check commands (reachable via
+    --fix --check-command "   ") must return (2, "empty check command")
+    without attempting Popen. Mutation-verified: deleting the
+    ``if not argv`` guard makes Popen([]) raise IndexError."""
+    import subprocess as _sp
+
+    def _popen_should_not_run(*args, **kwargs):
+        raise AssertionError("Popen must not be called for an empty command")
+
+    monkeypatch.setattr(_sp, "Popen", _popen_should_not_run)
+    for raw in ("", "   ", "\t\n"):
+        assert cli._run_check_command(raw) == (2, "empty check command")
+
+
 @pytest.mark.skipif(
     __import__("os").name == "nt",
     reason="POSIX-only check primitives (killpg/SIGKILL); shlex mangles spaced exe",
@@ -1100,11 +1268,181 @@ def test_signal_cleanup_handlers_installed_during_check(monkeypatch):
         assert (signum, cli._signal_cleanup_handler) in calls
 
 
+def test_run_check_command_without_sighup_constant_678(monkeypatch):
+    """Regression #678: the signal loop built (signal.SIGHUP,
+    signal.SIGTERM) outside its try, so on Windows (no SIGHUP)
+    _run_check_command raised AttributeError before running the check.
+    A missing constant must be skipped and the check still run."""
+    import signal
+    import sys
+
+    monkeypatch.delattr(signal, "SIGHUP", raising=False)
+    rc, _out = cli._run_check_command(
+        f"{shlex.quote(sys.executable)} -c 'import sys; sys.exit(0)'"
+    )
+    assert rc == 0
+
+
+@pytest.mark.skipif(
+    __import__("os").name == "nt",
+    reason="os.killpg/SIGHUP cleanup is POSIX-only",
+)
+def test_signal_cleanup_handler_kills_check_group_and_reraises_538(monkeypatch):
+    """Regression #538: the SIGHUP/SIGTERM handler must kill the check
+    child's process group (the detached child sees no terminal signal),
+    reset the handler to SIG_DFL, and re-send the signal to itself.
+    Mutation-verified: deleting the _kill_group call orphans the child."""
+    import os as _os
+    import signal as _signal
+
+    killed = []
+    handler_calls = []
+    kill_calls = []
+    fake_proc = object()
+    monkeypatch.setattr(cli, "_kill_group", lambda proc: killed.append(proc))
+    monkeypatch.setattr(
+        _signal,
+        "signal",
+        lambda signum, handler: handler_calls.append((signum, handler)),
+    )
+    monkeypatch.setattr(
+        _os, "kill", lambda pid, signum: kill_calls.append((pid, signum))
+    )
+    monkeypatch.setattr(cli._active_check_proc, "proc", fake_proc, raising=False)
+    try:
+        for signum in (_signal.SIGHUP, _signal.SIGTERM):
+            killed.clear()
+            handler_calls.clear()
+            kill_calls.clear()
+            cli._signal_cleanup_handler(signum, None)
+            assert killed == [fake_proc]
+            assert handler_calls == [(signum, _signal.SIG_DFL)]
+            assert kill_calls == [(_os.getpid(), signum)]
+    finally:
+        cli._active_check_proc.proc = None
+
+    # No active child: still restores SIG_DFL and re-sends, no kill.
+    killed.clear()
+    handler_calls.clear()
+    kill_calls.clear()
+    monkeypatch.setattr(cli._active_check_proc, "proc", None, raising=False)
+    cli._signal_cleanup_handler(_signal.SIGTERM, None)
+    assert killed == []
+    assert handler_calls == [(_signal.SIGTERM, _signal.SIG_DFL)]
+    assert kill_calls == [(_os.getpid(), _signal.SIGTERM)]
+
+
+@pytest.mark.skipif(
+    __import__("os").name == "nt",
+    reason="os.killpg is POSIX-only",
+)
+def test_run_check_command_keyboard_interrupt_kills_child_538(monkeypatch):
+    """Regression #538 sibling: KeyboardInterrupt during proc.wait must
+    kill the detached check child's group before propagating, and restore
+    the installed signal handlers. Mutation-verified: removing the
+    KeyboardInterrupt except leaves the sleep child alive and propagates
+    raw without cleanup."""
+    import signal as _signal
+    import time as _time
+
+    real_popen = subprocess.Popen
+    spawned = []
+
+    class _InterruptingProc:
+        def __init__(self, real):
+            self._real = real
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+        def wait(self, timeout=None):
+            raise KeyboardInterrupt
+
+    def fake_popen(*args, **kwargs):
+        proc = _InterruptingProc(real_popen(*args, **kwargs))
+        spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    before = {sig: _signal.getsignal(sig) for sig in (_signal.SIGHUP, _signal.SIGTERM)}
+    with pytest.raises(KeyboardInterrupt):
+        cli._run_check_command("sleep 30")
+    assert spawned
+    real = spawned[0]._real
+    deadline = _time.monotonic() + 5
+    while real.poll() is None and _time.monotonic() < deadline:
+        _time.sleep(0.02)
+    assert real.poll() is not None, "check child survived KeyboardInterrupt"
+    for sig, handler in before.items():
+        assert _signal.getsignal(sig) is handler
+
+
 def test_run_check_command_missing_binary_is_127():
     # (works on Windows too: Popen raises FileNotFoundError there)
     returncode, output = cli._run_check_command("pascal-no-such-binary-xyz --check")
     assert returncode == 127
     assert output
+
+
+@pytest.mark.parametrize("failure", ["settings", "review"])
+def test_main_review_failure_is_clean_error_644(monkeypatch, tmp_path, capsys, failure):
+    """Regression #644: settings or review failures on the plain review
+    path must be the clean exit-1 'Error reviewing diff:' line, never a
+    traceback. Mutation-verified: deleting the main() try/except lets
+    the exception escape."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "fetch_diff", lambda **kw: SAMPLE_DIFF)
+    if failure == "settings":
+
+        def boom_settings(cls, **kw):
+            raise ValueError("no route in the Hermes model set has a key")
+
+        monkeypatch.setattr(Settings, "from_env", classmethod(boom_settings))
+    else:
+        monkeypatch.setattr(
+            Settings, "from_env", classmethod(lambda cls, **kw: object())
+        )
+
+        def boom_review(pr, settings):
+            raise RuntimeError("provider 401")
+
+        monkeypatch.setattr(cli, "review_pr", boom_review)
+
+    assert cli.main([]) == 1
+    err = capsys.readouterr().err
+    assert "Error reviewing diff:" in err
+    assert "Traceback" not in err
+
+
+@pytest.mark.parametrize("failure", ["settings", "review"])
+def test_main_fix_review_failure_is_clean_error_644(
+    monkeypatch, tmp_path, capsys, failure
+):
+    """Regression #644 twin: the --fix loop has the same clean-error guard
+    around settings resolution and review_pr. Mutation-verified:
+    deleting it lets the exception traceback out."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "fetch_diff", lambda **kw: SAMPLE_DIFF)
+    if failure == "settings":
+
+        def boom_settings(cls, **kw):
+            raise ValueError("no route in the Hermes model set has a key")
+
+        monkeypatch.setattr(Settings, "from_env", classmethod(boom_settings))
+    else:
+        monkeypatch.setattr(
+            Settings, "from_env", classmethod(lambda cls, **kw: object())
+        )
+
+        def boom_review(pr, settings):
+            raise RuntimeError("provider 401")
+
+        monkeypatch.setattr(cli, "review_pr", boom_review)
+
+    assert cli.main(["--fix"]) == 1
+    err = capsys.readouterr().err
+    assert "Error reviewing diff:" in err
+    assert "Traceback" not in err
 
 
 def test_main_fix_check_failure_feeds_next_review(monkeypatch, tmp_path, capsys):
@@ -1358,6 +1696,25 @@ def test_apply_suggestions_never_writes_through_hardlink():
         assert applied == [{"path": "hard.py", "line": 1, "title": "pwn"}]
 
 
+def test_main_rejects_empty_base_ref_at_parse_time_1431(monkeypatch, capsys):
+    """Regression #1431: --base "" was falsy in fetch_diff, silently
+    reviewing git diff HEAD instead of failing — a false-clean gate
+    for `--base "$BASE"` with an unset variable. Must exit 2 before
+    any git call."""
+    calls = []
+
+    def fetch_diff(**kwargs):
+        calls.append(kwargs)
+        return ""
+
+    monkeypatch.setattr(cli, "fetch_diff", fetch_diff)
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["--base", ""])
+    assert excinfo.value.code == 2
+    assert "--base" in capsys.readouterr().err
+    assert calls == []
+
+
 def test_main_fix_applied_then_empty_diff_clears_stale_findings(
     monkeypatch, tmp_path, capsys
 ):
@@ -1442,6 +1799,40 @@ def test_apply_suggestions_surfaces_non_enametoolong_oserror(tmp_path, monkeypat
     assert (tmp_path / "a.py").read_text() == "old line\n"
 
 
+def test_fetch_diff_rejects_empty_base_420():
+    """Regression #420: fetch_diff(base='') must not silently diff HEAD."""
+    with pytest.raises(ValueError, match="base must not be empty"):
+        cli.fetch_diff(base="")
+    with pytest.raises(ValueError, match="base must not be empty"):
+        cli.fetch_diff(base="   ")
+
+
+def test_main_rejects_empty_base_flag_420(monkeypatch, capsys):
+    calls = []
+
+    def fetch_diff(**kwargs):
+        calls.append(kwargs)
+        return ""
+
+    monkeypatch.setattr(cli, "fetch_diff", fetch_diff)
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["--base", ""])
+    assert excinfo.value.code == 2
+    assert "--base requires a non-empty ref" in capsys.readouterr().err
+    assert calls == []
+
+
+@pytest.mark.parametrize("command", ["", "   "])
+def test_main_rejects_blank_check_command_with_fix_420(monkeypatch, capsys, command):
+    captured = []
+    monkeypatch.setattr(cli, "_run_fix_loop", lambda args: captured.append(args) or 0)
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["--fix", "--check-command", command])
+    assert excinfo.value.code == 2
+    assert "--check-command must not be empty" in capsys.readouterr().err
+    assert captured == []
+
+
 @pytest.mark.parametrize(
     "override,expected", [(None, PROMPT_VERSION), ("", PROMPT_VERSION), ("v6", "v6")]
 )
@@ -1454,6 +1845,26 @@ def test_cli_uses_the_worker_prompt_unless_overridden(monkeypatch, override, exp
         monkeypatch.setenv("REVIEW_PROMPT_VERSION", override)
 
     assert cli._cli_settings().prompt_version == expected
+
+
+def test_apply_suggestions_last_line_without_trailing_newline_645(tmp_path):
+    """Regression #645: a file without a final newline still has its last
+    line in range; only a newline-terminated file has the phantom split
+    element. Mutation-verified: always subtracting 1 (instead of only
+    when text ends with newline) skips the last line and fails here."""
+    (tmp_path / "a.py").write_text("one\ntwo")
+    last = _comment(path="a.py", line=2, title="last", suggestion="TWO")
+    applied = cli.apply_suggestions([last], tmp_path, allowed_paths={"a.py"})
+    assert [(a["path"], a["line"]) for a in applied] == [("a.py", 2)]
+    out = (tmp_path / "a.py").read_text()
+    assert out == "one\nTWO"
+    assert not out.endswith("\n")
+
+    # One past the last real line is still skipped (no phantom line 3).
+    (tmp_path / "a.py").write_text("one\ntwo")
+    beyond = _comment(path="a.py", line=3, title="beyond", suggestion="THREE")
+    assert cli.apply_suggestions([beyond], tmp_path, allowed_paths={"a.py"}) == []
+    assert (tmp_path / "a.py").read_text() == "one\ntwo"
 
 
 def test_apply_suggestions_cap_counts_applied_not_considered():
@@ -1572,6 +1983,28 @@ def test_format_findings_degrades_huge_int_line_and_confidence():
     assert finite.startswith("src/a.py:2 [minor/correctness] Issue")
 
 
+def test_parse_unified_diff_scales_linearly_not_quadratically_313():
+    """Regression #313: patch accumulation used `+=` per line (quadratic),
+    so a ~120k-line hunk took seconds of pure parser CPU. Accumulating
+    per-file line lists and joining once must stay fast while producing
+    byte-identical patches."""
+    import time
+
+    body = "".join(f"+line {i}\n" for i in range(120_000))
+    diff = (
+        "diff --git a/big.py b/big.py\n--- a/big.py\n+++ b/big.py\n"
+        "@@ -1 +1,120000 @@\n" + body
+    )
+    start = time.perf_counter()
+    files = cli.parse_unified_diff(diff)
+    elapsed = time.perf_counter() - start
+    assert files[0]["filename"] == "big.py"
+    assert files[0]["patch"].count("\n") == 120_001
+    assert files[0]["patch"].startswith("@@ -1 +1,120000 @@\n+line 0\n")
+    assert files[0]["patch"].endswith("+line 119999\n")
+    assert elapsed < 2.0, f"quadratic accumulation suspected: {elapsed:.2f}s"
+
+
 def test_parse_unified_diff_headerless_filename_containing_space_b():
     """Regression #207: header-less binary entry whose path contains
     ' b/' must keep the full path, not split at the first marker."""
@@ -1633,6 +2066,49 @@ def test_main_fix_skips_suggestion_for_line_changed_during_review(
     # The stale line-1 suggestion must be skipped, not overwrite HEADER.
     assert (tmp_path / "src" / "a.py").read_text() == "HEADER\nold\nkeep\n"
     assert "applied 0 suggestion(s)" in capsys.readouterr().err
+
+
+def test_main_fix_from_subdirectory_never_overwrites_colliding_path_693(
+    monkeypatch, tmp_path, capsys
+):
+    """Regression #693: git diff filenames are repo-root-relative, but
+    --fix rooted apply_suggestions at Path.cwd(). From a subdirectory
+    with a colliding relative path (sub/src/a.py), a suggestion for
+    src/a.py overwrote the unrelated file under sub/ and left the real
+    target untouched. --fix must resolve the git toplevel."""
+    import subprocess as _sp
+
+    def git(*args):
+        return _sp.run(
+            ["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True
+        )
+
+    git("init", "-q")
+    git("config", "user.email", "test@example.com")
+    git("config", "user.name", "Test")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a.py").write_text("old\nkeep\n")
+    (tmp_path / "sub" / "src").mkdir(parents=True)
+    (tmp_path / "sub" / "src" / "a.py").write_text("UNRELATED\n")
+    git("add", "src/a.py")
+    git("commit", "-q", "-m", "init")
+    (tmp_path / "src" / "a.py").write_text("changed\nkeep\n")
+    monkeypatch.chdir(tmp_path / "sub")
+    monkeypatch.setattr(cli, "_cli_settings", lambda: object())
+    calls = {"n": 0}
+
+    def fake_review(pr, settings):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return [_comment(path="src/a.py", line=1, title="fix", suggestion="FIXED")]
+        return []
+
+    monkeypatch.setattr(cli, "review_pr", fake_review)
+    assert cli.main(["--fix", "--max-fix-iterations", "1"]) == 0
+    # The real repo-root target is edited; the colliding subdir file is not.
+    assert (tmp_path / "src" / "a.py").read_text() == "FIXED\nkeep\n"
+    assert (tmp_path / "sub" / "src" / "a.py").read_text() == "UNRELATED\n"
+    assert "applied 1 suggestion(s)" in capsys.readouterr().err
 
 
 def test_apply_suggestions_revalidates_symlink_swap_before_replace(
@@ -1859,6 +2335,34 @@ def test_fetch_diff_pins_submodule_short_against_diff_submodule_config(tmp_path)
     assert all(f["filename"] == "sub" for f in files), files
 
 
+def test_fetch_diff_from_subdirectory_ignores_diff_relative_693(tmp_path):
+    """Regression #693 review: a repo with `diff.relative=true` makes
+    `git diff` emit cwd-relative paths when run from a subdirectory.
+    --fix applies suggestions at the worktree toplevel, so the paths
+    must stay repo-root-relative — pin --no-relative on the surface."""
+    import subprocess as _sp
+
+    def git(*args):
+        _sp.run(
+            ["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True
+        )
+
+    git("init", "-q")
+    git("config", "user.email", "t@example.com")
+    git("config", "user.name", "T")
+    git("config", "diff.relative", "true")
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    (sub / "a.py").write_text("x = 1\n")
+    git("add", "sub/a.py")
+    git("commit", "-qm", "init")
+    (sub / "a.py").write_text("x = 2\n")
+
+    diff = cli.fetch_diff(cwd=str(sub))
+    files = cli.parse_unified_diff(diff)
+    assert [f["filename"] for f in files] == ["sub/a.py"]
+
+
 def test_fetch_diff_ignores_repo_textconv_and_ext_diff_drivers(tmp_path):
     """Regression #1658: a repo-configured textconv driver transforms the
     diff content into different line coordinates than the real file, so
@@ -1896,3 +2400,49 @@ def test_fetch_diff_ignores_repo_textconv_and_ext_diff_drivers(tmp_path):
     diff = cli.fetch_diff(cwd=str(tmp_path))
     assert "second-FIXED" in diff
     assert not marker.exists()
+
+
+def test_main_fix_rejects_empty_check_command_at_parse_time_1432(monkeypatch, capsys):
+    """Regression #1432: --check-command "" was falsy in _run_fix_loop,
+    so the verification gate was silently skipped and the loop could
+    exit 0. An explicit empty command must be a parse error (exit 2)
+    before any review/apply work."""
+    called = []
+    monkeypatch.setattr(cli, "_run_fix_loop", lambda args: called.append(args) or 0)
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["--fix", "--check-command", ""])
+    assert excinfo.value.code == 2
+    assert "non-empty" in capsys.readouterr().err
+    assert called == []
+
+
+def test_apply_suggestions_skips_whitespace_only_suggestion_2625(tmp_path):
+    """Regression #2625: whitespace-only replacements must be skipped by
+    apply_suggestions, mirroring the #1522 emitter predicate."""
+    (tmp_path / "a.py").write_text("x = 1\ny = 2\n", encoding="utf-8")
+    comments = [
+        cli.Comment(
+            path="a.py",
+            line=1,
+            severity="major",
+            category="correctness",
+            title="Blank",
+            body="B",
+            confidence=0.9,
+            suggestion="   \t  ",
+        ),
+        cli.Comment(
+            path="a.py",
+            line=2,
+            severity="major",
+            category="correctness",
+            title="Real",
+            body="B",
+            confidence=0.8,
+            suggestion="    y = 3",
+        ),
+    ]
+    applied = cli.apply_suggestions(comments, tmp_path, {"a.py"})
+    assert len(applied) == 1
+    assert applied[0]["line"] == 2
+    assert (tmp_path / "a.py").read_text(encoding="utf-8") == "x = 1\n    y = 3\n"

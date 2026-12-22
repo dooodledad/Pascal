@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import http.client
 import json
 import re
 import threading
@@ -26,6 +27,26 @@ GITHUB_API = "https://api.github.com"
 GITHUB_API_VERSION = "2022-11-28"
 _TOKEN_SKEW_S = 60.0
 _MAX_TOKEN_LOCKS = 256
+
+
+def _cached_token_valid(cached, now: float, monotonic_now: float) -> bool:
+    """True when a cached installation token is usable in BOTH senses (#492).
+
+    The wall expiry (``cached[1]``) rejects a forward clock step (GitHub
+    may already consider the token expired), while the monotonic deadline
+    (``cached[2]``) rejects a backward clock step: a wall clock moved back
+    makes the wall comparison think a truly-expired token is still fresh,
+    but elapsed monotonic time keeps advancing. Entries without the
+    monotonic slot (legacy/hand-seeded tuples) fail closed and refetch.
+    """
+    return (
+        cached is not None
+        and len(cached) >= 3
+        and cached[1] > now + _TOKEN_SKEW_S
+        and cached[2] > monotonic_now + _TOKEN_SKEW_S
+    )
+
+
 _JWT_TTL_S = 540
 _MAX_PAGES = 30
 # Max bytes of one file's contents fetched for review source context; the
@@ -65,7 +86,33 @@ def _read_bounded(
     chunks: list[bytes] = []
     total = 0
     while True:
-        chunk = response.read(65536)
+        try:
+            chunk = response.read(65536)
+        except http.client.IncompleteRead as exc:
+            # #1494: a chunked body missing only its terminating zero-
+            # length chunk makes http.client raise IncompleteRead with
+            # the fully decoded payload in .partial. Discarding it lost
+            # complete JSON (and wedged an ambiguous-fate batch claim).
+            # Keep the received bytes under the same cap/deadline.
+            # #2674: a Content-Length body cut short ALSO raises
+            # IncompleteRead, but .partial is then only a prefix of a
+            # truncated body; accepting it silently returned corrupted
+            # data to callers that do not json.loads the bytes. Only
+            # chunked responses are recoverable; re-raise otherwise.
+            if not getattr(response, "chunked", False):
+                raise
+            chunk = exc.partial or b""
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > cap:
+                raise ValueError(f"API response exceeds {cap} byte cap")
+            chunks.append(chunk)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"API response exceeded {timeout_s}s total read deadline"
+                )
+            break
         if not chunk:
             break
         total += len(chunk)
@@ -174,11 +221,20 @@ class GitHubApp:
 
     def _make_jwt(self) -> str:
         now = int(time.time())
-        return jwt.encode(
-            {"iat": now - 60, "exp": now + _JWT_TTL_S, "iss": self.app_id},
-            self._private_key,
-            algorithm="RS256",
-        )
+        try:
+            return jwt.encode(
+                {"iat": now - 60, "exp": now + _JWT_TTL_S, "iss": self.app_id},
+                self._private_key,
+                algorithm="RS256",
+            )
+        except ValueError:
+            raise
+        except (TypeError, AttributeError, jwt.exceptions.InvalidKeyError) as exc:
+            # #1498: jwt.encode raises InvalidKeyError/TypeError/AttributeError
+            # for bad keys; normalize to ValueError so the worker's terminal
+            # blocked path fires instead of burning attempts to dead-letter.
+            # Anything else keeps its existing retry semantics.
+            raise ValueError(f"GitHub App private key is not usable: {exc}") from exc
 
     def installation_token(self, installation_id: int) -> str:
         if (
@@ -188,9 +244,10 @@ class GitHubApp:
         ):
             raise ValueError("installation_id must be a positive integer")
         now = time.time()
+        monotonic_now = time.monotonic()
         with self._lock:
             cached = self._tokens.get(installation_id)
-            if cached and cached[1] > now + _TOKEN_SKEW_S:
+            if _cached_token_valid(cached, now, monotonic_now):
                 return cached[0]
             install_lock = self._token_locks.get(installation_id)
             if install_lock is None:
@@ -213,7 +270,7 @@ class GitHubApp:
             waited = False
             with self._lock:
                 cached = self._tokens.get(installation_id)
-                if cached and cached[1] > now + _TOKEN_SKEW_S:
+                if _cached_token_valid(cached, now, monotonic_now):
                     return cached[0]
                 failure = self._token_failures.get(installation_id)
                 if failure is not None and failure[0] == generation:
@@ -295,6 +352,10 @@ class GitHubApp:
         # expiry authority and a genuinely dead token simply 401s on
         # first use.
         cacheable = expiry > now + _TOKEN_SKEW_S
+        # #492: pair the wall expiry with a monotonic deadline so a
+        # backward clock step cannot keep serving a token GitHub has
+        # already expired; validity requires both checks.
+        monotonic_deadline = time.monotonic() + (expiry - now)
         with self._lock:
             # Success clears any stale failure record for this
             # installation (#1711 review): a delayed follower holding
@@ -312,7 +373,7 @@ class GitHubApp:
             if cacheable:
                 existing = self._tokens.get(installation_id)
                 if existing is None or expiry > existing[1]:
-                    self._tokens[installation_id] = (token, expiry)
+                    self._tokens[installation_id] = (token, expiry, monotonic_deadline)
         return token
 
     @staticmethod
@@ -350,6 +411,102 @@ class GitHubApp:
     def _validate_pr_number(number: int) -> None:
         if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
             raise ValueError("PR number must be a positive integer")
+
+    def _app_api_json(self, path: str):
+        """GET an app-level endpoint with the app JWT, not an installation token.
+
+        #1780: /app/installations endpoints are JWT-only — installation
+        tokens are rejected there. Same response cap/deadline as _api_json.
+        """
+        request = urllib.request.Request(
+            f"{GITHUB_API}{path}",
+            method="GET",
+            headers={
+                "Accept": "application/vnd.github+json",
+                "Authorization": f"Bearer {self._make_jwt()}",
+                "X-GitHub-Api-Version": GITHUB_API_VERSION,
+            },
+        )
+        with self._opener.open(request, timeout=self._timeout_s) as response:
+            raw = _read_bounded(response, timeout_s=self._timeout_s)
+        if not raw:
+            return None
+        return json.loads(raw)
+
+    def _app_paged_list(
+        self, base: str, *, what: str, envelope_key: str | None = None
+    ) -> list[dict]:
+        """Paginate an app-JWT endpoint (100/page, 30-page bound, probe 31).
+
+        Any malformed page (non-list, non-dict entry) raises ValueError so
+        the worker's reconciliation sweep falls back to its ledger repos.
+        Some GitHub endpoints (e.g. installation repositories) wrap the
+        page in a ``{"total_count": N, <envelope_key>: [...]}`` object
+        instead of a bare array (#1780 Pascal review); ``envelope_key``
+        names the wrapped list key. Both shapes are accepted when set.
+        """
+
+        def fetch(page: int) -> list[dict]:
+            query = urlencode({"per_page": 100, "page": page})
+            result = self._app_api_json(f"{base}?{query}")
+            if envelope_key is not None and isinstance(result, dict):
+                result = result.get(envelope_key)
+            if not isinstance(result, list) or any(
+                not isinstance(item, dict) for item in result
+            ):
+                raise ValueError(f"GitHub returned invalid {what}")
+            return result
+
+        items: list[dict] = []
+        for page in range(1, _MAX_PAGES + 1):
+            page_items = fetch(page)
+            items.extend(page_items)
+            if len(page_items) < 100:
+                return items
+        if fetch(_MAX_PAGES + 1):
+            raise PageBoundExceeded(
+                f"{what} exceed the supported 3000-record page bound"
+            )
+        return items
+
+    def list_installation_repos(self) -> list[tuple[str, int]]:
+        """Every repo the app is installed on, as (full_name, installation_id)
+        pairs (#1780).
+
+        Lets the reconciliation sweep reach repos with ZERO ledger history
+        (fresh install whose first webhook was lost). JWT-only app
+        endpoints: GET /app/installations then each installation's
+        /repositories, both paginated. Malformed responses raise ValueError.
+        """
+        installations = self._app_paged_list(
+            "/app/installations", what="app installations"
+        )
+        pairs: list[tuple[str, int]] = []
+        seen: set[tuple[str, int]] = set()
+        for install in installations:
+            installation_id = install.get("id")
+            if (
+                isinstance(installation_id, bool)
+                or not isinstance(installation_id, int)
+                or installation_id <= 0
+            ):
+                raise ValueError("GitHub returned invalid app installations")
+            repos = self._app_paged_list(
+                f"/app/installations/{installation_id}/repositories",
+                what="installation repositories",
+                envelope_key="repositories",
+            )
+            for repo in repos:
+                full_name = repo.get("full_name")
+                if not isinstance(full_name, str) or not full_name.strip():
+                    raise ValueError(
+                        "GitHub returned invalid installation repositories"
+                    )
+                pair = (full_name, installation_id)
+                if pair not in seen:
+                    seen.add(pair)
+                    pairs.append(pair)
+        return pairs
 
     def _api_json(
         self,
@@ -608,24 +765,32 @@ class GitHubApp:
             for f in result:
                 patch = f.get("patch")
                 projected = self._project_file(f, patch)
-                if not isinstance(patch, str) or not patch.strip():
 
-                    def _count(key, _f=f):
-                        # #1575: absent counts mean a legitimately
-                        # patchless entry (binary/rename/mode-only);
-                        # a present but malformed count (float/str/
-                        # bool/negative) must fail closed as counted.
-                        if key not in _f:
-                            return 0
-                        v = _f.get(key)
-                        if isinstance(v, int) and not isinstance(v, bool) and v == 0:
-                            return 0
-                        return 1
+                def _count(key, _f=f):
+                    # #1575: absent counts mean a legitimately
+                    # patchless entry (binary/rename/mode-only);
+                    # a present but malformed count (float/str/
+                    # bool/negative) must fail closed as counted.
+                    if key not in _f:
+                        return 0
+                    v = _f.get(key)
+                    if isinstance(v, int) and not isinstance(v, bool) and v == 0:
+                        return 0
+                    return 1
 
-                    if _count("additions") + _count(
-                        "deletions"
-                    ) > 0 and not path_skipped(f, skip_globs):
-                        projected["patch_omitted"] = True
+                counted = _count("additions") + _count("deletions") > 0 and (
+                    not path_skipped(f, skip_globs)
+                )
+                # #1359: a counted change with a non-str/empty filename
+                # used to pass through raw, project to "", and silently
+                # vanish from the review. Fail closed like a withheld
+                # patch (the worker blocks naming <unknown path>).
+                filename_invalid = not isinstance(f.get("filename"), str) or not f.get(
+                    "filename"
+                )
+                patch_missing = not isinstance(patch, str) or not patch.strip()
+                if counted and (patch_missing or filename_invalid):
+                    projected["patch_omitted"] = True
                 files.append(projected)
             if len(result) < 100:
                 break
@@ -899,6 +1064,11 @@ class GitHubApp:
         """
         if not isinstance(query, str) or not query.strip():
             raise ValueError("search query is required")
+        # #306: validate the repo like every sibling method before the
+        # repo: qualifier is interpolated — an unvalidated string could
+        # inject extra search qualifiers (e.g. "user:org") or silently
+        # search the wrong repo ("None", non-owner/name strings).
+        self._repo_path(repo)
         search_query = f"{query.strip()} repo:{repo}"
         # text_matches fragments are only returned with this media type.
         result = self._api_json(
@@ -1152,20 +1322,34 @@ class GitHubApp:
                 raise ValueError("GitHub returned invalid review comments")
             return result
 
+        def _normalize(c: dict) -> dict:
+            entry = {
+                **c,
+                # Normalize body to str (#805, the #700 list_reviews
+                # twin): the reaction-feedback poll keys on
+                # (path, line, body), so a raw non-string body (a list
+                # is unhashable) would crash it outside its guard.
+                "body": c.get("body") if isinstance(c.get("body"), str) else "",
+            }
+            # #457: GitHub returns line=null (with original_line set)
+            # for a comment whose diff line went outdated after a later
+            # push. Substitute original_line so the reaction-feedback
+            # poll's (path, line, body) key still matches stored findings.
+            line = c.get("line")
+            if not (isinstance(line, int) and not isinstance(line, bool) and line > 0):
+                original = c.get("original_line")
+                if (
+                    isinstance(original, int)
+                    and not isinstance(original, bool)
+                    and original > 0
+                ):
+                    entry["line"] = original
+            return entry
+
         comments = []
         for page in range(1, _MAX_PAGES + 1):
             result = fetch(page)
-            # Normalize body to str (#805, the #700 list_reviews
-            # twin): the reaction-feedback poll keys on
-            # (path, line, body), so a raw non-string body (a list
-            # is unhashable) would crash it outside its guard.
-            comments.extend(
-                {
-                    **c,
-                    "body": c.get("body") if isinstance(c.get("body"), str) else "",
-                }
-                for c in result
-            )
+            comments.extend(_normalize(c) for c in result)
             if len(result) < 100:
                 return comments
         # Exactly _MAX_PAGES full pages: only an EMPTY probe page
