@@ -288,6 +288,26 @@ setTimeout(() => {
     assert data["selected"] is False
 
 
+def test_landing_page_fonts_non_blocking_and_hero_decodes_async_1320():
+    """Regression #1320: the Google Fonts stylesheet was a plain
+    render-blocking stylesheet (first paint waited on a third-party
+    round-trip) and the hero image (the LCP element) lacked an explicit
+    decoding hint. The CSS must load via preload + onload swap with a
+    noscript fallback, and the hero img must decode synchronously
+    (decoding="sync") so it is painted in the frame it arrives."""
+    html = PAGE.read_text(encoding="utf-8")
+    font = "https://fonts.googleapis.com/css2?family=JetBrains+Mono"
+    assert (
+        f'<link rel="preload" as="style" href="{font}' in html
+        and "onload=\"this.onload=null;this.rel='stylesheet'\"" in html
+    )
+    assert f'<noscript><link href="{font}' in html
+    assert f'<link href="{font}' not in html.split("<noscript>")[0]
+    img = re.search(r'<img src="assets/pascal-hero\.png"[^>]*>', html)
+    assert img is not None
+    assert 'decoding="sync"' in img.group(0)
+
+
 def test_quick_start_copy_range_selection_shows_ctrl_c_hint():
     """Primary fallback path: Range selection succeeds, so the hint
     must appear (and the textarea legacy path must not run)."""
