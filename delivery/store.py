@@ -715,7 +715,8 @@ def _claim_expired_sql(ignore_takeover_ramp: bool) -> str:
     """Oldest expired-processing candidate query (#773)."""
     sql = (
         f"SELECT {_CLAIM_COLS} FROM review_jobs "
-        "WHERE state = 'processing' AND lease_until <= ?"
+        "WHERE state = 'processing' AND (lease_until IS NULL OR "
+        "typeof(lease_until) NOT IN ('integer', 'real') OR lease_until <= ?)"
     )
     if not ignore_takeover_ramp:
         sql += _CLAIM_RAMP_FILTER
