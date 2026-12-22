@@ -2369,6 +2369,61 @@ def test_python_entrypoint_var_documented_as_process_env_only_1581():
     assert "docker run -e PYTHON" in env_block
 
 
+def test_load_dotenv_multiline_quoted_values_1533(tmp_path, monkeypatch):
+    """Regression #1533: multiline quoted .env values must be joined
+    through the closing quote (with escapes decoded for double quotes)
+    instead of silently truncating at the first newline and keeping the
+    stray opening quote."""
+    monkeypatch.chdir(tmp_path)
+    names = [
+        "M1533_CMD",
+        "M1533_JSON",
+        "M1533_ESC",
+        "M1533_SINGLE",
+        "M1533_AFTER",
+    ]
+    for name in names:
+        monkeypatch.delenv(name, raising=False)
+    (tmp_path / ".env").write_text(
+        'M1533_CMD="pytest -q\n'
+        '--maxfail=1"\n'
+        'M1533_JSON="{\n'
+        '  \\"style\\": 0.3\n'
+        '}"\n'
+        'M1533_ESC="line1\\nline2\\tend\n'
+        'end3"\n'
+        "M1533_SINGLE='line1\\nline2'\n"
+        "M1533_AFTER=still-loaded\n"
+    )
+    load_dotenv()
+    assert os.environ["M1533_CMD"] == "pytest -q\n--maxfail=1"
+    assert os.environ["M1533_JSON"] == '{\n  "style": 0.3\n}'
+    assert os.environ["M1533_ESC"] == "line1\nline2\tend\nend3"
+    assert os.environ["M1533_SINGLE"] == "line1\\nline2"
+    assert os.environ["M1533_AFTER"] == "still-loaded"
+
+
+def test_load_dotenv_multiline_review_findings_1533(tmp_path, monkeypatch):
+    """Regression #1533 (Pascal review): multiline closing-line
+    indentation is preserved, an unterminated quote skips only its own
+    line, and single-line double-quoted backslashes stay literal."""
+    monkeypatch.chdir(tmp_path)
+    for name in ("M1533B_INDENT", "M1533B_AFTER", "M1533B_LITERAL"):
+        monkeypatch.delenv(name, raising=False)
+    (tmp_path / ".env").write_text(
+        'M1533B_INDENT="first\n'
+        "    indented\n"
+        '    "\n'
+        'M1533B_LITERAL="C:\\new"\n'
+        'M1533B_BROKEN="abc\n'
+        "M1533B_AFTER=value\n"
+    )
+    load_dotenv()
+    assert os.environ["M1533B_INDENT"] == "first\n    indented\n    "
+    assert os.environ["M1533B_LITERAL"] == "C:\\new"
+    assert os.environ["M1533B_AFTER"] == "value"
+
+
 def test_malformed_category_thresholds_json_warns_1532(monkeypatch, caplog):
     """Regression #1532: malformed JSON or a non-object JSON value must
     log a warning before discarding all thresholds, unlike the silent
