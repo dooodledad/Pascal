@@ -3064,6 +3064,37 @@ class DeliveryStore:
         )
         return cursor.rowcount
 
+    def takeover_generations(
+        self,
+        repo: str,
+        number: int,
+        head_sha: str,
+        *,
+        pass_mode: str = "single",
+        origin: str | None = None,
+    ) -> int:
+        """Count worker-spawned takeover incarnations for one head (#2254).
+
+        Takeover deliveries carry the ``takeover:<origin>:`` prefix
+        (readable or digested, both start with it), so joining
+        webhook_deliveries to review_jobs scopes the count to this
+        (repo, number, head_sha, pass_mode) without counting webhook
+        deliveries or explicit command spawns. ``origin`` scopes the
+        count to one spawning path (leash, attempt_hold, dead_letter) so
+        a legitimate leash hand-on cannot consume the dead-letter
+        chain's budget (#2254 Pascal review); None counts all origins.
+        """
+        prefix = "takeover:%" if origin is None else f"takeover:{origin}:%"
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM webhook_deliveries d "
+                "JOIN review_jobs j ON j.job_id = d.job_id "
+                "WHERE d.delivery_id LIKE ? AND j.repo = ? "
+                "AND j.number = ? AND j.head_sha = ? AND j.pass_mode = ?",
+                (prefix, repo, number, head_sha, pass_mode),
+            ).fetchone()
+        return int(row[0]) if row is not None else 0
+
     def head_leftover(
         self, repo: str, number: int, head_sha: str, *, pass_mode: str = "single"
     ) -> dict | None:
