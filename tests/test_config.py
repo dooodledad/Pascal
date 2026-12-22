@@ -2667,6 +2667,8 @@ def test_category_thresholds_huge_int_value_named_error_1489(tmp_path, monkeypat
     assert "finite number in [0, 1]" in msg
     assert "Exceeds the limit" not in msg
     assert len(msg) < 300
+
+
 def test_category_thresholds_exact_duplicate_key_uses_higher_threshold_2514(
     monkeypatch,
 ):

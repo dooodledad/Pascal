@@ -9142,6 +9142,8 @@ def test_huge_int_float_message_avoids_digit_limit_1489(tmp_path):
     assert "value must be finite" in msg
     assert "Exceeds the limit" not in msg
     assert len(msg) < 200
+
+
 def test_mark_review_posted_rejects_review_id_beyond_int64(tmp_path):
     """Regression #1402: review_id > INT64_MAX escaped as raw
     OverflowError from the SQLite bind after a successful POST; it must
