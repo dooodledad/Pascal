@@ -1170,13 +1170,18 @@ class DeliveryWorker:
         finally:
             stop_renewal.handle_depth = 0
             stop_renewal.set()
-            renewal.join(timeout=1)
+            # #409: join without a cap. The thread is either in stop.wait
+            # (wakes immediately) or in a renew bounded by the store's busy
+            # timeout; letting it outlive run_once would extend a returned
+            # retry_later lease after the shortened expiry.
+            renewal.join()
         if self._retry_shorten_pending:
             self._retry_shorten_pending = False
-            # #2228: serialize with the renewal thread's write. A stuck
-            # renewal may outlive join(timeout=1), so wait for its lock
-            # before shortening; the renewal rechecks stop under this
-            # lock and cannot start another update afterwards.
+            # #2228: serialize with the renewal thread's write. A renewal
+            # blocked on the store lock finishes before join() returns
+            # (#409), and this lock still guards against a renewal that
+            # raced the stop; the renewal rechecks stop under this lock
+            # and cannot start another update afterwards.
             if isinstance(result, dict) and result.get("status") == "retry_later":
                 if self._lease_write_lock.acquire(timeout=_RETRY_SHORTEN_LOCK_WAIT_S):
                     try:
@@ -2206,7 +2211,9 @@ class DeliveryWorker:
                 continue
             finally:
                 stop_renewal.set()
-                renewal.join(timeout=1)
+                # #409: wait out an in-flight renew instead of leaving it
+                # to extend the command claim after mark_processed.
+                renewal.join()
             try:
                 processed = self.store.mark_command_processed(
                     command["command_id"], claim_token=claim_token

@@ -11816,6 +11816,50 @@ def test_429_rearm_transient_store_error_reverts_posting_not_false_block_1564(
     assert store.get_review_result(job.job_id)["state"] == "ready"
 
 
+def test_run_once_waits_for_inflight_lease_renewal_409(tmp_path, monkeypatch):
+    """Regression #409: run_once must not return while a renewal thread is
+    still inside a contended store call, or the returned retry_later job
+    gets its lease extended after the shortened expiry."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    entered = threading.Event()
+    release = threading.Event()
+    orig_renew = store.renew_lease
+
+    def slow_renew(job_id, lease_token, **kwargs):
+        entered.set()
+        assert release.wait(timeout=5)
+        return orig_renew(job_id, lease_token, **kwargs)
+
+    store.renew_lease = slow_renew
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="1.00",
+        max_completion_tokens=100,
+        dry_run=True,
+        lease_seconds=0.3,
+    )
+
+    def fake_run_claimed(claim, current):
+        assert entered.wait(timeout=3), "renewal never started"
+        threading.Timer(1.6, release.set).start()
+        return {"job_id": claim.job_id, "status": "retry_later"}
+
+    monkeypatch.setattr(worker, "_run_claimed", fake_run_claimed)
+    try:
+        started = time.monotonic()
+        result = worker.run_once(worker_id="test")
+        elapsed = time.monotonic() - started
+        was_set = release.is_set()
+    finally:
+        release.set()
+    assert result is not None and result["status"] == "retry_later"
+    assert was_set, "run_once returned while renewal was in flight"
+    assert elapsed >= 1.5, elapsed
+
+
 def test_worker_skips_pr_with_only_patchless_files_1308(tmp_path, monkeypatch):
     """Regression #1308: a PR with only binary/rename/mode changes
     (empty patches) was sent to the model and got a live APPROVE review.
