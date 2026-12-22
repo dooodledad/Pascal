@@ -1374,7 +1374,9 @@ def main(argv=None) -> int:
     secret = (os.environ.get("GITHUB_WEBHOOK_SECRET") or "").strip()
     if not secret:
         raise SystemExit("GITHUB_WEBHOOK_SECRET is required")
-    host = os.environ.get("GITHUB_WEBHOOK_HOST", "127.0.0.1")
+    # #417: present-but-empty must fall back to the documented loopback
+    # default, not bind 0.0.0.0 (compose ${VAR:-} / blanked .env lines).
+    host = (os.environ.get("GITHUB_WEBHOOK_HOST") or "127.0.0.1").strip() or "127.0.0.1"
     try:
         port = _env_port()
     except ValueError as exc:

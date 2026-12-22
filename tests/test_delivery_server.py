@@ -2285,6 +2285,29 @@ def test_content_length_with_many_leading_zeros_accepted_both_post_routes_1385(
         server.server_close()
 
 
+@pytest.mark.parametrize("raw", ["", "   ", " 127.0.0.1 "])
+def test_main_empty_host_falls_back_to_loopback_default_417(tmp_path, monkeypatch, raw):
+    """Regression #417: present-but-empty GITHUB_WEBHOOK_HOST must not
+    bind 0.0.0.0; it falls back to the documented loopback default."""
+    import delivery.server as server_module
+
+    monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", "test-secret-for-main")
+    monkeypatch.setenv("GITHUB_WEBHOOK_HOST", raw)
+    monkeypatch.setenv("REVIEW_DELIVERY_DB", str(tmp_path / "delivery.sqlite3"))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(server_module, "load_dotenv", lambda: None)
+    seen = {}
+
+    def capture(**kwargs):
+        seen.update(kwargs)
+        raise OSError(98, "Address already in use")
+
+    monkeypatch.setattr(server_module, "create_server", capture)
+    with pytest.raises(SystemExit):
+        server_module.main()
+    assert seen["host"] == "127.0.0.1"
+
+
 def test_set_env_model_preserves_symlinked_env(tmp_path):
     """Regression #2176: os.replace replaced a symlinked .env with a
     regular file and left the link target's REVIEW_MODEL stale; the save
