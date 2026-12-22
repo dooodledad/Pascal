@@ -318,6 +318,7 @@ Pascal uses a **route chain** — each entry in `engine/config.py:ROUTES` define
 | `REVIEW_LOCAL_RETRY_ATTEMPTS` | 5 | Attempt count for local route retries (1–20) |
 | `REVIEW_VERIFY` | false | Adversarial verification pass over findings (separate model call per review) |
 | `REVIEW_VERIFY_EXEC_CMD` | — | Optional operator check command run in an ephemeral workspace during verification; output is evidence only, never auto-approval. NOT a security sandbox (runs with worker UID + network) — enable only for trusted repos (env-only, never repo config) |
+| `REVIEW_PROMPT_VERSION` | v6 (engine); v16 (worker/CLI) | Prompt version to run (`v6`, `v7`, `v8`, `v9`, `v10`, `v11`, `v12`, `v14`, `v15`, `v16`); the worker stamps the queued job's version and the local CLI defaults to the worker prompt |
 | `REVIEW_PASS_MODE` | single | `single` \| `per_file` \| `checklist` \| `experts` (specialist deep mode: correctness/security/performance passes, findings must be agreed by ≥2 specialists) |
 | `REVIEW_EXPERT_CATEGORIES` | correctness,security,performance | Specialists for `experts` mode (comma list of known specialists: correctness/security/performance/style/documentation/maintainability). Unknown or duplicate entries are dropped; fewer than two valid entries falls back to the default correctness,security,performance trio because the agreement gate needs at least two specialists to pass a finding |
 | `REVIEW_MAX_BLENDED_RATE` | 0.3 | $/Mtok cap (OpenRouter only) |

@@ -1287,6 +1287,31 @@ def test_readme_config_table_lists_local_fallback_1424():
     assert "`0`/`false`/`off`/`no` disables it" in row
 
 
+def test_docs_no_false_type_hint_claim_and_document_prompt_version_226():
+    """Regression #226: CONTRIBUTING claimed type hints are 'checked by
+    tests' (no such test exists), and the README config table omitted
+    REVIEW_PROMPT_VERSION (and previously checklist / category
+    thresholds)."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    contributing = (root / "CONTRIBUTING.md").read_text()
+    assert "checked by tests" not in contributing
+    assert "Type hints on public functions" in contributing
+    readme = (root / "README.md").read_text()
+    row = next(
+        line
+        for line in readme.splitlines()
+        if line.startswith("| `REVIEW_PROMPT_VERSION`")
+    )
+    assert "v16" in row and "v6" in row
+    pass_row = next(
+        line for line in readme.splitlines() if line.startswith("| `REVIEW_PASS_MODE`")
+    )
+    assert "checklist" in pass_row
+    assert "| `REVIEW_CATEGORY_THRESHOLDS` |" in readme
+
+
 def test_readme_config_table_lists_live_delivery_vars():
     """Regression #811: the README Configuration table omitted nine
     live vars — the GitHub App creds, provider keys, PASCAL_PLATFORM,
