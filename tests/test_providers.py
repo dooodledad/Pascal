@@ -1722,6 +1722,16 @@ def test_generation_stats_charges_request_time_against_wait_s_222(monkeypatch):
     assert clock[0] <= 62.0
 
 
+def test_validate_deadline_huge_int_raises_value_error_1356():
+    """Regression #1356: a huge-int deadline escaped _validate_deadline
+    as raw OverflowError from float(), breaking its ValueError contract."""
+    import pytest
+
+    with pytest.raises(ValueError, match="finite and non-negative"):
+        providers._validate_deadline(10**400, "wait_s")
+    assert providers._validate_deadline(30, "wait_s") == 30.0
+
+
 def test_fetch_endpoints_does_not_forward_credentials_on_redirect():
     destination_authorization = []
 
