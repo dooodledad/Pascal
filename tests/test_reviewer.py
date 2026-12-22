@@ -2287,6 +2287,43 @@ def test_per_file_verify_splits_budget_equally_with_batches(monkeypatch):
     assert shares[0] == 2
 
 
+def test_to_comment_drops_contentless_finding_with_whitespace_suggestion_2629():
+    """Regression #2629: a blank title/body finding whose only content
+    is a whitespace-only suggestion must be dropped, not kept alive to
+    post a bare header after the emitter drops the suggestion."""
+    c = reviewer.to_comment(
+        {
+            "path": "a.py",
+            "line": 1,
+            "severity": "blocker",
+            "category": "correctness",
+            "title": "",
+            "body": "",
+            "confidence": 0.99,
+            "suggestion": "   ",
+        }
+    )
+    assert c is None
+
+
+def test_to_comment_keeps_indented_nonblank_suggestion_2629():
+    """Whitespace-only normalization must not strip meaningful leading
+    indentation from a real replacement."""
+    c = reviewer.to_comment(
+        {
+            "path": "a.py",
+            "line": 1,
+            "severity": "major",
+            "title": "T",
+            "body": "B",
+            "confidence": 0.9,
+            "suggestion": "    return x",
+        }
+    )
+    assert c is not None
+    assert c.suggestion == "    return x"
+
+
 @pytest.mark.parametrize("pass_mode", ["single", "per_file", "experts"])
 def test_verify_skipped_without_budget_sets_flag_and_logs(
     monkeypatch, caplog, pass_mode
