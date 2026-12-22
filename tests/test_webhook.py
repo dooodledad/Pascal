@@ -998,7 +998,6 @@ def test_read_only_store_reports_queue_unavailable_not_invalid_payload_1526(tmp_
     )
 
 
-<<<<<<< HEAD
 def test_parse_pascal_command_unicode_whitespace_and_newline_1488():
     """Regression #1488: same-line Unicode horizontal whitespace (NBSP,
     em-space) and mention-verb newline must parse; newline arguments
@@ -1011,7 +1010,8 @@ def test_parse_pascal_command_unicode_whitespace_and_newline_1488():
     # Every str.splitlines() boundary is a newline for the separator too.
     for sep in ("\v", "\f", "\x1c", "\x1d", "\x1e", "\u0085", "\u2028", "\u2029"):
         assert parse_pascal_command(f"@pascal explain{sep}2") == ("explain", None)
-=======
+
+
 def test_webhook_missing_delivery_id_rejected_and_not_queued_430(tmp_path):
     """Regression #430: a correctly signed delivery with no
     X-GitHub-Delivery header must be rejected as missing_delivery_id,
@@ -1179,4 +1179,3 @@ def test_hyphen_glued_verb_suffix_is_ignored_1444(tmp_path):
     # Controls: punctuation/space boundaries still parse.
     assert parse_pascal_command("@pascal review, now") == ("review", None)
     assert parse_pascal_command("@pascal explain 1") == ("explain", "1")
->>>>>>> origin/main
