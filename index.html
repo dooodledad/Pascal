@@ -225,9 +225,10 @@ cd Pascal
 python -m venv .venv &amp;&amp; source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env
+# edit .env and set GITHUB_WEBHOOK_SECRET (required at startup)
 python -m delivery.server</code></pre>
       </div>
-      <p class="next">Then run <code>python -m delivery.worker</code> in a second terminal. The README covers <a href="https://github.com/dooodledad/Pascal#github-app-setup-detailed">GitHub App setup</a>, model routing and Docker deployment.</p>
+      <p class="next">Then run <code>python -m delivery.worker</code> in a second terminal. The README covers <a href="https://github.com/dooodledad/Pascal#github-app-setup-detailed">GitHub App setup</a> (app id, private key, and the rest of <code>.env</code>), model routing and Docker deployment.</p>
     </section>
   </main>
 
