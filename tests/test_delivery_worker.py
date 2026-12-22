@@ -12097,6 +12097,38 @@ def test_reconcile_version_check_uses_configured_prompt_version_2462(tmp_path):
     assert seen == ["v15"]
 
 
+def test_follow_up_scope_only_covers_files_under_review(tmp_path, monkeypatch):
+    """Regression #1216: update_diff only includes files under review
+    (skip_paths filtered), never base-branch merges."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _seed_stored_review(store, [])
+    _job(store)
+    same = {"filename": "src/a.py", "patch": "@@ -1 +1 @@\n-old\n+new"}
+    skipped = {"filename": "config/prod.yml", "patch": "@@ -1 +1 @@\n-a\n+b"}
+    github = RepoRulesGitHub(
+        files={".pascal/review.toml": 'skip_paths = ["config/*"]\n'},
+        listing=[],
+        pull_files=[same, skipped],
+    )
+    github.compare_pull_files = lambda *a: [
+        same,
+        skipped,
+        {
+            "filename": "billing/from_main.py",
+            "patch": "@@ -1 +1 @@\n-x\n+y",
+        },
+    ]
+    captured = {}
+    worker = _repo_rules_worker(store, github, monkeypatch, captured)
+
+    result = worker.run_once(worker_id="test", now=time.time())
+
+    assert result is not None and result["status"] == "dry_run"
+    assert [f["filename"] for f in captured["pr"]["update_diff"]] == ["src/a.py"]
+    stored = store.get_review_result(result["job_id"])["result"]
+    assert stored["update_files"] == ["src/a.py"]
+
+
 def test_failed_follow_up_mark_retried_on_claimed_tick_2485(tmp_path):
     """Regression #2485: a failed follow-up mark was only retried on an
     unclaimed tick; while claim_next kept handing out other jobs (or

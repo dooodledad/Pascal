@@ -3516,6 +3516,11 @@ class DeliveryWorker:
             )
             prior_snapshot = None
         previous_head_sha, update_files = self._update_scope(claim, prior_snapshot)
+        # #1216: the compare also holds what was merged from the base
+        # branch, and files skip_paths removed from this review. Keep
+        # only files actually under review (files is already filtered).
+        reviewed_paths = {file_path_key(f) for f in files}
+        update_files = [f for f in update_files if file_path_key(f) in reviewed_paths]
         if update_files:
             pr["update_diff"] = update_files
             pr["previous_head_sha"] = previous_head_sha
