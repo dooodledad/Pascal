@@ -1,5 +1,6 @@
 import base64
 import json
+from pathlib import Path
 import pytest
 from datetime import datetime, timezone
 from urllib.parse import unquote, parse_qs, urlsplit
@@ -2839,6 +2840,56 @@ def test_github_app_directory_key_path_raises_valueerror_1500(tmp_path):
     key_dir.mkdir()
     with pytest.raises(ValueError, match="private key file could not be read"):
         GitHubApp(app_id="12345", private_key_path=key_dir)
+
+
+def test_github_app_warns_on_loose_private_key_mode_1503(tmp_path, caplog):
+    """Regression #1503: a group/world-readable private key constructed
+    silently. Construction now logs a warning naming the path (never
+    refuses: #416 depends on 0644 keys still working)."""
+    import logging
+
+    key_file, _public_key = _key_file(tmp_path)
+    key_file.chmod(0o644)
+    with caplog.at_level(logging.WARNING, logger="delivery.github"):
+        GitHubApp(app_id="12345", private_key_path=key_file)
+    assert any(
+        "group/world-accessible" in rec.getMessage()
+        and str(key_file) in rec.getMessage()
+        for rec in caplog.records
+    )
+
+    caplog.clear()
+    key_file.chmod(0o600)
+    with caplog.at_level(logging.WARNING, logger="delivery.github"):
+        GitHubApp(app_id="12345", private_key_path=key_file)
+    assert not any(
+        "group/world-accessible" in rec.getMessage() for rec in caplog.records
+    )
+
+
+def test_github_app_stat_failure_has_distinct_permission_warning_1503(
+    tmp_path, caplog, monkeypatch
+):
+    """A failed stat must not claim the key has mode 0000."""
+    import logging
+
+    key_file, _public_key = _key_file(tmp_path)
+    key_file.chmod(0o600)
+    original_stat = Path.stat
+
+    def fail_key_stat(path, *args, **kwargs):
+        if path == key_file:
+            raise OSError("permission denied")
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", fail_key_stat)
+    with caplog.at_level(logging.WARNING, logger="delivery.github"):
+        GitHubApp(app_id="12345", private_key_path=key_file)
+    message = " ".join(rec.getMessage() for rec in caplog.records)
+    assert "Could not stat" in message
+    assert "permission denied" in message
+    assert "group/world-accessible" not in message
+    assert "mode 0000" not in message
 
 
 def test_single_no_redirect_handler_definition_1456():
