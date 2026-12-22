@@ -33,7 +33,7 @@ from engine.config import (
     load_dotenv,
     log_file,
 )
-from engine.prompt import PROMPT_VERSION, _utf8_len
+from engine.prompt import EXPERTS_PROMPT_VERSION, PROMPT_VERSION, _utf8_len
 from engine.reviewer import UnparseableReviewError, review_pr
 from engine.linked_issues import fetch_linked_issues, parse_linked_issue_numbers
 from engine.rules import (
@@ -1570,8 +1570,17 @@ class DeliveryWorker:
                 # already-delivered heads cost one read query per repo,
                 # not one per head (#1813).
                 try:
+                    # Reconcile-enqueued jobs carry the "single" sentinel
+                    # pass_mode, so _review resolves their mode from
+                    # settings.pass_mode (same rule as here) and records
+                    # executed_version accordingly.
+                    current_version = (
+                        EXPERTS_PROMPT_VERSION
+                        if getattr(self.settings, "pass_mode", "single") == "experts"
+                        else self.settings.prompt_version
+                    )
                     if self.store.has_other_prompt_version_jobs(
-                        repo, number, head_sha, self.settings.prompt_version
+                        repo, number, head_sha, current_version
                     ):
                         continue
                 except Exception as exc:  # noqa: BLE001 — one head must not block the sweep
@@ -2790,7 +2799,20 @@ class DeliveryWorker:
                 "reason": f"unknown pass mode: {resolved_mode!r}",
             }
         resolved_version = self._resolved_prompt_version(claim)
-        if resolved_version not in KNOWN_PROMPT_VERSIONS:
+        # #2463: experts mode substitutes its own version-independent
+        # specialist prompts; record/compare the stable experts label so
+        # a single-pass PROMPT_VERSION bump neither misses the cache nor
+        # marks posted expert heads as old-version in reconcile.
+        executed_version = (
+            EXPERTS_PROMPT_VERSION if resolved_mode == "experts" else resolved_version
+        )
+        # Validate both the requested version (input) and the recorded
+        # label: the experts label is the one legitimate version outside
+        # KNOWN_PROMPT_VERSIONS, so any other unknown label is refused.
+        if resolved_version not in KNOWN_PROMPT_VERSIONS or (
+            executed_version not in KNOWN_PROMPT_VERSIONS
+            and executed_version != EXPERTS_PROMPT_VERSION
+        ):
             if not self._finish(claim, now=now, state="blocked"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {
@@ -2919,7 +2941,7 @@ class DeliveryWorker:
                                     "repo": claim.repo,
                                     "number": claim.number,
                                     "head_sha": claim.head_sha,
-                                    "prompt_version": resolved_version,
+                                    "prompt_version": executed_version,
                                     "summary": "",
                                     "comments": [],
                                     "rejected_comments": [],
@@ -2969,7 +2991,7 @@ class DeliveryWorker:
                                     "repo": claim.repo,
                                     "number": claim.number,
                                     "head_sha": claim.head_sha,
-                                    "prompt_version": resolved_version,
+                                    "prompt_version": executed_version,
                                     "summary": "",
                                     "comments": [],
                                     "rejected_comments": [],
@@ -3055,7 +3077,7 @@ class DeliveryWorker:
                             "repo": claim.repo,
                             "number": claim.number,
                             "head_sha": claim.head_sha,
-                            "prompt_version": resolved_version,
+                            "prompt_version": executed_version,
                             "summary": "",
                             "comments": [],
                             "rejected_comments": [],
@@ -3297,7 +3319,7 @@ class DeliveryWorker:
             "repo": claim.repo,
             "number": claim.number,
             "head_sha": claim.head_sha,
-            "prompt_version": resolved_version,
+            "prompt_version": executed_version,
             "summary": summary,
             "comments": inline,
             "rejected_comments": rejected,

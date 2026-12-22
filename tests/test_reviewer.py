@@ -1118,6 +1118,35 @@ def test_verify_missing_verdict_fails_open_only_that_finding(monkeypatch, caplog
     assert "no usable verdict" in caplog.text
 
 
+def test_review_pr_experts_uses_stable_prompt_version_label_2463(monkeypatch):
+    """Regression #2463: experts mode ignores settings.prompt_version in
+    its prompts yet keyed chat() on it, so a single-pass prompt bump
+    re-billed byte-identical specialist prompts. Experts calls now key
+    on the stable EXPERTS_PROMPT_VERSION label for every configured
+    version."""
+    from engine.prompt import EXPERTS_PROMPT_VERSION
+
+    seen = []
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        seen.append((prompt_version, json.dumps(messages, sort_keys=True)))
+        return "[]"
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    messages_by_version = {}
+    for version in ("v6", "v15", "v16"):
+        seen.clear()
+        reviewer.review_pr_experts(
+            _expert_pr(), _settings(pass_mode="experts", prompt_version=version)
+        )
+        assert len(seen) == 3
+        assert all(pv == EXPERTS_PROMPT_VERSION for pv, _ in seen)
+        messages_by_version[version] = [m for _, m in seen]
+    # Byte-identical specialist prompts across versions.
+    assert messages_by_version["v6"] == messages_by_version["v15"]
+    assert messages_by_version["v6"] == messages_by_version["v16"]
+
+
 def test_verify_truly_malformed_item_skipped_not_fatal(monkeypatch, caplog):
     """Regression #656: a genuinely unusable verdict (evidence not
     a string) is skipped per-item: its finding fails open flagged,
