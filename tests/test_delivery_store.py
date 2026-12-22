@@ -4104,6 +4104,45 @@ def test_begin_review_post_rejects_wrong_marker(tmp_path):
     assert store.get_review_result(job.job_id)["state"] == "posting"
 
 
+def test_int64_overflow_residual_limits_and_feedback_1388(tmp_path):
+    """Regression #1388: validated-positive-int params (limit/min_total/
+    comment_id/reaction_count) accepted 10**400 then raised raw
+    OverflowError at SQLite bind. They must raise ValueError instead."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    huge = 10**400
+    with pytest.raises(ValueError):
+        store.pending_commands(limit=huge)
+    with pytest.raises(ValueError):
+        store.recent_jobs(limit=huge)
+    with pytest.raises(ValueError):
+        store.recent_jobs(comments_limit=huge)
+    with pytest.raises(ValueError):
+        store.feedback_memory("owner/repo", min_total=huge)
+    with pytest.raises(ValueError):
+        store.feedback_memory("owner/repo", limit=huge)
+    with pytest.raises(ValueError):
+        store.record_feedback(
+            repo="owner/repo",
+            number=1,
+            comment_id=huge,
+            sentiment="positive",
+            reaction_count=1,
+        )
+    with pytest.raises(ValueError):
+        store.record_feedback(
+            repo="owner/repo",
+            number=1,
+            comment_id=1,
+            sentiment="positive",
+            reaction_count=huge,
+        )
+    # Ceiling itself still accepted (empty result, no OverflowError).
+    assert store.pending_commands(limit=2**63 - 1) == []
+    assert store.recent_jobs(limit=2**63 - 1) == []
+    assert store.feedback_memory("owner/repo", min_total=2**63 - 1) == []
+    assert store.feedback_memory("owner/repo", limit=2**63 - 1) == []
+
+
 def test_mark_review_posted_refuses_blocked_and_dry_run(tmp_path):
     """#917: mark_review_posted's state allowlist refuses states
     other than ready/posting — a blocked or dry_run result can
