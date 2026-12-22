@@ -2173,6 +2173,43 @@ class _TmpWs:
         self._td.cleanup()
 
 
+def test_verify_pass_propagates_spend_attempt_unsettled_337(monkeypatch):
+    """Regression #337: _apply_verification caught bare Exception around
+    the verify chat() call, so a SpendAttemptUnsettled (request possibly
+    accepted/billed) silently degraded to fail-open unverified findings
+    and bypassed the worker's retry_later/blocked spend-integrity
+    handling. Experts mode propagates the same error; verify must too."""
+    from engine.budget import SpendAttemptUnsettled
+
+    payload = json.dumps(
+        [
+            {
+                "path": "a.py",
+                "line": 10,
+                "severity": "major",
+                "category": "correctness",
+                "title": "Bug",
+                "body": "b",
+                "confidence": 0.9,
+            }
+        ]
+    )
+    calls = {"n": 0}
+
+    def fake_chat(*a, **k):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return payload
+        raise SpendAttemptUnsettled("request may have been accepted")
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    pr = _pr()
+    with pytest.raises(SpendAttemptUnsettled, match="may have been accepted"):
+        reviewer.review_pr(pr, _settings(verify=True), budget=object())
+    assert calls["n"] == 2
+    assert not pr.get("verify_failed")
+
+
 def test_to_comment_normalizes_severity_and_category_case_and_padding():
     """Regression #155: severity/category are lowercased+stripped
     before validation. "BLOCKER" used to degrade to "minor" (wrong
