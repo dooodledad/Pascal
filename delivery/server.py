@@ -6,6 +6,7 @@ import argparse
 import hmac
 import json
 import logging
+import math
 import os
 import socket
 import stat
@@ -53,6 +54,19 @@ _EARLY_DRAIN_DEADLINE_S = 0.5
 # mid-request; main() joins tracked handlers up to this fixed deadline
 # so in-flight writes finish without hanging shutdown on a slow client.
 _HANDLER_DRAIN_TIMEOUT_S = 2.0
+# Dashboard auth throttling (#1594): the X-Pascal-Secret header is the
+# only gate for /api/* and the backup-model POST, and it doubles as the
+# webhook HMAC key. Unlimited wrong guesses could dictionary-attack a
+# human-chosen secret at line rate. After this many consecutive failures
+# from one peer, deny with 429 until an exponentially growing lockout
+# (capped) expires; a successful auth clears the counter.
+_AUTH_FAILURE_THRESHOLD = 5
+_AUTH_LOCKOUT_BASE_S = 1.0
+_AUTH_LOCKOUT_MAX_S = 60.0
+_AUTH_RETRY_AFTER_MAX_S = 60
+# Bound the per-IP failure map so unauthenticated churn cannot grow it
+# without limit (no auth needed to reach the endpoint).
+_AUTH_STATE_MAX_IPS = 1024
 
 
 class _DeliveryHTTPServer(ThreadingHTTPServer):
@@ -770,6 +784,9 @@ def create_server(
     if not isinstance(secret, str) or not secret.strip():
         raise ValueError("GitHub webhook secret is required")
     secret = secret.strip()
+    # Per-peer auth-failure state shared by all handler threads.
+    auth_state: dict[str, dict] = {}
+    auth_lock = threading.Lock()
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "ReviewAgentDelivery/1"
@@ -841,7 +858,9 @@ def create_server(
             finally:
                 watchdog.cancel()
 
-        def _send_early(self, status: int, value: dict) -> None:
+        def _send_early(
+            self, status: int, value: dict, extra_headers: dict | None = None
+        ) -> None:
             """Answer an early-exit path, then drain the unread body (#1525).
 
             Closing a socket that still has unread received bytes makes
@@ -851,7 +870,7 @@ def create_server(
             Content-Length under a short total deadline before the
             handler returns. Only call this where the body was not read.
             """
-            self._send(status, value)
+            self._send(status, value, extra_headers)
             try:
                 self.wfile.flush()
             except OSError:
@@ -880,7 +899,14 @@ def create_server(
             except OSError:
                 pass
 
-        def _send(self, status: int, value: dict, *, head_only: bool = False) -> None:
+        def _send(
+            self,
+            status: int,
+            value: dict,
+            extra_headers: dict | None = None,
+            *,
+            head_only: bool = False,
+        ) -> None:
             try:
                 raw = json.dumps(value, separators=(",", ":")).encode("utf-8")
             except (TypeError, ValueError, RecursionError):
@@ -893,6 +919,8 @@ def create_server(
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("X-Content-Type-Options", "nosniff")
+                for name, header_value in (extra_headers or {}).items():
+                    self.send_header(name, header_value)
                 self.send_header("Content-Length", str(len(raw)))
                 self.send_header("Connection", "close")
                 self.end_headers()
@@ -918,16 +946,95 @@ def create_server(
             except ConnectionError:
                 pass  # peer gone (#987)
 
+        def _peer_ip(self) -> str:
+            try:
+                return str(self.client_address[0])
+            except (IndexError, TypeError):
+                return ""
+
+        def _auth_remaining(self) -> float:
+            """Seconds until this peer's lockout expires (0 when not locked)."""
+            ip = self._peer_ip()
+            now = time.monotonic()
+            with auth_lock:
+                entry = auth_state.get(ip)
+                if not entry:
+                    return 0.0
+                remaining = entry["until"] - now
+                return remaining if remaining > 0 else 0.0
+
+        def _record_auth_failure(self) -> None:
+            ip = self._peer_ip()
+            now = time.monotonic()
+            with auth_lock:
+                entry = auth_state.get(ip)
+                if entry is None:
+                    if len(auth_state) >= _AUTH_STATE_MAX_IPS:
+                        # Evict already-expired lockouts first; if still
+                        # full, drop the oldest quarter so a flood of
+                        # failing peers cannot grow memory unboundedly.
+                        expired = [
+                            key
+                            for key, value in auth_state.items()
+                            if value["until"] <= now
+                        ]
+                        for key in expired:
+                            auth_state.pop(key, None)
+                        if len(auth_state) >= _AUTH_STATE_MAX_IPS:
+                            for key in list(auth_state)[: _AUTH_STATE_MAX_IPS // 4]:
+                                auth_state.pop(key, None)
+                    entry = {"failures": 0, "until": 0.0}
+                    auth_state[ip] = entry
+                entry["failures"] += 1
+                if entry["failures"] >= _AUTH_FAILURE_THRESHOLD:
+                    exponent = min(entry["failures"] - _AUTH_FAILURE_THRESHOLD, 6)
+                    delay = min(
+                        _AUTH_LOCKOUT_BASE_S * (2**exponent),
+                        _AUTH_LOCKOUT_MAX_S,
+                    )
+                    entry["until"] = now + delay
+
+        def _clear_auth_failures(self) -> None:
+            ip = self._peer_ip()
+            with auth_lock:
+                auth_state.pop(ip, None)
+
+        def _reject_unauthorized(self) -> None:
+            """401, or 429 with Retry-After while a peer is locked out."""
+            remaining = self._auth_remaining()
+            if remaining > 0:
+                retry_after = max(1, math.ceil(remaining))
+                retry_after = min(retry_after, _AUTH_RETRY_AFTER_MAX_S)
+                self._send_early(
+                    429,
+                    {
+                        "status": "too_many_attempts",
+                        "retry_after": retry_after,
+                    },
+                    extra_headers={"Retry-After": str(retry_after)},
+                )
+                return
+            self._send_early(401, {"status": "unauthorized"})
+
         def _authorized(self) -> bool:
+            # #1594: refuse while locked out before comparing the secret,
+            # so a wrong guess at line rate is throttled.
+            if self._auth_remaining() > 0:
+                return False
             provided = self.headers.get("X-Pascal-Secret", "")
             # Compare as bytes: str compare_digest raises TypeError on
             # non-ASCII headers (latin-1 decoded by http.server).
             try:
-                return hmac.compare_digest(
+                ok = hmac.compare_digest(
                     provided.encode("latin-1"), secret.encode("utf-8")
                 )
             except (UnicodeEncodeError, TypeError):
-                return False
+                ok = False
+            if ok:
+                self._clear_auth_failures()
+                return True
+            self._record_auth_failure()
+            return False
 
         def _parsed_target(self) -> ParseResult | None:
             """Normalize the request target for every method (#1512).
@@ -985,7 +1092,7 @@ def create_server(
                 self._send_html(200, DASHBOARD_HTML)
             elif parsed.path in ("/api/status", "/api/history"):
                 if not self._authorized():
-                    self._send(401, {"status": "unauthorized"})
+                    self._reject_unauthorized()
                     return
                 try:
                     self._handle_api_get(parsed)
@@ -1020,7 +1127,7 @@ def create_server(
 
         def _handle_backup_model(self) -> None:
             if not self._authorized():
-                self._send_early(401, {"status": "unauthorized"})
+                self._reject_unauthorized()
                 return
             # Mirror the webhook route's three-way Content-Length
             # split (#870): missing -> 411, non-decimal -> 400,
