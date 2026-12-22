@@ -1103,7 +1103,9 @@ def create_server(
         def do_GET(self) -> None:
             parsed = self._parsed_target()
             if parsed is None:
-                self._send(404, {"status": "not_found"})
+                # #555: GET answers the same structured 400 as the other
+                # bad-input paths.
+                self._send(400, {"status": "invalid_path"})
                 return
             if parsed.path == "/healthz":
                 self._send(200, self._healthz_payload())
