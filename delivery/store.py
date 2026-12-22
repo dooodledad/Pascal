@@ -3129,6 +3129,16 @@ class DeliveryStore:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            # #1376: sample the clock *after* acquiring the write lock
+            # (when not pinned by a caller-supplied now). A lock wait
+            # longer than lease_seconds used to return an already-expired
+            # lease so a second worker immediately double-claimed the job.
+            if now is None:
+                current = time.time()
+                if not _is_finite(current):
+                    raise ValueError(
+                        "claim time and lease must be finite; lease must be positive"
+                    )
             while True:
                 # #773: fetch one candidate per branch (queued via the
                 # ordered index, expired-processing via the lease index)
