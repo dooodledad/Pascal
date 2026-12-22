@@ -3321,7 +3321,13 @@ class DeliveryStore:
     ) -> bool:
         """Finish only if the caller still owns a live lease."""
         self._ensure_writable()
-        if state not in {"complete", "blocked", "failed"}:
+        if not isinstance(state, str) or state not in {
+            "complete",
+            "blocked",
+            "failed",
+        }:
+            # #1380: unhashable state (list/dict) raised raw TypeError from
+            # the set membership test instead of ValueError.
             raise ValueError("terminal state must be complete, blocked, or failed")
         current = time.time() if now is None else _to_float(now)
         if not _is_finite(current):
@@ -4811,7 +4817,8 @@ class DeliveryStore:
             require_number=True,
             require_installation=True,
         )
-        if command not in {"review", "explain"}:
+        if not isinstance(command, str) or command not in {"review", "explain"}:
+            # #1380: unhashable command raised raw TypeError.
             raise ValueError("unknown pascal command")
         if argument is not None and (
             not isinstance(argument, str) or len(argument) > 50
@@ -5466,7 +5473,11 @@ class DeliveryStore:
         """
         self._ensure_writable()
         self._validate_command(repo, number, require_number=True)
-        if sentiment not in {"positive", "negative"}:
+        if not isinstance(sentiment, str) or sentiment not in {
+            "positive",
+            "negative",
+        }:
+            # #1380: unhashable sentiment raised raw TypeError.
             raise ValueError("sentiment must be positive or negative")
         if (
             isinstance(comment_id, bool)

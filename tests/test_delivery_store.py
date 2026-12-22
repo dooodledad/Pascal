@@ -8194,6 +8194,39 @@ def test_review_metrics_tolerates_text_and_blob_created_at_1464(tmp_path):
         conn.close()
 
 
+def test_unhashable_domain_enums_raise_value_error_1380(tmp_path):
+    """Regression #1380: list/dict enum args raised raw TypeError from
+    set membership instead of the documented ValueError."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    for bad in (["single"], {"review"}, {"a": 1}):
+        with pytest.raises(ValueError):
+            _enqueue(store, delivery_id="enum-bad", pass_mode=bad)
+        with pytest.raises(ValueError):
+            store.record_command(
+                repo="owner/repo",
+                number=17,
+                installation_id=3,
+                command=bad,
+            )
+        with pytest.raises(ValueError):
+            store.record_feedback(
+                repo="owner/repo",
+                number=1,
+                comment_id=1,
+                sentiment=bad,
+                reaction_count=1,
+                finding_key="k",
+                finding_title="t",
+                path="a.py",
+            )
+    job = _enqueue(store)
+    claim = store.claim_next(worker_id="w", now=1000.0)
+    assert claim is not None
+    for bad in (["complete"], {"x": 1}):
+        with pytest.raises(ValueError):
+            store.finish(job.job_id, claim.lease_token, state=bad)
+
+
 def test_review_metrics_skips_non_canonical_settled_money_spellings_1462(tmp_path):
     """Regression #1462: review_metrics summed non-canonical money text
     (1e2, +1.50, .5, 00.50, -0.00) as settled cost; only _money_text
