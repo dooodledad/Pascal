@@ -1490,6 +1490,7 @@ def _call_budgeted_route(
             status in _PROVABLY_NOT_SENT_STATUSES or server_error or maximum_charge == 0
         )
         not_sent_proof = None
+        release_failed = False
         if release:
             not_sent_proof = _safe_provider_error_context(e)
             reasons = []
@@ -1513,7 +1514,11 @@ def _call_budgeted_route(
                 # (#2287 review) — the blocked head this fix removes.
                 # A proof may only ever mean "the reservation is released".
                 not_sent_proof = None
-            recoverable = True
+                release_failed = True
+            # #425: a failed release leaves the attempt reserved, so the
+            # error must not be recoverable — the route chain would
+            # burn every later route against that reservation.
+            recoverable = not release_failed
         else:
             recoverable = status != 402
         outcome = (

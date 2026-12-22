@@ -5408,6 +5408,37 @@ def test_cached_response_skip_continues_to_older_valid_answer():
     assert budget.cached_response() == "older-answer"
 
 
+def test_budgeted_429_failed_release_is_not_recoverable_425(tmp_path, monkeypatch):
+    """Regression #425: when release of a provably-not-sent attempt fails,
+    the SpendAttemptUnsettled must not claim the reservation was released
+    and must not be recoverable (the chain would burn every later route on
+    the still-reserved attempt)."""
+
+    class RateLimited(Exception):
+        status_code = 429
+
+    store, job, budget, settings, sent = _openrouter_harness(
+        monkeypatch,
+        tmp_path,
+        generation_stats=_unavailable_generation_record,
+        response=RateLimited("rate limited"),
+    )
+
+    def failing_release(self, *args, **kwargs):
+        raise OSError("db locked")
+
+    monkeypatch.setattr(ReviewBudget, "release", failing_release)
+    with pytest.raises(SpendAttemptUnsettled, match=r"status=429\b") as exc_info:
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], settings, "v5", budget=budget
+        )
+    assert exc_info.value.not_sent_proof is None
+    assert exc_info.value.recoverable is False
+    assert "reservation retained" in str(exc_info.value)
+    assert "reservation released" not in str(exc_info.value)
+    assert store.spend_attempts(job.job_id)[-1]["state"] == "reserved"
+
+
 def test_cached_response_continues_past_latest_invalid_settlement_687():
     """Regression #687: the newest settled attempt was invalid (e.g. a
     cost-disagree refusal from another request in the same job budget),
