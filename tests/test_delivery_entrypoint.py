@@ -481,6 +481,43 @@ def test_entrypoint_health_wait_bypasses_proxy(tmp_path):
                 proc.wait()
 
 
+def test_entrypoint_health_wait_curl_has_timeouts(tmp_path):
+    """Regression #201: the readiness curl had no connect/max timeout, so
+    a server that accepts connections but never answers blocked curl
+    forever and the HEALTH_WAIT_TRIES cap never fired."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    args_log = tmp_path / "curl-args.txt"
+    fake_curl = bin_dir / "curl"
+    fake_curl.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" > {args_log}\nexit 0\n')
+    fake_curl.chmod(0o755)
+    fake_python = tmp_path / "python"
+    fake_python.write_text("#!/bin/sh\nexit 0\n")
+    fake_python.chmod(0o755)
+    env = dict(os.environ)
+    env.update(
+        {
+            "PATH": str(bin_dir) + os.pathsep + env.get("PATH", ""),
+            "PYTHON": str(fake_python),
+            "GITHUB_WEBHOOK_PORT": str(_free_port()),
+            "HEALTH_WAIT_TRIES": "2",
+        }
+    )
+    proc = subprocess.run(
+        ["sh", str(ENTRYPOINT)],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert proc.returncode == 0, proc.stderr
+    args = args_log.read_text()
+    assert "--connect-timeout 2" in args
+    assert "--max-time 3" in args
+    assert "--noproxy *" in args
+
+
 def test_entrypoint_health_timeout_reaps_term_ignoring_server(tmp_path):
     """Regression #1000: the health-wait timeout path TERM-killed the
     server and exited immediately — no wait, no grace/KILL escalation —

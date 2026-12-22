@@ -81,11 +81,15 @@ finding regardless of what else it improves:
   it cannot measure. A cached answer bills nothing and is never
   discarded for today's price.
 - **Delivery's per-review cap is fail-closed and separate from the legacy
-  blended-rate guard.** A budgeted job requires a pinned OpenRouter
-  provider, complete price/capacity bounds, and a token-limit parameter
-  advertised across every eligible provider variant; missing data refuses
-  the RPC rather than taking the legacy
-  unpriced fallback. Persist a write-ahead reservation before each
+  blended-rate guard.** A budgeted job requires complete price/capacity bounds
+  and a token-limit parameter advertised across every eligible provider
+  variant. OpenRouter routes must resolve to a pinned priced provider; direct
+  non-OpenRouter routes go through the same fail-closed gate via
+  `direct_cost_bounds`, which admits only exact verified provider/endpoint/
+  model entries (OpenAI's verified price policy, free NVIDIA NIM models,
+  Nous's fixed rate, and local `localhost`/`host.docker.internal` endpoints at
+  $0) and raises `UnpriceableRoute` otherwise. Missing data refuses the RPC
+  rather than taking the legacy unpriced fallback. Persist a write-ahead reservation before each
   physical send, disable SDK retries and redirects, and keep ambiguous
   reservations until cost is reconciled. Reuse a settled answer only
   when its request fingerprint and serving attestation still match.
