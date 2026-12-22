@@ -1,5 +1,6 @@
 """TDD for engine.reviewer: parse robustness, clamping, gate integration."""
 
+import dataclasses
 import json
 
 import pytest
@@ -2570,6 +2571,24 @@ def test_verify_prompt_build_failure_fails_open_1312(monkeypatch, caplog):
         body="b",
         confidence=0.9,
     )
+    deep: dict = {}
+    cur = deep
+    for _ in range(3000):
+        cur["n"] = {}
+        cur = cur["n"]
+    # The builder on main already normalises hostile Comment fields, so real
+    # inputs must reach the verifier without crashing the review...
+    monkeypatch.setattr(reviewer, "chat", lambda *a, **k: "not a verdict list")
+    for body in ({1, 2}, deep):
+        bad = dataclasses.replace(comment, body=body)
+        pr = {"title": "t", "files": []}
+        assert reviewer._apply_verification(
+            [bad], pr, _settings(verify=True), object()
+        ) == [bad]
+    assert "verify prompt build failed" not in caplog.text
+
+    # ...and any error the builder does raise still fails open.
+    monkeypatch.setattr(reviewer, "chat", chat_must_not_run)
     for error in (TypeError("unserializable"), RecursionError("too deep")):
 
         def boom(*a, _error=error, **k):
