@@ -1774,6 +1774,40 @@ def test_review_parsers_tolerate_deep_and_huge_int_model_output():
         assert findings == []
 
 
+def test_grouping_and_per_file_mode_tolerate_non_string_patch_1393(monkeypatch):
+    """Regression #1393: per-file grouping crashed with TypeError on a
+    non-string patch (estimate_tokens len/int concatenation), and a
+    non-string patch passed grouping then billed an empty payload."""
+    # Non-string patch is excluded from grouping (and non-str context
+    # doesn't crash the estimator).
+    files = [
+        {"path": "a.py", "patch": 123},
+        {"path": "b.py", "patch": ["+x"]},
+        {"path": "c.py", "patch": "real line", "context": 99},
+    ]
+    batches = reviewer._group_files_for_review(files)
+    # #1459 (on main): a non-string context is normalised to "".
+    assert batches == [[{**files[2], "context": ""}]]
+    assert reviewer._group_files_for_review([{"path": "a.py", "patch": 123}]) == []
+
+    chats = []
+    monkeypatch.setattr(reviewer, "chat", lambda *a, **k: chats.append(a) or "[]")
+    pr = {
+        "title": "t",
+        "body": "b",
+        "files": [
+            {"path": "a.py", "patch": 123},
+            {"path": "b.py", "patch": ["+x"]},
+        ],
+    }
+    assert reviewer.review_pr_per_file(pr, _settings(pass_mode="per_file")) == []
+    assert chats == []  # no empty-payload billed call
+
+    # A direct batch with only unbuildable files also skips the call.
+    assert reviewer._review_files_batch(pr, pr["files"], _settings()) == []
+    assert chats == []
+
+
 def test_parse_review_v15_keeps_walkthrough_when_findings_missing_or_nonlist():
     """Regression #1671: a valid-JSON envelope whose findings is
     absent/non-list must keep its parsed summary/effort/merge_risk/
