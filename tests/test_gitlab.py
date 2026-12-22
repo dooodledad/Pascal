@@ -970,6 +970,41 @@ def test_get_file_contents_rejects_alphabet_free_garbage_base64():
     assert client.get_file_contents("g/p", "b.py", "a" * 40, 1) == ""
 
 
+def test_gitlab_client_refuses_non_loopback_plaintext_http_1501():
+    """Regression #1501: a non-loopback http:// base_url sent the
+    instance-wide PRIVATE-TOKEN in plaintext with no warning."""
+    import pytest
+
+    with pytest.raises(ValueError, match="plaintext http"):
+        GitLabClient("tokSECRET", base_url="http://203.0.113.10/api/v4")
+    with pytest.raises(ValueError, match="plaintext http"):
+        GitLabClient("tokSECRET", base_url="http://gitlab.example/api/v4")
+
+
+def test_gitlab_client_allows_https_and_loopback_http_1501():
+    assert GitLabClient("tok", base_url="https://gitlab.example/api/v4")._base == (
+        "https://gitlab.example/api/v4"
+    )
+    for url in (
+        "http://localhost:8080/api/v4",
+        "http://localhost.:8080/api/v4",
+        "http://127.0.0.1:8080/api/v4",
+        "http://127.0.0.2:8080/api/v4",
+        "http://[::1]:8080/api/v4",
+        "http://[::ffff:127.0.0.1]:8080/api/v4",
+    ):
+        assert GitLabClient("tok", base_url=url)._base == url
+    # Non-loopback addresses in the same family still refuse, as do
+    # non-loopback IPv6 and a missing host.
+    for url in (
+        "http://127.0.0.1.evil.example/api/v4",
+        "http://[::2]/api/v4",
+        "http://[::ffff:203.0.113.10]/api/v4",
+    ):
+        with pytest.raises(ValueError, match="plaintext http"):
+            GitLabClient("tokSECRET", base_url=url)
+
+
 def test_create_status_rejects_non_string_description_and_target_url():
     """Regression #585 (GitLab twin): description/target_url validate
     pre-flight; nothing is posted for malformed values."""

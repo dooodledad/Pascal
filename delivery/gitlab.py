@@ -33,6 +33,7 @@ import re
 import sqlite3
 import urllib.error
 import urllib.request
+import ipaddress
 from urllib.parse import quote, urlencode, urlsplit
 
 from engine.gate import path_skipped
@@ -57,6 +58,28 @@ def _first_str(*values: object) -> str:
         if isinstance(value, str) and value:
             return value
     return ""
+
+
+def _is_loopback_host(hostname: str | None) -> bool:
+    """Whether ``hostname`` is loopback for the plaintext-http guard (#1501).
+
+    Accepts the ``localhost`` name (with optional trailing dot), any
+    address in 127.0.0.0/8 and ``::1``, and IPv4-mapped IPv6 loopback such
+    as ``[::ffff:127.0.0.1]`` — the literal triple was too narrow and
+    rejected legitimate local-dev URLs.
+    """
+    if not isinstance(hostname, str) or not hostname:
+        return False
+    name = hostname.rstrip(".").lower()
+    if name == "localhost":
+        return True
+    try:
+        addr = ipaddress.ip_address(name)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped.is_loopback
+    return addr.is_loopback
 
 
 class GitLabClient:
@@ -95,6 +118,14 @@ class GitLabClient:
         ):
             raise ValueError("GitLab base_url must be an http(s) URL with a host")
         self._base = base_url.rstrip("/")
+        # #1501: never send the instance-wide PRIVATE-TOKEN in plaintext to
+        # a non-loopback http host. Loopback http stays for local dev.
+        parts = urlsplit(self._base)
+        if parts.scheme.lower() == "http" and not _is_loopback_host(parts.hostname):
+            raise ValueError(
+                "GitLab base_url refuses plaintext http on a non-loopback host; "
+                "use https (or http on localhost/loopback for local dev)"
+            )
         self._timeout_s = float(timeout_s)
         self._opener = urllib.request.build_opener(_NoRedirectHandler())
         self._username: str | None = None
