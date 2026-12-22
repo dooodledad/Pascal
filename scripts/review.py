@@ -449,6 +449,11 @@ def fetch_diff(
     `diff.relative=true` emits cwd-relative paths when run from a
     subdirectory, so `allowed_paths` would be cwd-relative while
     `--fix` applies at the worktree toplevel — writing the wrong file.
+
+    Output format is pinned too (#556): local gitconfig `color.ui=always`
+    or `diff.mnemonicPrefix` otherwise color the output or rewrite the
+    `a/`/`b/` prefixes, which the parser cannot handle (false-clean exit
+    0, or findings anchored to `w/a.py`).
     """
     # #420: an explicit empty/blank base must not silently fall back to the
     # working-tree surface (git diff HEAD).
@@ -468,6 +473,9 @@ def fetch_diff(
             "--no-ext-diff",
             "--no-textconv",
             "--no-relative",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             f"{base}...HEAD",
         ]
     elif staged:
@@ -478,6 +486,9 @@ def fetch_diff(
             "--no-ext-diff",
             "--no-textconv",
             "--no-relative",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             "--staged",
         ]
     else:
@@ -494,6 +505,9 @@ def fetch_diff(
             "--no-ext-diff",
             "--no-textconv",
             "--no-relative",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             target,
         ]
     return _run_git_diff(args, cwd=cwd, runner=runner)

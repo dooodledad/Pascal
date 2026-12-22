@@ -319,6 +319,9 @@ def test_fetch_diff_builds_expected_git_args():
             "--no-ext-diff",
             "--no-textconv",
             "--no-relative",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             "HEAD",
         ],
         [
@@ -328,6 +331,9 @@ def test_fetch_diff_builds_expected_git_args():
             "--no-ext-diff",
             "--no-textconv",
             "--no-relative",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             "--staged",
         ],
         [
@@ -337,6 +343,9 @@ def test_fetch_diff_builds_expected_git_args():
             "--no-ext-diff",
             "--no-textconv",
             "--no-relative",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             "main...HEAD",
         ],
     ]
@@ -401,6 +410,9 @@ def test_fetch_diff_unborn_head_diffs_against_empty_tree():
             "--no-ext-diff",
             "--no-textconv",
             "--no-relative",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             cli._EMPTY_TREE_HASH,
         ],
     ]
@@ -428,6 +440,9 @@ def test_fetch_diff_unborn_head_uses_sha256_empty_tree_from_probe():
         "--no-ext-diff",
         "--no-textconv",
         "--no-relative",
+        "--no-color",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
         sha256_empty,
     ]
 
@@ -452,6 +467,9 @@ def test_fetch_diff_unborn_head_probe_failure_falls_back_to_sha1():
         "--no-ext-diff",
         "--no-textconv",
         "--no-relative",
+        "--no-color",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
         cli._EMPTY_TREE_HASH,
     ]
 
@@ -497,6 +515,9 @@ def test_fetch_diff_existing_head_keeps_default_surface():
             "--no-ext-diff",
             "--no-textconv",
             "--no-relative",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             "HEAD",
         ],
     ]
@@ -2520,3 +2541,37 @@ def test_apply_suggestions_skips_whitespace_only_suggestion_2625(tmp_path):
     assert len(applied) == 1
     assert applied[0]["line"] == 2
     assert (tmp_path / "a.py").read_text(encoding="utf-8") == "x = 1\n    y = 3\n"
+
+
+@pytest.mark.parametrize(
+    "config_key,config_value",
+    [
+        ("color.ui", "always"),
+        ("diff.mnemonicPrefix", "true"),
+        ("diff.external", os.path.abspath(__file__)),  # any executable: would emit junk
+    ],
+)
+def test_fetch_diff_pins_format_against_hostile_gitconfig(
+    tmp_path, config_key, config_value
+):
+    """Regression #556: local gitconfig color.ui=always / diff.external /
+    diff.mnemonicPrefix mangled `git diff` output (false-clean exit 0 or
+    w/ paths) because fetch_diff pinned no format flags."""
+
+    def git(*args):
+        subprocess.run(
+            ["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True
+        )
+
+    git("init", "-q")
+    git("config", "user.email", "t@example.com")
+    git("config", "user.name", "T")
+    (tmp_path / "a.py").write_text("x = 1\n")
+    git("add", "a.py")
+    git("commit", "-qm", "init")
+    (tmp_path / "a.py").write_text("x = 2\n")
+    git("config", config_key, config_value)
+    diff = cli.fetch_diff(cwd=str(tmp_path))
+    files = cli.parse_unified_diff(diff)
+    assert [f["filename"] for f in files] == ["a.py"]
+    assert "\x1b[" not in diff
