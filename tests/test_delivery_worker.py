@@ -7757,6 +7757,100 @@ def test_compose_explain_reply_caps_and_strips_control_chars_in_path_676():
     assert "p" * 1000 not in reply
 
 
+class _FlakyPullGitHub(FakeGitHub):
+    def __init__(self, **overrides):
+        super().__init__()
+        self._overrides = overrides
+
+    def get_pull_request(self, repo, number, installation_id):
+        pull = super().get_pull_request(repo, number, installation_id)
+        pull.update(self._overrides)
+        return pull
+
+
+def _stub_claim(*, allow_draft=False):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        job_id="job-781",
+        repo="owner/repo",
+        number=17,
+        head_sha="a" * 40,
+        installation_id=3,
+        allow_draft=allow_draft,
+    )
+
+
+@pytest.mark.parametrize(
+    "overrides, allow_draft",
+    [
+        ({"state": "closed"}, False),
+        ({"state": "merged"}, False),
+        ({"draft": True}, False),
+        ({"draft": "true"}, False),
+    ],
+)
+def test_current_pr_rejects_non_open_or_draft_jobs_781(
+    tmp_path, overrides, allow_draft
+):
+    """Regression #781: _current_pr must revalidate the PR's state and
+    draft flag at claim time; a PR closed/merged/moved to draft after
+    enqueue must raise _StalePullRequest rather than getting a billed
+    review. Mutation-verified: deleting the state guard admits closed;
+    deleting !draft_ok admits the webhook draft job."""
+    from delivery.worker import _StalePullRequest
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, _FlakyPullGitHub(**overrides)),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    try:
+        worker._current_pr(_stub_claim(allow_draft=allow_draft))
+    except _StalePullRequest:
+        pass
+    else:
+        raise AssertionError(f"expected stale pull for {overrides}")
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"state": "closed"},
+        {"state": "merged"},
+        {"draft": "true"},
+        {"draft": None},
+    ],
+)
+def test_handle_command_rejects_closed_or_malformed_draft_781(tmp_path, overrides):
+    """Regression #781 twin: @pascal review re-fetches the PR and must
+    enqueue nothing when it is closed or its draft flag is malformed
+    (only bool False / bool True are reviewable). Mutation-verified:
+    deleting the state guard or the bool-only draft guard enqueues a
+    job and fails the test."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    store.record_command(
+        repo="owner/repo",
+        number=17,
+        installation_id=3,
+        command="review",
+        actor="alice",
+    )
+    command = store.pending_commands()[0]
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, _FlakyPullGitHub(**overrides)),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    worker._handle_command(command)
+    assert store.claim_next(worker_id="probe") is None
+
+
 def test_review_body_sanitizes_update_files_names():
     """Regression #1932: update_files names come from PR-controlled
     filenames and must get the same newline/backtick/marker
