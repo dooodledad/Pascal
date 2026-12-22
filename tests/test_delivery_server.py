@@ -2127,7 +2127,8 @@ def test_content_length_with_many_leading_zeros_accepted_both_post_routes_1385(
         ).encode() + body
         assert raw(request) == (401, {"status": "invalid_signature"})
 
-        # Backup-model route: reaches the model check (400 unknown_model).
+        # Backup-model route: reaches the model check. A body with no model
+        # is an unsavable token (#1646), so 400 invalid_model.
         request = (
             "POST /api/backup-model HTTP/1.1\r\n"
             "Host: 127.0.0.1\r\n"
@@ -2136,7 +2137,7 @@ def test_content_length_with_many_leading_zeros_accepted_both_post_routes_1385(
             "Connection: close\r\n"
             "\r\n"
         ).encode() + body
-        assert raw(request) == (400, {"status": "unknown_model"})
+        assert raw(request) == (400, {"status": "invalid_model"})
 
         # Still 413 for a genuinely huge significant value / digit run.
         request = (
