@@ -348,6 +348,25 @@ def test_prune_skips_stat_for_non_owned_json(tmp_path, monkeypatch):
     assert statted == []
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "[" * 5000 + "]" * 5000,
+        '{"content": ' + "9" * 5000 + "}",
+        "{not json",
+        "null",
+    ],
+    ids=["deep", "huge-int", "invalid", "null"],
+)
+def test_read_corrupt_entries_are_misses_1291(tmp_path, monkeypatch, raw):
+    """Regression #1291: deep nesting, huge ints and other corrupt cache
+    entries must read as a miss instead of raising out of read()."""
+    monkeypatch.setenv("REVIEW_CACHE_DIR", str(tmp_path))
+    key = "a" * 40
+    (tmp_path / f"{key}.json").write_text(raw)
+    assert cache.read(key) is None
+
+
 def test_prune_sweeps_aged_cache_tmp_orphans_only_788(tmp_path):
     """Regression #788: a crash between mkstemp and replace leaves
     .<40hex>.<random>.tmp orphans that pruning never saw (it only

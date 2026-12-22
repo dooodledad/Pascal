@@ -1844,6 +1844,32 @@ def test_call_rejects_non_str_provider_only_elements(tmp_path, monkeypatch, bad_
     assert not (tmp_path / "data" / "batch" / f"{KEY}.json").exists()
 
 
+def test_call_and_reconcile_proceed_past_corrupt_cache_entry_1291(
+    tmp_path, monkeypatch
+):
+    """Regression #1291: a deep/huge-int corrupt cache entry for the key
+    must be treated as a miss so batch.call() re-answers and reconcile
+    files a completed answer instead of crashing on cache.read."""
+    monkeypatch.chdir(tmp_path)
+    cache.cache_dir().mkdir(parents=True, exist_ok=True)
+    corrupt = "[" * 5000 + "]" * 5000
+    (cache.cache_dir() / f"{KEY}.json").write_text(corrupt)
+    _install(monkeypatch, [_submitted("b-1291"), _completed(KEY, "fresh-answer")])
+    out = batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
+    assert out == "fresh-answer"
+    assert cache.read(KEY) == "fresh-answer"
+
+    good_key = "c" * 40
+    (cache.cache_dir() / f"{good_key}.json").write_text(
+        '{"content": ' + "9" * 5000 + "}"
+    )
+    claim = _claim_file(tmp_path, good_key, "good")
+    _install(monkeypatch, [_completed(good_key, "reconciled")])
+    assert batch.reconcile(OR, "k") == [good_key]
+    assert not claim.exists()
+    assert cache.read(good_key) == "reconciled"
+
+
 def test_poll_oversized_success_body_fails_fast_1497(tmp_path, monkeypatch):
     """Regression #1497: a >cap success body raised a plain ValueError
     that poll treated as a transient blip, re-downloading it for the

@@ -367,7 +367,7 @@ def read(key: str) -> str | None:
         return None
     try:
         payload = json.loads(text)
-    except (ValueError, UnicodeDecodeError, RecursionError):
+    except (TypeError, ValueError, RecursionError):
         # #426: JSONDecodeError plus the int-digit-limit ValueError and
         # deeply-nested RecursionError are all corrupt-entry misses.
         return None
