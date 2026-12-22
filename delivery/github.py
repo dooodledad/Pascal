@@ -322,12 +322,20 @@ class GitHubApp:
         )
         try:
             with self._opener.open(request, timeout=self._timeout_s) as response:
-                payload = json.loads(_read_bounded(response, timeout_s=self._timeout_s))
+                raw = _read_bounded(response, timeout_s=self._timeout_s)
         except urllib.error.HTTPError as exc:
             # #789: open() raises before any with-block; close the error
             # response body, keeping code/headers for the caller.
             exc.close()
             raise
+        try:
+            payload = json.loads(raw)
+        except (ValueError, RecursionError) as exc:
+            # #821: deeply nested JSON raises RecursionError, which
+            # escapes the worker's ValueError terminal/retry split.
+            raise ValueError(
+                "GitHub returned invalid JSON for installation token"
+            ) from exc
         token = payload.get("token") if isinstance(payload, dict) else None
         expires = payload.get("expires_at") if isinstance(payload, dict) else None
         if not isinstance(token, str) or not token:
@@ -537,7 +545,10 @@ class GitHubApp:
             raise
         if not raw:
             return None
-        return json.loads(raw)
+        try:
+            return json.loads(raw)
+        except (ValueError, RecursionError) as exc:
+            raise ValueError("GitHub returned invalid JSON") from exc
 
     def _api_text(
         self,
