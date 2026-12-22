@@ -829,6 +829,41 @@ def test_single_model_openrouter_over_cap_raises(tmp_path, monkeypatch):
     assert calls["n"] == 0
 
 
+def test_write_pin_does_not_reresolve_after_billed_rpc_1371(tmp_path, monkeypatch):
+    """Regression #1371: an unpinned ("") send pin was treated as
+    unresolved after the billed RPC, re-calling _pin_slug; a catalog
+    OverBudgetError there discarded the paid answer, and a flipped pin
+    filed the answer under a pin never sent."""
+    monkeypatch.chdir(tmp_path)
+    calls = {"rpc": 0, "pins": 0}
+    monkeypatch.setattr(
+        client_mod.providers, "select_target", lambda *a, **kw: ("m", "P", 0.000001)
+    )
+
+    def pin_stub(*a, **kw):
+        calls["pins"] += 1
+        if calls["rpc"]:
+            raise client_mod.providers.OverBudgetError("cheapest now over cap")
+        return ""
+
+    monkeypatch.setattr(client_mod.providers, "provider_pin", pin_stub)
+
+    def fake_call_route(*a, **kw):
+        calls["rpc"] += 1
+        return "ANSWER"
+
+    monkeypatch.setattr(client_mod, "_call_route", fake_call_route)
+
+    out = client_mod.chat(
+        [{"role": "user", "content": "hi"}], _settings(routes=_or_route()), "v1"
+    )
+    assert out == "ANSWER"
+    assert calls["rpc"] == 1
+    # No _pin_slug re-resolution after the RPC (before it: at most the
+    # sweep members and the strict send resolve).
+    assert calls["pins"] <= 2
+
+
 def _seed_cache(tmp_path, model, prompt_version, reasoning, messages, content):
     # Seed under the union sweep key (#981 pin + #982 route identity):
     # the default OpenRouter group route used by the seeding tests,
@@ -903,6 +938,56 @@ def test_group_serves_any_members_cached_answer_on_price_flip(tmp_path, monkeypa
     assert seen.get("n", 0) == 0  # $0 reuse — no billed call
 
 
+def test_legacy_allowlist_disallowed_only_catalog_refuses_sync_and_batch_1399(
+    tmp_path, monkeypatch
+):
+    """Regression #1399: with allowed_providers=("Good",) and a readable
+    catalog containing only Bad, the legacy sync and batch paths sent
+    unpinned (no provider pin). Both must refuse with zero SDK calls /
+    zero batch POSTs."""
+    monkeypatch.chdir(tmp_path)
+    calls = {"n": 0}
+    _install_fake_openai(monkeypatch, calls)
+    providers = client_mod.providers
+    endpoints = [
+        {
+            "provider_name": "Bad",
+            "status": 0,
+            "pricing": {"prompt": "0.0000001", "completion": "0.0000001"},
+        }
+    ]
+    monkeypatch.setattr(providers, "fetch_endpoints", lambda *a: endpoints)
+    providers._catalog_cache.clear()
+
+    def settings_for(model):
+        route = Route(
+            provider="openrouter",
+            base_url="https://openrouter.ai/api/v1",
+            api_key="k",
+            models=(model,),
+            allowed_providers=("Good",),
+        )
+        return _settings(routes=(route,))
+
+    messages = [{"role": "user", "content": "hi"}]
+    with pytest.raises(providers.UnpriceableRoute):
+        client_mod.chat(messages, settings_for("m/x"), "v1")
+    assert calls["n"] == 0
+
+    import engine.batch as batch_mod
+
+    batch_calls = []
+
+    def fake_batch_call(**kwargs):
+        batch_calls.append(kwargs)
+        return "[]"
+
+    monkeypatch.setattr(batch_mod, "call", fake_batch_call)
+    with pytest.raises(providers.UnpriceableRoute):
+        client_mod.chat(messages, settings_for("m/x:batch"), "v1")
+    assert batch_calls == []
+
+
 def test_group_cached_member_beats_over_cap_winner(tmp_path, monkeypatch):
     """Round-1 finding 1 (leg b): an over-cap winner must never strand a
     free cached answer behind it — the cached member serves and the route
@@ -960,6 +1045,58 @@ def test_group_survives_raising_catalog_unpinned(tmp_path, monkeypatch):
 
 
 # ── batch winners (engine/batch.py) ───────────────────────────────────
+
+
+def test_single_model_over_cap_flip_serves_cached_answer_1400(tmp_path, monkeypatch):
+    """Regression #1400: on a single-model route, an over-cap price flip
+    made _pin_slug raise during the sweep, erasing the pin to "" so a
+    paid cached answer filed under the priced slug was missed and chat()
+    refused. The cap gates the RPC, not the cache: the cached answer
+    must serve with zero SDK calls; uncached still refuses."""
+    monkeypatch.chdir(tmp_path)
+    seen = {}
+    _install_fake_openai(monkeypatch, seen)
+    providers = client_mod.providers
+    endpoints = [
+        {
+            "provider_name": "Foo",
+            "status": 0,
+            "pricing": {"prompt": "0.000001", "completion": "0.000001"},
+        }
+    ]  # $1.00/Mtok > cap $0.30/Mtok
+    monkeypatch.setattr(providers, "fetch_endpoints", lambda *a: endpoints)
+    providers._catalog_cache.clear()
+    route = Route(
+        provider="openrouter",
+        base_url="https://openrouter.ai/api/v1",
+        api_key="k",
+        models=("m/x",),
+    )
+    msgs = [{"role": "user", "content": "hi"}]
+    key = cache.cache_key(
+        "m/x",
+        "v1",
+        None,
+        msgs,
+        route=client_mod._route_cache_identity(route, "m/x", None),
+        pin="Foo",
+    )
+    d = tmp_path / "data" / "cache"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"{key}.json").write_text(
+        json.dumps({"content": "cached-from-foo"}), encoding="utf-8"
+    )
+    settings = _settings(routes=(route,), max_rate=0.3)
+    out = client_mod.chat(msgs, settings, "v1")
+    assert out == "cached-from-foo"
+    assert seen.get("n", 0) == 0
+
+    # Control: with no cached entry, the over-cap single-model route still
+    # refuses without any SDK send.
+    msgs2 = [{"role": "user", "content": "other"}]
+    with pytest.raises(providers.OverBudgetError):
+        client_mod.chat(msgs2, settings, "v1")
+    assert seen.get("n", 0) == 0
 
 
 def test_batch_winner_goes_through_the_batch_api(tmp_path, monkeypatch):
@@ -1800,6 +1937,27 @@ def test_legacy_non_text_content_is_deterministic_provider_error_279(
     assert isinstance(excinfo.value, client_mod._MalformedResponse)
     assert calls["n"] == 1
     assert list((tmp_path / "data/cache").glob("*.json")) == []
+
+
+def test_legacy_close_failure_does_not_discard_billed_response_422(
+    tmp_path, monkeypatch
+):
+    """Regression #422: a close() error must not replace a successful answer."""
+    monkeypatch.chdir(tmp_path)
+    fake_openai = types.ModuleType("openai")
+
+    class _CloseBoomClient:
+        def __init__(self, **kwargs):
+            self.chat = types.SimpleNamespace(completions=_FakeCompletions({"n": 0}))
+
+        def close(self):
+            raise RuntimeError("close boom")
+
+    fake_openai.OpenAI = _CloseBoomClient
+    monkeypatch.setitem(sys.modules, "openai", fake_openai)
+    assert (
+        client_mod.chat([{"role": "user", "content": "hi"}], _settings(), "v1") == "[]"
+    )
 
 
 def test_legacy_openai_client_disables_sdk_internal_retries_344(tmp_path, monkeypatch):

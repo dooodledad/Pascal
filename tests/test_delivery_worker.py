@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 from contextlib import closing
+from datetime import datetime, timezone
 from email.message import Message
 from typing import cast
 from urllib.error import HTTPError, URLError
@@ -201,6 +202,50 @@ def test_worker_blocks_stale_head_before_any_model_call(tmp_path, monkeypatch):
 
     assert result is not None
     assert result["status"] == "blocked"
+    assert calls == []
+    assert store.spend_state(job.job_id)["charged_usd"] == "0"
+    assert store.claim_next(worker_id="next") is None
+
+
+def test_worker_blocks_head_drift_during_file_fetch_before_model_call_247(
+    tmp_path, monkeypatch
+):
+    """Regression #247: the head was validated once, then repo-rules /
+    context / file fetches ran, then review_pr spent with no recheck — a
+    push landing during list_pull_files was billed under the old claim
+    head. Revalidate the head before the billed call."""
+
+    class PushDuringFilesGitHub(FakeGitHub):
+        def list_pull_files(self, repo, number, installation_id, skip_globs=()):
+            files = super().list_pull_files(
+                repo, number, installation_id, skip_globs=skip_globs
+            )
+            self.head_sha = "b" * 40  # a push lands mid-fetch
+            return files
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    github = PushDuringFilesGitHub()
+    calls = []
+
+    def fail_if_called(*a, **kw):
+        calls.append((a, kw))
+        raise AssertionError("review_pr must not run after head drift")
+
+    monkeypatch.setattr("delivery.worker.review_pr", fail_if_called)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+
+    result = worker.run_once(worker_id="test", now=time.time())
+
+    assert result is not None
+    assert result["status"] == "blocked"
+    assert result["reason"] == "PR head changed before review submission"
     assert calls == []
     assert store.spend_state(job.job_id)["charged_usd"] == "0"
     assert store.claim_next(worker_id="next") is None
@@ -2234,7 +2279,7 @@ def test_command_drain_claim_error_skips_bad_row(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize(
     "raw,expected",
-    [(None, None), ("", None), ("0", None), ("-3", None), ("30", 30.0), (" 7.5 ", 7.5)],
+    [(None, None), ("", None), ("0", None), ("-3", None), ("30", 30.0), ("7.5", 7.5)],
 )
 def test_parse_retention_days_env(monkeypatch, raw, expected):
     if raw is None:
@@ -4725,7 +4770,7 @@ class ConversationalGitHub(FakeGitHub):
         self.reviews.append({"id": 44, "body": body, "commit_id": commit_id})
         return 44
 
-    def list_review_comments(self, repo, number, installation_id):
+    def list_review_comments(self, repo, number, installation_id, *, since=None):
         return list(self._review_comments)
 
 
@@ -5408,7 +5453,7 @@ def test_reactions_on_another_recent_pr_are_recorded(tmp_path, monkeypatch):
     store.finish(claim.job_id, claim.lease_token, now=time.time(), state="complete")
 
     class OtherPrGitHub(ConversationalGitHub):
-        def list_review_comments(self, repo, number, installation_id):
+        def list_review_comments(self, repo, number, installation_id, *, since=None):
             if number != 16:  # PR 16 was merged: it gets no later job
                 return []
             return [
@@ -5795,6 +5840,56 @@ def _enqueue_mode(store, pass_mode):
         prompt_version=PROMPT_VERSION,
         pass_mode=pass_mode,
     )
+
+
+@pytest.mark.parametrize(
+    "raw", ["1_0", "\u0669", "+7", " 7.5 ", "7.5\n", "0x10", "1,5", "inf", "nan"]
+)
+def test_parse_retention_days_env_rejects_non_strict_spellings_1278(monkeypatch, raw):
+    """Regression #1278: Python/Unicode numeric spellings and padding
+    must be refused with the clean SystemExit, not silently reinterpreted."""
+    monkeypatch.setenv("REVIEW_RETENTION_DAYS", raw)
+    with pytest.raises(SystemExit):
+        worker_module._parse_retention_days_env()
+
+
+@pytest.mark.parametrize("valid,expected", [("30", 30.0), ("0.5", 0.5), ("1e2", 100.0)])
+def test_parse_retention_days_env_accepts_strict_spellings_1278(
+    monkeypatch, valid, expected
+):
+    monkeypatch.setenv("REVIEW_RETENTION_DAYS", valid)
+    assert worker_module._parse_retention_days_env() == expected
+
+
+@pytest.mark.parametrize("bad_tokens", ["1_0", "\u0661\u0662", "+5", " 100 ", "100\n"])
+def test_main_strict_max_tokens_spellings_exit_1278(monkeypatch, tmp_path, bad_tokens):
+    """Regression #1278: REVIEW_MAX_COMPLETION_TOKENS rejects Python
+    numeric spellings/Unicode digits/padding at startup."""
+    _main_env(monkeypatch, tmp_path, REVIEW_MAX_COMPLETION_TOKENS=bad_tokens)
+    monkeypatch.setattr(
+        worker_module,
+        "run_worker_loop",
+        lambda *a, **k: pytest.fail("worker loop must not start"),
+    )
+    with pytest.raises(SystemExit, match="max_completion_tokens"):
+        worker_module.main()
+
+
+@pytest.mark.parametrize(
+    "bad_budget", ["1_0", "\u0661\u0662", "+5", " 5", "5 ", "5\n", "1,5"]
+)
+def test_validate_budget_rejects_non_strict_spellings_1278(bad_budget):
+    """Regression #1278: _validate_budget rejects underscore/Unicode/+/
+    padding spellings instead of Decimal() coercing them."""
+    with pytest.raises(ValueError, match="budget_usd"):
+        DeliveryWorker._validate_budget(bad_budget)
+
+
+def test_validate_budget_accepts_strict_spellings_1278():
+    from decimal import Decimal
+
+    assert DeliveryWorker._validate_budget("2.50") == Decimal("2.50")
+    assert DeliveryWorker._validate_budget("1") == Decimal("1")
 
 
 def test_worker_executes_claimed_pass_mode(tmp_path, monkeypatch):
@@ -6769,6 +6864,18 @@ def test_signed_webhook_flows_through_queue_to_dry_run_result(tmp_path, monkeypa
 # ── main() startup validation (#546) ──────────────────────────────────
 
 
+def _rsa_pem() -> bytes:
+    """A real key: GitHubApp parses it at construction (#307)."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    return rsa.generate_private_key(public_exponent=65537, key_size=2048).private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+
+
 def _main_env(monkeypatch, tmp_path, **overrides):
     """Valid worker.main() env (github platform); overrides patch it.
 
@@ -6791,7 +6898,7 @@ def _main_env(monkeypatch, tmp_path, **overrides):
             monkeypatch.delenv(key, raising=False)
         else:
             monkeypatch.setenv(key, value)
-    (tmp_path / "key.pem").write_text("dummy-key-material")
+    (tmp_path / "key.pem").write_bytes(_rsa_pem())
     monkeypatch.setattr(worker_module, "load_dotenv", lambda: None)
     # #835: Settings.from_env() calls the REAL engine.config
     # load_dotenv() (cwd-relative .env) — without a chdir it
@@ -6819,6 +6926,11 @@ def test_main_malformed_budget_exits_cleanly_not_traceback(
 def test_main_absurd_max_tokens_exits_cleanly(monkeypatch, tmp_path, bad_tokens):
     """Regression #977: astronomic completion-token cap must refuse."""
     _main_env(monkeypatch, tmp_path, REVIEW_MAX_COMPLETION_TOKENS=bad_tokens)
+    monkeypatch.setattr(
+        worker_module,
+        "run_worker_loop",
+        lambda *a, **k: pytest.fail("worker loop must not start"),
+    )
     with pytest.raises(SystemExit, match="max_completion_tokens"):
         worker_module.main()
 
@@ -7700,6 +7812,100 @@ def test_compose_explain_reply_caps_and_strips_control_chars_in_path_676():
     assert "\x1b" not in reply
     assert len(first_line) < 500
     assert "p" * 1000 not in reply
+
+
+class _FlakyPullGitHub(FakeGitHub):
+    def __init__(self, **overrides):
+        super().__init__()
+        self._overrides = overrides
+
+    def get_pull_request(self, repo, number, installation_id):
+        pull = super().get_pull_request(repo, number, installation_id)
+        pull.update(self._overrides)
+        return pull
+
+
+def _stub_claim(*, allow_draft=False):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        job_id="job-781",
+        repo="owner/repo",
+        number=17,
+        head_sha="a" * 40,
+        installation_id=3,
+        allow_draft=allow_draft,
+    )
+
+
+@pytest.mark.parametrize(
+    "overrides, allow_draft",
+    [
+        ({"state": "closed"}, False),
+        ({"state": "merged"}, False),
+        ({"draft": True}, False),
+        ({"draft": "true"}, False),
+    ],
+)
+def test_current_pr_rejects_non_open_or_draft_jobs_781(
+    tmp_path, overrides, allow_draft
+):
+    """Regression #781: _current_pr must revalidate the PR's state and
+    draft flag at claim time; a PR closed/merged/moved to draft after
+    enqueue must raise _StalePullRequest rather than getting a billed
+    review. Mutation-verified: deleting the state guard admits closed;
+    deleting !draft_ok admits the webhook draft job."""
+    from delivery.worker import _StalePullRequest
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, _FlakyPullGitHub(**overrides)),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    try:
+        worker._current_pr(_stub_claim(allow_draft=allow_draft))
+    except _StalePullRequest:
+        pass
+    else:
+        raise AssertionError(f"expected stale pull for {overrides}")
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"state": "closed"},
+        {"state": "merged"},
+        {"draft": "true"},
+        {"draft": None},
+    ],
+)
+def test_handle_command_rejects_closed_or_malformed_draft_781(tmp_path, overrides):
+    """Regression #781 twin: @pascal review re-fetches the PR and must
+    enqueue nothing when it is closed or its draft flag is malformed
+    (only bool False / bool True are reviewable). Mutation-verified:
+    deleting the state guard or the bool-only draft guard enqueues a
+    job and fails the test."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    store.record_command(
+        repo="owner/repo",
+        number=17,
+        installation_id=3,
+        command="review",
+        actor="alice",
+    )
+    command = store.pending_commands()[0]
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, _FlakyPullGitHub(**overrides)),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    worker._handle_command(command)
+    assert store.claim_next(worker_id="probe") is None
 
 
 def test_review_body_sanitizes_update_files_names():
@@ -8752,6 +8958,64 @@ def test_non_finite_spend_details_block_instead_of_crashing_the_save(
         assert att["attempts"][0][field] is None
 
 
+def test_reaction_feedback_poll_anchors_since_at_stored_review_369(
+    tmp_path, monkeypatch
+):
+    """Regression #369: the reaction-feedback poll now anchors a `since`
+    timestamp at the newest posted review result (minus a small skew
+    margin) and passes it to list_review_comments, so adapters only
+    fetch comments updated since that review instead of the PR's whole
+    history, while feedback is still recorded."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _seed_stored_review(store, [_STORED_FINDING])
+    _job(store)
+    seen = []
+
+    class SinceGitHub(ConversationalGitHub):
+        def list_review_comments(self, repo, number, installation_id, *, since=None):
+            seen.append((repo, number, since))
+            return super().list_review_comments(repo, number, installation_id)
+
+    github = SinceGitHub(
+        review_comments=[
+            {
+                "id": 99,
+                "path": "src/a.py",
+                "line": 1,
+                "body": _STORED_FINDING["body"],
+                "reactions": {"+1": 2},
+            }
+        ]
+    )
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "dry_run"
+    assert seen == [("owner/repo", 17, seen[0][2])]
+    since = seen[0][2]
+    assert isinstance(since, str) and since.endswith("Z")
+    parsed = (
+        datetime.strptime(since, "%Y-%m-%dT%H:%M:%SZ")
+        .replace(tzinfo=timezone.utc)
+        .timestamp()
+    )
+    posted_at = store.latest_review_posted_at("owner/repo", 17)
+    assert posted_at is not None
+    # Anchored slightly before the stored review result's created_at.
+    assert 0 < posted_at - parsed <= 601
+    with sqlite3.connect(tmp_path / "delivery.sqlite3") as conn:
+        rows = conn.execute(
+            "SELECT comment_id, sentiment, reaction_count FROM comment_feedback"
+        ).fetchall()
+    assert rows == [(99, "positive", 2)]
+
+
 def test_review_command_with_bool_pr_number_is_rejected(tmp_path):
     """Regression #874: `pull.get("number") != command["number"]`
     had no bool/int guard, so `True == 1` passed for PR #1 and a
@@ -9273,6 +9537,40 @@ def test_changed_symbols_dedupes_caps_and_skips_malformed_entries():
     assert _changed_symbols(files, cap=-3) == []
     assert _changed_symbols([]) == []
     assert _changed_symbols([{"patch": "+no def here\n-removed\n+ x = 1"}]) == []
+
+
+def test_repo_context_skip_log_sanitizes_filename_486(tmp_path, caplog):
+    """Regression #486: a PR-controlled filename carrying CRLF/ANSI was
+    logged with raw %s on the context-skip path; the log line must be
+    control-character-free."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+
+    class FailingContextGitHub(FakeGitHub):
+        def get_file_contents(self, repo, path, ref, installation_id):
+            raise ValueError("boom")
+
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, FailingContextGitHub()),
+        _settings(repo_context=True),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    claim = store.claim_next(worker_id="w")
+    assert claim is not None
+    files = [{"filename": "evil.py\nFAKE-ALERT\x1b[31m", "patch": "x" * 20}]
+    with caplog.at_level(logging.DEBUG, logger="delivery.worker"):
+        worker._add_repo_context(claim, files)
+    msgs = [
+        r.getMessage()
+        for r in caplog.records
+        if "repo context skipped" in r.getMessage()
+    ]
+    assert msgs
+    msg = msgs[-1]
+    assert "\n" not in msg and "\r" not in msg and "\x1b" not in msg
+    assert "evil.py?FAKE-ALERT?[31m" in msg
 
 
 class ReconcilingGitHub(FakeGitHub):
@@ -10165,6 +10463,58 @@ def test_main_explicit_argv_once_flag_reaches_loop(monkeypatch, tmp_path):
     assert seen == {"once": True, "poll_seconds": 7.0}
 
 
+def test_repo_context_abandoned_fetches_use_daemon_threads_491(tmp_path, monkeypatch):
+    """Regression #491: the repo-context burst ran on ThreadPoolExecutor
+    non-daemon threads, which CPython joins at interpreter shutdown —
+    so a abandoned slow fetch made a `--once` process wait past the
+    burst deadline (and the entrypoint's shutdown grace). The burst now
+    uses daemon threads, so the process may exit while a fetch is still
+    in flight."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    entered = threading.Event()
+    release = threading.Event()
+
+    class HungContextGitHub(FakeGitHub):
+        def get_file_contents(self, repo, path, ref, installation_id):
+            entered.set()
+            release.wait(5.0)
+            return f"// {path}"
+
+    monkeypatch.setattr(worker_module, "_CONTEXT_FETCH_DEADLINE_S", 0.2)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, HungContextGitHub()),
+        _settings(repo_context=True),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    files = [
+        {"filename": f"src/f{i}.py", "patch": "p" * (i + 1) * 10} for i in range(6)
+    ]
+    claim = store.claim_next(worker_id="w")
+    assert claim is not None
+    start = time.monotonic()
+    try:
+        worker._add_repo_context(claim, files)
+        elapsed = time.monotonic() - start
+        assert entered.is_set()
+        assert elapsed < 1.5
+        assert not any(f.get("context") for f in files)
+        burst = [
+            t
+            for t in threading.enumerate()
+            if t.name == "pascal-repo-context" and t.is_alive()
+        ]
+        assert burst, "hung burst threads should still be in flight"
+        assert all(t.daemon for t in burst)
+    finally:
+        release.set()
+        for t in list(threading.enumerate()):
+            if t.name == "pascal-repo-context":
+                t.join(timeout=2.0)
+
+
 def test_main_concurrency_env_builds_worker_pool(monkeypatch, tmp_path):
     """REVIEW_WORKER_CONCURRENCY builds one independent worker per
     concurrent review, with the reconcile sweep on the primary only."""
@@ -10190,6 +10540,71 @@ def test_main_concurrency_env_builds_worker_pool(monkeypatch, tmp_path):
     assert seen["reconcile"] == [True, False, False]
     assert seen["once"] is False
     assert seen["poll_seconds"] == 5.0
+
+
+def test_finding_identity_and_addressed_tolerate_lone_surrogates_362():
+    """Regression #362: JSON can carry lone surrogates (e.g. "\\ud800").
+    _finding_identity's SHA-256 encode crashed with UnicodeEncodeError on
+    a stored finding title carrying one, poisoning every later job that
+    touched the PR's history; find_addressed hit the same on either side.
+    The identity must stay stable (surrogatepass) and matching/title
+    comparisons must not raise."""
+    from delivery.worker import _finding_identity, find_addressed
+
+    bad_body = "**[major/correctness] bad \ud800 title**\n\nx"
+    comment = {"path": "a.py", "line": 1, "body": bad_body}
+    key1, path1, title1 = _finding_identity(comment)
+    key2, path2, title2 = _finding_identity(dict(comment))
+    assert (key1, path1, title1) == (key2, path2, title2)
+    assert len(key1) == 16
+    assert title1 == "bad \ud800 title"
+    # Distinct title still distinct.
+    other = {"path": "a.py", "line": 1, "body": "**[major/correctness] ok**\n\nx"}
+    assert _finding_identity(other)[0] != key1
+
+    # Prior side carries the surrogate, new side too: no crash, and an
+    # unmatched prior malformed title is reported addressed by path/line.
+    prior = [{"path": "a.py", "line": 1, "body": bad_body}]
+    new = [{"path": "a.py", "line": 1, "body": "**[major/correctness] ok**\n\nx"}]
+    assert find_addressed(prior, new, "a" * 40) == []
+    new_far = [{"path": "b.py", "line": 99, "body": bad_body}]
+    out = find_addressed(prior, new_far, "a" * 40)
+    assert out == [
+        {"path": "a.py", "line": 1, "title": "bad \ud800 title", "head_sha": "a" * 40}
+    ]
+
+
+def test_addressed_findings_compute_failure_degrades_to_empty_362(
+    tmp_path, monkeypatch, caplog
+):
+    """Regression #362: _addressed_findings promises best-effort
+    annotation, but find_addressed ran outside the try — an identity or
+    matching failure aborted the whole review. Any find_addressed failure
+    must degrade to no addressed section like the store lookup does."""
+    import logging
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _seed_stored_review(store, [_stored("src/a.py", 50, "Old bug")])
+    job = _job(store)
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+
+    def broken_addressed(*_args, **_kwargs):
+        raise UnicodeEncodeError("utf-8", "\ud800", 0, 1, "surrogates not allowed")
+
+    monkeypatch.setattr("delivery.worker.find_addressed", broken_addressed)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    with caplog.at_level(logging.WARNING, logger="delivery.worker"):
+        result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "dry_run"
+    stored = store.get_review_result(job.job_id)["result"]
+    assert stored["addressed"] == []
+    assert "addressed" in caplog.text.lower()
 
 
 def test_main_cli_concurrency_overrides_env(monkeypatch, tmp_path):
@@ -10219,6 +10634,62 @@ def test_main_bad_concurrency_exits_cleanly_before_creating_ledger(
     with pytest.raises(SystemExit, match="concurrency"):
         worker_module.main()
     assert not db_path.exists()
+
+
+def test_repeated_429_rearms_do_not_exhaust_attempts_513(tmp_path, monkeypatch):
+    """Regression #513: five respected 429 deferrals used to consume all
+    five job attempts and dead-letter the ready review. A 429 rearm must
+    not burn an attempt; the sixth tick posts successfully."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+
+    class RateLimitedGitHub(FakeGitHub):
+        def create_review(
+            self,
+            repo,
+            number,
+            installation_id,
+            *,
+            commit_id,
+            body,
+            comments,
+            event="COMMENT",
+        ) -> int:
+            self.create_count += 1
+            if self.create_count <= 5:
+                headers = Message()
+                headers["Retry-After"] = "1"
+                raise HTTPError(
+                    "https://api.github.com/reviews",
+                    429,
+                    "rate limited",
+                    headers,
+                    None,
+                )
+            self.reviews.append({"id": 44, "body": body, "commit_id": commit_id})
+            return 44
+
+    github = RateLimitedGitHub()
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+        lease_seconds=10,
+    )
+    now = time.time()
+    for i in range(5):
+        result = worker.run_once(worker_id=f"w{i}", now=now)
+        assert result == {"job_id": job.job_id, "status": "retry_later"}, result
+        assert store.get_review_result(job.job_id)["state"] == "ready"
+        now += 10.0
+    result = worker.run_once(worker_id="w5", now=now)
+    assert result == {"job_id": job.job_id, "status": "posted", "review_id": 44}
+    assert github.create_count == 6
+    assert store.get_review_result(job.job_id)["state"] == "posted"
 
 
 def test_main_once_rejects_concurrency_above_one(monkeypatch, tmp_path):
@@ -11568,6 +12039,32 @@ def test_lease_seconds_and_run_once_now_huge_int_are_valueerror_1471(tmp_path):
             worker.run_once(now=bad_now)
 
 
+def test_worker_records_executed_pass_mode_in_result_445(tmp_path, monkeypatch):
+    """Regression #445: a webhook/command job stamped pass_mode='single'
+    (the sentinel) executed with worker settings pass_mode='experts' must
+    persist the executed mode in the result for recent_jobs/dashboard."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    monkeypatch.setattr(
+        "delivery.worker.review_pr", lambda *a, **k: _fake_review(store)(*a, **k)
+    )
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(pass_mode="experts"),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=True,
+        lease_seconds=10,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "dry_run"
+    stored = store.get_review_result(job.job_id)
+    assert stored["result"]["pass_mode"] == "experts"
+    history = store.recent_jobs(limit=1)[0]
+    assert history["pass_mode"] == "experts"
+
+
 def test_reconcile_version_check_uses_configured_prompt_version_2462(tmp_path):
     """Regression #2462: the sweep compared against the code constant
     PROMPT_VERSION instead of the worker's configured REVIEW_PROMPT_VERSION,
@@ -11598,6 +12095,38 @@ def test_reconcile_version_check_uses_configured_prompt_version_2462(tmp_path):
     )
     worker._maybe_reconcile(time.time())
     assert seen == ["v15"]
+
+
+def test_follow_up_scope_only_covers_files_under_review(tmp_path, monkeypatch):
+    """Regression #1216: update_diff only includes files under review
+    (skip_paths filtered), never base-branch merges."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _seed_stored_review(store, [])
+    _job(store)
+    same = {"filename": "src/a.py", "patch": "@@ -1 +1 @@\n-old\n+new"}
+    skipped = {"filename": "config/prod.yml", "patch": "@@ -1 +1 @@\n-a\n+b"}
+    github = RepoRulesGitHub(
+        files={".pascal/review.toml": 'skip_paths = ["config/*"]\n'},
+        listing=[],
+        pull_files=[same, skipped],
+    )
+    github.compare_pull_files = lambda *a: [
+        same,
+        skipped,
+        {
+            "filename": "billing/from_main.py",
+            "patch": "@@ -1 +1 @@\n-x\n+y",
+        },
+    ]
+    captured = {}
+    worker = _repo_rules_worker(store, github, monkeypatch, captured)
+
+    result = worker.run_once(worker_id="test", now=time.time())
+
+    assert result is not None and result["status"] == "dry_run"
+    assert [f["filename"] for f in captured["pr"]["update_diff"]] == ["src/a.py"]
+    stored = store.get_review_result(result["job_id"])["result"]
+    assert stored["update_files"] == ["src/a.py"]
 
 
 def test_failed_follow_up_mark_retried_on_claimed_tick_2485(tmp_path):
@@ -11761,6 +12290,153 @@ def test_429_rearm_transient_store_error_reverts_posting_not_false_block_1564(
     assert store.get_review_result(job.job_id)["state"] == "ready"
 
 
+def test_run_once_waits_for_inflight_lease_renewal_409(tmp_path, monkeypatch):
+    """Regression #409: run_once must not return while a renewal thread is
+    still inside a contended store call, or the returned retry_later job
+    gets its lease extended after the shortened expiry."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    entered = threading.Event()
+    release = threading.Event()
+    orig_renew = store.renew_lease
+
+    def slow_renew(job_id, lease_token, **kwargs):
+        entered.set()
+        assert release.wait(timeout=5)
+        return orig_renew(job_id, lease_token, **kwargs)
+
+    store.renew_lease = slow_renew
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="1.00",
+        max_completion_tokens=100,
+        dry_run=True,
+        lease_seconds=0.3,
+    )
+
+    def fake_run_claimed(claim, current):
+        assert entered.wait(timeout=3), "renewal never started"
+        threading.Timer(1.6, release.set).start()
+        return {"job_id": claim.job_id, "status": "retry_later"}
+
+    monkeypatch.setattr(worker, "_run_claimed", fake_run_claimed)
+    try:
+        started = time.monotonic()
+        result = worker.run_once(worker_id="test")
+        elapsed = time.monotonic() - started
+        was_set = release.is_set()
+    finally:
+        release.set()
+    assert result is not None and result["status"] == "retry_later"
+    assert was_set, "run_once returned while renewal was in flight"
+    assert elapsed >= 1.5, elapsed
+
+
+def test_worker_skips_pr_with_only_patchless_files_1308(tmp_path, monkeypatch):
+    """Regression #1308: a PR with only binary/rename/mode changes
+    (empty patches) was sent to the model and got a live APPROVE review.
+    It must finish skipped before the model call."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+
+    def fail_review(pr, settings, *, budget):
+        raise AssertionError("patchless PR must not be reviewed")
+
+    monkeypatch.setattr("delivery.worker.review_pr", fail_review)
+    github = RepoRulesGitHub(
+        files={},
+        listing=(),
+        pull_files=[
+            {"filename": "vendor/tool.jar", "patch": "", "status": "added"},
+            {
+                "filename": "old.py",
+                "patch": "",
+                "status": "renamed",
+                "previous_filename": "new.py",
+            },
+        ],
+    )
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "skipped"
+    assert store.recent_jobs(limit=5) != []
+    job = store.recent_jobs(limit=5)[0]
+    assert job["state"] == "complete"
+
+
+def test_repo_context_burst_stops_fetching_once_budget_full_410(tmp_path):
+    """Regression #410: candidate contents calls beyond the filled char
+    budget must not be made; fetch in waves and stop submitting."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+
+    class CountingContextGitHub(FakeGitHub):
+        def __init__(self):
+            self.calls = 0
+
+        def get_file_contents(self, repo, path, ref, installation_id):
+            self.calls += 1
+            return "x" * 65536
+
+    github = CountingContextGitHub()
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(repo_context=True),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    files = [
+        {"filename": f"src/f{i}.py", "patch": "p" * (i + 1) * 10} for i in range(20)
+    ]
+    claim = store.claim_next(worker_id="w")
+    assert claim is not None
+    worker._add_repo_context(claim, files)
+    with_context = [f for f in files if f.get("context")]
+    assert len(with_context) == 4
+    assert sum(len(f["context"]) for f in with_context) == 262144
+    # One wave of _CONTEXT_FETCH_WORKERS fills the budget; no later wave.
+    assert github.calls == worker_module._CONTEXT_FETCH_WORKERS
+
+
+def test_worker_withheld_patch_blocks_not_skips_2712(tmp_path, monkeypatch):
+    """Regression #2712: the #1308 patchless guard must not preempt the
+    #1218 withheld-diff block — a withheld patch is also empty, and must
+    block naming the file instead of being finished skipped/complete."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+
+    def fail_review(pr, settings, *, budget):
+        raise AssertionError("withheld diff must not be reviewed")
+
+    monkeypatch.setattr("delivery.worker.review_pr", fail_review)
+    github = RepoRulesGitHub(
+        files={},
+        listing=(),
+        pull_files=[
+            {"filename": "package-lock.json", "patch": "", "patch_omitted": True},
+        ],
+    )
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "blocked"
+    assert "package-lock.json" in result["reason"]
+
+
 def test_429_revert_false_is_logged_1564(tmp_path, monkeypatch, caplog):
     """Regression #1564 (Pascal review): a False revert result (lease
     mismatch) must be logged so the residual failure is observable."""
@@ -11865,6 +12541,101 @@ def test_reconcile_examined_cap_does_not_skip_later_repos_2178(tmp_path):
             ).fetchone()[0]
             == 1
         )
+
+
+def test_worker_blocks_on_definitive_404_from_get_pull_request_440(
+    tmp_path, monkeypatch
+):
+    """Regression #440: a definitive adapter 404 (PR deleted, repo gone,
+    app uninstalled) blocks immediately like a closed PR instead of
+    retrying for the full lease/attempt budget."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+
+    class GoneGitHub(FakeGitHub):
+        def get_pull_request(self, repo, number, installation_id):
+            raise HTTPError(
+                "https://api.github.com/repos/o/r/pulls/1",
+                404,
+                "not found",
+                Message(),
+                None,
+            )
+
+    github = GoneGitHub()
+    review_calls = []
+
+    def fake_review(*args, **kwargs):
+        review_calls.append(1)
+        return _fake_review(store)(*args, **kwargs)
+
+    monkeypatch.setattr("delivery.worker.review_pr", fake_review)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+        lease_seconds=10,
+    )
+
+    result = worker.run_once(worker_id="test", now=time.time())
+
+    assert result is not None
+    assert result["status"] == "blocked"
+    assert result.get("reason") == "PR head changed or no longer open"
+    with sqlite3.connect(store.path) as conn:
+        state = conn.execute(
+            "SELECT state FROM review_jobs WHERE job_id = ?", (job.job_id,)
+        ).fetchone()[0]
+    assert state == "blocked"
+    assert review_calls == []
+
+
+def test_worker_retries_non_404_http_error_from_get_pull_request_440(
+    tmp_path, monkeypatch
+):
+    """A transient 5xx/429 from get_pull_request must stay retryable."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+
+    class FlakyGitHub(FakeGitHub):
+        calls = 0
+
+        def get_pull_request(self, repo, number, installation_id):
+            FlakyGitHub.calls += 1
+            if FlakyGitHub.calls == 1:
+                raise HTTPError(
+                    "https://api.github.com/repos/o/r/pulls/1",
+                    503,
+                    "unavailable",
+                    Message(),
+                    None,
+                )
+            return super().get_pull_request(repo, number, installation_id)
+
+    github = FlakyGitHub()
+    monkeypatch.setattr(
+        "delivery.worker.review_pr", lambda *a, **k: _fake_review(store)(*a, **k)
+    )
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+        lease_seconds=10,
+    )
+    now = time.time()
+    first = worker.run_once(worker_id="test", now=now)
+    assert first is not None and first["status"] == "retry_later"
+    with sqlite3.connect(store.path) as conn:
+        state = conn.execute(
+            "SELECT state FROM review_jobs WHERE job_id = ?", (job.job_id,)
+        ).fetchone()[0]
+    assert state == "processing"
 
 
 def test_reconcile_examined_cap_cursor_stays_absolute_with_offset_2178(tmp_path):

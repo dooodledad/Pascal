@@ -122,6 +122,25 @@ def test_api_json_refuses_oversized_response():
         client._api_json("GET", "/projects/o%2Fr/merge_requests/7")
 
 
+def test_api_json_recursion_error_becomes_value_error_821(monkeypatch):
+    """Regression #821: deeply nested JSON from a (self-hosted) GitLab
+    made json.loads raise RecursionError instead of ValueError.
+
+    RecursionError is injected deterministically: a 5000-deep payload
+    did not trip the C json scanner on the CI interpreter, so the
+    adapter contract is pinned by making json.loads raise the error."""
+    import json as _json
+
+    client = _client([("/user", b"{}")])
+
+    def bomb(*_args, **_kwargs):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(_json, "loads", bomb)
+    with pytest.raises(ValueError, match="invalid JSON"):
+        client._api_json("GET", "/user")
+
+
 def test_both_clients_satisfy_delivery_protocol(tmp_path):
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric import rsa
@@ -740,6 +759,29 @@ def test_create_review_discussion_failure_raises_after_marker_note_412():
     assert seen == ["note", "discussion"]  # marker first, failure propagated
 
 
+def test_gitlab_list_directory_pins_recursive_false_460():
+    """Regression #460: list_directory must explicitly request
+    recursive=false rather than relying on the GitLab server default."""
+    opener = FakeOpener(
+        [
+            (
+                "/repository/tree",
+                [
+                    {"type": "blob", "name": "a.md"},
+                    {"type": "tree", "name": "sub"},
+                ],
+            )
+        ]
+    )
+    client = GitLabClient("tok")
+    client._opener = opener
+    ref = "a" * 40
+    assert client.list_directory("group/proj", ".pascal/rules", ref, 42) == ["a.md"]
+    url = opener.requests[0].full_url
+    assert "recursive=false" in url, url
+    assert "recursive=False" not in url
+
+
 def test_create_review_approve_failure_propagates_412():
     """Regression #412: a failed approve must not be swallowed as success."""
     seen = []
@@ -883,6 +925,41 @@ def test_gitlab_webhook_non_scalar_action_is_ignored_not_500(tmp_path):
         headers, json.dumps(dict_payload).encode(), "secret", store
     ) == (202, {"status": "ignored"})
     assert store.claim_next(worker_id="w") is None
+
+
+def test_gitlab_list_review_comments_since_filters_updated_notes_369():
+    """Regression #369: GitLab discussions have no server-side since
+    filter, so the optional `since` keyword filters notes by updated_at
+    client-side (notes missing/unparseable updated_at are kept to stay
+    fail-open); without `since` every positioned note is returned."""
+    pos = {"new_path": "a.py", "new_line": 3}
+    discussions = [
+        {
+            "notes": [
+                {
+                    "id": 1,
+                    "body": "old",
+                    "position": pos,
+                    "updated_at": "2025-01-01T00:00:00.000Z",
+                },
+                {
+                    "id": 2,
+                    "body": "new",
+                    "position": pos,
+                    "updated_at": "2026-01-02T03:04:05.123Z",
+                },
+                {"id": 3, "body": "no-ts", "position": pos},
+            ]
+        }
+    ]
+    client = _client([("merge_requests/7/discussions", discussions)])
+    out = client.list_review_comments("o/r", 7, 1, since="2026-01-02T03:04:05Z")
+    assert [c["id"] for c in out] == [2, 3]
+    # Without since, nothing is filtered.
+    out = client.list_review_comments("o/r", 7, 1)
+    assert [c["id"] for c in out] == [1, 2, 3]
+    with pytest.raises(ValueError, match="since"):
+        client.list_review_comments("o/r", 7, 1, since="not-a-timestamp")
 
 
 def test_gitlab_webhook_update_same_head_dedups_new_head_enqueues(tmp_path):
@@ -1152,6 +1229,37 @@ def test_compare_pull_files_refuses_too_large_diff():
     )
     with pytest.raises(ValueError, match="diff incomplete"):
         client.compare_pull_files("g/p", 7, 1, "b" * 40, "a" * 40)
+
+
+def test_gitlab_rejects_non_positive_note_ids_304():
+    """Regression #304: create_review/create_issue_comment accepted a
+    note id <= 0 (or bool/str/None), which the worker then passed to
+    store.mark_review_posted outside its try — ValueError killed the
+    run loop with the job stuck in posting. list_reviews must filter
+    the same non-positive ids out."""
+    for bad in (0, -3, True, "5", None):
+        client = _client([("merge_requests/7/notes", {"id": bad})])
+        with pytest.raises(ValueError, match="no valid id"):
+            client.create_review(
+                "g/p",
+                7,
+                1,
+                commit_id="a" * 40,
+                body="b",
+                comments=[],
+            )
+        client = _client([("merge_requests/7/notes", {"id": bad})])
+        with pytest.raises(ValueError, match="no valid id"):
+            client.create_issue_comment("g/p", 7, 1, "hello")
+    notes = [
+        {"id": 0, "body": "zero"},
+        {"id": -3, "body": "negative"},
+        {"id": 5, "body": "ok"},
+    ]
+    client = _client([("merge_requests/7/notes", notes)])
+    assert [(r["id"], r["body"]) for r in client.list_reviews("g/p", 7, 1)] == [
+        (5, "ok")
+    ]
 
 
 def test_list_reviews_normalizes_nonstring_bodies():
@@ -1552,6 +1660,32 @@ def test_get_pull_request_draft_fallback_and_precedence_436():
     assert client3.get_pull_request("group/sub/proj", 7, 99)["draft"] is False
 
 
+@pytest.mark.parametrize("action", ["open", "update", "reopen"])
+@pytest.mark.parametrize("state", ["closed", "merged", "locked"])
+def test_gitlab_webhook_ignores_closed_merged_mrs_414(tmp_path, action, state):
+    """Regression #414: update events on closed/merged MRs must not queue."""
+    store = DeliveryStore(tmp_path / "s.sqlite3")
+    payload = _mr_payload(action=action)
+    payload["object_attributes"]["state"] = state
+    headers, body = _gitlab_request(payload)
+    assert handle_gitlab_webhook(headers, body, "secret", store) == (
+        202,
+        {"status": "ignored"},
+    )
+    assert store.claim_next(worker_id="w") is None
+
+
+def test_gitlab_webhook_queues_opened_mr_414(tmp_path):
+    store = DeliveryStore(tmp_path / "s.sqlite3")
+    payload = _mr_payload(action="update")
+    payload["object_attributes"]["state"] = "opened"
+    headers, body = _gitlab_request(payload)
+    assert handle_gitlab_webhook(headers, body, "secret", store) == (
+        202,
+        {"status": "queued"},
+    )
+
+
 def test_get_pull_request_draft_precedence_honors_work_in_progress():
     """Regression #1672: draft=False + work_in_progress=True must
     normalize to draft=True (webhook twin at :654 semantics).
@@ -1611,6 +1745,36 @@ def test_create_review_rejects_blank_inline_comment_bodies(blank_body):
             comments=comments,
         )
     assert seen == []  # nothing posted: no marker note, no discussions
+
+
+def test_create_status_rejects_empty_or_non_string_context_551():
+    """Regression #551: empty/non-string `context` must fail pre-flight
+    with the same ValueError the GitHub twin raises, never posting a
+    malformed statuses payload with a blank/wrong-typed name."""
+    import pytest
+
+    seen = []
+
+    def record(request):
+        seen.append(json.loads(request.data))
+        return {}
+
+    client = _client([("/statuses/", record)])
+    for bad_context in ("", None, 123, ["x"]):
+        with pytest.raises(ValueError, match="status context is required"):
+            client.create_status(
+                "g/p", "a" * 40, 1, "success", "d", context=bad_context
+            )
+    assert seen == []  # nothing was posted
+    client.create_status("g/p", "a" * 40, 1, "success", "d", context="pascal/review")
+    assert seen == [
+        {
+            "state": "success",
+            "name": "pascal/review",
+            "context": "pascal/review",
+            "description": "d",
+        }
+    ]
 
 
 def test_list_open_pull_requests_maps_opened_mrs():

@@ -449,8 +449,23 @@ def fetch_diff(
     `diff.relative=true` emits cwd-relative paths when run from a
     subdirectory, so `allowed_paths` would be cwd-relative while
     `--fix` applies at the worktree toplevel — writing the wrong file.
+
+    Output format is pinned too (#556): local gitconfig `color.ui=always`
+    or `diff.mnemonicPrefix` otherwise color the output or rewrite the
+    `a/`/`b/` prefixes, which the parser cannot handle (false-clean exit
+    0, or findings anchored to `w/a.py`).
     """
+    # #420: an explicit empty/blank base must not silently fall back to the
+    # working-tree surface (git diff HEAD).
+    if base is not None and not base.strip():
+        raise ValueError("base must not be empty")
     if base:
+        if base.startswith("-"):
+            # #570: a leading-dash base is parsed by git as an option
+            # (e.g. --output=FILE diverts the diff and the CLI sees an
+            # empty stdout, reporting a false-clean "No changes to
+            # review." exit 0). Refuse it before spawning git.
+            raise RuntimeError(f"invalid diff base {base!r}: must not start with '-'")
         args = [
             "git",
             "diff",
@@ -458,6 +473,9 @@ def fetch_diff(
             "--no-ext-diff",
             "--no-textconv",
             "--no-relative",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             f"{base}...HEAD",
         ]
     elif staged:
@@ -468,6 +486,9 @@ def fetch_diff(
             "--no-ext-diff",
             "--no-textconv",
             "--no-relative",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             "--staged",
         ]
     else:
@@ -484,6 +505,9 @@ def fetch_diff(
             "--no-ext-diff",
             "--no-textconv",
             "--no-relative",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             target,
         ]
     return _run_git_diff(args, cwd=cwd, runner=runner)
@@ -810,6 +834,20 @@ def apply_suggestions(
         file_cache[path] = loaded
         return loaded
 
+    def _adjusted_line(original: str, suggestion: str) -> str:
+        """Indent-preserving replacement, keeping a trailing CR (#572)."""
+        had_cr = original.endswith("\r")
+        core = original[:-1] if had_cr else original
+        replacement = suggestion
+        if replacement and replacement[0] not in " \t":
+            # Preserve the replaced line's indentation when the
+            # suggestion omits it (else broken syntax) — including
+            # whitespace-only originals, whose whole text is the
+            # indent (#695).
+            indent = core[: len(core) - len(core.lstrip(" \t"))]
+            replacement = indent + replacement
+        return replacement + ("\r" if had_cr else "")
+
     # Select in confidence order (candidates is already sorted by
     # -confidence): a candidate is selected iff its file loads and
     # its line is in range; inapplicable ones never spend the cap.
@@ -838,6 +876,14 @@ def apply_suggestions(
                 or snap_lines[comment.line - 1] != lines[comment.line - 1]
             ):
                 continue
+        original = lines[comment.line - 1]
+        if _adjusted_line(original, comment.suggestion) == original:
+            # #572: a suggestion identical to the line it would replace
+            # is a no-op. Counting it as applied told --fix it made
+            # progress and spent another billed re-review round on a
+            # byte-identical diff; skip it like any inapplicable
+            # candidate (and don't let it spend the cap).
+            continue
         selected_by_file.setdefault(comment.path, []).append(comment)
         selected_count += 1
 
@@ -849,17 +895,7 @@ def apply_suggestions(
         file_applied = []
         for comment in sorted(selected_by_file[path], key=lambda c: -c.line):
             original = lines[comment.line - 1]
-            had_cr = original.endswith("\r")
-            core = original[:-1] if had_cr else original
-            replacement = comment.suggestion
-            if replacement and replacement[0] not in " \t":
-                # Preserve the replaced line's indentation when the
-                # suggestion omits it (else broken syntax) — including
-                # whitespace-only originals, whose whole text is the
-                # indent (#695).
-                indent = core[: len(core) - len(core.lstrip(" \t"))]
-                replacement = indent + replacement
-            lines[comment.line - 1] = replacement + ("\r" if had_cr else "")
+            lines[comment.line - 1] = _adjusted_line(original, comment.suggestion)
             file_applied.append(
                 {"path": path, "line": comment.line, "title": comment.title}
             )
@@ -1214,6 +1250,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.base is not None and not args.base.strip():
         parser.error("--base requires a non-empty ref")
 
+    if args.base is not None and args.base.startswith("-"):
+        # #570: reject a leading-dash --base up front rather than letting
+        # git parse it as an option (see fetch_diff).
+        parser.error("--base must not start with '-'")
     if args.fix and (args.staged or args.base):
         parser.error(
             "--fix requires the default working-tree diff (cannot combine with --staged/--base)"
@@ -1224,11 +1264,17 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--check-command requires --fix")
         if args.max_fix_iterations is not None:
             parser.error("--max-fix-iterations requires --fix")
+    # #420: blank-but-present flags must error instead of silently falling
+    # back to defaults (quoted-empty CI variables like --base "$BASE").
+    if args.base is not None and not args.base.strip():
+        parser.error("--base must not be empty")
     # #1432: an explicit empty --check-command is not "no check": it was
     # silently falsy in _run_fix_loop, skipping the verification gate while
     # exiting 0. Reject it at parse time like other invalid option values.
-    if args.fix and args.check_command == "":
-        parser.error("--check-command requires a non-empty command")
+    if args.check_command is not None and not args.check_command.strip():
+        parser.error(
+            "--check-command must not be empty: it requires a non-empty command"
+        )
     if args.max_fix_iterations is None:
         args.max_fix_iterations = 2
     if args.fix and not 1 <= args.max_fix_iterations <= HARD_MAX_FIX_ITERATIONS:
@@ -1354,7 +1400,7 @@ def _run_fix_loop(args) -> int:
             break
         applied_total += len(applied)
         print(f"Applied {len(applied)} suggestion(s).", file=sys.stderr)
-        if args.check_command:
+        if args.check_command is not None:
             returncode, output = _run_check_command(args.check_command)
             last_check_returncode = returncode
             last_check_output = output

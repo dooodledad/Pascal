@@ -288,6 +288,26 @@ setTimeout(() => {
     assert data["selected"] is False
 
 
+def test_landing_page_fonts_non_blocking_and_hero_decodes_async_1320():
+    """Regression #1320: the Google Fonts stylesheet was a plain
+    render-blocking stylesheet (first paint waited on a third-party
+    round-trip) and the hero image (the LCP element) lacked an explicit
+    decoding hint. The CSS must load via preload + onload swap with a
+    noscript fallback, and the hero img must decode synchronously
+    (decoding="sync") so it is painted in the frame it arrives."""
+    html = PAGE.read_text(encoding="utf-8")
+    font = "https://fonts.googleapis.com/css2?family=JetBrains+Mono"
+    assert (
+        f'<link rel="preload" as="style" href="{font}' in html
+        and "onload=\"this.onload=null;this.rel='stylesheet'\"" in html
+    )
+    assert f'<noscript><link href="{font}' in html
+    assert f'<link href="{font}' not in html.split("<noscript>")[0]
+    img = re.search(r'<img src="assets/pascal-hero\.png"[^>]*>', html)
+    assert img is not None
+    assert 'decoding="sync"' in img.group(0)
+
+
 def test_quick_start_copy_range_selection_shows_ctrl_c_hint():
     """Primary fallback path: Range selection succeeds, so the hint
     must appear (and the textarea legacy path must not run)."""
@@ -386,6 +406,27 @@ def test_mobile_nav_links_stay_visible_at_small_widths() -> None:
         assert anchor in html
     for target in ('id="why"', 'id="how"', 'id="start"', 'id="top"'):
         assert target in html
+
+
+def test_quick_start_sets_webhook_secret_before_starting_server_328() -> None:
+    """Regression #328: the landing-page quick-start copied .env.example
+    to .env and immediately ran delivery.server, which exits 1 with
+    'GITHUB_WEBHOOK_SECRET is required' because .env.example ships the
+    secret empty. The block must include a fill-in step between the copy
+    and the server start."""
+    html = PAGE.read_text(encoding="utf-8")
+    match = re.search(r'<code id="cmd">(.*?)</code>', html, re.S)
+    assert match is not None
+    code = match.group(1)
+    lines = [line.strip() for line in code.splitlines() if line.strip()]
+    copy_at = lines.index("cp .env.example .env")
+    start_at = lines.index("python -m delivery.server")
+    between = lines[copy_at + 1 : start_at]
+    assert between, "no step between copying .env.example and starting the server"
+    assert any("GITHUB_WEBHOOK_SECRET" in line for line in between), between
+    assert any(
+        word in " ".join(between).lower() for word in ("edit", "set", "fill", "replace")
+    ), between
 
 
 def test_copy_fallback_failure_shows_failure_label() -> None:

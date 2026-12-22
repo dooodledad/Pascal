@@ -16,16 +16,16 @@ import time
 import traceback
 import uuid
 from pathlib import Path
-from concurrent.futures import TimeoutError as FuturesTimeoutError
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import replace
-from datetime import timezone
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
 from urllib.error import HTTPError
 
 from engine.gate import file_path_key, path_skipped
 from engine.config import (
+    is_strict_decimal,
+    is_strict_int,
     KNOWN_PASS_MODES,
     KNOWN_PROMPT_VERSIONS,
     Settings,
@@ -34,7 +34,9 @@ from engine.config import (
     log_file,
 )
 from engine.prompt import EXPERTS_PROMPT_VERSION, PROMPT_VERSION, _utf8_len
+from engine.safe_repr import log_safe
 from engine.reviewer import UnparseableReviewError, review_pr
+from .finding_text import parse_finding_header, strip_finding_header
 from engine.linked_issues import fetch_linked_issues, parse_linked_issue_numbers
 from engine.rules import (
     effective_settings,
@@ -49,6 +51,7 @@ from engine.budget import (
     SpendAttemptUnsettled,
     SpendBreachError,
 )
+from . import restore_child_signal_dispositions
 from .github import GitHubApp
 from .gitlab import GitLabClient
 from .platform import DeliveryClient, PageBoundExceeded
@@ -366,6 +369,10 @@ _MAX_POLL_SECONDS = 3600.0
 # job start, so a reaction on a merged PR's last review is not lost
 # when there is no later job for that PR (#1236).
 _FEEDBACK_PRS = 5
+# #369: the reaction poll anchors its `since` filter slightly before the
+# stored review result's created_at to absorb DB/API clock skew and the
+# gap between saving a result and posting its comments.
+_FEEDBACK_SINCE_MARGIN_S = 600.0
 
 
 def _poll_seconds_plausible(poll_seconds: int | float) -> bool:
@@ -532,19 +539,30 @@ def _path_skipped(file: dict, globs: tuple[str, ...]) -> bool:
     return path_skipped(file, globs)
 
 
-_TITLE_LINE_RE = re.compile(r"^\*\*\[[^\]]*\]\s*(.*?)\*\*\s*$")
-
-
 def _parsed_title(comment: dict) -> str:
-    """Finding title parsed from the posted body's first line."""
+    """Finding title parsed from the posted body's header (#991/#1263).
+
+    Uses the same full-body, severity/category-aware parser as
+    ``DeliveryStore.finding_clusters`` so feedback memory and addressed
+    tracking agree with draft-rule clustering on what the title is.
+    Malformed header lines never leak as a title; non-header bodies
+    keep the first-line fallback (split on LF only, one trailing CR
+    dropped, so \x0c/\u2028 inside a title survive — #1901).
+    """
     body = comment.get("body") if isinstance(comment.get("body"), str) else ""
-    # Split on LF only: splitlines() breaks on \x0c/\x0b/\u2028 etc. and
-    # truncates titles carrying them (#1901).
+    header = parse_finding_header(body)
+    if header is not None:
+        return header[1]
     first_line = body.split("\n", 1)[0] if body else ""
     if first_line.endswith("\r"):
         first_line = first_line[:-1]
-    match = _TITLE_LINE_RE.match(first_line)
-    return match.group(1).strip() if match else first_line.strip()
+    stripped = first_line.strip()
+    if stripped.startswith("**["):
+        # Header-shaped but invalid (missing severity/category, blank
+        # line inside title, trailing text after **): the store skips
+        # these, so do not manufacture an identity from the fragment.
+        return ""
+    return stripped
 
 
 def _normalized_title(comment: dict) -> str:
@@ -569,7 +587,12 @@ def _finding_identity(comment: dict) -> tuple[str, str, str]:
     """
     path = comment.get("path") if isinstance(comment.get("path"), str) else ""
     title = _parsed_title(comment)
-    key = hashlib.sha256(f"{path}\n{title}".encode("utf-8")).hexdigest()[:16]
+    # #362: stored findings can carry lone surrogates (valid JSON text
+    # decoded as surrogate str); surrogatepass keeps the digest total and
+    # stable instead of crashing the feedback/addressed/draft paths forever.
+    key = hashlib.sha256(
+        f"{path}\n{title}".encode("utf-8", "surrogatepass")
+    ).hexdigest()[:16]
     return key, path[:500], title[:300]
 
 
@@ -750,9 +773,7 @@ def compose_explain_reply(finding: dict, index: int, total: int) -> str:
     # surface) and renders the reader's identity in italic. Strip the
     # prefix from the quoted body (the reply already states its number
     # and location).
-    first_line = body.split("\n", 1)[0].removesuffix("\r")
-    if _TITLE_LINE_RE.match(first_line):
-        body = body.split("\n", 1)[1].lstrip("\r\n") if "\n" in body else ""
+    body = strip_finding_header(body)
 
     # #1700: a stored finding can carry a huge-int line (legacy/imported
     # result_json row) whose str() raises ValueError past the int digit
@@ -988,6 +1009,10 @@ class DeliveryWorker:
         clean SystemExit instead of a boot traceback."""
         if isinstance(budget_usd, bool):
             raise ValueError("budget_usd must be a finite positive amount")
+        if isinstance(budget_usd, str) and not is_strict_decimal(budget_usd):
+            # #1278: reject underscore/Unicode/"+"/padding spellings
+            # that Decimal() would otherwise silently coerce.
+            raise ValueError("budget_usd must be a finite positive amount")
         try:
             budget = Decimal(str(budget_usd))
         except (InvalidOperation, TypeError, ValueError) as exc:
@@ -1154,13 +1179,18 @@ class DeliveryWorker:
         finally:
             stop_renewal.handle_depth = 0
             stop_renewal.set()
-            renewal.join(timeout=1)
+            # #409: join without a cap. The thread is either in stop.wait
+            # (wakes immediately) or in a renew bounded by the store's busy
+            # timeout; letting it outlive run_once would extend a returned
+            # retry_later lease after the shortened expiry.
+            renewal.join()
         if self._retry_shorten_pending:
             self._retry_shorten_pending = False
-            # #2228: serialize with the renewal thread's write. A stuck
-            # renewal may outlive join(timeout=1), so wait for its lock
-            # before shortening; the renewal rechecks stop under this
-            # lock and cannot start another update afterwards.
+            # #2228: serialize with the renewal thread's write. A renewal
+            # blocked on the store lock finishes before join() returns
+            # (#409), and this lock still guards against a renewal that
+            # raced the stop; the renewal rechecks stop under this lock
+            # and cannot start another update afterwards.
             if isinstance(result, dict) and result.get("status") == "retry_later":
                 if self._lease_write_lock.acquire(timeout=_RETRY_SHORTEN_LOCK_WAIT_S):
                     try:
@@ -2190,7 +2220,9 @@ class DeliveryWorker:
                 continue
             finally:
                 stop_renewal.set()
-                renewal.join(timeout=1)
+                # #409: wait out an in-flight renew instead of leaving it
+                # to extend the command claim after mark_processed.
+                renewal.join()
             try:
                 processed = self.store.mark_command_processed(
                     command["command_id"], claim_token=claim_token
@@ -2360,7 +2392,29 @@ class DeliveryWorker:
             stored = self.store.latest_review_comments(claim.repo, number)
             if not stored:
                 return
-            remote = list_comments(claim.repo, number, claim.installation_id)
+        except Exception:  # noqa: BLE001 — feedback polling is best-effort
+            logger.debug("reaction feedback poll skipped for %s#%s", claim.repo, number)
+            return
+        # #369: anchor the adapter's `since` filter at the stored
+        # review result so we fetch comments updated since that review
+        # instead of paging through the PR's entire history.
+        since: str | None = None
+        try:
+            posted_at = self.store.latest_review_posted_at(claim.repo, number)
+            if (
+                isinstance(posted_at, (int, float))
+                and not isinstance(posted_at, bool)
+                and math.isfinite(posted_at)
+            ):
+                since = datetime.fromtimestamp(
+                    posted_at - _FEEDBACK_SINCE_MARGIN_S, timezone.utc
+                ).strftime("%Y-%m-%dT%H:%M:%SZ")
+        except Exception:  # noqa: BLE001 — fall back to an unfiltered poll
+            since = None
+        try:
+            remote = list_comments(
+                claim.repo, number, claim.installation_id, since=since
+            )
         except Exception:  # noqa: BLE001 — feedback polling is best-effort
             logger.debug("reaction feedback poll skipped for %s#%s", claim.repo, number)
             return
@@ -3023,6 +3077,20 @@ class DeliveryWorker:
                 "status": "blocked",
                 "reason": "PR head changed or no longer open",
             }
+        except HTTPError as exc:
+            # #440: a definitive 404 (PR deleted, repo gone, app
+            # uninstalled) can never become reviewable; block at once
+            # instead of burning the full lease/attempt budget. Other
+            # HTTP statuses stay transient and propagate to retry_later.
+            if exc.code != 404:
+                raise
+            if not self._finish(claim, now=now, state="blocked"):
+                return {"job_id": claim.job_id, "status": "lease_lost"}
+            return {
+                "job_id": claim.job_id,
+                "status": "blocked",
+                "reason": "PR head changed or no longer open",
+            }
         # #1794: dedupe a clean-PR approval BEFORE the billed model call.
         # When the ledger was reset/restored behind GitHub state, a head
         # that already carries the head-stable LGTM marker would otherwise
@@ -3369,6 +3437,22 @@ class DeliveryWorker:
             if not self._finish(claim, now=now, state="complete"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "skipped"}
+        # #1308/#2712 review: run AFTER the #1218 withheld-diff block
+        # above — a withheld patch is also empty, and must block naming
+        # the file rather than being silently classified as skipped.
+        # A PR whose remaining files carry no reviewable patch
+        # text (binary, pure rename, mode-only) has nothing to review;
+        # finish skipped before the model call instead of letting an
+        # empty diff take the "truly clean PR" live APPROVE path.
+        if not any(
+            isinstance(f, dict)
+            and isinstance(f.get("patch"), str)
+            and f["patch"].strip()
+            for f in files
+        ):
+            if not self._finish(claim, now=now, state="complete"):
+                return {"job_id": claim.job_id, "status": "lease_lost"}
+            return {"job_id": claim.job_id, "status": "skipped"}
         # #1815: the verifier prompt requires supplied source context
         # to CONFIRM a finding (and REFUTE when it is missing), so
         # verification needs repo context even when the review-side
@@ -3432,9 +3516,28 @@ class DeliveryWorker:
             )
             prior_snapshot = None
         previous_head_sha, update_files = self._update_scope(claim, prior_snapshot)
+        # #1216: the compare also holds what was merged from the base
+        # branch, and files skip_paths removed from this review. Keep
+        # only files actually under review (files is already filtered).
+        reviewed_paths = {file_path_key(f) for f in files}
+        update_files = [f for f in update_files if file_path_key(f) in reviewed_paths]
         if update_files:
             pr["update_diff"] = update_files
             pr["previous_head_sha"] = previous_head_sha
+        # #247: fetches above (rules, context, file list, cross-repo)
+        # can span a push, and review_pr is the billed call. Revalidate
+        # the queued head right before spending; a drifted head is a
+        # blocked stale job, never a review stamped with the old head.
+        try:
+            self._current_pr(claim)
+        except _StalePullRequest:
+            if not self._finish(claim, now=now, state="blocked"):
+                return {"job_id": claim.job_id, "status": "lease_lost"}
+            return {
+                "job_id": claim.job_id,
+                "status": "blocked",
+                "reason": "PR head changed before review submission",
+            }
         try:
             findings = review_pr(pr, run_settings, budget=budget)
         except UnparseableReviewError:
@@ -3511,6 +3614,10 @@ class DeliveryWorker:
             "number": claim.number,
             "head_sha": claim.head_sha,
             "prompt_version": executed_version,
+            # #445: the job column holds the enqueue sentinel ("single");
+            # record the pass mode actually executed so history/dashboard
+            # never misreport it.
+            "pass_mode": resolved_mode,
             "summary": summary,
             "comments": inline,
             "rejected_comments": rejected,
@@ -3726,9 +3833,10 @@ class DeliveryWorker:
         Best-effort: a missing, binary, oversized, or failing file is skipped;
         context is optional and never blocks a review. Largest patches first,
         capped by file count and total chars. Fetches run as one bounded
-        parallel burst under an overall deadline (#384): the char budget
-        is still applied in largest-patch order afterwards, so results
-        are identical to the old serial loop on the fast path.
+        parallel waves under an overall deadline (#384), stopping further
+        waves once the char budget is full (#410); the char budget is
+        applied in largest-patch order, identical to the old serial loop
+        on the fast path.
         """
 
         # Filter BEFORE the cap slice (#1078): the [:_CONTEXT_MAX_FILES]
@@ -3769,57 +3877,56 @@ class DeliveryWorker:
                     claim.installation_id,
                 )
             except Exception:  # noqa: BLE001 — context is best-effort
-                logger.debug("repo context skipped for %s", name)
+                logger.debug("repo context skipped for %s", log_safe(name))
                 return None
             return text if isinstance(text, str) and text else None
 
         deadline = time.monotonic() + _CONTEXT_FETCH_DEADLINE_S
-        fetched: dict[int, str | None] = {}
-        ex = ThreadPoolExecutor(
-            max_workers=min(_CONTEXT_FETCH_WORKERS, len(candidates))
-        )
-        futures: dict = {}
-        try:
-            futures = {ex.submit(fetch, f): f for f in candidates}
-            try:
-                # as_completed raises TimeoutError when the deadline
-                # passes with futures outstanding; that is the normal
-                # slow-endpoint exit, not an error (#384 review).
-                for fut in as_completed(futures, timeout=_CONTEXT_FETCH_DEADLINE_S):
-                    if time.monotonic() > deadline:
-                        break
-                    f = futures[fut]
-                    try:
-                        fetched[id(f)] = fut.result()
-                    except Exception:  # noqa: BLE001 — fetch already swallows; belt
-                        fetched[id(f)] = None
-            except FuturesTimeoutError:
-                # concurrent.futures.TimeoutError is the builtin
-                # TimeoutError only on Python >=3.11; naming the
-                # futures class keeps the deadline catch correct on
-                # older interpreters too (#384 review).
-                pass
-        finally:
-            # Cancel what never started and do NOT wait for in-flight
-            # calls: shutdown(wait=True) would drain every queued
-            # fetch and defeat the deadline. In-flight threads finish
-            # on their own client timeout in the background; their
-            # results are simply unused.
-            for fut in futures:
-                fut.cancel()
-            ex.shutdown(wait=False, cancel_futures=True)
         budget = _CONTEXT_MAX_TOTAL_CHARS
-        for f in candidates:
-            if budget <= 0:
+        # #491: ThreadPoolExecutor threads are non-daemon and CPython joins
+        # them at interpreter shutdown, so an abandoned slow fetch kept a
+        # `--once` process alive long past the burst deadline. Daemon threads
+        # finish on their own client timeout without holding up exit.
+        #
+        # #410: fetch in waves of _CONTEXT_FETCH_WORKERS and stop starting
+        # them once the accumulated context fills the char budget, instead of
+        # making every candidate call up front and discarding most results.
+        wave_size = max(1, _CONTEXT_FETCH_WORKERS)
+        for start in range(0, len(candidates), wave_size):
+            if budget <= 0 or time.monotonic() > deadline:
                 break
-            text = fetched.get(id(f))
-            if not text:
-                continue
-            # Never exceed the total budget: store only the remaining chars,
-            # so the summed context across files stays under the documented cap.
-            kept = text[:budget]
-            f["context"] = kept
-            budget -= len(kept)
+            wave = candidates[start : start + wave_size]
+            fetched: dict[int, str | None] = {}
+
+            def run(f: dict, into: dict[int, str | None]) -> None:
+                into[id(f)] = fetch(f)
+
+            threads = [
+                threading.Thread(
+                    target=run,
+                    args=(f, fetched),
+                    name="pascal-repo-context",
+                    daemon=True,
+                )
+                for f in wave
+            ]
+            for thread in threads:
+                thread.start()
+            # Past the deadline, leave stragglers running and use what
+            # arrived; that is the normal slow-endpoint exit (#384 review).
+            for thread in threads:
+                thread.join(max(0.0, deadline - time.monotonic()))
+            for f in wave:
+                if budget <= 0:
+                    break
+                text = fetched.get(id(f))
+                if not text:
+                    continue
+                # Never exceed the total budget: store only the remaining chars,
+                # so the summed context across files stays under the documented cap.
+                kept = text[:budget]
+                f["context"] = kept
+                budget -= len(kept)
 
     def _update_scope(
         self, claim: JobClaim, prior: dict | None = None
@@ -3885,7 +3992,11 @@ class DeliveryWorker:
         prior_comments = prior["result"].get("comments")
         if not isinstance(prior_comments, list):
             return []
-        return find_addressed(prior_comments, inline, claim.head_sha)
+        try:
+            return find_addressed(prior_comments, inline, claim.head_sha)
+        except Exception as exc:  # noqa: BLE001 — best-effort annotation
+            logger.warning("addressed-findings lookup skipped (%s)", type(exc).__name__)
+            return []
 
     def _review_body(self, result: dict, event: str) -> str:
         # Readable sectioned layout (#635): headings with bullet
@@ -4653,8 +4764,12 @@ def _parse_retention_days_env() -> float | None:
     raw = os.environ.get("REVIEW_RETENTION_DAYS")
     if raw is None or not raw.strip():
         return None
+    if not is_strict_decimal(raw):
+        # #1278: strict ASCII decimal spelling only — float() accepts
+        # underscores, "+", padding and non-ASCII digits.
+        raise SystemExit(f"REVIEW_RETENTION_DAYS must be a number of days, got {raw!r}")
     try:
-        value = float(raw.strip())
+        value = float(raw)
     except ValueError as exc:
         raise SystemExit(
             f"REVIEW_RETENTION_DAYS must be a number of days, got {raw!r}"
@@ -4885,6 +5000,9 @@ def _resolve_worker_concurrency(cli_value, env_value) -> int:
 
 def main(argv=None) -> int:
     """Run the delivery worker (live posting by default; set REVIEW_DRY_RUN=true for dry-run)."""
+    # #1504: the entrypoint spawns us as an async shell child, so
+    # SIGINT/SIGQUIT inherit SIG_IGN; restore default handling first.
+    restore_child_signal_dispositions()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--once",
@@ -4941,6 +5059,10 @@ def main(argv=None) -> int:
         # the clean SystemExit the sibling int() above already gets,
         # not a boot traceback.
         budget_usd = DeliveryWorker._validate_budget(budget)
+        if not is_strict_int(max_tokens):
+            # #1278: bare int() accepted "1_0", "+5", padding and
+            # non-ASCII digits; require strict ASCII decimal.
+            raise ValueError("max_completion_tokens must be a positive integer")
         max_tokens = int(max_tokens)
         if max_tokens <= 0 or max_tokens > _MAX_SANE_COMPLETION_TOKENS:
             raise ValueError("max_completion_tokens must be a positive integer")

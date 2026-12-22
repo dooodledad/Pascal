@@ -302,7 +302,7 @@ def test_expert_agreement_keeps_only_multi_expert_findings():
 
     out = filter_expert_agreement([a, b, lone], min_experts=2)
 
-    assert {c.expert_origin for c in out} == {"correctness"}
+    assert {c.expert_origin for c in out} == {"correctness", "security"}
     assert lone not in out
 
 
@@ -315,7 +315,7 @@ def test_expert_agreement_within_window_across_line_buckets():
 
     out = filter_expert_agreement([a, b], min_experts=2)
 
-    assert out == [a]  # both survived the gate; dedupe keeps one
+    assert out == [a, b]  # both survived; the caller's gate dedupes
 
 
 def test_expert_agreement_same_location_different_titles():
@@ -326,7 +326,7 @@ def test_expert_agreement_same_location_different_titles():
 
     out = filter_expert_agreement([a, b], min_experts=2)
 
-    assert out == [a]
+    assert out == [a, b]
 
 
 def test_expert_agreement_identical_title_at_distant_lines():
@@ -337,7 +337,7 @@ def test_expert_agreement_identical_title_at_distant_lines():
 
     out = filter_expert_agreement([a, b], min_experts=2)
 
-    assert out == [a]
+    assert out == [a, b]
 
 
 def test_expert_agreement_requires_distinct_experts():
@@ -357,7 +357,7 @@ def test_expert_agreement_treats_non_string_expert_origin_as_unattributed():
         a = _c(line=10, title="same", expert_origin=bad)
         b = _c(line=10, title="same", expert_origin=bad)
         out = filter_expert_agreement([a, b], min_experts=2)
-        assert len(out) == 1  # unattributed fallback keeps one, dedupe collapses
+        assert len(out) == 2  # unattributed fallback keeps both; gate dedupes
     # Mixed-type same-path sort: int 1 is unattributed, str expert is lone.
     mixed = _c(line=1, title="t1", expert_origin=1)
     lone = _c(line=2, title="t2", expert_origin="sec")
@@ -366,7 +366,8 @@ def test_expert_agreement_treats_non_string_expert_origin_as_unattributed():
     good_a = _c(line=10, title="bug", expert_origin="correctness")
     good_b = _c(line=11, title="bug", expert_origin="security")
     assert {c.expert_origin for c in filter_expert_agreement([good_a, good_b], 2)} == {
-        "correctness"
+        "correctness",
+        "security",
     }
 
 
@@ -402,7 +403,8 @@ def test_expert_agreement_identical_title_in_different_files_disagrees():
 
 def test_expert_agreement_chain_does_not_carry_a_finding_over_threshold():
     """A agrees only with B (same expert) and B with C: A is dropped, B/C kept
-    (then deduped to B). Agreement is direct, not transitive via components."""
+    (the caller's gate then dedupes). Agreement is direct, not transitive via
+    components."""
     from engine.gate import filter_expert_agreement
 
     a = _c(line=10, title="x", expert_origin="correctness")
@@ -412,7 +414,7 @@ def test_expert_agreement_chain_does_not_carry_a_finding_over_threshold():
     out = filter_expert_agreement([a, b, c], min_experts=2)
 
     assert a not in out
-    assert out == [b]
+    assert out == [b, c]
 
 
 def test_apply_gate_max_comments_keeps_blockers_first():
@@ -587,7 +589,26 @@ def test_missing_title_findings_do_not_collapse_or_forge_agreement():
     # Control: a genuine shared real title at distant lines agrees.
     e = _c(line=10, title="same bug", expert_origin="correctness")
     f = _c(line=200, title="Same Bug", expert_origin="security")
-    assert filter_expert_agreement([e, f], min_experts=2) == [e]
+    assert filter_expert_agreement([e, f], min_experts=2) == [e, f]
+
+
+def test_changed_right_lines_respects_hunk_new_side_count_448():
+    """Regression #448: trust only added lines inside the hunk's declared
+    new-side range; overrunning lines are not authorized, count 0 means
+    none, line 0 is malformed, and omitted count defaults to 1."""
+    assert changed_right_lines("@@ -1,1 +10,1 @@\n+one\n+two\n+three\n") == {10}
+    assert changed_right_lines("@@ -1,1 +10,0 @@\n+one\n") == set()
+    assert changed_right_lines("@@ -1,1 +0,1 @@\n+one\n") == set()
+    assert changed_right_lines("@@ -1,1 +1 @@\n+one\n+two\n") == {1}
+    # Context and additions consume the new-side count; deletions do not.
+    assert changed_right_lines("@@ -1,1 +5,1 @@\n-old\n+new\n+extra\n") == {5}
+    assert changed_right_lines("@@ -1,2 +5,2 @@\n-old\n ctx\n+new\n+extra\n") == {6}
+
+
+def test_changed_right_lines_combined_respects_new_side_count_448():
+    assert changed_right_lines("@@@ -1,1 -1,1 +10,1 @@@\n++one\n++two\n") == {10}
+    assert changed_right_lines("@@@ -1,1 -1,1 +10,0 @@@\n++one\n") == set()
+    assert changed_right_lines("@@@ -1,1 -1,1 +0,1 @@@\n++one\n") == set()
 
 
 def test_changed_right_lines_huge_hunk_start_fails_closed():
@@ -599,6 +620,51 @@ def test_changed_right_lines_huge_hunk_start_fails_closed():
     assert changed_right_lines("@@@ -1,1 -1,1 +" + "9" * 5000 + " @@@\n++x\n") == set()
     # Control: a normal header still parses.
     assert changed_right_lines("@@ -1,1 +1 @@\n+x\n") == {1}
+
+
+def test_expert_agreement_does_not_suppress_passing_version_407():
+    """Regression #407: an agreed finding must not vanish because the
+    highest-confidence agreeing version is the one the gate rejects
+    (per-category threshold or nit suppression)."""
+    from engine.gate import filter_expert_agreement
+
+    correctness = _c(
+        line=12,
+        severity="minor",
+        category="correctness",
+        confidence=0.90,
+        title="same bug",
+        expert_origin="correctness",
+    )
+    security = _c(
+        line=12,
+        severity="minor",
+        category="security",
+        confidence=0.99,
+        title="same bug",
+        expert_origin="security",
+    )
+    agreed = filter_expert_agreement([correctness, security], min_experts=2)
+    assert agreed == [correctness, security]
+    gated = apply_gate(
+        agreed,
+        min_confidence=0.7,
+        allow_nits=False,
+        category_thresholds={"security": 1.0},
+    )
+    assert gated == [correctness]
+
+    nit_version = _c(
+        line=12,
+        severity="nit",
+        category="security",
+        confidence=0.99,
+        title="same bug",
+        expert_origin="security",
+    )
+    agreed = filter_expert_agreement([correctness, nit_version], min_experts=2)
+    gated = apply_gate(agreed, min_confidence=0.7, allow_nits=False)
+    assert gated == [correctness]
 
 
 def test_dedupe_keeps_a_blocker_near_a_more_confident_minor():
@@ -694,7 +760,7 @@ def test_dedupe_and_agreement_match_naive_reference_on_random_inputs():
             c for c in attr if len({o.expert_origin for o in attr if agrees(c, o)}) >= 2
         ]
         naive += [c for c in cs if not c.expert_origin]
-        assert filter_expert_agreement(cs, min_experts=2) == dedupe(naive)
+        assert filter_expert_agreement(cs, min_experts=2) == naive
 
 
 def test_dedupe_large_input_completes_quickly():
@@ -883,6 +949,48 @@ def test_apply_gate_survives_a_malformed_comment():
 # --- a confidence too large for a float (#1294 follow-up) -------------------
 
 
+def test_added_line_filter_normalizes_equivalent_path_spellings_403():
+    """Regression #403: comments naming a changed file with equivalent
+    POSIX spellings ('./src/a.py', 'src//a.py', 'src/./a.py') were
+    rejected file_not_changed because lookup used the raw string while
+    only the absolute/'..' guards used PurePosixPath. Resolved paths are
+    normalized onto the changed file's key; unsafe spellings stay
+    invalid_path and unchanged files still fail lookup."""
+    patch = "@@ -0,0 +10 @@\n+x\n"
+    files = [{"filename": "src/a.py", "patch": patch}]
+    comments = [
+        _c(path="./src/a.py", line=10, title="dot prefix"),
+        _c(path="src//a.py", line=10, title="double slash"),
+        _c(path="src/./a.py", line=10, title="dot segment"),
+    ]
+    kept, rejected = filter_added_line_comments(comments, files)
+    assert [c.title for c in kept] == ["dot prefix", "double slash", "dot segment"]
+    assert [c.path for c in kept] == ["src/a.py"] * 3
+    assert rejected == []
+
+    # Unsafe / unchanged spellings stay rejected.
+    bad = [
+        _c(path="/src/a.py", line=10, title="abs"),
+        _c(path="./../a.py", line=10, title="escape"),
+        _c(path="./src/b.py", line=10, title="unchanged"),
+    ]
+    kept, rejected = filter_added_line_comments(bad, files)
+    assert kept == []
+    assert [(r["title"], r["reason"]) for r in rejected] == [
+        ("abs", "invalid_path"),
+        ("escape", "invalid_path"),
+        ("unchanged", "file_not_changed"),
+    ]
+
+    # A changed-file key that itself is spelled redundantly still matches
+    # exact and normalized spellings (keys normalized alongside lookup).
+    files_odd = [{"filename": "./src/a.py", "patch": patch}]
+    kept, rejected = filter_added_line_comments(
+        [_c(path="src/a.py", line=10, title="reverse")], files_odd
+    )
+    assert [c.path for c in kept] == ["./src/a.py"] and rejected == []
+
+
 def test_a_huge_int_confidence_is_dropped_not_raised():
     """math.isfinite raises OverflowError on 10**400, so the guard converts first."""
     junk = Comment("db.py", 10, "minor", "security", "sql injection", "body", 10**400)
@@ -930,6 +1038,19 @@ def test_dedupe_collapses_titles_differing_only_in_internal_whitespace():
     assert len(out) == 1
 
 
+def test_passes_gate_raised_category_threshold_rejects_432():
+    """Regression #432: passes_gate's category_thresholds parameter had no
+    direct coverage. A raised per-category bar must reject a finding that
+    clears the global floor (independent of #338's lowered-threshold
+    semantics)."""
+    finding = _c(category="correctness", confidence=0.8)
+    assert passes_gate(finding, 0.7, False) is True
+    assert (
+        passes_gate(finding, 0.7, False, category_thresholds={"correctness": 0.99})
+        is False
+    )
+
+
 def test_expert_agreement_matches_titles_differing_in_internal_whitespace():
     """Regression #2111: filter_expert_agreement's by_title and lookup
     must normalize titles the same way as the rest of the pipeline."""
@@ -957,7 +1078,7 @@ def test_expert_agreement_matches_titles_differing_in_internal_whitespace():
         expert_origin="e2",
     )
     out = filter_expert_agreement([a, b], min_experts=2)
-    assert len(out) == 1
+    assert len(out) == 2
 
 
 def test_path_skipped_uses_combined_matcher_774(monkeypatch):

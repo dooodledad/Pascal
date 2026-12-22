@@ -113,6 +113,8 @@ def main(argv: list[str] | None = None) -> int:
         help="ledger path (default: $REVIEW_DELIVERY_DB or data/delivery.sqlite3)",
     )
     args = parser.parse_args(argv)
+    if args.db is not None and not args.db.strip():
+        parser.error("--db must not be empty")
     if args.min_occurrences < 1:
         parser.error("--min-occurrences must be >= 1")
     if args.limit < 1:

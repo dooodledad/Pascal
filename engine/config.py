@@ -22,6 +22,27 @@ from urllib.parse import urlsplit
 from .providers import normalize_base_url
 from .safe_repr import bounded_repr
 
+_STRICT_DECIMAL_RE = re.compile(
+    r"^-?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE]-?[0-9]+)?\Z"
+)
+_STRICT_INT_RE = re.compile(r"^-?[0-9]+\Z")
+
+
+def is_strict_decimal(raw: object) -> bool:
+    """True when raw is a plain ASCII decimal spelling (#1278).
+
+    Accepts an optional leading "-", ASCII digits with an optional
+    decimal point, and an optional exponent (no "+" sign). Rejects
+    underscores, surrounding whitespace, "+", and non-ASCII digits, so
+    the enforced value matches what an operator reads in .env/query
+    strings."""
+    return isinstance(raw, str) and bool(_STRICT_DECIMAL_RE.match(raw))
+
+
+def is_strict_int(raw: object) -> bool:
+    """True when raw is a plain ASCII integer spelling (#1278)."""
+    return isinstance(raw, str) and bool(_STRICT_INT_RE.match(raw))
+
 
 class _ObjectPairs(list):
     """Marker list for ``json.loads(object_pairs_hook=...)`` pairs.
@@ -182,6 +203,9 @@ class RouteSpec(NamedTuple):
 # defined to optimize over.
 ROUTES: list[RouteSpec] = [
     # RouteSpec(provider, base_url, model(s), key_env, allowed_providers=())
+    # NOTE: the nous and nvidia entries below are disabled — their keys are
+    # NOT active provider keys; do not advertise them as usable in docs
+    # (.env.example / README) until the RouteSpec is re-enabled (#466).
     # RouteSpec(
     #     "nous",
     #     "https://inference-api.nousresearch.com/v1",
@@ -1051,7 +1075,8 @@ class Settings:
                 if not finite or not 0.0 <= thresh <= 1.0:
                     raise ValueError(
                         f"category_thresholds[{bounded_repr(cat)}] must be a finite "
-                        f"number in [0, 1], got {thresh!r}"
+                        f"number in [0, 1], got "
+                        f"{bounded_repr(thresh, limit=40, fallback='<unrepresentable value>')}"
                     )
                 try:
                     key = str(cat).strip().lower()

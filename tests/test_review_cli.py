@@ -319,6 +319,9 @@ def test_fetch_diff_builds_expected_git_args():
             "--no-ext-diff",
             "--no-textconv",
             "--no-relative",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             "HEAD",
         ],
         [
@@ -328,6 +331,9 @@ def test_fetch_diff_builds_expected_git_args():
             "--no-ext-diff",
             "--no-textconv",
             "--no-relative",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             "--staged",
         ],
         [
@@ -337,9 +343,45 @@ def test_fetch_diff_builds_expected_git_args():
             "--no-ext-diff",
             "--no-textconv",
             "--no-relative",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             "main...HEAD",
         ],
     ]
+
+
+def test_fetch_diff_rejects_leading_dash_base_570():
+    """Regression #570: a base starting with '-' would be parsed by git
+    as an option (e.g. --base=--output=FILE diverts the diff to a file
+    and the CLI reports 'No changes to review.' exit 0). fetch_diff must
+    refuse it before spawning git."""
+    calls = []
+
+    def runner(args, **kwargs):
+        calls.append(args)
+        return _FakeResult(stdout=SAMPLE_DIFF)
+
+    with pytest.raises(RuntimeError, match="must not start with"):
+        cli.fetch_diff(base="--output=pwned", runner=runner)
+    assert calls == []
+
+
+def test_main_rejects_leading_dash_base_570(monkeypatch, capsys):
+    """Regression #570 twin: the CLI rejects a leading-dash --base with
+    a clean parser error instead of running git diff."""
+    import subprocess as _sp
+
+    def _run_should_not_happen(*args, **kwargs):
+        raise AssertionError("git must not be invoked for a leading-dash base")
+
+    monkeypatch.setattr(_sp, "run", _run_should_not_happen)
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--base=--output=pwned"])
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "--base" in err
+    assert "must not start with" in err
 
 
 def test_fetch_diff_unborn_head_diffs_against_empty_tree():
@@ -368,6 +410,9 @@ def test_fetch_diff_unborn_head_diffs_against_empty_tree():
             "--no-ext-diff",
             "--no-textconv",
             "--no-relative",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             cli._EMPTY_TREE_HASH,
         ],
     ]
@@ -395,6 +440,9 @@ def test_fetch_diff_unborn_head_uses_sha256_empty_tree_from_probe():
         "--no-ext-diff",
         "--no-textconv",
         "--no-relative",
+        "--no-color",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
         sha256_empty,
     ]
 
@@ -419,6 +467,9 @@ def test_fetch_diff_unborn_head_probe_failure_falls_back_to_sha1():
         "--no-ext-diff",
         "--no-textconv",
         "--no-relative",
+        "--no-color",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
         cli._EMPTY_TREE_HASH,
     ]
 
@@ -464,6 +515,9 @@ def test_fetch_diff_existing_head_keeps_default_surface():
             "--no-ext-diff",
             "--no-textconv",
             "--no-relative",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             "HEAD",
         ],
     ]
@@ -784,8 +838,16 @@ def test_main_fix_applies_suggestions_and_rereviews(monkeypatch, tmp_path, capsy
 
 
 def test_main_fix_respects_iteration_cap(monkeypatch, tmp_path, capsys):
+    # Each round must change the line: a repeat of the already-applied
+    # value is a no-op the loop skips (#572).
+    suggestions = iter(["v1", "v2", "v3"])
+
     def always_fixable():
-        return [_comment(path="src/a.py", line=1, title="again", suggestion="v")]
+        return [
+            _comment(
+                path="src/a.py", line=1, title="again", suggestion=next(suggestions)
+            )
+        ]
 
     calls = _fix_main_setup(
         monkeypatch, tmp_path, [always_fixable(), always_fixable(), always_fixable()]
@@ -825,6 +887,39 @@ def test_apply_suggestions_dedupes_same_path_line_by_confidence_646(tmp_path):
         assert len(applied) == 1
         assert (applied[0]["path"], applied[0]["line"]) == ("a.py", 1)
         assert (tmp_path / "a.py").read_text() == "HIGH\ny = 2\n"
+
+
+def test_apply_suggestions_skips_noop_suggestion_572(tmp_path, monkeypatch):
+    """Regression #572: a suggestion identical to the line it replaces
+    (after indent adjustment) is a no-op — not reported as applied, file
+    not rewritten, and it must not consume the per-iteration cap."""
+    a = tmp_path / "a.py"
+    a.write_text("x = 1\ny = 2\n")
+    echo = _comment(path="a.py", line=1, title="echo", suggestion="x = 1")
+    assert cli.apply_suggestions([echo], tmp_path, allowed_paths={"a.py"}) == []
+    assert a.read_text() == "x = 1\ny = 2\n"
+
+    # Indent-adjusted equality is a no-op too (multi-line file so the
+    # write path would otherwise be exercised).
+    b = tmp_path / "b.py"
+    b.write_text("def f():\n    x = 1\n")
+    indented = _comment(path="b.py", line=2, title="indent", suggestion="x = 1")
+    assert cli.apply_suggestions([indented], tmp_path, allowed_paths={"b.py"}) == []
+    assert b.read_text() == "def f():\n    x = 1\n"
+
+    # A no-op does not spend the cap: with cap=1 the real edit still applies.
+    monkeypatch.setattr(cli, "MAX_FIX_SUGGESTIONS_PER_ITERATION", 1)
+    c = tmp_path / "c.py"
+    c.write_text("keep = 1\nchange = 0\n")
+    noop = _comment(
+        path="c.py", line=1, title="noop", suggestion="keep = 1", confidence=0.99
+    )
+    real = _comment(
+        path="c.py", line=2, title="real", suggestion="change = 2", confidence=0.71
+    )
+    applied = cli.apply_suggestions([noop, real], tmp_path, allowed_paths={"c.py"})
+    assert [(x["path"], x["line"]) for x in applied] == [("c.py", 2)]
+    assert c.read_text() == "keep = 1\nchange = 2\n"
 
 
 def test_apply_suggestions_never_writes_outside_reviewed_diff():
@@ -1799,6 +1894,40 @@ def test_apply_suggestions_surfaces_non_enametoolong_oserror(tmp_path, monkeypat
     assert (tmp_path / "a.py").read_text() == "old line\n"
 
 
+def test_fetch_diff_rejects_empty_base_420():
+    """Regression #420: fetch_diff(base='') must not silently diff HEAD."""
+    with pytest.raises(ValueError, match="base must not be empty"):
+        cli.fetch_diff(base="")
+    with pytest.raises(ValueError, match="base must not be empty"):
+        cli.fetch_diff(base="   ")
+
+
+def test_main_rejects_empty_base_flag_420(monkeypatch, capsys):
+    calls = []
+
+    def fetch_diff(**kwargs):
+        calls.append(kwargs)
+        return ""
+
+    monkeypatch.setattr(cli, "fetch_diff", fetch_diff)
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["--base", ""])
+    assert excinfo.value.code == 2
+    assert "--base requires a non-empty ref" in capsys.readouterr().err
+    assert calls == []
+
+
+@pytest.mark.parametrize("command", ["", "   "])
+def test_main_rejects_blank_check_command_with_fix_420(monkeypatch, capsys, command):
+    captured = []
+    monkeypatch.setattr(cli, "_run_fix_loop", lambda args: captured.append(args) or 0)
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["--fix", "--check-command", command])
+    assert excinfo.value.code == 2
+    assert "--check-command must not be empty" in capsys.readouterr().err
+    assert captured == []
+
+
 @pytest.mark.parametrize(
     "override,expected", [(None, PROMPT_VERSION), ("", PROMPT_VERSION), ("v6", "v6")]
 )
@@ -2412,3 +2541,37 @@ def test_apply_suggestions_skips_whitespace_only_suggestion_2625(tmp_path):
     assert len(applied) == 1
     assert applied[0]["line"] == 2
     assert (tmp_path / "a.py").read_text(encoding="utf-8") == "x = 1\n    y = 3\n"
+
+
+@pytest.mark.parametrize(
+    "config_key,config_value",
+    [
+        ("color.ui", "always"),
+        ("diff.mnemonicPrefix", "true"),
+        ("diff.external", os.path.abspath(__file__)),  # any executable: would emit junk
+    ],
+)
+def test_fetch_diff_pins_format_against_hostile_gitconfig(
+    tmp_path, config_key, config_value
+):
+    """Regression #556: local gitconfig color.ui=always / diff.external /
+    diff.mnemonicPrefix mangled `git diff` output (false-clean exit 0 or
+    w/ paths) because fetch_diff pinned no format flags."""
+
+    def git(*args):
+        subprocess.run(
+            ["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True
+        )
+
+    git("init", "-q")
+    git("config", "user.email", "t@example.com")
+    git("config", "user.name", "T")
+    (tmp_path / "a.py").write_text("x = 1\n")
+    git("add", "a.py")
+    git("commit", "-qm", "init")
+    (tmp_path / "a.py").write_text("x = 2\n")
+    git("config", config_key, config_value)
+    diff = cli.fetch_diff(cwd=str(tmp_path))
+    files = cli.parse_unified_diff(diff)
+    assert [f["filename"] for f in files] == ["a.py"]
+    assert "\x1b[" not in diff

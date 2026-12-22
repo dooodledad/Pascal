@@ -19,6 +19,7 @@ from urllib.parse import unquote
 
 from engine.config import KNOWN_PASS_MODES
 from engine.safe_repr import bounded_repr
+from .finding_text import parse_finding_header
 
 logger = logging.getLogger(__name__)
 
@@ -82,25 +83,28 @@ KNOWN_REPOS_SQL = (
 
 
 def _to_float(value) -> float:
-    """float() that maps OverflowError to ValueError (#608).
+    """float() that maps OverflowError/TypeError to ValueError (#608/#267).
 
     `float(10**400)` raises OverflowError, not ValueError — and
     `math.isfinite(10**400)` does too. Every timestamp/duration
     parameter in the store funnels through here so a huge int
     surfaces as the documented ValueError like prune_retention
-    already did (#477). Non-numeric types raise TypeError from
-    float() itself, unchanged; ``bool`` is the exception — an int
-    subclass that every numeric guard in this module rejects with
-    ValueError (the store-wide contract callers already handle for
-    ``now=``/``received_at=``), never silently coerced to 0.0/1.0."""
-    if isinstance(value, bool):
+    already did (#477). Bools and non-(int, float) types (strings,
+    Decimal, containers) are refused with ValueError instead of being
+    silently coerced to 1.0/0.0 or leaking raw TypeError (#267)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         # #1460: bool is an int subclass; accepting True as 1.0 made
         # born-expired leases (lease_until=1801) and epoch-1.0 rows.
-        raise ValueError("value must be a finite number, not a bool")
+        raise ValueError(f"value must be a finite number: {value!r}")
     try:
         return float(value)
     except OverflowError as exc:
-        raise ValueError(f"value must be finite: {value!r}") from exc
+        # #1489: bound the formatted value — repr(10**5000) itself raises
+        # the 4300-digit ValueError, masking this documented message.
+        raise ValueError(
+            f"value must be finite: "
+            f"{bounded_repr(value, limit=40, fallback='<unrepresentable value>')}"
+        ) from exc
 
 
 def _command_now(now, label: str = "now") -> float:
@@ -310,6 +314,16 @@ def _finite_json_float(text: str) -> float:
     return value
 
 
+def _reject_json_constant(token: str):
+    """Reject Python's non-standard NaN/Infinity/-Infinity constants (#1392).
+
+    json.loads accepts them by default; a legacy result_json carrying one
+    would round-trip out of recent_jobs as bare Infinity/NaN, which strict
+    JSON parsers (the dashboard's JSON.parse) reject. Raising ValueError
+    routes the row through the tolerant reader's corrupt sentinel."""
+    raise ValueError(f"non-standard JSON constant {token!r}")
+
+
 def _loads_result_json(raw):
     """Tolerant parse of persisted review_results.result_json (#1246).
 
@@ -324,7 +338,11 @@ def _loads_result_json(raw):
     _resume's #1076 guard, which terminal-blocks the corrupt row
     instead of burning every attempt re-reading it. Never raises."""
     try:
-        return json.loads(raw, parse_float=_finite_json_float)
+        return json.loads(
+            raw,
+            parse_float=_finite_json_float,
+            parse_constant=_reject_json_constant,
+        )
     except (TypeError, ValueError, RecursionError):
         return None
 
@@ -777,6 +795,48 @@ def _older_claim_row(queued_row, expired_row):
     if (expired_row[9], expired_row[0]) < (queued_row[9], queued_row[0]):
         return expired_row
     return queued_row
+
+
+# Writers retry BEGIN IMMEDIATE on 'database is locked' for this long
+# (#1483): busy_timeout=10000 alone left a hard cliff at 10s whenever a
+# long holder (e.g. a backlog prune) exceeded it.
+_WRITE_LOCK_RETRY_TOTAL_S = 60.0
+_WRITE_LOCK_BACKOFF_S = (0.05, 0.1, 0.2, 0.4, 0.8, 1.0)
+
+
+def _begin_write(
+    conn: sqlite3.Connection,
+    *,
+    total_s: float | None = None,
+    clock=time.monotonic,
+    sleep=time.sleep,
+) -> None:
+    """Acquire a write transaction, retrying 'database is locked' (#1483).
+
+    A failed BEGIN IMMEDIATE leaves no transaction open, so retrying it
+    after a bounded backoff is safe. Retries until ``total_s`` (default
+    ``_WRITE_LOCK_RETRY_TOTAL_S``) has elapsed, then re-raises the
+    original OperationalError. Non-lock errors propagate immediately.
+    """
+    budget = _WRITE_LOCK_RETRY_TOTAL_S if total_s is None else float(total_s)
+    deadline = clock() + budget
+    attempt = 0
+    while True:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            return
+        except sqlite3.OperationalError as exc:
+            message = str(exc).lower()
+            if "locked" not in message and "busy" not in message:
+                raise
+            if clock() >= deadline:
+                raise
+            delay = _WRITE_LOCK_BACKOFF_S[min(attempt, len(_WRITE_LOCK_BACKOFF_S) - 1)]
+            # Clamp the sleep to the remaining budget so the total wait
+            # never overshoots the documented bounded window (Pascal
+            # review): the next attempt then sees clock() >= deadline.
+            sleep(min(delay, max(0.0, deadline - clock())))
+            attempt += 1
 
 
 def _set_wal_mode(conn: sqlite3.Connection, *, timeout_s: float = 10.0) -> None:
@@ -2353,7 +2413,7 @@ class DeliveryStore:
         head_sha: str,
         installation_id: int,
         prompt_version: str,
-    ) -> None:
+    ) -> tuple[str, str]:
         if (
             not isinstance(delivery_id, str)
             or not delivery_id
@@ -2391,6 +2451,10 @@ class DeliveryStore:
             or len(prompt_version) > 64
         ):
             raise ValueError("invalid prompt version")
+        # #736: hex SHAs and repo names are case-insensitive, but the
+        # unique key and lookups are bytewise — normalize fresh writes
+        # so the same head cannot create a twin job.
+        return repo.lower(), head_sha.lower()
 
     def enqueue_review(
         self,
@@ -2439,7 +2503,7 @@ class DeliveryStore:
             raise ValueError("spawn must be a bool")
         if spawn and explicit_retry:
             raise ValueError("spawn and explicit_retry are mutually exclusive")
-        self._validate(
+        repo, head_sha = self._validate(
             delivery_id,
             payload_sha256,
             repo,
@@ -2467,7 +2531,7 @@ class DeliveryStore:
             row_clock = ramp_origin
         conn = self._connect()
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            _begin_write(conn)
             # #2101: the sweep, and a redelivery carrying the SAME head,
             # may resurrect a job whose block was transient; a
             # redelivery of a different head always supersedes the old
@@ -2825,13 +2889,20 @@ class DeliveryStore:
                         explicit_retry or allow_draft
                     ):
                         settled_rows = conn.execute(
-                            "SELECT attempt_id, details_json FROM spend_attempts "
+                            "SELECT attempt_id, actual_usd, details_json "
+                            "FROM spend_attempts "
                             "WHERE job_id = ? AND state = 'settled'",
                             (job_id,),
                         ).fetchall()
-                        for settled_id, settled_json in settled_rows:
+                        for settled_id, actual_usd, settled_json in settled_rows:
                             sdetails = _loads_spend_details(settled_json)
-                            if sdetails.get("attestation_valid") is True:
+                            # A verified answer is replayed only when asking
+                            # again would cost money: a $0 one may be why the
+                            # job blocked (an advert instead of JSON).
+                            if (
+                                sdetails.get("attestation_valid") is True
+                                and _finite_money_text(actual_usd) != 0
+                            ):
                                 continue
                             if sdetails.get("resurrection_superseded") is True:
                                 continue
@@ -2919,7 +2990,7 @@ class DeliveryStore:
                 # must be one atomic write transaction, or a concurrent
                 # resurrection + reserve_attempt can slip between them and
                 # have its fresh in-flight row settled at zero.
-                conn.execute("BEGIN IMMEDIATE")
+                _begin_write(conn)
                 live = conn.execute(
                     "SELECT state FROM review_jobs WHERE job_id = ?",
                     (dead.job_id,),
@@ -3013,7 +3084,7 @@ class DeliveryStore:
         rather than holding back a head whose attempts are all
         provably-not-sent history (#2224).
         """
-        self._validate_command(repo, number, require_number=True)
+        repo = self._validate_command(repo, number, require_number=True)
         if not isinstance(head_sha, str) or not _SHA_RE.fullmatch(head_sha):
             raise ValueError("head_sha must be a 40- or 64-character hex SHA")
         head_sha = head_sha.lower()
@@ -3114,7 +3185,11 @@ class DeliveryStore:
         # and roll back the dead-letter, wedging the queue.
         if dead_lettered is not None and not isinstance(dead_lettered, list):
             raise ValueError("dead_lettered must be a list or None")
-        if takeover_not_before is not None and not _is_finite(takeover_not_before):
+        if takeover_not_before is not None and (
+            isinstance(takeover_not_before, bool)
+            or not isinstance(takeover_not_before, (int, float))
+            or not _is_finite(takeover_not_before)
+        ):
             raise ValueError("takeover_not_before must be finite when given")
         current = time.time() if now is None else _to_float(now)
         if (
@@ -3131,12 +3206,19 @@ class DeliveryStore:
             # #1379: a sub-ulp lease rounds away in current + lease.
             or current + lease_seconds <= current
         ):
+            # #267: type check first — bool was silently coerced to a
+            # 1s lease and Decimal passed _is_finite then crashed on
+            # float+Decimal, mirroring renew_lease (#853).
             raise ValueError(
                 "claim time and lease must be finite; lease must be positive"
             )
         conn = self._connect()
+        # #401: collect dead-letters locally and extend the caller's list
+        # only after commit — a rolled-back scan must not report terminal
+        # dead-letters for jobs it left processing under a live lease.
+        pending_dead_letters: list[DeadLetter] = []
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            _begin_write(conn)
             # #1376: sample the clock *after* acquiring the write lock
             # (when not pinned by a caller-supplied now). A lock wait
             # longer than lease_seconds used to return an already-expired
@@ -3174,6 +3256,8 @@ class DeliveryStore:
                 row = _older_claim_row(queued_row, expired_row)
                 if row is None:
                     conn.commit()
+                    if dead_lettered is not None:
+                        dead_lettered.extend(pending_dead_letters)
                     return None
                 attempt_count = row[7]
                 if (
@@ -3224,7 +3308,7 @@ class DeliveryStore:
                         (job_state, current, row[0]),
                     )
                     if dead_lettered is not None and job_state != "complete":
-                        dead_lettered.append(
+                        pending_dead_letters.append(
                             DeadLetter(
                                 _coerce_text(row[0]),
                                 _coerce_text(row[1]),
@@ -3246,6 +3330,8 @@ class DeliveryStore:
                     (current, attempt, worker_id, token, until, row[0]),
                 )
                 conn.commit()
+                if dead_lettered is not None:
+                    dead_lettered.extend(pending_dead_letters)
                 return JobClaim(
                     _coerce_text(row[0]),
                     _coerce_text(row[1]),
@@ -3304,7 +3390,7 @@ class DeliveryStore:
             # transaction (when not pinned by a caller-supplied now). If the
             # lock wait outlasted the lease, the old pre-lock `now` would
             # commit an already-expired lease_until and still return True.
-            conn.execute("BEGIN IMMEDIATE")
+            _begin_write(conn)
             current = time.time() if requested_now is None else requested_now
             expiry = current + lease_seconds
             if not _is_finite(expiry):
@@ -3463,7 +3549,7 @@ class DeliveryStore:
         limit = _money(limit_usd)
         conn = self._connect()
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            _begin_write(conn)
             prior = conn.execute(
                 "SELECT limit_usd, status FROM spend_caps WHERE cap_id = ?", (cap_id,)
             ).fetchone()
@@ -3526,7 +3612,7 @@ class DeliveryStore:
             )
         conn = self._connect()
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            _begin_write(conn)
             prior = conn.execute(
                 "SELECT scope_sha256, status FROM benchmark_spend_experiments "
                 "WHERE experiment_id = ?",
@@ -3587,7 +3673,7 @@ class DeliveryStore:
             )
         conn = self._connect()
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            _begin_write(conn)
             row = conn.execute(
                 "SELECT status FROM spend_caps WHERE cap_id = ?", (cap_id,)
             ).fetchone()
@@ -3686,7 +3772,7 @@ class DeliveryStore:
             )
         conn = self._connect()
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            _begin_write(conn)
             if (
                 conn.execute(
                     "SELECT 1 FROM review_jobs WHERE job_id = ?", (job_id,)
@@ -3810,7 +3896,7 @@ class DeliveryStore:
         now = time.time()
         conn = self._connect()
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            _begin_write(conn)
             budget = conn.execute(
                 "SELECT limit_usd, benchmark_experiment_id FROM review_budgets "
                 "WHERE job_id = ?",
@@ -3897,6 +3983,8 @@ class DeliveryStore:
                     details = _loads_spend_details(details_json)
                     if details.get("request_fingerprint") != request_fingerprint:
                         continue
+                    if details.get("resurrection_superseded") is True:
+                        continue
                     if state == "settled":
                         conn.commit()
                         return False
@@ -3955,13 +4043,16 @@ class DeliveryStore:
                 if cap[2] != "open":
                     raise BudgetExceeded("shared spend cap is closed")
                 cap_rows = self._cap_attempt_rows(conn, cap[0])
-                if any(state == "breach" for state, _, _ in cap_rows):
-                    raise BudgetExceeded("shared spend cap has a settled overrun")
+                # #398: one job's per-attempt overrun (breach) is that
+                # job's problem — it stays blocked on its own next
+                # reserve above. For the shared cap the breach actual is
+                # simply part of what was charged, so the cap blocks only
+                # when its own limit is exhausted.
                 cap_used = sum(
                     (
                         _finite_money_text(reserved if state == "reserved" else actual)
                         for state, reserved, actual in cap_rows
-                        if state in {"reserved", "settled"}
+                        if state in {"reserved", "settled", "breach"}
                     ),
                     Decimal("0"),
                 )
@@ -4017,7 +4108,7 @@ class DeliveryStore:
         conn = self._connect()
         overrun = False
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            _begin_write(conn)
             row = conn.execute(
                 "SELECT reserved_usd, actual_usd, state, details_json FROM spend_attempts "
                 "WHERE job_id = ? AND attempt_id = ?",
@@ -4096,7 +4187,7 @@ class DeliveryStore:
             raise KeyError("unknown spend attempt")
         conn = self._connect()
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            _begin_write(conn)
             row = conn.execute(
                 "SELECT state, details_json FROM spend_attempts "
                 "WHERE job_id = ? AND attempt_id = ?",
@@ -4204,15 +4295,19 @@ class DeliveryStore:
     def release_attempt(self, job_id: str, attempt_id: str, *, proof: str) -> bool:
         """Release only after a transport-level proof the request was not sent."""
         self._ensure_writable()
-        if not isinstance(proof, str) or not proof.strip():
-            raise ValueError("proof is required before releasing a spend reservation")
+        if not isinstance(proof, str) or not proof.strip() or len(proof) > 2000:
+            # #265: cap the proof like every sibling reason field so a
+            # caller cannot bloat the ledger with megabyte marker text.
+            raise ValueError(
+                "proof is required before releasing a spend reservation "
+                "(at most 2000 characters)"
+            )
         if not isinstance(job_id, str) or not isinstance(attempt_id, str):
             raise KeyError("unknown spend attempt")
-        proof_json = json.dumps({"not_sent_proof": proof}, sort_keys=True)
         now = time.time()
         conn = self._connect()
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            _begin_write(conn)
             row = conn.execute(
                 "SELECT state, details_json FROM spend_attempts "
                 "WHERE job_id = ? AND attempt_id = ?",
@@ -4220,13 +4315,24 @@ class DeliveryStore:
             ).fetchone()
             if row is None:
                 raise KeyError("unknown spend attempt")
-            if row[0] == "not_sent" and row[1] == proof_json:
+            prior_details = _loads_spend_details(row[1])
+            if row[0] == "not_sent" and prior_details.get("not_sent_proof") == proof:
                 conn.commit()
                 return False
             if row[0] != "reserved":
                 raise SpendSettlementConflict(
                     "only an unresolved reservation can be released"
                 )
+            # #265: merge the proof into the existing details so the
+            # reserved request_fingerprint (and any response identity)
+            # survives release for audit and recovery.
+            combined_details = prior_details | {"not_sent_proof": proof}
+            proof_json = json.dumps(
+                combined_details,
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            )
             conn.execute(
                 "UPDATE spend_attempts SET actual_usd = '0', state = 'not_sent', "
                 "details_json = ?, settled_at = ? WHERE job_id = ? AND attempt_id = ?",
@@ -4327,10 +4433,10 @@ class DeliveryStore:
             "limit_usd": cap[0],
             "charged_usd": _money_text(charged),
             "reserved_usd": _money_text(reserved),
-            "blocked": (
-                any(state == "breach" for state, _, _ in rows)
-                or charged + reserved >= limit
-            ),
+            # #398: breach actuals are already in `charged`; the shared
+            # cap is blocked only when it is actually exhausted (the
+            # per-job breach block lives in reserve_attempt).
+            "blocked": charged + reserved >= limit,
             "closed": cap[1] == "closed",
         }
 
@@ -4365,7 +4471,7 @@ class DeliveryStore:
         now = time.time()
         conn = self._connect()
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            _begin_write(conn)
             if (
                 conn.execute(
                     "SELECT 1 FROM review_jobs WHERE job_id = ?", (job_id,)
@@ -4437,7 +4543,7 @@ class DeliveryStore:
         now = time.time()
         conn = self._connect()
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            _begin_write(conn)
             if (
                 conn.execute(
                     "SELECT 1 FROM review_jobs WHERE job_id = ?", (job_id,)
@@ -4506,7 +4612,7 @@ class DeliveryStore:
             raise KeyError("review result does not exist")
         conn = self._connect()
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            _begin_write(conn)
             row = conn.execute(
                 "SELECT marker, state FROM review_results WHERE job_id = ?",
                 (job_id,),
@@ -4560,7 +4666,7 @@ class DeliveryStore:
             raise KeyError("review job or result does not exist")
         conn = self._connect()
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            _begin_write(conn)
             result = conn.execute(
                 "SELECT marker, state FROM review_results WHERE job_id = ?",
                 (job_id,),
@@ -4589,8 +4695,15 @@ class DeliveryStore:
                 "updated_at = ? WHERE job_id = ? AND state = 'posting'",
                 (current, job_id),
             )
+            # #513: a server-dictated 429 deferral is not a poison-job
+            # attempt. The claim that reached this POST incremented
+            # attempt_count; refund it so repeated respected rate-limit
+            # rejections never dead-letter the ready review at
+            # max_attempts (the cap is for poison jobs, #67).
             conn.execute(
-                "UPDATE review_jobs SET lease_until = ?, updated_at = ? "
+                "UPDATE review_jobs SET lease_until = ?, updated_at = ?, "
+                "attempt_count = CASE WHEN typeof(attempt_count) = 'integer' "
+                "AND attempt_count > 0 THEN attempt_count - 1 ELSE attempt_count END "
                 "WHERE job_id = ? AND state = 'processing' AND lease_token = ?",
                 (current + retry_after_s, current, job_id, lease_token),
             )
@@ -4692,7 +4805,7 @@ class DeliveryStore:
             raise KeyError("review result does not exist")
         conn = self._connect()
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            _begin_write(conn)
             row = conn.execute(
                 "SELECT marker, state, reason FROM review_results WHERE job_id = ?",
                 (job_id,),
@@ -4743,7 +4856,7 @@ class DeliveryStore:
             raise KeyError("review result does not exist")
         conn = self._connect()
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            _begin_write(conn)
             row = conn.execute(
                 "SELECT marker, state, review_id FROM review_results WHERE job_id = ?",
                 (job_id,),
@@ -4784,7 +4897,7 @@ class DeliveryStore:
         *,
         require_number: bool = False,
         require_installation: bool = False,
-    ) -> None:
+    ) -> str:
         parts = repo.split("/") if isinstance(repo, str) else []
         if (
             len(parts) < 2
@@ -4807,6 +4920,9 @@ class DeliveryStore:
             or not 0 < installation_id <= _SQLITE_INT64_MAX
         ):
             raise ValueError("installation_id must be a positive integer")
+        # #736: repo names are case-insensitive; normalize so jobs,
+        # commands, feedback and history readers share one spelling.
+        return repo.lower()
 
     def record_command(
         self,
@@ -4822,7 +4938,7 @@ class DeliveryStore:
     ) -> str:
         """Durably queue one @pascal command for the worker to drain."""
         self._ensure_writable()
-        self._validate_command(
+        repo = self._validate_command(
             repo,
             number,
             installation_id,
@@ -5033,7 +5149,7 @@ class DeliveryStore:
             cursor = conn.execute(
                 "UPDATE pascal_commands SET processed_at = ? "
                 "WHERE command_id = ? AND processed_at IS NULL "
-                "AND (? IS NULL OR claim_token = ?) "
+                "AND ((claim_token IS NULL AND ? IS NULL) OR claim_token = ?) "
                 # #1404: an expired claim cannot mark the command processed
                 # unless it was never claimed (legacy claimless callers).
                 "AND (claimed_at IS NULL OR claimed_at > ?)",
@@ -5074,7 +5190,13 @@ class DeliveryStore:
         ``comment_feedback`` are deliberately untouched: jobs are
         the audit trail (``review_metrics``), ``posted`` results feed
         explain/feedback/previous-review tracking, and spend rows
-        back the shared caps. Returns the deleted row counts.
+        back the shared caps. One exception inside retained spend rows
+        (#481): ``details_json.response_content`` holds the raw model
+        response, needed only for same-job crash recovery/reuse, so for
+        settled/breach attempts of terminal jobs older than the window
+        the sweep rewrites ``details_json`` without it while keeping
+        every cost/attestation/fingerprint field. Returns the deleted
+        row counts.
         """
         self._ensure_writable()
         if isinstance(max_age_seconds, bool) or not isinstance(
@@ -5119,21 +5241,38 @@ class DeliveryStore:
                 "AND processed_at < ?",
                 (cutoff,),
             ).rowcount
+            # #481: scrub raw model responses from attempts that can no
+            # longer be reused (terminal job + past the window). The
+            # row itself, its costs, state and attestation fields stay
+            # for caps/audit.
+            rows = conn.execute(
+                "SELECT a.job_id, a.attempt_id, a.details_json "
+                "FROM spend_attempts a JOIN review_jobs j ON j.job_id = a.job_id "
+                "WHERE a.state IN ('settled', 'breach') "
+                "AND a.details_json LIKE '%\"response_content\"%' "
+                f"AND j.state IN ({placeholders}) "
+                "AND COALESCE(a.settled_at, j.updated_at) < ?",
+                (*_TERMINAL_JOB_STATES, cutoff),
+            ).fetchall()
+            for job_id, attempt_id, raw_details in rows:
+                details = _loads_spend_details(raw_details)
+                if "response_content" not in details:
+                    continue
+                details.pop("response_content")
+                conn.execute(
+                    "UPDATE spend_attempts SET details_json = ? "
+                    "WHERE job_id = ? AND attempt_id = ?",
+                    (_dumps_json(details), job_id, attempt_id),
+                )
             conn.commit()
         return {"webhook_deliveries": deliveries, "pascal_commands": commands}
 
-    def latest_review_comments(self, repo: str, number: int) -> list[dict]:
-        """Inline comments of the newest POSTED review result for a PR.
-
-        Mirrors previous_review_result (#79): dry-run/blocked results
-        were never delivered, so explaining or polling reactions
-        against them would shadow the last review users actually saw
-        (#91).
-        """
-        self._validate_command(repo, number, require_number=True)
+    def _latest_posted_review_row(self, repo: str, number: int):
+        """(result_json, created_at) of the newest POSTED review result."""
+        repo = self._validate_command(repo, number, require_number=True)
         with closing(self._connect()) as conn:
-            row = conn.execute(
-                "SELECT r.result_json FROM review_results r "
+            return conn.execute(
+                "SELECT r.result_json, r.created_at FROM review_results r "
                 "JOIN review_jobs j ON j.job_id = r.job_id "
                 "WHERE j.repo = ? AND j.number = ? AND r.state = 'posted' "
                 # #400: posted rows order by updated_at (the posting
@@ -5146,6 +5285,16 @@ class DeliveryStore:
                 "ORDER BY r.updated_at DESC, r.created_at DESC LIMIT 1",
                 (repo, number),
             ).fetchone()
+
+    def latest_review_comments(self, repo: str, number: int) -> list[dict]:
+        """Inline comments of the newest POSTED review result for a PR.
+
+        Mirrors previous_review_result (#79): dry-run/blocked results
+        were never delivered, so explaining or polling reactions
+        against them would shadow the last review users actually saw
+        (#91).
+        """
+        row = self._latest_posted_review_row(repo, number)
         if row is None:
             return []
         result = _loads_result_json(row[0])
@@ -5153,6 +5302,25 @@ class DeliveryStore:
         if not isinstance(comments, list):
             return []
         return [c for c in comments if isinstance(c, dict)]
+
+    def latest_review_posted_at(self, repo: str, number: int) -> float | None:
+        """created_at of the newest POSTED review result (#369).
+
+        Anchors the reaction-feedback poll's ``since`` filter to the
+        review whose findings latest_review_comments returns; None when
+        there is no valid posted result.
+        """
+        row = self._latest_posted_review_row(repo, number)
+        if row is None:
+            return None
+        created_at = row[1]
+        if (
+            isinstance(created_at, bool)
+            or not isinstance(created_at, (int, float))
+            or not math.isfinite(created_at)
+        ):
+            return None
+        return created_at
 
     def known_repos(self) -> list[tuple[str, int]]:
         """Distinct (repo, installation_id) pairs ever delivered (#1772).
@@ -5327,7 +5495,7 @@ class DeliveryStore:
         used to bind silently (SQLite maps True to PR #1) or raise a raw
         OverflowError instead of the store's ValueError contract.
         """
-        self._validate_command(repo, number, require_number=True)
+        repo = self._validate_command(repo, number, require_number=True)
         if not isinstance(head_sha, str) or not _SHA_RE.fullmatch(head_sha):
             raise ValueError("head_sha must be a full SHA")
         head_sha = head_sha.lower()
@@ -5361,7 +5529,7 @@ class DeliveryStore:
 
     def recent_posted_numbers(self, repo: str, *, limit: int) -> list[int]:
         """PR numbers of the repo's newest posted reviews (#1236)."""
-        self._validate_command(repo)
+        repo = self._validate_command(repo)
         if (
             isinstance(limit, bool)
             or not isinstance(limit, int)
@@ -5441,7 +5609,7 @@ class DeliveryStore:
         phantom "addressed" findings for reviews nobody saw (#79) —
         and would shadow the last review that actually posted.
         """
-        self._validate_command(repo, number, require_number=True)
+        repo = self._validate_command(repo, number, require_number=True)
         if not isinstance(exclude_head_sha, str) or not _SHA_RE.fullmatch(
             exclude_head_sha
         ):
@@ -5489,7 +5657,7 @@ class DeliveryStore:
         just per GitHub comment.
         """
         self._ensure_writable()
-        self._validate_command(repo, number, require_number=True)
+        repo = self._validate_command(repo, number, require_number=True)
         if not isinstance(sentiment, str) or sentiment not in {
             "positive",
             "negative",
@@ -5741,12 +5909,7 @@ class DeliveryStore:
         if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
             raise ValueError("limit must be a positive integer")
         if repo is not None:
-            self._validate_command(repo)
-        title_re = re.compile(
-            r"^\*\*\[(blocker|major|minor|nit)/[^\]]*\][^\S\n]*"
-            r"((?:(?!\n\s*\n).)*?)\*\*[^\S\n]*(?=\n|\Z)",
-            re.DOTALL,
-        )
+            repo = self._validate_command(repo)
         with closing(self._connect()) as conn:
             rows = conn.execute(
                 "SELECT j.repo, j.job_id, j.created_at, r.result_json "
@@ -5791,12 +5954,10 @@ class DeliveryStore:
                 # category is unrecoverable for the reader — that half
                 # is fixed at the emitter (#991/#212): build_inline_comments
                 # strips ] from the category it writes.
-                match = title_re.match(body)
-                if match is None:
+                header = parse_finding_header(body)
+                if header is None:
                     continue
-                severity, title = match.group(1), match.group(2).strip()
-                if not title:
-                    continue
+                severity, title = header
                 normalized = " ".join(title.lower().split())
                 key = (repo_name, path, normalized)
                 cluster = clusters.setdefault(
@@ -5984,6 +6145,7 @@ class DeliveryStore:
             comments_count = 0
             verify_failed = False
             verify_skipped = False
+            recorded_pass_mode = None
             raw_result_json = _coerce_text(row[10])
             if raw_result_json:
                 result = _loads_result_json(raw_result_json)
@@ -5995,6 +6157,10 @@ class DeliveryStore:
                     verify_failed = bool(result.get("verify_failed"))
                     # #1775: sibling of #1677's verify_failed surfacing.
                     verify_skipped = bool(result.get("verify_skipped"))
+                    # #445: the worker records the executed pass mode in
+                    # the result; the job column may only hold the
+                    # enqueue sentinel ("single") on legacy/shared rows.
+                    recorded_pass_mode = result.get("pass_mode")
                 if isinstance(raw, list):
                     parsed = [c for c in raw if isinstance(c, dict)]
                     total = len(parsed)
@@ -6011,7 +6177,12 @@ class DeliveryStore:
                     "head_sha": _coerce_text(row[3]),
                     "state": _coerce_text(row[4]),
                     "prompt_version": _coerce_text(row[5]),
-                    "pass_mode": _coerce_text(row[6]),
+                    "pass_mode": (
+                        recorded_pass_mode
+                        if isinstance(recorded_pass_mode, str)
+                        and recorded_pass_mode in KNOWN_PASS_MODES
+                        else _coerce_text(row[6])
+                    ),
                     "attempt_count": _json_number(row[7]),
                     "created_at": _json_number(row[8]),
                     "updated_at": _json_number(row[9]),
@@ -6034,7 +6205,7 @@ class DeliveryStore:
         signal first. Rows without a finding identity (recorded before
         #18) never enter the prompt.
         """
-        self._validate_command(repo)
+        repo = self._validate_command(repo)
         if (
             isinstance(min_total, bool)
             or not isinstance(min_total, int)

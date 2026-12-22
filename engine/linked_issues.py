@@ -18,11 +18,10 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 import time
 from bisect import bisect_right
-from concurrent.futures import ThreadPoolExecutor
-from concurrent.futures import TimeoutError as FuturesTimeoutError
-from concurrent.futures import as_completed
+from collections import deque
 
 from .prompt import _utf8_len, _utf8_prefix
 
@@ -41,9 +40,10 @@ _FETCH_DEADLINE_S = 15.0
 
 _KEYWORD_RE = re.compile(
     # GitHub's full closing-keyword list (close/closed, fix/fixed,
-    # resolve/resolved) plus refs/references — singular and past-tense
-    # forms link issues on GitHub too, so they count here.
-    r"\b(?:clos(?:e|es|ed)|fix(?:es|ed)?|resolv(?:e|es|ed)|refs|references)\b",
+    # resolve/resolved) plus ref/refs/reference/references/referenced —
+    # singular and past-tense forms link issues on GitHub too, so they
+    # count here (#297).
+    r"\b(?:clos(?:e|es|ed)|fix(?:es|ed)?|resolv(?:e|es|ed)|ref(?:s|erenc(?:e|es|ed))?)\b",
     re.IGNORECASE,
 )
 # Same-line only: horizontal Unicode whitespace (not \s) so a bare #N
@@ -54,12 +54,13 @@ _KEYWORD_RE = re.compile(
 # a line boundary (\r, \n, \v, \f, \x1c-\x1e, \x85, U+2028, U+2029)
 # so "Closes #1<sep>#2" keeps the same-line-only invariant for all
 # separators splitlines() recognizes (#1417 Pascal review).
-# Separators between numbers: an optional comma, optional `and`, or
-# `, and` (Oxford comma, #231) — plus the plain whitespace continuation
-# `#12 #34`.
+# Separators (#231, #297): plain whitespace, comma, semicolon, ampersand,
+# `and`, and the `, and` (Oxford comma) form; a keyword may also be
+# followed by an optional ':' ('Closes: #12').
 _HWS = r"[^\S\r\n\u2028\u2029\x0b\x0c\x1c-\x1e\x85]"
 _NUMBER_LIST_RE = re.compile(
-    rf"(?:{_HWS}*#(\d+){_HWS}*(?:,(?:{_HWS}*\band\b)?|\band\b)?)+", re.IGNORECASE
+    rf"(?:{_HWS}*(?:[,;&]{_HWS}*(?:and\b)?|\band\b)?{_HWS}*#(\d+))+",
+    re.IGNORECASE,
 )
 
 # Markdown code constructs (#1039): a keyword+#N inside a code span,
@@ -510,7 +511,10 @@ def parse_linked_issue_numbers(text: str) -> list[int]:
     numbers: list[int] = []
     seen: set[int] = set()
     for keyword in _KEYWORD_RE.finditer(text):
-        tail = _NUMBER_LIST_RE.match(text, keyword.end())
+        tail_start = keyword.end()
+        if text.startswith(":", tail_start):
+            tail_start += 1
+        tail = _NUMBER_LIST_RE.match(text, tail_start)
         if tail is None:
             continue
         for digits in re.findall(r"#(\d+)", tail.group(0)):
@@ -602,36 +606,63 @@ def fetch_linked_issues(
     # applied afterwards in `numbers` order, so results (including
     # budget truncation) are identical to the old serial loop.
     deadline = time.monotonic() + _FETCH_DEADLINE_S
-    by_number: dict[int, object] = {}
-    ex = ThreadPoolExecutor(max_workers=min(len(selected), MAX_LINKED_ISSUES))
-    futures = {}
-    try:
-        futures = {ex.submit(fetch_one, n): n for n in selected}
-        try:
-            for fut in as_completed(futures, timeout=_FETCH_DEADLINE_S):
-                if time.monotonic() > deadline:
-                    break
-                try:
-                    by_number[futures[fut]] = fut.result()
-                except Exception:  # noqa: BLE001 — fetch_one already swallows
-                    by_number[futures[fut]] = None
-        except FuturesTimeoutError:
-            # Deadline passed with futures outstanding: degrade to the
-            # results collected so far; missing numbers skip below.
-            pass
-    finally:
-        # Cancel what never started and do NOT wait for in-flight calls:
-        # shutdown(wait=True) would drain a hung fetch and defeat the
-        # deadline. In-flight threads end on their own client timeout;
-        # their results are simply unused.
-        for fut in futures:
-            fut.cancel()
-        ex.shutdown(wait=False, cancel_futures=True)
+    lock = threading.Lock()
+
+    # Daemon worker threads (#1436): a ThreadPoolExecutor's non-daemon
+    # workers persist until the client call returns and join at
+    # interpreter exit, so deadline-expired fetches accumulated and
+    # could block exit. Daemon threads let the caller return at the
+    # deadline and never hold up exit; results land in ``collected``
+    # under a lock and are snapshotted after the joins. ``collected``
+    # is never rebound, so a late worker can only write into the
+    # internal dict, never into the snapshot the caller reads (#2683).
+    collected: dict[int, object] = {}
+    pending: deque[int] = deque(selected)  # popleft is thread-safe
+
+    def worker() -> None:
+        while True:
+            try:
+                number = pending.popleft()
+            except IndexError:
+                return
+            if time.monotonic() > deadline:
+                return
+            result = fetch_one(number)
+            with lock:
+                collected[number] = result
+
+    # Cap concurrent fetches at MAX_LINKED_ISSUES (#2683 finding), like
+    # the old pool's max_workers=min(len(selected), MAX_LINKED_ISSUES):
+    # selected can exceed the cap when max_issues is raised, and one
+    # thread per number would burst the API and spawn unbounded threads.
+    worker_count = min(len(selected), MAX_LINKED_ISSUES)
+    threads: list[threading.Thread] = [
+        threading.Thread(
+            target=worker,
+            name=f"linked-issue-worker-{i}",
+            daemon=True,
+        )
+        for i in range(worker_count)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if thread.is_alive():
+            thread.join(remaining)
+    with lock:
+        by_number = dict(collected)
 
     fetched: list[dict] = []
-    budget = total_chars
+    # The serialized payload is the JSON LIST of entries, so it also
+    # carries the "[]" brackets and one "," per separator (#641): charge
+    # that envelope up front (2 + 1 per entry) so the whole json.dumps
+    # output, not just the sum of the entries, stays within total_chars.
+    budget = max(total_chars - 2, 0)
     for number in selected:
-        if budget <= 0:
+        if budget <= 1:
             break
         issue = by_number.get(number)
         # Response identity is type-strict (#1721): True == 1 and
@@ -656,12 +687,13 @@ def fetch_linked_issues(
             # the budget through an oversized state string. GitHub
             # states are short enums, so a small fixed byte cap is safe.
             entry["state"] = _utf8_prefix(state, min(_MAX_STATE_BYTES, budget))
-        # Not even an empty-title/body entry fits in what remains.
-        if _utf8_len(json.dumps(entry, ensure_ascii=False)) > budget:
+        # Not even an empty-title/body entry fits in what remains
+        # (leaving the 1-byte separator charge below).
+        if _utf8_len(json.dumps(entry, ensure_ascii=False)) + 1 > budget:
             break
-        shell = _fit_json_field(entry, "title", title, budget)
-        body = _utf8_prefix(body, min(per_issue_chars, max(budget - shell, 0)))
-        size = _fit_json_field(entry, "body", body, budget)
-        budget -= size
+        shell = _fit_json_field(entry, "title", title, budget - 1)
+        body = _utf8_prefix(body, min(per_issue_chars, max(budget - 1 - shell, 0)))
+        size = _fit_json_field(entry, "body", body, budget - 1)
+        budget -= size + 1
         fetched.append(entry)
     return fetched

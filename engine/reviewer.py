@@ -34,6 +34,7 @@ from .prompt import (
     build_messages_v16,
     build_messages_checklist,
 )
+from .prompt import build_payload_files
 from .schema import Comment
 from .executor import ephemeral_workspace, parse_check_command, run_check
 from .verify import VERIFY_PROMPT_VERSION, build_verify_messages
@@ -83,6 +84,39 @@ def _first_wins_object(pairs: list[tuple[str, object]]) -> dict:
 def _loads_first_wins(text: str):
     """json.loads with the shared first-wins duplicate-key policy (#1608)."""
     return json.loads(text, object_pairs_hook=_first_wins_object)
+
+
+def _loads_first_json_object(text: str) -> dict | None:
+    """First decodable JSON object envelope in model output (#721).
+
+    Prose before/after the v15/v16 envelope may contain braces (``hope
+    {this helps}`` or a leading ``{draft}``). Slicing from the first
+    ``{`` to the last ``}`` pulls those braces into the JSON text and
+    fails the decode, silently dropping summary/effort/merge_risk/
+    intent/proof. Try ``raw_decode`` at each ``{`` instead: prefer the
+    first object carrying the envelope's ``findings``/``summary`` key
+    so an unrelated small JSON object in prose cannot shadow it, fall
+    back to the first decodable object, and return None when nothing
+    decodes.
+    """
+    decoder = json.JSONDecoder(object_pairs_hook=_first_wins_object)
+    fallback: dict | None = None
+    pos = text.find("{")
+    while pos != -1:
+        try:
+            value, _end = decoder.raw_decode(text, pos)
+        except (json.JSONDecodeError, ValueError, RecursionError):
+            # ValueError covers digit-limited huge ints; RecursionError
+            # covers deeply nested output (#1240/#1967).
+            pos = text.find("{", pos + 1)
+            continue
+        if isinstance(value, dict):
+            if "findings" in value or "summary" in value:
+                return value
+            if fallback is None:
+                fallback = value
+        pos = text.find("{", pos + 1)
+    return fallback
 
 
 def _loads_first_json_array(text: str) -> list | None:
@@ -361,6 +395,10 @@ def _review_files_batch(
     """Review a batch of files in a single call."""
     prompt_version = settings.prompt_version
     build, kind = _builder_parser(prompt_version)
+    # #1393: if the payload builder drops every file (e.g. non-string
+    # patches), skip the billed call instead of sending an empty payload.
+    if not build_payload_files(files):
+        return []
     messages = build(
         pr.get("title", ""),
         pr.get("body") or "",
@@ -577,8 +615,8 @@ def parse_review_v15(text: str, pr: dict) -> tuple[str, list[dict], dict]:
     v8 array parser with empty summary/extras, so a model that emits a
     bare array (or garbage) still yields findings.
     """
-    data = _extract_json_container(text, "{", dict)
-    if data is not None:
+    if "{" in text:
+        data = _loads_first_json_object(text)
         if isinstance(data, dict):
             # Walkthrough fields are computed from the parsed dict
             # first (#1671): findings absent/non-list must not discard
@@ -730,6 +768,12 @@ def to_comment(d: dict) -> Comment | None:
             return None
     if not math.isfinite(confidence):
         return None
+    # #509: out-of-range confidence is rejected, not clamped. Clamping
+    # >1 up to 1.0 promoted a 0-10-scale model value (5/10 = a coin
+    # flip) to manufactured certainty that passed the strictest
+    # nit/style gates; [0, 1] is the only valid scale.
+    if not 0.0 <= confidence <= 1.0:
+        return None
     # Normalize case/padding before validation (#155): the model
     # emits "BLOCKER"/" Style " freely; case-sensitive membership
     # degraded BLOCKER to "minor" (wrong sort/cap priority) and let
@@ -827,7 +871,7 @@ def to_comment(d: dict) -> Comment | None:
         # expert-agreement treated as genuine agreement.
         title=title,
         body=body,
-        confidence=min(max(confidence, 0.0), 1.0),
+        confidence=confidence,
         reasoning=_text("reasoning").strip(),
         suggestion=suggestion,
     )
@@ -889,9 +933,6 @@ def _apply_verification(
         for i, c in enumerate(comments)
     ]
     pr_for_verify = {"title": pr.get("title") or "", "files": pr.get("files") or []}
-    messages = build_verify_messages(
-        pr_for_verify, findings, exec_evidence=_exec_evidence(pr, settings)
-    )
 
     def fail(reason: str) -> list[Comment]:
         # Surfaced (#69): flag it for the caller's result record and log
@@ -903,11 +944,29 @@ def _apply_verification(
         )
         return comments
 
+    # #1312: prompt construction is part of the documented fail-open
+    # verifier — an unserializable/deep Comment field (or exec evidence)
+    # must flag and return unverified findings, not crash the review
+    # with a raw TypeError/RecursionError from json.dumps.
+    try:
+        messages = build_verify_messages(
+            pr_for_verify, findings, exec_evidence=_exec_evidence(pr, settings)
+        )
+    except Exception:  # noqa: BLE001 — fail-open contract
+        return fail("verify prompt build failed")
+
     try:
         text = chat(messages, settings, VERIFY_PROMPT_VERSION, budget=budget)
     except (SpendAttemptUnsettled, SpendBreachError):
         # Spend-integrity failures are terminal/deliberate state, never an
         # ordinary verify failure (#337, #668): let the worker map them.
+        raise
+    except SpendAttemptUnsettled:
+        # #337: spend-integrity failures are never swallowed — the
+        # request may have been accepted/billed, so the worker's
+        # SpendAttemptUnsettled handler (retry_later awaiting
+        # reconciliation, else blocked) must see it. Ordinary provider
+        # errors keep the deliberate fail-open below.
         raise
     except Exception:
         return fail("verify chat failed")

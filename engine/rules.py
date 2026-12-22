@@ -220,6 +220,11 @@ def _clean_str_list(value: object, cap: int, *, strip: bool = True) -> tuple[str
 
 def parse_repo_config(text: str | None) -> RepoConfig:
     """Parse + validate review.toml text; any defect falls back to defaults."""
+    # #299: tomllib rejects a leading U+FEFF, which silently discarded
+    # the whole config for BOM-saved (e.g. Windows-editor) review.toml
+    # files. Strip the BOM before the emptiness/length checks.
+    if isinstance(text, str):
+        text = text.removeprefix("\ufeff")
     if not text or not text.strip():
         return RepoConfig()
     if len(text) > MAX_REPO_CONFIG_CHARS:
@@ -427,6 +432,46 @@ def _split_inline_path_list(inner: str) -> list[str]:
     return items
 
 
+def _strip_yaml_comment(line: str) -> str:
+    """Strip a YAML end-of-line comment (#230).
+
+    A ``#`` starts a comment only at line start or after whitespace and
+    only outside single/double quotes, so globs like ``d#e.py`` and
+    quoted ``"b # c.py"`` survive.
+    """
+    quote: str | None = None
+    escaped = False
+    for i, ch in enumerate(line):
+        if quote is not None:
+            if quote == '"' and escaped:
+                escaped = False
+            elif quote == '"' and ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in "\"'":
+            quote = ch
+        elif ch == "#" and (i == 0 or line[i - 1] in " \t"):
+            return line[:i].rstrip()
+    return line
+
+
+def _parse_paths_flow(inner: str) -> list[str]:
+    items = (_parse_path_item(raw) for raw in _split_inline_path_list(inner))
+    return [item for item in items if item]
+
+
+def _is_frontmatter_delimiter(line: str) -> bool:
+    """True for a `---` YAML document marker, optionally followed by a
+    trailing comment/whitespace (#447). A line of 4+ dashes or a token
+    like `---x` is not a delimiter."""
+    stripped = line.strip()
+    return stripped == "---" or (
+        stripped.startswith("---") and (len(stripped) == 3 or stripped[3] in " \t#")
+    )
+
+
 def parse_rule_file(source: str, text: str, *, truncated: bool = False) -> Rule:
     """Split optional frontmatter (``paths`` / ``severity``) from the body.
 
@@ -449,15 +494,35 @@ def parse_rule_file(source: str, text: str, *, truncated: bool = False) -> Rule:
     # of the #755/#294 class). Body is sliced out of the original text so
     # every non-"\n" separator survives byte-for-byte.
     lines = text.split("\n")
-    if lines and lines[0].strip() == "---":
-        end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
+    if lines and _is_frontmatter_delimiter(lines[0]):
+        end = next(
+            (i for i in range(1, len(lines)) if _is_frontmatter_delimiter(lines[i])),
+            None,
+        )
         if end is not None:
             fm = lines[1:end]
             body = "\n".join(lines[end + 1 :])
             current_key: str | None = None
             collected: list[str] = []
-            for line in fm:
+            flow_buffer: str | None = None
+            for raw_line in fm:
+                # End-of-line comments are stripped quote-aware before any
+                # value parsing (#230): a trailing comment must not break
+                # an inline list or severity scalar.
+                line = _strip_yaml_comment(raw_line)
                 stripped = line.strip()
+                if flow_buffer is not None:
+                    # Multiline flow list: keep accumulating until a line
+                    # closes with "]"; an unterminated list at frontmatter
+                    # end is rejected (collected stays empty).
+                    flow_buffer += " " + stripped
+                    if stripped.endswith("]"):
+                        collected = _parse_paths_flow(
+                            flow_buffer[: flow_buffer.rfind("]")]
+                        )
+                        flow_buffer = None
+                        current_key = None
+                    continue
                 if current_key == "paths" and stripped.startswith("-"):
                     item = _parse_path_item(stripped[1:])
                     if item:
@@ -479,13 +544,13 @@ def parse_rule_file(source: str, text: str, *, truncated: bool = False) -> Rule:
                 key, value = key.strip().lower(), value.strip()
                 if key == "paths":
                     current_key = "paths"
-                    if value.startswith("[") and value.endswith("]"):
-                        collected = []
-                        for raw in _split_inline_path_list(value[1:-1]):
-                            item = _parse_path_item(raw)
-                            if item:
-                                collected.append(item)
-                        current_key = None
+                    if value.startswith("["):
+                        if value.endswith("]"):
+                            collected = _parse_paths_flow(value[1:-1])
+                            current_key = None
+                        else:
+                            collected = []
+                            flow_buffer = value[1:]
                     elif value:
                         item = _parse_path_item(value)
                         if item:
