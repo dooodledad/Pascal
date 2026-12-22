@@ -829,6 +829,41 @@ def test_single_model_openrouter_over_cap_raises(tmp_path, monkeypatch):
     assert calls["n"] == 0
 
 
+def test_write_pin_does_not_reresolve_after_billed_rpc_1371(tmp_path, monkeypatch):
+    """Regression #1371: an unpinned ("") send pin was treated as
+    unresolved after the billed RPC, re-calling _pin_slug; a catalog
+    OverBudgetError there discarded the paid answer, and a flipped pin
+    filed the answer under a pin never sent."""
+    monkeypatch.chdir(tmp_path)
+    calls = {"rpc": 0, "pins": 0}
+    monkeypatch.setattr(
+        client_mod.providers, "select_target", lambda *a, **kw: ("m", "P", 0.000001)
+    )
+
+    def pin_stub(*a, **kw):
+        calls["pins"] += 1
+        if calls["rpc"]:
+            raise client_mod.providers.OverBudgetError("cheapest now over cap")
+        return ""
+
+    monkeypatch.setattr(client_mod.providers, "provider_pin", pin_stub)
+
+    def fake_call_route(*a, **kw):
+        calls["rpc"] += 1
+        return "ANSWER"
+
+    monkeypatch.setattr(client_mod, "_call_route", fake_call_route)
+
+    out = client_mod.chat(
+        [{"role": "user", "content": "hi"}], _settings(routes=_or_route()), "v1"
+    )
+    assert out == "ANSWER"
+    assert calls["rpc"] == 1
+    # No _pin_slug re-resolution after the RPC (before it: at most the
+    # sweep members and the strict send resolve).
+    assert calls["pins"] <= 2
+
+
 def _seed_cache(tmp_path, model, prompt_version, reasoning, messages, content):
     # Seed under the union sweep key (#981 pin + #982 route identity):
     # the default OpenRouter group route used by the seeding tests,
