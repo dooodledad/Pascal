@@ -942,6 +942,51 @@ def test_reconcile_files_clears_and_leaves_open(tmp_path, monkeypatch):
     assert len(fake.calls) == 3  # unresolved claim: no GET
 
 
+def test_extract_content_filter_not_cached_claim_kept_1536(tmp_path, monkeypatch):
+    """Regression #1536: a content_filter (or other empty) answer was
+    cached as successful "", pinning false-clean [] to the key forever.
+    _extract now raises plain BatchError (claim kept), matching length."""
+    body = {
+        "choices": [
+            {
+                "finish_reason": "content_filter",
+                "message": {"content": "", "refusal": "blocked"},
+            }
+        ]
+    }
+    with pytest.raises(batch.BatchError) as exc:
+        batch._extract(_completed_body(body), "b-1", KEY)
+    assert not isinstance(exc.value, batch.BatchRequestError)
+    assert "content_filter" in str(exc.value)
+    monkeypatch.chdir(tmp_path)
+    # End-to-end: call() raises and nothing is written to the cache; claim stays.
+    _install(
+        monkeypatch,
+        [
+            _submitted("b-filter"),
+            (
+                200,
+                {
+                    "data": {
+                        "status": "completed",
+                        "results": [
+                            {
+                                "custom_id": KEY,
+                                "error": None,
+                                "response": {"status_code": 200, "body": body},
+                            }
+                        ],
+                    }
+                },
+            ),
+        ],
+    )
+    with pytest.raises(batch.BatchError, match="content_filter"):
+        batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
+    assert cache.read(KEY) is None
+    assert (tmp_path / "data" / "batch" / f"{KEY}.json").exists()
+
+
 def test_deeply_nested_claim_does_not_break_reconcile_688(tmp_path, monkeypatch):
     """Regression #688: json.loads of a deeply nested claim raises
     RecursionError, which reconcile only caught as ValueError — one poison
@@ -1509,19 +1554,30 @@ def test_extract_refuses_a_malformed_response_object():
         batch._extract(body, "b-1", KEY)
 
 
-def test_extract_still_returns_text_and_an_empty_string():
+def test_extract_returns_text_and_rejects_an_empty_string_1536():
     assert (
         batch._extract(
             _completed_body({"choices": [{"message": {"content": "hi"}}]}), "b-1", KEY
         )
         == "hi"
     )
-    assert (
+    with pytest.raises(batch.BatchError) as exc:
         batch._extract(
             _completed_body({"choices": [{"message": {"content": ""}}]}), "b-1", KEY
         )
-        == ""
-    )
+    assert not isinstance(exc.value, batch.BatchRequestError)
+    assert "empty content" in str(exc.value)
+    # #1536 review: whitespace-only content must be refused too — it
+    # parses as no findings and would pin the same false-clean "".
+    for blank in ("\n", "   ", "\n\t \n"):
+        with pytest.raises(batch.BatchError) as exc:
+            batch._extract(
+                _completed_body({"choices": [{"message": {"content": blank}}]}),
+                "b-1",
+                KEY,
+            )
+        assert not isinstance(exc.value, batch.BatchRequestError)
+        assert "empty content" in str(exc.value)
 
 
 @pytest.mark.parametrize("results", [123, True, "wrong", {"custom_id": KEY}])
