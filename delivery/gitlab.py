@@ -493,7 +493,10 @@ class GitLabClient:
         try:
             entries = self._paged_dicts(
                 f"/projects/{self._project_path(repo)}/repository/tree",
-                {"path": path, "ref": ref},
+                # #460: pin the non-recursive tree shape (consumer joins
+                # plain basenames under this directory); string "false" —
+                # urlencode renders Python False as "False".
+                {"path": path, "ref": ref, "recursive": "false"},
             )
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
