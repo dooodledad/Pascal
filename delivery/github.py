@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import http.client
 import json
 import re
 import threading
@@ -85,7 +86,33 @@ def _read_bounded(
     chunks: list[bytes] = []
     total = 0
     while True:
-        chunk = response.read(65536)
+        try:
+            chunk = response.read(65536)
+        except http.client.IncompleteRead as exc:
+            # #1494: a chunked body missing only its terminating zero-
+            # length chunk makes http.client raise IncompleteRead with
+            # the fully decoded payload in .partial. Discarding it lost
+            # complete JSON (and wedged an ambiguous-fate batch claim).
+            # Keep the received bytes under the same cap/deadline.
+            # #2674: a Content-Length body cut short ALSO raises
+            # IncompleteRead, but .partial is then only a prefix of a
+            # truncated body; accepting it silently returned corrupted
+            # data to callers that do not json.loads the bytes. Only
+            # chunked responses are recoverable; re-raise otherwise.
+            if not getattr(response, "chunked", False):
+                raise
+            chunk = exc.partial or b""
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > cap:
+                raise ValueError(f"API response exceeds {cap} byte cap")
+            chunks.append(chunk)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"API response exceeded {timeout_s}s total read deadline"
+                )
+            break
         if not chunk:
             break
         total += len(chunk)
@@ -194,11 +221,20 @@ class GitHubApp:
 
     def _make_jwt(self) -> str:
         now = int(time.time())
-        return jwt.encode(
-            {"iat": now - 60, "exp": now + _JWT_TTL_S, "iss": self.app_id},
-            self._private_key,
-            algorithm="RS256",
-        )
+        try:
+            return jwt.encode(
+                {"iat": now - 60, "exp": now + _JWT_TTL_S, "iss": self.app_id},
+                self._private_key,
+                algorithm="RS256",
+            )
+        except ValueError:
+            raise
+        except (TypeError, AttributeError, jwt.exceptions.InvalidKeyError) as exc:
+            # #1498: jwt.encode raises InvalidKeyError/TypeError/AttributeError
+            # for bad keys; normalize to ValueError so the worker's terminal
+            # blocked path fires instead of burning attempts to dead-letter.
+            # Anything else keeps its existing retry semantics.
+            raise ValueError(f"GitHub App private key is not usable: {exc}") from exc
 
     def installation_token(self, installation_id: int) -> str:
         if (
@@ -375,6 +411,102 @@ class GitHubApp:
     def _validate_pr_number(number: int) -> None:
         if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
             raise ValueError("PR number must be a positive integer")
+
+    def _app_api_json(self, path: str):
+        """GET an app-level endpoint with the app JWT, not an installation token.
+
+        #1780: /app/installations endpoints are JWT-only — installation
+        tokens are rejected there. Same response cap/deadline as _api_json.
+        """
+        request = urllib.request.Request(
+            f"{GITHUB_API}{path}",
+            method="GET",
+            headers={
+                "Accept": "application/vnd.github+json",
+                "Authorization": f"Bearer {self._make_jwt()}",
+                "X-GitHub-Api-Version": GITHUB_API_VERSION,
+            },
+        )
+        with self._opener.open(request, timeout=self._timeout_s) as response:
+            raw = _read_bounded(response, timeout_s=self._timeout_s)
+        if not raw:
+            return None
+        return json.loads(raw)
+
+    def _app_paged_list(
+        self, base: str, *, what: str, envelope_key: str | None = None
+    ) -> list[dict]:
+        """Paginate an app-JWT endpoint (100/page, 30-page bound, probe 31).
+
+        Any malformed page (non-list, non-dict entry) raises ValueError so
+        the worker's reconciliation sweep falls back to its ledger repos.
+        Some GitHub endpoints (e.g. installation repositories) wrap the
+        page in a ``{"total_count": N, <envelope_key>: [...]}`` object
+        instead of a bare array (#1780 Pascal review); ``envelope_key``
+        names the wrapped list key. Both shapes are accepted when set.
+        """
+
+        def fetch(page: int) -> list[dict]:
+            query = urlencode({"per_page": 100, "page": page})
+            result = self._app_api_json(f"{base}?{query}")
+            if envelope_key is not None and isinstance(result, dict):
+                result = result.get(envelope_key)
+            if not isinstance(result, list) or any(
+                not isinstance(item, dict) for item in result
+            ):
+                raise ValueError(f"GitHub returned invalid {what}")
+            return result
+
+        items: list[dict] = []
+        for page in range(1, _MAX_PAGES + 1):
+            page_items = fetch(page)
+            items.extend(page_items)
+            if len(page_items) < 100:
+                return items
+        if fetch(_MAX_PAGES + 1):
+            raise PageBoundExceeded(
+                f"{what} exceed the supported 3000-record page bound"
+            )
+        return items
+
+    def list_installation_repos(self) -> list[tuple[str, int]]:
+        """Every repo the app is installed on, as (full_name, installation_id)
+        pairs (#1780).
+
+        Lets the reconciliation sweep reach repos with ZERO ledger history
+        (fresh install whose first webhook was lost). JWT-only app
+        endpoints: GET /app/installations then each installation's
+        /repositories, both paginated. Malformed responses raise ValueError.
+        """
+        installations = self._app_paged_list(
+            "/app/installations", what="app installations"
+        )
+        pairs: list[tuple[str, int]] = []
+        seen: set[tuple[str, int]] = set()
+        for install in installations:
+            installation_id = install.get("id")
+            if (
+                isinstance(installation_id, bool)
+                or not isinstance(installation_id, int)
+                or installation_id <= 0
+            ):
+                raise ValueError("GitHub returned invalid app installations")
+            repos = self._app_paged_list(
+                f"/app/installations/{installation_id}/repositories",
+                what="installation repositories",
+                envelope_key="repositories",
+            )
+            for repo in repos:
+                full_name = repo.get("full_name")
+                if not isinstance(full_name, str) or not full_name.strip():
+                    raise ValueError(
+                        "GitHub returned invalid installation repositories"
+                    )
+                pair = (full_name, installation_id)
+                if pair not in seen:
+                    seen.add(pair)
+                    pairs.append(pair)
+        return pairs
 
     def _api_json(
         self,
@@ -633,24 +765,32 @@ class GitHubApp:
             for f in result:
                 patch = f.get("patch")
                 projected = self._project_file(f, patch)
-                if not isinstance(patch, str) or not patch.strip():
 
-                    def _count(key, _f=f):
-                        # #1575: absent counts mean a legitimately
-                        # patchless entry (binary/rename/mode-only);
-                        # a present but malformed count (float/str/
-                        # bool/negative) must fail closed as counted.
-                        if key not in _f:
-                            return 0
-                        v = _f.get(key)
-                        if isinstance(v, int) and not isinstance(v, bool) and v == 0:
-                            return 0
-                        return 1
+                def _count(key, _f=f):
+                    # #1575: absent counts mean a legitimately
+                    # patchless entry (binary/rename/mode-only);
+                    # a present but malformed count (float/str/
+                    # bool/negative) must fail closed as counted.
+                    if key not in _f:
+                        return 0
+                    v = _f.get(key)
+                    if isinstance(v, int) and not isinstance(v, bool) and v == 0:
+                        return 0
+                    return 1
 
-                    if _count("additions") + _count(
-                        "deletions"
-                    ) > 0 and not path_skipped(f, skip_globs):
-                        projected["patch_omitted"] = True
+                counted = _count("additions") + _count("deletions") > 0 and (
+                    not path_skipped(f, skip_globs)
+                )
+                # #1359: a counted change with a non-str/empty filename
+                # used to pass through raw, project to "", and silently
+                # vanish from the review. Fail closed like a withheld
+                # patch (the worker blocks naming <unknown path>).
+                filename_invalid = not isinstance(f.get("filename"), str) or not f.get(
+                    "filename"
+                )
+                patch_missing = not isinstance(patch, str) or not patch.strip()
+                if counted and (patch_missing or filename_invalid):
+                    projected["patch_omitted"] = True
                 files.append(projected)
             if len(result) < 100:
                 break
@@ -924,6 +1064,11 @@ class GitHubApp:
         """
         if not isinstance(query, str) or not query.strip():
             raise ValueError("search query is required")
+        # #306: validate the repo like every sibling method before the
+        # repo: qualifier is interpolated — an unvalidated string could
+        # inject extra search qualifiers (e.g. "user:org") or silently
+        # search the wrong repo ("None", non-owner/name strings).
+        self._repo_path(repo)
         search_query = f"{query.strip()} repo:{repo}"
         # text_matches fragments are only returned with this media type.
         result = self._api_json(

@@ -417,6 +417,23 @@ def test_parse_linked_issue_numbers_container_prefixed_fences_2321():
         assert parse_linked_issue_numbers(f"{indent}```\nCloses #42") == []
 
 
+def test_parse_linked_issue_numbers_accepts_unicode_horizontal_whitespace_1417():
+    """Regression #1417: keyword references separated by Unicode
+    horizontal whitespace (NBSP/em-space from web/Word paste) were
+    missed and list items lost; newlines still must not continue a list."""
+    assert parse_linked_issue_numbers("Closes\u00a0#5") == [5]
+    assert parse_linked_issue_numbers("Closes\u2003#5") == [5]
+    assert parse_linked_issue_numbers("Closes #1,\u00a0#2") == [1, 2]
+    assert parse_linked_issue_numbers("Fixes #1\u00a0and\u00a0#2") == [1, 2]
+    # Same-line only: a next-line reference is not swept in.
+    assert parse_linked_issue_numbers("Closes #1\n#2") == [1]
+    # Every Unicode line boundary splitlines() recognizes is excluded
+    # from the horizontal class, not just \r/\n (#1417 Pascal review).
+    for sep in ("\u2028", "\u2029", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85"):
+        assert parse_linked_issue_numbers(f"Closes #1{sep}#2") == [1], repr(sep)
+        assert parse_linked_issue_numbers(f"Closes{sep}#7") == [], repr(sep)
+
+
 def test_parse_linked_issue_numbers_tilde_fence_needs_at_least_opener_run_2290():
     """Regression #2290: a closing fence is at least as long as its
     opener for tildes too (CommonMark §4.5), so a 4-tilde line inside a
@@ -624,3 +641,61 @@ def test_fetch_linked_issues_rejects_bad_budget_params_1370():
     # Zero is valid and degrades to no results.
     assert fetch_linked_issues(Gh(), "o/r", [1, 2], 3, max_issues=0) == []
     assert fetch_linked_issues(Gh(), "o/r", [1, 2], 3, total_chars=0) == []
+
+
+def test_fetch_linked_issues_non_iterable_numbers_container_1439():
+    """Regression #1439: a non-iterable numbers container (int/None/
+    object/str/bytes) degrades to [] instead of raising raw TypeError."""
+
+    class FakeGitHub:
+        def get_issue(self, repo, number, installation_id):
+            raise AssertionError("must not fetch for a non-container")
+
+    github = FakeGitHub()
+    for bad in (123, None, object(), "12", b"12"):
+        assert fetch_linked_issues(github, "o/r", bad, 1) == []
+
+
+def test_fetch_linked_issues_accepts_general_iterables_1439():
+    """Regression #1439 (Pascal review): the guard must not narrow the
+    accepted container set to four concrete types; generators, ranges,
+    dict_keys and custom sequences still fetch."""
+
+    class GitHub:
+        def get_issue(self, repo, number, installation_id):
+            return {"number": number, "title": "t", "body": "b", "state": "open"}
+
+    github = GitHub()
+    for container in (range(1, 3), {1: "a", 2: "b"}.keys(), iter([1, 2])):
+        fetched = fetch_linked_issues(github, "o/r", container, 1)
+        assert [entry["number"] for entry in fetched] == [1, 2]
+
+    class Seq:
+        def __iter__(self):
+            return iter([1, 2])
+
+    fetched = fetch_linked_issues(github, "o/r", Seq(), 1)
+    assert [entry["number"] for entry in fetched] == [1, 2]
+
+
+def test_parse_linked_issue_numbers_ignores_comment_openers_inside_code_3059():
+    """Regression #3059: an unmatched `<!--` inside a fenced/indented code
+    block or inline code span must not pair with a later `-->` and swallow
+    real closing keywords in prose between them."""
+    fenced = (
+        "How we write docs:\n\n"
+        "```\n<!--\n```\n\n"
+        "Closes #42\n\n"
+        "Some note: use --> to close a comment.\n"
+    )
+    assert parse_linked_issue_numbers(fenced) == [42]
+
+    indented = (
+        "Example of a comment start:\n\n"
+        "    <!--\n\n"
+        "Closes #42 and later a close marker --> appears in the doc."
+    )
+    assert parse_linked_issue_numbers(indented) == [42]
+
+    inline = "Start with `<!--`, then Closes #42, end with `-->`."
+    assert parse_linked_issue_numbers(inline) == [42]

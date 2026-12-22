@@ -44,6 +44,11 @@ from engine.schema import is_finite_number
 
 DEFAULT_TIMEOUT_S = 120.0
 MAX_OUTPUT_CHARS = 4000
+# Bound on the post-kill wait (#566): the SIGKILL above can be refused
+# (PermissionError against a uid-dropping check) or not take effect at
+# once (a child in uninterruptible sleep), and an unbounded `wait()`
+# then wedges the worker forever. Mirrors scripts/review.py's 30s cap.
+KILL_WAIT_TIMEOUT_S = 30.0
 
 
 @dataclass(frozen=True)
@@ -125,6 +130,28 @@ def _drain_stream(stream, sink: dict, key: str) -> None:
     except (OSError, ValueError):
         pass
     sink[key] = "".join(chunks)[-MAX_OUTPUT_CHARS:]
+
+
+def _kill_group(proc: subprocess.Popen) -> None:
+    """Kill the child's process group, never raising (#726).
+
+    ``os.killpg`` and ``SIGKILL`` are POSIX-only: on Windows (or any
+    build lacking ``killpg``) ``start_new_session`` is a no-op and the
+    group kill does not exist, so fall back to killing just the child
+    rather than escaping ``run_check``'s never-raises contract with an
+    AttributeError on every invocation. The scripts/review.py twin already
+    carries this guard.
+    """
+    if os.name == "nt" or not hasattr(os, "killpg"):
+        try:
+            proc.kill()
+        except (OSError, ValueError):
+            pass
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError, AttributeError):
+        pass
 
 
 def _usable_timeout(value: object) -> bool:
@@ -248,18 +275,21 @@ def run_check(
         returncode = proc.wait(timeout=timeout_s)
     except subprocess.TimeoutExpired:
         timed_out = True
+        _kill_group(proc)
+        # #566: never wait unbounded here. A refused or ineffective
+        # SIGKILL leaves a live child, and a bare wait() would block
+        # this worker thread forever (the scripts/review.py twin
+        # already bounds the same wait). On expiry the check is still
+        # reported as timed out — the reader joins below stop waiting
+        # shortly after on their own bounds.
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, OSError):
-            pass
-        returncode = proc.wait()
+            returncode = proc.wait(timeout=KILL_WAIT_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            returncode = None
     # Kill the group on BOTH paths: a child that exits while leaving a
     # background descendant holding the pipes would otherwise block the
     # readers forever and leak the descendant past the check.
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
-        pass
+    _kill_group(proc)
     for reader in readers:
         reader.join(timeout=5)
     # A setsid descendant that escaped the kill can keep the pipes

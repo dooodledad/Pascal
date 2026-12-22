@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Protocol
@@ -62,11 +64,23 @@ class SpendAttemptUnsettled(RuntimeError):
         recoverable: bool = True,
         status_code: int | None = None,
         not_sent_proof: str | None = None,
+        retry_after_s: float | None = None,
     ):
         super().__init__(message)
         self.recoverable = recoverable
         self.status_code = status_code
         self.not_sent_proof = not_sent_proof
+        # #718: provider Retry-After hint (seconds), surfaced so the
+        # budgeted retry loop can wait out an explicit rate-limit
+        # window instead of firing its blind exponential backoff.
+        if (
+            isinstance(retry_after_s, bool)
+            or not isinstance(retry_after_s, (int, float))
+            or not math.isfinite(retry_after_s)
+            or retry_after_s < 0
+        ):
+            retry_after_s = None
+        self.retry_after_s = float(retry_after_s) if retry_after_s is not None else None
 
 
 class RpcBudgetExceeded(RuntimeError):
@@ -138,15 +152,32 @@ class ReviewBudget:
             raise RpcBudgetExceeded(
                 f"request bound ${amount} exceeds per-RPC cap ${self.max_rpc_cost_usd}"
             )
-        return self.ledger.reserve_attempt(
-            self.job_id,
-            attempt_id,
-            amount,
-            request_fingerprint=request_fingerprint,
-        )
+        try:
+            return self.ledger.reserve_attempt(
+                self.job_id,
+                attempt_id,
+                amount,
+                request_fingerprint=request_fingerprint,
+            )
+        except Exception as exc:
+            # #1372: the store's UnresolvedSpendAttempt ("settle before
+            # retry or fallback") must not escape untranslated into chat's
+            # per-route fallback (which would try the next route) or the
+            # worker's generic retry path. Match by name to keep the
+            # engine layer free of store imports (same pattern as settle).
+            if type(exc).__name__ == "UnresolvedSpendAttempt":
+                raise SpendAttemptUnsettled(str(exc), recoverable=False) from exc
+            raise
 
     def request_response(self, request_fingerprint: str) -> str | None:
-        return self.ledger.request_response(self.job_id, request_fingerprint)
+        try:
+            return self.ledger.request_response(self.job_id, request_fingerprint)
+        except Exception as exc:
+            # #1372: same translation as reserve — a still-unresolved
+            # attempt is a typed terminal refusal, not a fallback trigger.
+            if type(exc).__name__ == "UnresolvedSpendAttempt":
+                raise SpendAttemptUnsettled(str(exc), recoverable=False) from exc
+            raise
 
     def settle(self, attempt_id: str, actual_charge: Decimal, *, details: dict) -> bool:
         """Settle one attempt. A post-commit breach surfaces as
@@ -190,6 +221,7 @@ class ReviewBudget:
     def cached_response(self) -> str | None:
         """Recover a durably settled answer or fail closed on an open attempt."""
         attempts = self.ledger.spend_attempts(self.job_id)
+        invalid_settled: SpendAttemptUnsettled | None = None
         for attempt in reversed(attempts):
             # Shape-check persisted details (#864): the store
             # sanitizes non-dict rows to {} on read (#1042), but a
@@ -223,10 +255,18 @@ class ReviewBudget:
                     content, str
                 ):
                     return content
-                raise SpendAttemptUnsettled(
-                    "settled attempt lacks verified serving attestation",
-                    recoverable=False,
-                )
+                # #687: an invalid settlement may belong to a different
+                # request in a shared job budget (verify pass, another
+                # batch/expert). Remember the refusal but keep scanning;
+                # an older valid attested answer is still reusable.
+                if invalid_settled is None:
+                    invalid_settled = SpendAttemptUnsettled(
+                        "settled attempt lacks verified serving attestation",
+                        recoverable=False,
+                    )
+                continue
+        if invalid_settled is not None:
+            raise invalid_settled
         return None
 
     def for_batch(self, num_batches: int) -> "ReviewBudget":

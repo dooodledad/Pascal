@@ -74,11 +74,21 @@ def _serialize_comments(comments: list[Comment]) -> str:
         row["line"] = _bounded_number(row.get("line"))
         row["confidence"] = _bounded_number(row.get("confidence"))
         rows.append(row)
-    return json.dumps(rows, ensure_ascii=False, indent=2, allow_nan=False)
+    # #1367: ensure_ascii=False emitted raw lone surrogates (legitimate
+    # JSON \ud800 escapes from model output), and print() then crashed
+    # with UnicodeEncodeError. Escaped ASCII is always encodable.
+    return json.dumps(rows, indent=2, allow_nan=False)
 
 
 @quiet_broken_pipe
 def main(argv: list[str] | None = None) -> int:
+    # #1487: valid Unicode findings must not crash under an ascii stdout
+    # locale after the billed review; guarded for streams without
+    # reconfigure() (pytest capsys, embedded runners).
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except (AttributeError, ValueError):
+        pass
     # Explicit [] means "no args" (usage error), not "read sys.argv" (#62).
     argv = sys.argv[1:] if argv is None else argv
     # Exactly one argument (#1723): anything after the PR path -- a

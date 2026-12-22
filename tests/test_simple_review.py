@@ -217,6 +217,29 @@ def test_load_pr_still_accepts_an_object_record(tmp_path):
     assert simple_review._load_pr(pr_file) == {"title": "t", "files": []}
 
 
+def test_serialize_comments_handles_lone_surrogates_1367():
+    """Regression #1367: ensure_ascii=False emitted raw lone surrogates
+    that crashed print() with UnicodeEncodeError after the billed review.
+    Escaped JSON must encode to UTF-8 and round-trip."""
+    from engine.schema import Comment
+
+    comment = Comment(
+        path="a.py",
+        line=1,
+        severity="major",
+        category="correctness",
+        title="\ud800x",
+        body="b\udfff",
+        confidence=0.5,
+    )
+    output = simple_review._serialize_comments([comment])
+    encoded = output.encode("utf-8")  # must not raise
+    assert "\\ud800" in output  # escaped, not raw
+    parsed = json.loads(encoded.decode("utf-8"))
+    assert parsed[0]["title"] == "\ud800x"
+    assert parsed[0]["body"] == "b\udfff"
+
+
 def test_load_pr_rejects_all_whitespace_file(tmp_path):
     """#929: a PR file with no JSON line raises ValueError, not None."""
     pr_file = tmp_path / "pr.jsonl"
@@ -401,3 +424,34 @@ def test_load_pr_jsonl_still_reads_first_record_after_pretty_fix_467(tmp_path):
     # rejects it rather than silently skipping to a later record.
     with pytest.raises(json.JSONDecodeError):
         simple_review._load_pr(pr_file)
+
+
+def test_main_unicode_output_under_ascii_stdout_1487(tmp_path, monkeypatch):
+    """Regression #1487: valid Unicode output crashed print under an ascii
+    stdout locale; the entry point now reconfigures stdout to utf-8."""
+    import io
+
+    from engine.schema import Comment
+
+    pr_file = tmp_path / "pr.jsonl"
+    pr_file.write_text('{"title": "t", "files": []}\n')
+    comment = Comment(
+        path="a.py",
+        line=1,
+        severity="minor",
+        category="correctness",
+        title="café",
+        body="b",
+        confidence=0.5,
+    )
+    monkeypatch.setattr(simple_review, "review_pr", lambda pr, settings: [comment])
+    monkeypatch.setattr(
+        review_cli.Settings, "from_env", staticmethod(lambda **kw: object())
+    )
+    buf = io.BytesIO()
+    fake = io.TextIOWrapper(buf, encoding="ascii", errors="strict")
+    monkeypatch.setattr(sys, "stdout", fake)
+    assert simple_review.main([str(pr_file)]) == 0
+    fake.flush()
+    # #1367: output is ASCII-escaped JSON, so compare the decoded value.
+    assert json.loads(buf.getvalue().decode("utf-8"))[0]["title"] == "café"

@@ -20,6 +20,7 @@ from .gate import (
 )
 from .prompt import (
     EXPERT_SYSTEMS,
+    EXPERTS_PROMPT_VERSION,
     PROMPT_VERSION_CHECKLIST,
     build_messages,
     build_messages_expert,
@@ -118,6 +119,37 @@ def _loads_first_json_array(text: str) -> list | None:
     return fallback
 
 
+def _extract_json_container(text: str, opener: str, want: type):
+    """Extract the first parseable JSON container of type `want` (#220).
+
+    Scans from every `opener` (`[` or `{`) with ``JSONDecoder.raw_decode``
+    so bracketed prose around the payload (citations like ``[1]`` before
+    the array, trailing markers like ``[ok]``) no longer corrupts the
+    first-bracket-to-last-bracket slice and yields a false-clean [].
+    Non-dict-only arrays are skipped as prose; empty arrays and arrays
+    with at least one dict are accepted. Deep/huge-int output still
+    fails closed (None) as before (#1240).
+    """
+    decoder = json.JSONDecoder(object_pairs_hook=_first_wins_object)
+    idx = 0
+    while True:
+        start = text.find(opener, idx)
+        if start == -1:
+            return None
+        idx = start + 1
+        try:
+            value, _end = decoder.raw_decode(text, start)
+        except json.JSONDecodeError:
+            continue
+        except (ValueError, RecursionError):
+            return None
+        if not isinstance(value, want):
+            continue
+        if want is list and value and not any(isinstance(x, dict) for x in value):
+            continue
+        return value
+
+
 def _estimate_tokens(text: str) -> int:
     """Rough token estimate: UTF-8 byte length // 4 (#161).
 
@@ -138,6 +170,32 @@ def _estimate_tokens(text: str) -> int:
 PROMPT_OVERHEAD_TOKENS = 2000
 
 
+def _normalized_patch_files(pr: object) -> list[dict]:
+    """Files with a usable string patch, or [] for any malformed shape (#1459).
+
+    review_pr_experts and review_pr_per_file both previously iterated
+    ``pr.get("files") or []`` and trusted each entry's patch/context to
+    be strings; malformed inputs crashed before the tolerant prompt
+    builder could drop them (unlike single-pass mode).
+    """
+    if not isinstance(pr, dict):
+        return []
+    raw = pr.get("files")
+    out: list[dict] = []
+    for f in raw if isinstance(raw, (list, tuple)) else []:
+        if not isinstance(f, dict):
+            continue
+        patch = f.get("patch")
+        if not isinstance(patch, str) or not patch:
+            continue
+        if "context" in f and not isinstance(f.get("context"), str):
+            # Normalise every present non-str context, including explicit
+            # None (#1459 Pascal review); an absent key stays absent.
+            f = {**f, "context": ""}
+        out.append(f)
+    return out
+
+
 def _group_files_for_review(
     files: list[dict], max_files_per_call: int = 2, max_tokens_per_call: int = 8000
 ) -> list[list[dict]]:
@@ -153,16 +211,31 @@ def _group_files_for_review(
       reserve (never negative: a giant single file still batches
       alone rather than vanishing).
     """
-    files_with_patch = [
-        f for f in files or [] if isinstance(f, dict) and f.get("patch")
-    ]  # None tolerated (#163)
+    # #1459: malformed entries (non-dict, non-str patch/context) must be
+    # dropped here too, not only by the callers — this helper is also
+    # called directly and by tests.
+    files_with_patch = []
+    for f in files if isinstance(files, (list, tuple)) else []:
+        if not isinstance(f, dict):
+            continue
+        patch = f.get("patch")
+        if not isinstance(patch, str) or not patch:
+            continue
+        if "context" in f and not isinstance(f.get("context"), str):
+            # Normalise explicit None too (#1459 Pascal review).
+            f = {**f, "context": ""}
+        files_with_patch.append(f)
     if not files_with_patch:
         return []
 
     content_budget = max(max_tokens_per_call - PROMPT_OVERHEAD_TOKENS, 0)
 
     def estimate_tokens(f):
-        return _estimate_tokens(f.get("patch", "") + f.get("context", ""))
+        # #722: patch/context may be malformed (non-str) in externally
+        # supplied file records; only concatenate strings.
+        patch = f.get("patch") if isinstance(f.get("patch"), str) else ""
+        context = f.get("context") if isinstance(f.get("context"), str) else ""
+        return _estimate_tokens(patch + context)
 
     batches = []
     current_batch = []
@@ -316,7 +389,14 @@ def _review_files_batch(
         if c is not None
     ]
     comments, _ = filter_added_line_comments(
-        comments, [f for f in files or [] if isinstance(f, dict) and f.get("patch")]
+        comments,
+        [
+            f
+            for f in files or []
+            if isinstance(f, dict)
+            and isinstance(f.get("patch"), str)
+            and f.get("patch")
+        ],
     )
     comments = apply_gate(
         comments,
@@ -342,16 +422,8 @@ def _dedupe_comments(comments: list[Comment]) -> list[Comment]:
 
 def parse_findings(text: str) -> list[dict]:
     """Tolerantly extract the JSON array from model output."""
-    start, end = text.find("["), text.rfind("]")
-    if start == -1 or end <= start:
-        return []
-    try:
-        data = _loads_first_wins(text[start : end + 1])
-    except (
-        json.JSONDecodeError,
-        ValueError,
-        RecursionError,
-    ):  # #1240 deep/huge-int model output degrades to no-findings
+    data = _extract_json_container(text, "[", list)
+    if data is None:
         return []
     return [d for d in data if isinstance(d, dict)]
 
@@ -362,18 +434,8 @@ def parse_findings_v7(text: str, pr: dict) -> list[dict]:
     v7 requires every finding to quote the exact source line(s) from supplied diff/context.
     Findings without quote in supplied source are discarded by the parser.
     """
-    start, end = text.find("["), text.rfind("]")
-    if start == -1 or end <= start:
-        return []
-    try:
-        data = _loads_first_wins(text[start : end + 1])
-    except (
-        json.JSONDecodeError,
-        ValueError,
-        RecursionError,
-    ):  # #1240 deep/huge-int model output degrades to no-findings
-        return []
-    if not isinstance(data, list):
+    data = _extract_json_container(text, "[", list)
+    if data is None:
         return []
 
     # Build source blobs from diff + context for verbatim check
@@ -434,18 +496,8 @@ def parse_findings_v8(text: str, pr: dict) -> list[dict]:
     finding actually carries a non-blank evidence_quote, so the default
     INFO path never concatenates or scans every patch/context.
     """
-    start, end = text.find("["), text.rfind("]")
-    if start == -1 or end <= start:
-        return []
-    try:
-        data = _loads_first_wins(text[start : end + 1])
-    except (
-        json.JSONDecodeError,
-        ValueError,
-        RecursionError,
-    ):  # #1240 deep/huge-int model output degrades to no-findings
-        return []
-    if not isinstance(data, list):
+    data = _extract_json_container(text, "[", list)
+    if data is None:
         return []
 
     debug_quotes = logger.isEnabledFor(logging.DEBUG)
@@ -483,6 +535,38 @@ def parse_findings_v8(text: str, pr: dict) -> list[dict]:
     return valid
 
 
+def _has_parseable_expert_output(text: object) -> bool:
+    """True when an expert pass returned a parseable findings array or
+    review envelope (#406).
+
+    ``parse_findings_v8`` degrades garbage/prose to ``[]`` — the same
+    value as a genuine clean pass. Experts mode must tell the two apart:
+    unparseable output counts as that specialist failing, so the quorum
+    check surfaces the failure instead of a false-clean approval.
+    """
+    if not isinstance(text, str):
+        return False
+    for opener, closer in (("[", "]"), ("{", "}")):
+        start = text.find(opener)
+        end = text.rfind(closer)
+        if start == -1 or end <= start:
+            continue
+        try:
+            data = _loads_first_wins(text[start : end + 1])
+        except (TypeError, ValueError, RecursionError):
+            continue
+        # Finding-shaped only (#406 review): "upstream timeout [500]" or
+        # "lines [10, 20]" slices to a JSON list of scalars and must not
+        # count as a clean findings pass; an envelope must carry a
+        # findings list too, not just a summary key.
+        if isinstance(data, list):
+            if all(isinstance(item, dict) for item in data):
+                return True
+        if isinstance(data, dict) and isinstance(data.get("findings"), list):
+            return True
+    return False
+
+
 def parse_review_v15(text: str, pr: dict) -> tuple[str, list[dict], dict]:
     """v15: object envelope {"summary", "effort"?, "merge_risk"?, "findings"}.
 
@@ -493,16 +577,8 @@ def parse_review_v15(text: str, pr: dict) -> tuple[str, list[dict], dict]:
     v8 array parser with empty summary/extras, so a model that emits a
     bare array (or garbage) still yields findings.
     """
-    start, end = text.find("{"), text.rfind("}")
-    if start != -1 and end > start:
-        try:
-            data = _loads_first_wins(text[start : end + 1])
-        except (
-            json.JSONDecodeError,
-            ValueError,
-            RecursionError,
-        ):  # #1240 deep/huge-int model output degrades to no-findings
-            data = None
+    data = _extract_json_container(text, "{", dict)
+    if data is not None:
         if isinstance(data, dict):
             # Walkthrough fields are computed from the parsed dict
             # first (#1671): findings absent/non-list must not discard
@@ -628,7 +704,10 @@ def to_comment(d: dict) -> Comment | None:
             return None
     else:
         try:
-            line = int(raw_line or 0)
+            # #639: only an absent line defaults to 0; falsy malformed
+            # containers ("", [], {}) must be dropped like their
+            # non-empty siblings rather than coerced via `or`.
+            line = int(0 if raw_line is None else raw_line)
         except (TypeError, ValueError, OverflowError):
             return None
         if isinstance(raw_line, float) and raw_line != line:
@@ -646,7 +725,7 @@ def to_comment(d: dict) -> Comment | None:
             return None
     else:
         try:
-            confidence = float(raw_confidence or 0.0)
+            confidence = float(0.0 if raw_confidence is None else raw_confidence)
         except (TypeError, ValueError, OverflowError):
             return None
     if not math.isfinite(confidence):
@@ -673,7 +752,25 @@ def to_comment(d: dict) -> Comment | None:
         # not capped: v15/v16 ask for a bare replacement of the anchored
         # line with no bound, and completion-token limits already bound
         # model output (#1633).
-        if "```" in suggestion:
+        # #298: a suggestion replaces ONE anchored line — internal
+        # newlines/CRs break that contract, the local --fix applier
+        # silently skips them, and they post as mangled multi-line
+        # blocks, so drop them here alongside fence injection.
+        # Whitespace-only replacements (#1633, #2629) are dropped at the
+        # trust boundary too: the emitter skips them (#1522), so keeping
+        # one alive with blank title/body would emit a bare header.
+        if (
+            "```" in suggestion
+            or "\n" in suggestion
+            or "\r" in suggestion
+            or not suggestion.strip()
+        ):
+            suggestion = ""
+        # #2629: a whitespace-only replacement carries no content. The
+        # #1605 contentless check below must treat it as absent so it
+        # cannot keep a blank title/body finding alive and post a bare
+        # header after the emitter drops the suggestion (#1522).
+        if not suggestion.strip():
             suggestion = ""
 
     # Present-but-non-str text fields degrade like ``suggestion``
@@ -967,10 +1064,12 @@ def review_pr(pr: dict, settings: Settings, *, budget=None) -> list[Comment]:
         build, kind = build_messages_checklist, "v8"
         chat_version = PROMPT_VERSION_CHECKLIST
 
+    # Every builder accepts update_diff (#2419): forwarding is no longer
+    # gated per version, so a follow-up round cannot pay for the compare
+    # fetch and then drop it (the #810/#830 dead-scoping class). The
+    # shared builder appends the neutral follow-up scope by default.
     extra = {}
-    if chat_version in ("v15", "v16", PROMPT_VERSION_CHECKLIST) and pr.get(
-        "update_diff"
-    ):
+    if pr.get("update_diff"):
         extra["update_diff"] = pr["update_diff"]
     messages = build(
         pr.get("title", ""),
@@ -1038,7 +1137,7 @@ def review_pr_experts(pr: dict, settings: Settings, *, budget=None) -> list[Comm
     agreement quorum, the first failure propagates instead of
     silently returning a false-clean empty review.
     """
-    files = [f for f in pr.get("files") or [] if isinstance(f, dict) and f.get("patch")]
+    files = _normalized_patch_files(pr)
     if not files:
         return []
     categories = _expert_categories(settings)
@@ -1079,8 +1178,13 @@ def review_pr_experts(pr: dict, settings: Settings, *, budget=None) -> list[Comm
         # counts as that pass failing under the quorum rule below,
         # rather than propagating and killing the remaining passes.
         try:
-            text = chat(messages, settings, settings.prompt_version, **kwargs)
+            text = chat(messages, settings, EXPERTS_PROMPT_VERSION, **kwargs)
             findings = parse_findings_v8(text, pr)
+            if not _has_parseable_expert_output(text):
+                # #406: garbage output is a failed specialist pass, not a
+                # clean one — quorum accounting below decides whether the
+                # review can proceed.
+                raise ValueError(f"expert pass {category} returned unparseable output")
             comments = [
                 replace(c, expert_origin=category)
                 for c in (to_comment(f) for f in findings)
@@ -1121,9 +1225,7 @@ def review_pr_experts(pr: dict, settings: Settings, *, budget=None) -> list[Comm
 
 def review_pr_per_file(pr: dict, settings: Settings, *, budget=None) -> list[Comment]:
     """Review PR by processing files in focused batches, then union + dedupe."""
-    all_files = [
-        f for f in pr.get("files") or [] if isinstance(f, dict) and f.get("patch")
-    ]
+    all_files = _normalized_patch_files(pr)
     if not all_files:
         return []
 

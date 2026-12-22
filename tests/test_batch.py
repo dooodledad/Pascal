@@ -644,6 +644,22 @@ def test_batch_poll_sleep_is_capped_to_remaining_wait_242(tmp_path, monkeypatch)
     assert len(polls) == 1  # no extra poll after the budget expired
 
 
+def test_wait_s_must_be_finite_and_non_negative_284(tmp_path, monkeypatch):
+    """Regression #284: wait_s=NaN/inf never expired the poll deadline
+    and a negative value was accepted; validate at call() entry before
+    any claim/HTTP work."""
+    monkeypatch.chdir(tmp_path)
+    fake = _install(monkeypatch, [])
+    for bad in (float("nan"), float("inf"), -float("inf"), -1, -0.5):
+        with pytest.raises(ValueError):
+            batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=bad)
+    for bad in ("30", True, None):
+        with pytest.raises(TypeError):
+            batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=bad)
+    assert fake.calls == []
+    assert not (tmp_path / "data" / "batch").exists()
+
+
 def test_deadline_expiry_keeps_claim(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     _install(monkeypatch, [_submitted("b-3"), _open()])
@@ -792,6 +808,114 @@ def test_purged_results_keep_claim(tmp_path, monkeypatch):
     assert (tmp_path / "data" / "batch" / f"{KEY}.json").exists()
 
 
+def test_purged_results_tombstone_claim_and_never_repoll_179(tmp_path, monkeypatch):
+    """Regression #179: a 410-purged claim is tombstoned in place (dead:
+    true, file kept so it is never resubmitted) and neither call() nor
+    reconcile() polls it again — no unbounded repeated GETs."""
+    monkeypatch.chdir(tmp_path)
+    fake = _install(
+        monkeypatch, [_submitted("b-179"), (410, {"error": {"message": "gone"}})]
+    )
+    with pytest.raises(batch.BatchError, match="410"):
+        batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
+    p = tmp_path / "data" / "batch" / f"{KEY}.json"
+    assert p.exists()
+    tomb = json.loads(p.read_text())
+    assert tomb["dead"] is True and tomb["batch_id"] == "b-179"
+    assert len(fake.calls) == 2
+
+    # A later call refuses from the tombstone without any HTTP poll.
+    with pytest.raises(batch.BatchError, match="410"):
+        batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=0)
+    assert len(fake.calls) == 2
+
+    # Reconcile likewise skips the dead claim with no GET.
+    assert batch.reconcile(OR, "k") == []
+    assert len(fake.calls) == 2
+
+
+def test_reconcile_tombstones_410_claim_so_next_pass_skips_it_179(
+    tmp_path, monkeypatch
+):
+    """Regression #179: reconcile's 410 arm tombstones the claim; a second
+    reconcile makes no HTTP call at all."""
+    monkeypatch.chdir(tmp_path)
+    key = "e" * 40
+    _claim_file(tmp_path, key, "b-dead")
+    fake = _install(monkeypatch, [(410, {"error": {"message": "gone"}})])
+    assert batch.reconcile(OR, "k") == []
+    assert len(fake.calls) == 1
+    p = tmp_path / "data" / "batch" / f"{key}.json"
+    assert p.exists()
+    tomb = json.loads(p.read_text())
+    assert tomb["dead"] is True and tomb["batch_id"] == "b-dead"
+
+    # No script left: any extra poll raises AssertionError inside the fake.
+    assert batch.reconcile(OR, "k") == []
+    assert len(fake.calls) == 1
+
+
+@pytest.mark.parametrize("status", [200, 201])
+def test_submit_accepts_usable_id_on_http_200_201_1537(tmp_path, monkeypatch, status):
+    """Regression #1537: OR-compatible endpoints answering 200/201 with
+    a usable batch id were rejected, keeping a null-id claim that
+    poisoned the key and orphaned the created batch. Accept the id,
+    record it, poll it, and return the answer like 202."""
+    monkeypatch.chdir(tmp_path)
+    fake = _install(
+        monkeypatch,
+        [
+            (status, {"data": {"id": "b-created", "status": "validating"}}),
+            _completed(KEY, "answer"),
+        ],
+    )
+    assert batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30) == "answer"
+    assert cache.read(KEY) == "answer"
+    assert [c[0] for c in fake.calls] == ["POST", "GET"]
+    assert not (tmp_path / "data" / "batch" / f"{KEY}.json").exists()
+
+
+def test_submit_unusable_id_keeps_claim_and_reports_returned_id_1537(
+    tmp_path, monkeypatch
+):
+    """#1537: a non-string/empty id still keeps the claim (the batch may
+    exist) and the error carries the returned id for operator recovery."""
+    monkeypatch.chdir(tmp_path)
+    for raw_id in ("", ["x"]):
+        fake = _install(monkeypatch, [(202, {"data": {"id": raw_id}})])
+        try:
+            with pytest.raises(batch.BatchError) as exc:
+                batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
+            assert "without a usable id" in str(exc.value)
+            if raw_id != "":
+                assert str(raw_id) in str(exc.value)
+            assert [c[0] for c in fake.calls] == ["POST"]
+            claim = json.loads(
+                (tmp_path / "data" / "batch" / f"{KEY}.json").read_text()
+            )
+            assert claim["batch_id"] is None
+        finally:
+            (tmp_path / "data" / "batch" / f"{KEY}.json").unlink(missing_ok=True)
+
+
+def test_submit_accepts_numeric_id_on_202_1537(tmp_path, monkeypatch):
+    """Regression #1537 (Pascal review): a 202 whose body carries a
+    positive numeric id (previously accepted by the truthiness check)
+    must still be recorded and polled instead of poisoning the key."""
+    monkeypatch.chdir(tmp_path)
+    fake = _install(
+        monkeypatch,
+        [
+            (202, {"data": {"id": 123, "status": "validating"}}),
+            _completed(KEY, "answer"),
+        ],
+    )
+    assert batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30) == "answer"
+    assert cache.read(KEY) == "answer"
+    assert [c[0] for c in fake.calls] == ["POST", "GET"]
+    assert not (tmp_path / "data" / "batch" / f"{KEY}.json").exists()
+
+
 def test_reconcile_files_clears_and_leaves_open(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     key_a, key_b, key_c, key_d = "a" * 40, "b" * 40, "c" * 40, "d" * 40
@@ -816,6 +940,119 @@ def test_reconcile_files_clears_and_leaves_open(tmp_path, monkeypatch):
     p = tmp_path / "data" / "batch" / f"{key_d}.json"
     assert p.exists() and json.loads(p.read_text())["batch_id"] is None
     assert len(fake.calls) == 3  # unresolved claim: no GET
+
+
+def test_extract_content_filter_not_cached_claim_kept_1536(tmp_path, monkeypatch):
+    """Regression #1536: a content_filter (or other empty) answer was
+    cached as successful "", pinning false-clean [] to the key forever.
+    _extract now raises plain BatchError (claim kept), matching length."""
+    body = {
+        "choices": [
+            {
+                "finish_reason": "content_filter",
+                "message": {"content": "", "refusal": "blocked"},
+            }
+        ]
+    }
+    with pytest.raises(batch.BatchError) as exc:
+        batch._extract(_completed_body(body), "b-1", KEY)
+    assert not isinstance(exc.value, batch.BatchRequestError)
+    assert "content_filter" in str(exc.value)
+    monkeypatch.chdir(tmp_path)
+    # End-to-end: call() raises and nothing is written to the cache; claim stays.
+    _install(
+        monkeypatch,
+        [
+            _submitted("b-filter"),
+            (
+                200,
+                {
+                    "data": {
+                        "status": "completed",
+                        "results": [
+                            {
+                                "custom_id": KEY,
+                                "error": None,
+                                "response": {"status_code": 200, "body": body},
+                            }
+                        ],
+                    }
+                },
+            ),
+        ],
+    )
+    with pytest.raises(batch.BatchError, match="content_filter"):
+        batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
+    assert cache.read(KEY) is None
+    assert (tmp_path / "data" / "batch" / f"{KEY}.json").exists()
+
+
+def test_deeply_nested_claim_does_not_break_reconcile_688(tmp_path, monkeypatch):
+    """Regression #688: json.loads of a deeply nested claim raises
+    RecursionError, which reconcile only caught as ValueError — one poison
+    file aborted every pass before later claims could be filed."""
+    monkeypatch.chdir(tmp_path)
+    d = tmp_path / "data" / "batch"
+    d.mkdir(parents=True, exist_ok=True)
+    # Sorted first: with the bug it aborts before zzz is reached.
+    (d / "aaa.json").write_text("[" * 5000 + "]" * 5000)
+    _claim_file(tmp_path, KEY, "b-zzz")
+    fake = _install(monkeypatch, [_completed(KEY, "answer-zzz")])
+    assert batch.reconcile(OR, "k") == [KEY]
+    assert cache.read(KEY) == "answer-zzz"
+    assert len(fake.calls) == 1
+
+
+def test_call_validates_wait_s_before_any_submit_1354(tmp_path, monkeypatch):
+    """Regression #1354: an unvalidated wait_s ("30", 10**400, True)
+    crashed after _record persisted a billed batch_id. It must fail at
+    call() entry, before any HTTP call or claim is written."""
+    monkeypatch.chdir(tmp_path)
+    fake = _install(monkeypatch, [])
+    for bad, exc_type in (
+        ("30", TypeError),
+        (True, TypeError),
+        (float("nan"), ValueError),
+    ):
+        with pytest.raises(exc_type):
+            batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=bad)
+    assert fake.calls == []
+    assert not (tmp_path / "data" / "batch").exists()
+
+
+def test_deeply_nested_claim_does_not_escape_batch_call_688(tmp_path, monkeypatch):
+    """Regression #688: a deeply nested claim made _read_claim raise
+    RecursionError out of batch.call() instead of treating the claim as
+    unreadable. The unreadable file still blocks a new claim (the O_EXCL
+    invariant), so call() must stand down with the documented BatchError,
+    never a raw RecursionError, and never submit."""
+    monkeypatch.chdir(tmp_path)
+    path = batch._claim_path(KEY)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("[" * 5000 + "]" * 5000)
+    fake = _install(monkeypatch, [])
+    assert batch._read_claim(KEY) is None
+    with pytest.raises(batch.BatchError):
+        batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
+    assert fake.calls == []
+
+
+def test_non_dict_claim_json_is_unreadable_688(tmp_path, monkeypatch):
+    """Regression #688 residual: a claim file holding valid JSON that is
+    not an object (a deep array a newer CPython parses instead of raising
+    RecursionError, or any list/string/number) must read as unreadable so
+    call() stands down with BatchError instead of AttributeError."""
+    monkeypatch.chdir(tmp_path)
+    path = batch._claim_path(KEY)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    for body in ("[]", "[1, 2]", '"x"', "3"):
+        path.write_text(body)
+        assert batch._read_claim(KEY) is None, body
+    fake = _install(monkeypatch, [])
+    path.write_text('["not", "an", "object"]')
+    with pytest.raises(batch.BatchError):
+        batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
+    assert fake.calls == []
 
 
 def test_reconcile_ignores_tmp_orphans(tmp_path, monkeypatch):
@@ -919,6 +1156,47 @@ def test_reconcile_recovers_completed_batch_with_corrupt_cache_entry(
     assert batch.reconcile(OR, "k") == [KEY]
     assert cache.read(KEY) == "recovered-answer"
     assert not (tmp_path / "data" / "batch" / f"{KEY}.json").exists()
+
+
+def test_reconcile_skips_claim_with_non_string_owner_1352(tmp_path, monkeypatch):
+    """Regression #1352: a shallow claim with a non-str owner raised raw
+    AttributeError on owner.split and aborted the entire reconcile pass,
+    leaving later completed batches unfiled forever."""
+    monkeypatch.chdir(tmp_path)
+    ledger = tmp_path / "data" / "batch"
+    ledger.mkdir(parents=True)
+    # Truthy and falsy non-str owners alike are skipped as foreign
+    # claims (#2622 review: truthiness gating let 0/False/[]/{} through).
+    bad_owners = [123, 0, False, [], {}]
+    for i, bad in enumerate(bad_owners):
+        stem = f"{i:040x}"
+        (ledger / f"{stem}.json").write_text(
+            json.dumps({"custom_id": stem, "batch_id": f"b-bad{i}", "owner": bad})
+        )
+    good, legacy = "b" * 40, "c" * 40
+    (ledger / f"{good}.json").write_text(
+        json.dumps({"custom_id": good, "batch_id": "b-good", "owner": f"{OR}|m"})
+    )
+    # A claim without an owner keeps the legacy own-claim path.
+    (ledger / f"{legacy}.json").write_text(
+        json.dumps({"custom_id": legacy, "batch_id": "b-legacy"})
+    )
+    calls = []
+
+    def fake_http(method, base_url, api_key, path, body=None):
+        calls.append(path)
+        if path in ("/batches/b-good", "/batches/b-legacy"):
+            return 200, {"status": "completed", "output": []}
+        raise AssertionError(f"unexpected call for poison claim: {path}")
+
+    monkeypatch.setattr(batch, "_http", fake_http)
+    monkeypatch.setattr(batch, "_extract", lambda body, bid, key: "answer")
+    monkeypatch.setattr(batch, "_clear", lambda key: (ledger / f"{key}.json").unlink())
+    assert sorted(batch.reconcile(OR, "k")) == [good, legacy]
+    assert sorted(calls) == ["/batches/b-good", "/batches/b-legacy"]
+    assert cache.read(good) == "answer"
+    for i in range(len(bad_owners)):
+        assert (ledger / f"{i:040x}.json").exists()
 
 
 def test_main_reconciles_with_the_first_keyed_openrouter_route(tmp_path, monkeypatch):
@@ -1203,6 +1481,59 @@ def test_reconcile_length_truncated_answer_not_cached_claim_kept(tmp_path, monke
     assert (tmp_path / "data" / "batch" / f"{KEY}.json").exists()
 
 
+def test_batch_imports_on_windows_without_fcntl_2633():
+    """Regression #2633: top-level `import fcntl` (Unix-only) crashed every
+    Windows launch at import time. With fcntl unavailable the module must
+    still import and degrade the lock to a no-op."""
+    import subprocess
+    import sys
+
+    code = (
+        "import sys; sys.modules['fcntl'] = None; "
+        "import engine.client, engine.batch as b; "
+        "assert b.fcntl is None"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        cwd=Path(__file__).resolve().parents[1],
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_record_and_aged_tmp_sweep_work_without_fcntl_2633(tmp_path, monkeypatch):
+    """Without fcntl, _record still writes the claim atomically and reconcile's
+    sweep still removes aged tmp orphans.
+
+    Note: the no-fcntl sweep closes the file before unlinking so it works
+    with Windows deletion semantics (unlink while a handle is open raises
+    PermissionError there); this POSIX run cannot enforce that part."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(batch, "fcntl", None)
+    (tmp_path / "data" / "batch").mkdir(parents=True, exist_ok=True)
+    batch._record("key-nolock", "batch-nolock", "owner")
+    claim = tmp_path / "data" / "batch" / "key-nolock.json"
+    assert json.loads(claim.read_text())["batch_id"] == "batch-nolock"
+
+    claim.unlink()  # no *.json claims for reconcile to poll
+    orphan = claim.with_suffix(".tmp")
+    orphan.write_text("stale")
+    old = batch.time.time() - batch.TMP_ORPHAN_AGE_S - 1
+    os.utime(orphan, (old, old))
+    unlinked = []
+    real_unlink = os.unlink
+
+    def track(path):
+        unlinked.append(Path(path).name)
+        return real_unlink(path)
+
+    monkeypatch.setattr(batch.os, "unlink", track)
+    assert batch.reconcile(OR, "k") == []
+    assert not orphan.exists()
+    assert orphan.name in unlinked
+
+
 def test_submit_202_without_batch_id_refuses_and_keeps_claim(tmp_path, monkeypatch):
     """#895: a 202 response carrying no usable batch id must stop at
     submit — do not poll a None id, and keep the claim so the possibly
@@ -1262,6 +1593,76 @@ def test_batch_call_rejects_string_provider_only(tmp_path, monkeypatch):
 
 
 # ── #1293: a malformed completed-batch result is a BatchRequestError ──
+
+
+def _call_in_thread(fn, timeout=5.0):
+    """Run fn in a daemon thread; return (finished, value, thread, fifo_unblock)."""
+    import threading
+
+    box = {}
+
+    def run():
+        try:
+            box["value"] = fn()
+        except BaseException as exc:  # noqa: BLE001
+            box["error"] = exc
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(timeout)
+    return thread.is_alive(), box, thread
+
+
+def test_reconcile_and_read_claim_skip_fifo_entries_1590(tmp_path, monkeypatch):
+    """Regression #1590: read_text() on a FIFO blocks forever, wedging
+    reconcile/chat() entry housekeeping. Readers must skip non-regular
+    files with is_file() instead of opening them."""
+    import os
+
+    ledger = tmp_path / "batch"
+    ledger.mkdir()
+    monkeypatch.setattr(batch, "LEDGER_DIR", ledger)
+    fifo = ledger / "deadbeef.json"
+    os.mkfifo(fifo)
+
+    alive, _, thread = _call_in_thread(
+        lambda: (batch._read_claim("deadbeef"), batch.reconcile("http://x", "k"))
+    )
+    if alive:
+        # Unblock the base implementation so the test process can exit.
+        try:
+            fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+            os.write(fd, b'{"custom_id":"deadbeef","batch_id":null}')
+            os.close(fd)
+        except OSError:
+            pass
+        thread.join(1.0)
+    assert not alive, "FIFO entry blocked _read_claim/reconcile forever"
+
+
+def test_read_regular_text_closes_check_then_open_race_1590(tmp_path):
+    """Regression #1590 (Pascal review): the non-blocking read opens
+    O_NONBLOCK and checks S_ISREG on the opened fd, so it never blocks
+    on a FIFO (and reads regular files normally)."""
+    import os
+
+    from engine import cache
+
+    regular = tmp_path / "ok.json"
+    regular.write_text('{"content": "x"}', encoding="utf-8")
+    assert cache.read_regular_text(regular) == '{"content": "x"}'
+    fifo = tmp_path / "pipe.json"
+    os.mkfifo(fifo)
+    alive, _, thread = _call_in_thread(lambda: cache.read_regular_text(fifo))
+    if alive:
+        try:
+            fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+            os.close(fd)
+        except OSError:
+            pass
+        thread.join(1.0)
+    assert not alive, "read_regular_text blocked on a FIFO"
+    assert thread is not None
 
 
 def _completed_body(body):
@@ -1334,19 +1735,30 @@ def test_extract_refuses_a_malformed_response_object():
         batch._extract(body, "b-1", KEY)
 
 
-def test_extract_still_returns_text_and_an_empty_string():
+def test_extract_returns_text_and_rejects_an_empty_string_1536():
     assert (
         batch._extract(
             _completed_body({"choices": [{"message": {"content": "hi"}}]}), "b-1", KEY
         )
         == "hi"
     )
-    assert (
+    with pytest.raises(batch.BatchError) as exc:
         batch._extract(
             _completed_body({"choices": [{"message": {"content": ""}}]}), "b-1", KEY
         )
-        == ""
-    )
+    assert not isinstance(exc.value, batch.BatchRequestError)
+    assert "empty content" in str(exc.value)
+    # #1536 review: whitespace-only content must be refused too — it
+    # parses as no findings and would pin the same false-clean "".
+    for blank in ("\n", "   ", "\n\t \n"):
+        with pytest.raises(batch.BatchError) as exc:
+            batch._extract(
+                _completed_body({"choices": [{"message": {"content": blank}}]}),
+                "b-1",
+                KEY,
+            )
+        assert not isinstance(exc.value, batch.BatchRequestError)
+        assert "empty content" in str(exc.value)
 
 
 @pytest.mark.parametrize("results", [123, True, "wrong", {"custom_id": KEY}])

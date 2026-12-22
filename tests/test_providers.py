@@ -834,6 +834,23 @@ def test_canonical_model_slug_none_on_oversized_body(monkeypatch):
     )
 
 
+def test_endpoint_candidates_rejects_malformed_allowed_providers_2497():
+    """Regression #2497: non-iterable and dict allowlists raised raw
+    TypeError / silently used dict keys; both must raise the named error."""
+    eps = [_ep("StreamLake", "0.000001", "0.000001")]
+    for bad in (123, {"StreamLake": 1}):
+        with pytest.raises(TypeError, match="allowed_providers"):
+            providers._endpoint_candidates(eps, None, bad)
+    with pytest.raises(TypeError, match="allowed_providers"):
+        providers.provider_cost_bounds(
+            "https://openrouter.ai/api/v1",
+            "m",
+            "StreamLake",
+            "k",
+            allowed_providers=123,
+        )
+
+
 def test_generation_stats_raises_on_oversized_body(monkeypatch):
     """#146: over-cap generation record raises ValueError (propagates)."""
     oversized = b"x" * (providers.MAX_FETCH_BYTES + 1)
@@ -871,6 +888,74 @@ def test_read_bounded_boundary():
     with pytest.raises(ValueError, match="exceeds 100 byte cap"):
         providers.read_bounded(_Chunky(b"x" * (cap + 1)), cap=cap)
     assert providers.read_bounded(_Chunky(b""), cap=cap) == b""
+
+
+def test_read_bounded_keeps_parseable_partial_on_incomplete_chunked_read():
+    """Regression #1494: a chunked body missing only its terminal chunk
+    raised IncompleteRead from response.read() and discarded the complete
+    JSON payload in .partial. Keep it (still capped) so callers parse it."""
+    import http.client as _hc
+
+    class _PartialReader:
+        chunked = True
+
+        def __init__(self, chunks, partial, cap=None):
+            self._chunks = list(chunks)
+            self._partial = partial
+
+        def read(self, size=-1):
+            if self._chunks:
+                return self._chunks.pop(0)
+            raise _hc.IncompleteRead(self._partial)
+
+    payload = b'{"ok": true, "value": 1}'
+    # Payload arrives entirely in the .partial (one read raised).
+    assert providers.read_bounded(_PartialReader([], payload), cap=1000) == payload
+    # Earlier chunks plus the partial are combined.
+    assert (
+        providers.read_bounded(_PartialReader([b'{"ok":'], b" true}"), cap=1000)
+        == b'{"ok": true}'
+    )
+    # An empty partial still ends the read as b"".
+    assert providers.read_bounded(_PartialReader([], b""), cap=1000) == b""
+    # The cap still applies to the partial.
+    with pytest.raises(ValueError, match="exceeds 10 byte cap"):
+        providers.read_bounded(_PartialReader([], b"x" * 11), cap=10)
+    # A partial with nothing beyond an early EOF still returns what arrived.
+    assert providers.read_bounded(_PartialReader([b"a", b"b"], b"c"), cap=4) == b"abc"
+
+
+def test_read_bounded_reraise_incomplete_read_on_content_length_truncation():
+    """Regression #2674: a non-chunked (Content-Length) body cut short
+    also raises IncompleteRead, but its .partial is only a prefix of a
+    truncated body — not recoverable decoded payload. It must surface as
+    an error rather than being returned as a successful short read. A
+    real-like response without .chunked (or chunked=False) must raise."""
+    import http.client as _hc
+
+    class _CutShort:
+        chunked = False
+
+        def __init__(self, partial):
+            self._partial = partial
+            self._raised = False
+
+        def read(self, size=-1):
+            if not self._raised:
+                self._raised = True
+                raise _hc.IncompleteRead(self._partial, 1000)
+            return b""
+
+    with pytest.raises(_hc.IncompleteRead):
+        providers.read_bounded(_CutShort(b'{"ok": true}'), cap=1000)
+
+    # No chunked attribute at all is treated as non-chunked too.
+    class _Bare:
+        def read(self, size=-1):
+            raise _hc.IncompleteRead(b"prefix", 1000)
+
+    with pytest.raises(_hc.IncompleteRead):
+        providers.read_bounded(_Bare(), cap=1000)
 
 
 def test_read_bounded_slow_drip_times_out():
@@ -1143,6 +1228,50 @@ def test_cost_bound_covers_every_live_quantization_for_pinned_provider(monkeypat
     # serving quantization was verified.
     assert bounds.price_policy_id == "openrouter:live-provider-catalog"
     assert bounds.quantization == "not-reported"
+
+
+def test_cost_bound_carries_worst_row_blend_not_blend_of_maxima(monkeypatch):
+    """#1651 finding: bounds must carry the worst-row equal-weight blend
+    selection used (#452), not the blend of the per-field maxima. With
+    asymmetric rows whose max prompt and max completion rates come from
+    different rows, the two metrics differ (2e-6 vs 3e-6) and a recheck
+    on the blend of maxima rejects a route selection already approved."""
+    eps = [
+        _ep(
+            "Pinned",
+            "0.000003",
+            "0.000001",
+            context_length=4000,
+            max_prompt_tokens=3000,
+            supported_parameters=["max_completion_tokens"],
+        ),
+        _ep(
+            "Pinned",
+            "0.000001",
+            "0.000003",
+            context_length=4000,
+            max_prompt_tokens=3000,
+            supported_parameters=["max_completion_tokens"],
+        ),
+    ]
+    monkeypatch.setattr(providers, "fetch_endpoints", lambda *a: eps)
+    bounds = providers.provider_cost_bounds(
+        "https://openrouter.ai/api/v1", "m/x", "Pinned", "k"
+    )
+    assert bounds.prompt_rate == Decimal("0.000003")
+    assert bounds.completion_rate == Decimal("0.000003")
+    assert bounds.worst_row_blended_rate == Decimal("0.000002")
+    assert bounds.blended_rate_for_cap() == pytest.approx(0.000002)
+    # Direct / hand-built bounds without row data keep the field blend.
+    stub = providers.ProviderCostBounds(
+        Decimal("0.000003"),
+        Decimal("0.000001"),
+        1000,
+        price_policy_id="test:price-policy",
+        quantization="not-reported",
+    )
+    assert stub.worst_row_blended_rate is None
+    assert stub.blended_rate_for_cap() == pytest.approx(0.000002)
 
 
 def test_cost_bound_carries_the_catalog_served_model_names(monkeypatch):
@@ -1614,6 +1743,54 @@ def test_generation_stats_closes_http_error_body_789(monkeypatch):
         assert excinfo.value.code == code
         assert excinfo.value.headers["X-Probe"] == "1"
         assert fp.closed
+
+
+def test_generation_stats_charges_request_time_against_wait_s_222(monkeypatch):
+    """Regression #222: wait_s only charged the sleep schedule, so a slow
+    endpoint answering 404 (up to 30s per request) could stretch a 62s
+    wait to ~236s. Each attempt's duration must count against wait_s."""
+    attempts = []
+    clock = [0.0]
+
+    class SlowFakeOpener:
+        def open(self, request, timeout):
+            attempts.append(request)
+            clock[0] += 29.0  # slow 404 endpoint
+            raise urllib.error.HTTPError(
+                url=request.full_url,
+                code=404,
+                msg="not found",
+                hdrs=email.message.Message(),
+                fp=None,
+            )
+
+    monkeypatch.setattr(
+        providers.urllib.request, "build_opener", lambda *_: SlowFakeOpener()
+    )
+    monkeypatch.setattr(providers.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        providers.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s)
+    )
+
+    with pytest.raises(urllib.error.HTTPError):
+        providers.get_generation_stats(
+            "https://openrouter.ai/api/v1", "secret-test", "gen-abc", wait_s=62.0
+        )
+
+    # Attempt 1: 0-29s, sleep 2 -> 31, attempt 2: 31-60s. The 4s sleep would
+    # take spent time to 64 > 62, so polling stops after two attempts.
+    assert len(attempts) == 2
+    assert clock[0] <= 62.0
+
+
+def test_validate_deadline_huge_int_raises_value_error_1356():
+    """Regression #1356: a huge-int deadline escaped _validate_deadline
+    as raw OverflowError from float(), breaking its ValueError contract."""
+    import pytest
+
+    with pytest.raises(ValueError, match="finite and non-negative"):
+        providers._validate_deadline(10**400, "wait_s")
+    assert providers._validate_deadline(30, "wait_s") == 30.0
 
 
 def test_fetch_endpoints_does_not_forward_credentials_on_redirect():
@@ -2295,6 +2472,54 @@ def test_serialized_prompt_bound_rejects_empty_messages():
     )
 
 
+def test_cost_bound_refuses_capacity_none_with_named_error_1406(monkeypatch):
+    """Regression #1406: deleting the capacity-None guard still raised
+    later (missing supported_parameters), so only the specific error
+    message pins the fail-closed capacity invariant."""
+    endpoint = _ep(
+        "Pinned",
+        "0.000001",
+        "0.000002",
+        supported_parameters=["max_completion_tokens"],
+    )
+    # Isolate the module-level catalog cache: clear it before the first
+    # call and restore any prior entries afterward so this test neither
+    # reads a stale entry nor leaks its fake endpoint to later tests.
+    saved_cache = dict(providers._catalog_cache)
+    providers._catalog_cache.clear()
+    try:
+        # No context_length / max_prompt_tokens at all.
+        assert providers._usable_capacity(endpoint) is None
+        monkeypatch.setattr(providers, "fetch_endpoints", lambda *a: [endpoint])
+        with pytest.raises(
+            providers.UnpriceableRoute, match="no sound prompt-token bound"
+        ):
+            providers.provider_cost_bounds(
+                "https://openrouter.ai/api/v1", "m/x", "Pinned", "k"
+            )
+        # Also a malformed nonzero-bool/negative capacity counts as None.
+        for bad in (True, 0, -5, "4000"):
+            endpoint["context_length"] = bad
+            assert providers._usable_capacity(endpoint) is None
+            providers._catalog_cache.clear()
+            with pytest.raises(
+                providers.UnpriceableRoute, match="no sound prompt-token bound"
+            ):
+                providers.provider_cost_bounds(
+                    "https://openrouter.ai/api/v1", "m/x", "Pinned", "k"
+                )
+        # Control: a positive int capacity prices.
+        endpoint["context_length"] = 4000
+        providers._catalog_cache.clear()
+        bounds = providers.provider_cost_bounds(
+            "https://openrouter.ai/api/v1", "m/x", "Pinned", "k"
+        )
+        assert bounds.max_prompt_tokens == 4000
+    finally:
+        providers._catalog_cache.clear()
+        providers._catalog_cache.update(saved_cache)
+
+
 def test_upper_charge_rejects_out_of_bounds_usage():
     """#905: upper_charge's bounds guard refuses usage outside the
     priced route (over max_prompt_tokens, negative, bool, or non-int
@@ -2353,6 +2578,14 @@ def test_endpoint_candidates_rejects_string_allowed_providers():
     ]
     assert len(providers._endpoint_candidates(eps, None, ())) == 2
     assert len(providers._endpoint_candidates(eps, None, None)) == 2
+
+
+def test_fetch_endpoints_non_str_base_url_degrades_to_empty_1357():
+    """Regression #1357: fetch_endpoints promises ANY failure degrades
+    to [] (never abort a run), but a non-str base_url raised raw
+    AttributeError at rstrip before the try block."""
+    assert providers.fetch_endpoints(None, "m/x", "k") == []
+    assert providers.fetch_endpoints(123, "m/x", "k") == []
 
 
 def test_provider_cost_bounds_rejects_string_allowed_providers():
@@ -2708,6 +2941,34 @@ def test_catalog_cache_key_includes_api_key(monkeypatch):
 # ── fetch_endpoints never-raises contract (#1573) ─────────────────────
 
 
+def test_worst_rate_groups_provider_slug_case_insensitively_1541():
+    """Regression #1541: rows under case-variant provider spellings
+    (Acme/acme) are the same pinned provider, so the worst-rate cap
+    gate must price them together; the emitted slug keeps the dearest
+    row's original casing."""
+    eps = [
+        _ep("Acme", "0.000001", "0.000001", context_length=200000),
+        _ep("acme", "0.0001", "0.0001", context_length=200000),
+    ]
+    assert [(c[0], c[3]) for c in providers._endpoint_candidates(eps)] == [
+        (0.0001, "acme")
+    ]
+    with pytest.raises(providers.OverBudgetError):
+        providers.cheapest_provider_slug(eps, max_rate=5e-05)
+    # Capacity filter must also treat the variant rows as one provider:
+    # the dearest acme row is too small for the prompt (2048 < 4000) but
+    # the cheap Acme row fits, so the case-folded slug keeps the dearest
+    # row priced — without the casefold the filter would drop it.
+    eps_mixed = [
+        _ep("Acme", "0.000001", "0.000001", context_length=200000),
+        _ep("acme", "0.0001", "0.0001", context_length=2048),
+    ]
+    assert [
+        (c[0], c[3])
+        for c in providers._endpoint_candidates(eps_mixed, est_prompt_tokens=4000)
+    ] == [(0.0001, "acme")]
+
+
 @pytest.mark.parametrize("base_url", ["https://[::1", "https://[::1/"])
 def test_fetch_endpoints_malformed_ipv6_base_url_degrades_to_empty(base_url, caplog):
     """A base URL that fails Request construction degrades to [] with a warning.
@@ -2803,6 +3064,7 @@ def test_is_openrouter_rejects_non_official_url_components_1408(base_url, expect
     assert providers.is_openrouter(base_url) is expected
 
 
+<<<<<<< HEAD
 def test_unpriced_healthy_row_disqualifies_whole_slug_1401(monkeypatch):
     """Regression #1401: legacy grouping dropped unpriced healthy rows
     per-row, so the cap passed on a pin whose serveable set included the
@@ -2839,3 +3101,93 @@ def test_unpriced_healthy_row_disqualifies_whole_slug_1401(monkeypatch):
     assert providers.provider_pin(
         "https://openrouter.ai/api/v1", "m/x", "k", max_rate=0.3
     ) == {"provider": {"only": ["Bar"], "allow_fallbacks": False}}
+=======
+def test_inline_spend_facts_accepts_decimal_cost_and_dict_usage_283():
+    """Regression #283: inline spend facts dropped Decimal usage.cost and
+    read token fields via getattr only (missing dict-shaped usage), which
+    overstated spend and falsely refused valid reviews."""
+    import types as _types
+    from decimal import Decimal
+
+    response = _types.SimpleNamespace(
+        usage=_types.SimpleNamespace(
+            cost=Decimal("0.01"), prompt_tokens=5, completion_tokens=6
+        ),
+        provider="ProviderX",
+        openrouter_metadata=None,
+    )
+    facts = providers.openrouter_inline_spend_facts(
+        response, "https://openrouter.ai/api/v1"
+    )
+    assert facts["total_cost"] == Decimal("0.01")
+    assert facts["inline_prompt_tokens"] == 5
+    assert facts["inline_completion_tokens"] == 6
+
+    response = _types.SimpleNamespace(
+        usage={"cost": 0.01, "prompt_tokens": 7, "completion_tokens": 8},
+        provider="ProviderX",
+        openrouter_metadata=None,
+    )
+    facts = providers.openrouter_inline_spend_facts(
+        response, "https://openrouter.ai/api/v1"
+    )
+    assert facts["total_cost"] == Decimal("0.01")
+    assert facts["inline_prompt_tokens"] == 7
+    assert facts["inline_completion_tokens"] == 8
+
+
+def test_select_target_rejects_string_models_and_handles_none_1355(monkeypatch):
+    """Regression #1355: models as a bare string was iterated
+    char-by-char (burning one catalog fetch per character, then failing
+    open to unpinned); None crashed raw instead of returning None."""
+    import pytest
+
+    fetches = []
+    monkeypatch.setattr(
+        providers,
+        "fetch_endpoints",
+        lambda base, model, key: (fetches.append(model), [])[1],
+    )
+    with pytest.raises(TypeError, match="models must be a sequence"):
+        providers.select_target("https://openrouter.ai/api/v1", "m/x", "k")
+    assert fetches == []
+    assert providers.select_target("https://openrouter.ai/api/v1", None, "k") is None
+
+
+def test_inline_spend_facts_still_rejects_bad_costs_283():
+    import types as _types
+    from decimal import Decimal
+
+    for bad in (True, Decimal("-0.01"), Decimal("NaN"), Decimal("Infinity")):
+        response = _types.SimpleNamespace(
+            usage={"cost": bad, "prompt_tokens": 1, "completion_tokens": 2},
+            provider="ProviderX",
+            openrouter_metadata=None,
+        )
+        facts = providers.openrouter_inline_spend_facts(
+            response, "https://openrouter.ai/api/v1"
+        )
+        assert "total_cost" not in facts, bad
+
+
+@pytest.mark.parametrize("bad", [123, True, {"Provider": 1}, object()])
+def test_check_provider_sequence_rejects_non_iterable_and_mapping_2497(bad):
+    """Regression #2497: non-iterables and dicts passed as allowed_providers
+    must raise the named TypeError instead of crashing raw or treating
+    dict keys as an allowlist."""
+    with pytest.raises(
+        TypeError, match=r"allowed_providers must be a sequence of provider slugs"
+    ):
+        providers._endpoint_candidates([], None, bad)
+
+    with pytest.raises(
+        TypeError, match=r"allowed_providers must be a sequence of provider slugs"
+    ):
+        providers.provider_cost_bounds(
+            "https://openrouter.ai/api/v1",
+            "m/x",
+            "Pinned",
+            "k",
+            allowed_providers=bad,
+        )
+>>>>>>> origin/main

@@ -15,6 +15,13 @@ from engine.prompt import PROMPT_VERSION
 
 from .store import RESERVED_DELIVERY_PREFIXES, DeliveryConflict, DeliveryStore
 
+# #1226: a base-branch edit spawns a fresh incarnation of the same head.
+# 0.0 mirrors worker._NO_TAKEOVER_RAMP ("roam-free, claimable at once"):
+# it is a non-NULL stamp, so the partial head-key unique index (WHERE
+# received_at IS NULL) never collides — repeated base edits each insert a
+# distinct queued row, and loading takes the newest by rowid.
+_BASE_EDIT_INCARNATION_STAMP = 0.0
+
 logger = logging.getLogger(__name__)
 
 ALLOWED_INSTALLATIONS_ENV = "PASCAL_ALLOWED_INSTALLATIONS"
@@ -98,8 +105,11 @@ def _command_re(app_slug: object = None) -> re.Pattern[str]:
         slug = "pascal"  # unusable slug: plain mention only
     alternatives = "pascal" if slug == "pascal" else rf"(?:pascal|{re.escape(slug)})"
     mention = rf"{alternatives}(?:\[bot\])?"
+    # #1444: the verb boundary must reject word chars AND hyphens.
+    # `\b` fired on hyphen-glued compound tokens (`review-foo` spent a
+    # paid review; `explain-1` swallowed the number as no argument).
     return re.compile(
-        rf"@{mention}[ \t]+(review|explain)\b(?:[ \t]+(\S+))?", re.IGNORECASE
+        rf"@{mention}[ \t]+(review|explain)(?![\w-])(?:[ \t]+(\S+))?", re.IGNORECASE
     )
 
 
@@ -226,9 +236,18 @@ def handle_webhook(
     delivery_id = normalized.get("x-github-delivery", "") or "unknown"
     event = normalized.get("x-github-event", "unknown")
     signature = normalized.get("x-hub-signature-256", "")
-    expected = (
-        "sha256=" + hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
-    )
+    # #1315: a lone-surrogate secret (POSIX env decoded with
+    # surrogateescape) raised UnicodeEncodeError on every delivery and
+    # surfaced as a 500. Degrade to the structured refusal like GitLab.
+    try:
+        secret_bytes = secret.encode("utf-8")
+    except UnicodeEncodeError:
+        logger.warning(
+            "webhook %s rejected: configured secret is not UTF-8 encodable",
+            delivery_id,
+        )
+        return _response(401, "invalid_signature")
+    expected = "sha256=" + hmac.new(secret_bytes, body, hashlib.sha256).hexdigest()
     if not hmac.compare_digest(
         signature.encode("utf-8", errors="surrogatepass"), expected.encode("utf-8")
     ):
@@ -283,6 +302,15 @@ def handle_webhook(
     pr = payload.get("pull_request")
     installation = payload.get("installation")
     repository = payload.get("repository")
+    # #1226: editing a PR's base branch changes the diff, so it must
+    # queue a fresh review even though the head SHA is unchanged. A
+    # title/body edit has no changes.base and stays ignored.
+    changes = payload.get("changes")
+    base_edit = (
+        action == "edited"
+        and isinstance(changes, dict)
+        and changes.get("base") is not None
+    )
     # #2267: the payload is untrusted JSON, so `action` can be a
     # list/dict — set membership hashes it and raises a raw TypeError
     # out of the handler (do_POST catches it as a 500, not this
@@ -290,7 +318,7 @@ def handle_webhook(
     # action at all.
     if (
         not isinstance(action, str)
-        or action not in SUPPORTED_ACTIONS
+        or (action not in SUPPORTED_ACTIONS and not base_edit)
         or not isinstance(pr, dict)
     ):
         logger.info("webhook %s action=%r ignored", delivery_id, action)
@@ -352,6 +380,14 @@ def handle_webhook(
             installation_id=installation_id,
             prompt_version=PROMPT_VERSION,
             pass_mode="single",  # webhook deliveries default to single-pass
+            # #1226: a base-branch change reopens the same head under a
+            # new incarnation: spawn inserts a fresh review_jobs row
+            # carrying _BASE_EDIT_INCARNATION_STAMP (non-NULL, so it is
+            # outside the partial head-key unique index; every repeat
+            # edit gets its own row), claimable at once, while the old
+            # job's result/spend ledger stays immutable.
+            spawn=base_edit,
+            received_at=_BASE_EDIT_INCARNATION_STAMP if base_edit else None,
         )
     except DeliveryConflict:
         logger.warning("webhook %s delivery_conflict", delivery_id)
@@ -505,7 +541,7 @@ def _handle_comment_event(
                 source_comment_id
                 if isinstance(source_comment_id, int)
                 and not isinstance(source_comment_id, bool)
-                and source_comment_id > 0
+                and 0 < source_comment_id <= 2**63 - 1
                 else None
             ),
             # #346: GitHub allocates issue-comment and review-comment ids

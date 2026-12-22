@@ -72,13 +72,19 @@ python -m delivery.server
 ```bash
 unset PYTHONPATH
 python -m delivery.worker --once   # process one job and exit
-# or omit --once to poll continuously
+# or omit --once to poll continuously; run N review jobs in parallel with:
+python -m delivery.worker --concurrency 4
+# or set REVIEW_WORKER_CONCURRENCY=4 in .env
 ```
 
 ### 6. Deploy with Docker (one command)
 ```bash
 docker build -t pascal .
 docker run -d --restart unless-stopped \
+  --cap-drop=ALL \
+  --security-opt=no-new-privileges \
+  --read-only \
+  --tmpfs /tmp \
   -e GITHUB_APP_ID=123456 \
   -e GITHUB_APP_PRIVATE_KEY_PATH=/app/private-key.pem \
   -e GITHUB_WEBHOOK_SECRET=your-webhook-secret \
@@ -93,7 +99,11 @@ docker run -d --restart unless-stopped \
   pascal
 ```
 
-The port is published to host loopback only, matching the co-located
+The example also applies standard container hardening: it drops all
+Linux capabilities (`--cap-drop=ALL`), blocks privilege escalation
+(`--security-opt=no-new-privileges`), runs a read-only root filesystem
+with only `data/` (the volume) and `/tmp` writable, and publishes the
+port to host loopback only, matching the co-located
 TLS reverse-proxy topology documented below; widen to `-p 8765:8765`
 only when the proxy is not co-located.
 
@@ -188,6 +198,11 @@ close that gap:
   `worker_last_seen_at`. A heartbeat older than 60s reads
   `worker_alive: false` — alert on that. An idle live worker keeps
   ticking, so there is no false positive on an empty queue.
+- **Concurrency:** one worker process can run several review jobs in
+  parallel via `REVIEW_WORKER_CONCURRENCY=N` (or `--concurrency N`,
+  1–64). Each slot is an independent worker loop claiming atomic jobs
+  from the shared ledger; use enough slots to cover upstream latency
+  and your provider's rate limits.
 - **Supervision (act on death):**
   - *Container:* the entrypoint now supervises **both** children — whichever
     exits first tears the container down with that child's exit code, so
@@ -297,13 +312,14 @@ Pascal uses a **route chain** — each entry in `engine/config.py:ROUTES` define
 | `REVIEW_VERIFY` | false | Adversarial verification pass over findings (separate model call per review) |
 | `REVIEW_VERIFY_EXEC_CMD` | — | Optional operator check command run in an ephemeral workspace during verification; output is evidence only, never auto-approval. NOT a security sandbox (runs with worker UID + network) — enable only for trusted repos (env-only, never repo config) |
 | `REVIEW_PASS_MODE` | single | `single` \| `per_file` \| `checklist` \| `experts` (specialist deep mode: correctness/security/performance passes, findings must be agreed by ≥2 specialists) |
-| `REVIEW_EXPERT_CATEGORIES` | correctness,security,performance | Specialists for `experts` mode (subset of correctness/security/performance/style/documentation/maintainability) |
+| `REVIEW_EXPERT_CATEGORIES` | correctness,security,performance | Specialists for `experts` mode (comma list of known specialists: correctness/security/performance/style/documentation/maintainability). Unknown or duplicate entries are dropped; fewer than two valid entries falls back to the default correctness,security,performance trio because the agreement gate needs at least two specialists to pass a finding |
 | `REVIEW_MAX_BLENDED_RATE` | 0.3 | $/Mtok cap (OpenRouter only) |
 | `REVIEW_BATCH_WAIT_S` | 1800 | Batch timeout seconds |
 | `REVIEW_TIMEOUT_S` | 1200 | Per-request timeout in seconds (maximum 86400) |
 | `REVIEW_REASONING` | — | Reasoning effort forwarded to providers that accept it (`low` \| `medium` \| `high` \| `none`; unset = provider default) |
 | `REVIEW_MAX_REVIEW_COST_USD` | — | Hard cap per review (worker) |
 | `REVIEW_MAX_COMPLETION_TOKENS` | — | Max output tokens (worker) |
+| `REVIEW_WORKER_CONCURRENCY` | 1 | Parallel review jobs per worker process (1–64); each worker claims an independent job, primary runs reconcile sweep |
 | `GITHUB_WEBHOOK_HOST` | 127.0.0.1 | Webhook bind address |
 | `GITHUB_WEBHOOK_PORT` | 8765 | Webhook port |
 | `REVIEW_DELIVERY_DB` | data/delivery.sqlite3 | SQLite ledger path |
@@ -324,6 +340,7 @@ Pascal uses a **route chain** — each entry in `engine/config.py:ROUTES` define
 | `REVIEW_REVIEW_BODY` | Pascal approves this change 🐶 | Message on the APPROVE (LGTM) review Pascal posts when a PR has no findings |
 | `REVIEW_COMMENT_BODY` | Pascal at your service 🐶 | Message on COMMENT reviews Pascal posts when it finds issues |
 | `REVIEW_RETENTION_DAYS` | — | Ledger retention age in days for the hourly sweep; unset or non-positive disables, invalid or non-finite values abort at worker start |
+| `REVIEW_RECONCILE_INTERVAL_S` | 300 | Seconds between missed-webhook reconciliation sweeps; `0` disables the sweep (strict webhook-only behavior), negative/invalid/non-finite values abort at worker start |
 
 ### Dashboard UI
 
