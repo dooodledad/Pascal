@@ -1166,6 +1166,42 @@ def test_set_env_model_refuses_model_with_line_breaks_or_quotes(tmp_path):
     )
 
 
+def test_dashboard_save_backup_has_sequence_guard_1547(tmp_path):
+    """Regression #1547: the save-backup handler had no ordering guard
+    (unlike load()'s loadSeq), so a slow first save overwrote a newer
+    second save's result text. Pin the saveSeq guard and in-flight
+    button disable, mirroring test_dashboard_load_has_sequence_guard."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+        _response, body = _get(server, "/")
+        html = body.decode() if isinstance(body, (bytes, bytearray)) else str(body)
+        assert "saveSeq" in html
+        assert "seq !== saveSeq" in html or "seq!==saveSeq" in html.replace(" ", "")
+        assert "button.disabled = true" in html
+        assert "button.disabled = false" in html
+        # Ordering assertions (Pascal review): the guard must run before
+        # the result text is written, and every completion path must
+        # re-enable the button (finish()).
+        handler = html.split("getElementById('save-backup')", 1)[1].split(
+            "if (secretInput.value) load();", 1
+        )[0]
+        assert handler.index("var seq = ++saveSeq;") < handler.index(
+            "api('/api/backup-model'"
+        )
+        guard = handler.index("if (seq !== saveSeq)")
+        assert guard < handler.index("'Saved '")
+        second_guard = handler.index("if (seq !== saveSeq)", guard + 1)
+        assert second_guard < handler.index("'Failed: '")
+        assert handler.count("finish();") >= 4
+        assert "if (seq === saveSeq) finish();" in handler
+        assert "}, 30000);" in handler
+        assert "button.disabled = true;" in handler
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_set_env_model_refuses_to_overwrite_non_plain_existing_value(tmp_path):
     """Regression #2047: an existing REVIEW_MODEL line whose value is not
     a plain token (contains a quote, whitespace, or line-separator
