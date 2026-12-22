@@ -1191,7 +1191,11 @@ def test_reconcile_skips_claim_with_non_string_owner_1352(tmp_path, monkeypatch)
 
     monkeypatch.setattr(batch, "_http", fake_http)
     monkeypatch.setattr(batch, "_extract", lambda body, bid, key: "answer")
-    monkeypatch.setattr(batch, "_clear", lambda key, expect_batch_id=None: (ledger / f"{key}.json").unlink())
+    monkeypatch.setattr(
+        batch,
+        "_clear",
+        lambda key, expect_batch_id=None: (ledger / f"{key}.json").unlink(),
+    )
     assert sorted(batch.reconcile(OR, "k")) == [good, legacy]
     assert sorted(calls) == ["/batches/b-good", "/batches/b-legacy"]
     assert cache.read(good) == "answer"
