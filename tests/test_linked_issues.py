@@ -434,6 +434,17 @@ def test_parse_linked_issue_numbers_accepts_unicode_horizontal_whitespace_1417()
         assert parse_linked_issue_numbers(f"Closes{sep}#7") == [], repr(sep)
 
 
+def test_parse_linked_issue_numbers_singular_ref_reference_446():
+    """Regression #446: singular ref/reference keywords link like plurals."""
+    from engine.linked_issues import parse_linked_issue_numbers
+
+    assert parse_linked_issue_numbers("ref #7") == [7]
+    assert parse_linked_issue_numbers("reference #8") == [8]
+    assert parse_linked_issue_numbers("refs #9") == [9]
+    assert parse_linked_issue_numbers("references #10") == [10]
+    assert parse_linked_issue_numbers("Ref #11 and References #12") == [11, 12]
+
+
 def test_parse_linked_issue_numbers_tilde_fence_needs_at_least_opener_run_2290():
     """Regression #2290: a closing fence is at least as long as its
     opener for tildes too (CommonMark §4.5), so a 4-tilde line inside a
