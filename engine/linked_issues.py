@@ -17,11 +17,11 @@ from __future__ import annotations
 
 import json
 import logging
-import queue
 import re
 import threading
 import time
 from bisect import bisect_right
+from collections import deque
 
 from .prompt import _utf8_len, _utf8_prefix
 
@@ -612,15 +612,13 @@ def fetch_linked_issues(
     # is never rebound, so a late worker can only write into the
     # internal dict, never into the snapshot the caller reads (#2683).
     collected: dict[int, object] = {}
-    pending: queue.Queue[int] = queue.Queue()
-    for number in selected:
-        pending.put(number)
+    pending: deque[int] = deque(selected)  # popleft is thread-safe
 
     def worker() -> None:
         while True:
             try:
-                number = pending.get_nowait()
-            except queue.Empty:
+                number = pending.popleft()
+            except IndexError:
                 return
             if time.monotonic() > deadline:
                 return
