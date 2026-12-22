@@ -2913,6 +2913,15 @@ def test_github_app_private_key_read_is_capped_1499(tmp_path):
     ok, _public_key = _key_file(tmp_path)
     app = GitHubApp(app_id="123", private_key_path=ok)
     assert app._private_key == ok.read_bytes()
+    # The boundary is `> cap`, not `>= cap`: a real PEM padded with
+    # trailing newlines to exactly the cap must still be accepted (and
+    # parsed), so a future off-by-one cannot pass unnoticed.
+    pem = ok.read_bytes()
+    exact = tmp_path / "exact.pem"
+    exact.write_bytes(pem + b"\n" * (cap - len(pem)))
+    assert exact.stat().st_size == cap
+    exact_app = GitHubApp(app_id="123", private_key_path=exact)
+    assert exact_app._private_key == exact.read_bytes()
     huge = tmp_path / "huge.pem"
     huge.write_bytes(b"k" * (cap + 1))
     with pytest.raises(ValueError, match="exceeds"):
