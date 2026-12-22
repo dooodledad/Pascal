@@ -2210,6 +2210,51 @@ def test_list_open_pull_requests_rejects_malformed(tmp_path, monkeypatch):
         app.list_open_pull_requests("owner/repo", 3)
 
 
+def test_list_review_comments_outdated_line_falls_back_to_original_line_457(
+    tmp_path,
+):
+    """Regression #457: GitHub returns line=null (with original_line set)
+    for comments whose diff line went outdated; pass original_line through
+    so the reaction-feedback poll can match stored findings."""
+    path, _ = _key_file(tmp_path)
+    comments = [
+        {
+            "id": 1,
+            "path": "a.py",
+            "line": None,
+            "original_line": 7,
+            "body": "stored",
+            "reactions": {"+1": 2},
+        },
+        {"id": 2, "path": "a.py", "line": 5, "original_line": 7, "body": "current"},
+        {"id": 3, "path": "a.py", "line": 0, "original_line": 9, "body": "zero"},
+        {"id": 4, "path": "a.py", "line": -1, "original_line": 9, "body": "neg"},
+        {"id": 5, "path": "a.py", "line": True, "original_line": 9, "body": "bool"},
+        {"id": 6, "path": "a.py", "line": "8", "original_line": 9, "body": "str"},
+        {"id": 7, "path": "a.py", "line": None, "original_line": None, "body": "none"},
+        {
+            "id": 8,
+            "path": "a.py",
+            "line": None,
+            "original_line": True,
+            "body": "bad-orig",
+        },
+    ]
+
+    class FakeOpener:
+        def open(self, request, timeout=None):
+            return _Response(comments)
+
+    app = GitHubApp(app_id="1", private_key_path=path)
+    app._opener = FakeOpener()
+    app.installation_token = lambda _installation_id: "tok"
+    out = app.list_review_comments("o/r", 7, 1)
+    assert [c["line"] for c in out] == [7, 5, 9, 9, 9, 9, None, None]
+    assert out[0]["original_line"] == 7
+    assert out[0]["path"] == "a.py"
+    assert out[0]["body"] == "stored"
+
+
 def test_list_open_pull_requests_exactly_at_page_bound_succeeds(tmp_path, monkeypatch):
     """Pascal on #1774/#1806: exactly 30 full pages (3000 open PRs) is
     accepted via an EMPTY probe at page 31; any non-empty probe page
