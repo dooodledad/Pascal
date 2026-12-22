@@ -2071,6 +2071,8 @@ def test_list_pull_files_keeps_hunk_headers_with_section_headings_2458():
     assert files[0]["patch"].startswith("@@ -1,3 +1,3 @@ def foo():\n")
     assert files[0]["patch"] == "\n".join(patch.split("\n")[3:])
     assert files[1]["patch"] == ("@@ -1 +1 @@ class C:\n-x\n+y\n")
+
+
 def test_gitlab_webhook_accepts_subgroup_project_195(tmp_path):
     """Regression #195: GitLab nested-group projects
     (path_with_namespace="group/sub/proj") were rejected by the store's
