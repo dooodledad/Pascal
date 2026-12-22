@@ -965,6 +965,11 @@ def handle_gitlab_webhook(headers, body: bytes, secret: str, store) -> tuple[int
     # the fail-safe direction is to ignore.
     if attrs.get("draft") or attrs.get("work_in_progress"):
         return 202, {"status": "ignored"}
+    # #414: GitLab `update` fires for closed/merged/locked MRs too
+    # (label/title edits), which could only ever block downstream.
+    state = attrs.get("state")
+    if state is not None and state != "opened":
+        return 202, {"status": "ignored"}
     # Delivery-id check below every ignore path (#806), mirroring the
     # GitHub twin (delivery/webhook.py): unsupported events 202
     # ignored even without a delivery header, while a queueable MR
