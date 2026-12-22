@@ -3073,6 +3073,9 @@ class DeliveryStore:
             raise ValueError("takeover_not_before must be finite when given")
         current = time.time() if now is None else _to_float(now)
         if (
+            # #1378: type check first (renew_lease #853 twin) —
+            # Decimal/str leases crashed inside/before the transaction
+            # and an empty queue silently accepted them.
             isinstance(lease_seconds, bool)  # #640: True is not a 1s lease
             or not isinstance(lease_seconds, (int, float))
             or not _is_finite(current)
