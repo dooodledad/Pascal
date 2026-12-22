@@ -182,12 +182,16 @@ def changed_right_lines(patch: str | None) -> set[int]:
             right_line = _hunk_start(match) if match else None
             combined = right_line is not None
             remaining = _hunk_count(match) if match else None
+            if right_line == 0 and remaining:  # #448: line 0 is malformed
+                right_line = None
             continue
         if line.startswith("@@"):
             match = _HUNK.match(line)
             right_line = _hunk_start(match) if match else None
             combined = False
             remaining = _hunk_count(match) if match else None
+            if right_line == 0 and remaining:  # #448: line 0 is malformed
+                right_line = None
             continue
         if line.startswith(("--- ", "+++ ")) and (remaining is None or remaining <= 0):
             # File headers outside a hunk (e.g. after a +0,0 deletion
@@ -197,6 +201,10 @@ def changed_right_lines(patch: str | None) -> set[int]:
             remaining = None
             continue
         if right_line is None or line.startswith("\\"):
+            continue
+        if remaining is not None and remaining <= 0:
+            # #448: the header promised no further new-side lines; ignore
+            # malformed overrun body lines instead of authorizing them.
             continue
         if combined:
             # Pad short prefixes (trailing-whitespace-stripped blank
