@@ -3966,6 +3966,8 @@ class DeliveryStore:
                     details = _loads_spend_details(details_json)
                     if details.get("request_fingerprint") != request_fingerprint:
                         continue
+                    if details.get("resurrection_superseded") is True:
+                        continue
                     if state == "settled":
                         conn.commit()
                         return False
