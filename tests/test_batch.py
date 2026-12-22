@@ -1158,6 +1158,47 @@ def test_reconcile_recovers_completed_batch_with_corrupt_cache_entry(
     assert not (tmp_path / "data" / "batch" / f"{KEY}.json").exists()
 
 
+def test_reconcile_skips_claim_with_non_string_owner_1352(tmp_path, monkeypatch):
+    """Regression #1352: a shallow claim with a non-str owner raised raw
+    AttributeError on owner.split and aborted the entire reconcile pass,
+    leaving later completed batches unfiled forever."""
+    monkeypatch.chdir(tmp_path)
+    ledger = tmp_path / "data" / "batch"
+    ledger.mkdir(parents=True)
+    # Truthy and falsy non-str owners alike are skipped as foreign
+    # claims (#2622 review: truthiness gating let 0/False/[]/{} through).
+    bad_owners = [123, 0, False, [], {}]
+    for i, bad in enumerate(bad_owners):
+        stem = f"{i:040x}"
+        (ledger / f"{stem}.json").write_text(
+            json.dumps({"custom_id": stem, "batch_id": f"b-bad{i}", "owner": bad})
+        )
+    good, legacy = "b" * 40, "c" * 40
+    (ledger / f"{good}.json").write_text(
+        json.dumps({"custom_id": good, "batch_id": "b-good", "owner": f"{OR}|m"})
+    )
+    # A claim without an owner keeps the legacy own-claim path.
+    (ledger / f"{legacy}.json").write_text(
+        json.dumps({"custom_id": legacy, "batch_id": "b-legacy"})
+    )
+    calls = []
+
+    def fake_http(method, base_url, api_key, path, body=None):
+        calls.append(path)
+        if path in ("/batches/b-good", "/batches/b-legacy"):
+            return 200, {"status": "completed", "output": []}
+        raise AssertionError(f"unexpected call for poison claim: {path}")
+
+    monkeypatch.setattr(batch, "_http", fake_http)
+    monkeypatch.setattr(batch, "_extract", lambda body, bid, key: "answer")
+    monkeypatch.setattr(batch, "_clear", lambda key: (ledger / f"{key}.json").unlink())
+    assert sorted(batch.reconcile(OR, "k")) == [good, legacy]
+    assert sorted(calls) == ["/batches/b-good", "/batches/b-legacy"]
+    assert cache.read(good) == "answer"
+    for i in range(len(bad_owners)):
+        assert (ledger / f"{i:040x}.json").exists()
+
+
 def test_main_reconciles_with_the_first_keyed_openrouter_route(tmp_path, monkeypatch):
     """`python -m engine.batch` reconciles once with the OpenRouter creds
     resolved from Settings, and reports nothing without such a route."""
