@@ -577,6 +577,39 @@ def test_parse_repo_config_caps_skip_paths_at_limit():
     assert config.skip_paths[-1] == "p99/**"
 
 
+def test_parse_rule_file_frontmatter_delimiter_trailing_comment_447():
+    """Regression #447: YAML document markers with a trailing comment must
+    still delimit frontmatter so path scoping holds and frontmatter never
+    leaks into the rule body."""
+    opened = parse_rule_file(
+        "r.md",
+        '--- # rules\npaths: ["src/**"]\nseverity: major\n---\nBody.\n',
+    )
+    assert opened.paths == ("src/**",)
+    assert opened.severity == "major"
+    assert opened.text == "Body."
+    # The delimiter is recognized as a marker: the scoped rule applies to
+    # src/ files and not to unrelated paths (no test-only wrapper API).
+    assert [
+        r.source for r in rules_for_files([opened], [{"filename": "src/a.py"}])
+    ] == ["r.md"]
+    assert rules_for_files([opened], [{"filename": "other.py"}]) == []
+
+    closed = parse_rule_file(
+        "r.md",
+        '---\npaths: ["src/**"]\nseverity: major\n--- # end\nBody.\n',
+    )
+    assert closed.paths == ("src/**",)
+    assert closed.severity == "major"
+    assert closed.text == "Body."
+    assert rules_for_files([closed], [{"filename": "other.py"}]) == []
+
+    # A non-delimiter line starting with dashes is not a marker.
+    plain = parse_rule_file("r.md", "----\nBody.\n")
+    assert plain.paths == ()
+    assert plain.text == "----\nBody."
+
+
 def test_parse_repo_config_caps_labels_at_limit():
     """#749: _MAX_LABELS caps skip_labels and always_review_labels."""
     entries = ", ".join(f'"label-{i}"' for i in range(150))

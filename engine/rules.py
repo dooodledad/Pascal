@@ -427,6 +427,16 @@ def _split_inline_path_list(inner: str) -> list[str]:
     return items
 
 
+def _is_frontmatter_delimiter(line: str) -> bool:
+    """True for a `---` YAML document marker, optionally followed by a
+    trailing comment/whitespace (#447). A line of 4+ dashes or a token
+    like `---x` is not a delimiter."""
+    stripped = line.strip()
+    return stripped == "---" or (
+        stripped.startswith("---") and (len(stripped) == 3 or stripped[3] in " \t#")
+    )
+
+
 def parse_rule_file(source: str, text: str, *, truncated: bool = False) -> Rule:
     """Split optional frontmatter (``paths`` / ``severity``) from the body.
 
@@ -449,8 +459,11 @@ def parse_rule_file(source: str, text: str, *, truncated: bool = False) -> Rule:
     # of the #755/#294 class). Body is sliced out of the original text so
     # every non-"\n" separator survives byte-for-byte.
     lines = text.split("\n")
-    if lines and lines[0].strip() == "---":
-        end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
+    if lines and _is_frontmatter_delimiter(lines[0]):
+        end = next(
+            (i for i in range(1, len(lines)) if _is_frontmatter_delimiter(lines[i])),
+            None,
+        )
         if end is not None:
             fm = lines[1:end]
             body = "\n".join(lines[end + 1 :])
