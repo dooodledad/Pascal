@@ -927,6 +927,41 @@ def test_gitlab_webhook_non_scalar_action_is_ignored_not_500(tmp_path):
     assert store.claim_next(worker_id="w") is None
 
 
+def test_gitlab_list_review_comments_since_filters_updated_notes_369():
+    """Regression #369: GitLab discussions have no server-side since
+    filter, so the optional `since` keyword filters notes by updated_at
+    client-side (notes missing/unparseable updated_at are kept to stay
+    fail-open); without `since` every positioned note is returned."""
+    pos = {"new_path": "a.py", "new_line": 3}
+    discussions = [
+        {
+            "notes": [
+                {
+                    "id": 1,
+                    "body": "old",
+                    "position": pos,
+                    "updated_at": "2025-01-01T00:00:00.000Z",
+                },
+                {
+                    "id": 2,
+                    "body": "new",
+                    "position": pos,
+                    "updated_at": "2026-01-02T03:04:05.123Z",
+                },
+                {"id": 3, "body": "no-ts", "position": pos},
+            ]
+        }
+    ]
+    client = _client([("merge_requests/7/discussions", discussions)])
+    out = client.list_review_comments("o/r", 7, 1, since="2026-01-02T03:04:05Z")
+    assert [c["id"] for c in out] == [2, 3]
+    # Without since, nothing is filtered.
+    out = client.list_review_comments("o/r", 7, 1)
+    assert [c["id"] for c in out] == [1, 2, 3]
+    with pytest.raises(ValueError, match="since"):
+        client.list_review_comments("o/r", 7, 1, since="not-a-timestamp")
+
+
 def test_gitlab_webhook_update_same_head_dedups_new_head_enqueues(tmp_path):
     """Metadata-only updates (same head) dedup in the store; pushes queue."""
     store = DeliveryStore(tmp_path / "s.sqlite3")

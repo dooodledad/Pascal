@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 from contextlib import closing
+from datetime import datetime, timezone
 from email.message import Message
 from typing import cast
 from urllib.error import HTTPError, URLError
@@ -4769,7 +4770,7 @@ class ConversationalGitHub(FakeGitHub):
         self.reviews.append({"id": 44, "body": body, "commit_id": commit_id})
         return 44
 
-    def list_review_comments(self, repo, number, installation_id):
+    def list_review_comments(self, repo, number, installation_id, *, since=None):
         return list(self._review_comments)
 
 
@@ -5452,7 +5453,7 @@ def test_reactions_on_another_recent_pr_are_recorded(tmp_path, monkeypatch):
     store.finish(claim.job_id, claim.lease_token, now=time.time(), state="complete")
 
     class OtherPrGitHub(ConversationalGitHub):
-        def list_review_comments(self, repo, number, installation_id):
+        def list_review_comments(self, repo, number, installation_id, *, since=None):
             if number != 16:  # PR 16 was merged: it gets no later job
                 return []
             return [
@@ -8955,6 +8956,64 @@ def test_non_finite_spend_details_block_instead_of_crashing_the_save(
         assert att["valid"] is False
         assert att[field] is None
         assert att["attempts"][0][field] is None
+
+
+def test_reaction_feedback_poll_anchors_since_at_stored_review_369(
+    tmp_path, monkeypatch
+):
+    """Regression #369: the reaction-feedback poll now anchors a `since`
+    timestamp at the newest posted review result (minus a small skew
+    margin) and passes it to list_review_comments, so adapters only
+    fetch comments updated since that review instead of the PR's whole
+    history, while feedback is still recorded."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _seed_stored_review(store, [_STORED_FINDING])
+    _job(store)
+    seen = []
+
+    class SinceGitHub(ConversationalGitHub):
+        def list_review_comments(self, repo, number, installation_id, *, since=None):
+            seen.append((repo, number, since))
+            return super().list_review_comments(repo, number, installation_id)
+
+    github = SinceGitHub(
+        review_comments=[
+            {
+                "id": 99,
+                "path": "src/a.py",
+                "line": 1,
+                "body": _STORED_FINDING["body"],
+                "reactions": {"+1": 2},
+            }
+        ]
+    )
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "dry_run"
+    assert seen == [("owner/repo", 17, seen[0][2])]
+    since = seen[0][2]
+    assert isinstance(since, str) and since.endswith("Z")
+    parsed = (
+        datetime.strptime(since, "%Y-%m-%dT%H:%M:%SZ")
+        .replace(tzinfo=timezone.utc)
+        .timestamp()
+    )
+    posted_at = store.latest_review_posted_at("owner/repo", 17)
+    assert posted_at is not None
+    # Anchored slightly before the stored review result's created_at.
+    assert 0 < posted_at - parsed <= 601
+    with sqlite3.connect(tmp_path / "delivery.sqlite3") as conn:
+        rows = conn.execute(
+            "SELECT comment_id, sentiment, reaction_count FROM comment_feedback"
+        ).fetchall()
+    assert rows == [(99, "positive", 2)]
 
 
 def test_review_command_with_bool_pr_number_is_rejected(tmp_path):

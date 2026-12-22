@@ -1369,7 +1369,12 @@ class GitHubApp:
         return comment_id
 
     def list_review_comments(
-        self, repo: str, number: int, installation_id: int
+        self,
+        repo: str,
+        number: int,
+        installation_id: int,
+        *,
+        since: str | None = None,
     ) -> list[dict]:
         """List review (inline) comments, incl. reaction summaries.
 
@@ -1378,13 +1383,23 @@ class GitHubApp:
         31 after 30 full pages so exactly 3000 comments succeeds (#1966):
         only an EMPTY probe page confirms "exactly at the bound"; a
         partial probe page means >3000 comments and raises instead of
-        overshooting (#1806, #2039).
+        overshooting (#1806, #2039). ``since`` (#369) is forwarded to
+        GitHub's own ``since`` filter so feedback polling only fetches
+        comments updated since the stored review instead of the whole
+        history.
         """
         self._validate_pr_number(number)
+        if since is not None:
+            if not isinstance(since, str) or not since.strip():
+                raise ValueError("since must be a non-empty ISO-8601 timestamp")
+            since = since.strip()
         base = f"{self._repo_path(repo)}/pulls/{number}/comments"
 
         def fetch(page: int) -> list[dict]:
-            query = urlencode({"per_page": 100, "page": page})
+            params = {"per_page": 100, "page": page}
+            if since is not None:
+                params["since"] = since
+            query = urlencode(params)
             result = self._api_json("GET", f"{base}?{query}", installation_id)
             if not isinstance(result, list) or any(
                 not isinstance(c, dict) for c in result

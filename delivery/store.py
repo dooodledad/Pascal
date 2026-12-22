@@ -5248,18 +5248,12 @@ class DeliveryStore:
             conn.commit()
         return {"webhook_deliveries": deliveries, "pascal_commands": commands}
 
-    def latest_review_comments(self, repo: str, number: int) -> list[dict]:
-        """Inline comments of the newest POSTED review result for a PR.
-
-        Mirrors previous_review_result (#79): dry-run/blocked results
-        were never delivered, so explaining or polling reactions
-        against them would shadow the last review users actually saw
-        (#91).
-        """
+    def _latest_posted_review_row(self, repo: str, number: int):
+        """(result_json, created_at) of the newest POSTED review result."""
         repo = self._validate_command(repo, number, require_number=True)
         with closing(self._connect()) as conn:
-            row = conn.execute(
-                "SELECT r.result_json FROM review_results r "
+            return conn.execute(
+                "SELECT r.result_json, r.created_at FROM review_results r "
                 "JOIN review_jobs j ON j.job_id = r.job_id "
                 "WHERE j.repo = ? AND j.number = ? AND r.state = 'posted' "
                 # #400: posted rows order by updated_at (the posting
@@ -5272,6 +5266,16 @@ class DeliveryStore:
                 "ORDER BY r.updated_at DESC, r.created_at DESC LIMIT 1",
                 (repo, number),
             ).fetchone()
+
+    def latest_review_comments(self, repo: str, number: int) -> list[dict]:
+        """Inline comments of the newest POSTED review result for a PR.
+
+        Mirrors previous_review_result (#79): dry-run/blocked results
+        were never delivered, so explaining or polling reactions
+        against them would shadow the last review users actually saw
+        (#91).
+        """
+        row = self._latest_posted_review_row(repo, number)
         if row is None:
             return []
         result = _loads_result_json(row[0])
@@ -5279,6 +5283,25 @@ class DeliveryStore:
         if not isinstance(comments, list):
             return []
         return [c for c in comments if isinstance(c, dict)]
+
+    def latest_review_posted_at(self, repo: str, number: int) -> float | None:
+        """created_at of the newest POSTED review result (#369).
+
+        Anchors the reaction-feedback poll's ``since`` filter to the
+        review whose findings latest_review_comments returns; None when
+        there is no valid posted result.
+        """
+        row = self._latest_posted_review_row(repo, number)
+        if row is None:
+            return None
+        created_at = row[1]
+        if (
+            isinstance(created_at, bool)
+            or not isinstance(created_at, (int, float))
+            or not math.isfinite(created_at)
+        ):
+            return None
+        return created_at
 
     def known_repos(self) -> list[tuple[str, int]]:
         """Distinct (repo, installation_id) pairs ever delivered (#1772).
