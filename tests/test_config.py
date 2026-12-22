@@ -2646,7 +2646,6 @@ def test_settings_str_and_bool_fields_are_typed_and_stripped_1472(
     assert kilo.api_key == ""
 
 
-<<<<<<< HEAD
 def test_category_thresholds_huge_int_value_named_error_1489(tmp_path, monkeypatch):
     """Regression #1489: a huge-int threshold must raise the documented
     category_thresholds message, not a raw 4300-digit ValueError from
@@ -2668,7 +2667,6 @@ def test_category_thresholds_huge_int_value_named_error_1489(tmp_path, monkeypat
     assert "finite number in [0, 1]" in msg
     assert "Exceeds the limit" not in msg
     assert len(msg) < 300
-=======
 def test_category_thresholds_exact_duplicate_key_uses_higher_threshold_2514(
     monkeypatch,
 ):
@@ -2780,4 +2778,3 @@ def test_review_category_thresholds_env_reaches_settings_and_gate_432(monkeypatc
     # Without the env var no category bar is configured.
     monkeypatch.delenv("REVIEW_CATEGORY_THRESHOLDS", raising=False)
     assert Settings.from_env().category_thresholds is None
->>>>>>> origin/main
