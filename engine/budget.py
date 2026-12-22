@@ -218,11 +218,32 @@ class ReviewBudget:
         """Release a reservation the transport proved was never sent."""
         return self.ledger.release_attempt(self.job_id, attempt_id, proof=proof)
 
+    _SPEND_ATTEMPT_STATES = frozenset({"reserved", "settled", "breach", "not_sent"})
+
     def cached_response(self) -> str | None:
         """Recover a durably settled answer or fail closed on an open attempt."""
         attempts = self.ledger.spend_attempts(self.job_id)
         invalid_settled: SpendAttemptUnsettled | None = None
         for attempt in reversed(attempts):
+            # Shape-check the row (#1283): a non-dict row, a missing or
+            # non-str state, an unrecognised state, or a row without a
+            # details key is unintelligible ledger evidence — fail closed
+            # rather than raising KeyError/TypeError or, worse, treating
+            # an unknown state as "nothing to recover" (re-billing).
+            if not isinstance(attempt, dict):
+                raise SpendAttemptUnsettled(
+                    "malformed spend attempt row", recoverable=False
+                )
+            state = attempt.get("state")
+            if (
+                not isinstance(state, str)
+                or state not in self._SPEND_ATTEMPT_STATES
+                or "details" not in attempt
+            ):
+                raise SpendAttemptUnsettled(
+                    "malformed or unrecognised spend attempt row",
+                    recoverable=False,
+                )
             # Shape-check persisted details (#864): the store
             # sanitizes non-dict rows to {} on read (#1042), but a
             # ledger that does not sanitize must not crash this
@@ -230,7 +251,11 @@ class ReviewBudget:
             # recoverable generation id or verified attestation,
             # so both branches below fail closed on {}.
             details = attempt["details"] if isinstance(attempt["details"], dict) else {}
-            if attempt["state"] == "reserved":
+            if state == "not_sent":
+                # Provably unbilled (transport proved nothing sent):
+                # deliberately continue to any older attempt, as before.
+                continue
+            if state == "reserved":
                 raise SpendAttemptUnsettled(
                     "a prior model call may be billed; reconcile before retrying",
                     recoverable=bool(
@@ -238,11 +263,11 @@ class ReviewBudget:
                         and isinstance(details.get("response_content"), str)
                     ),
                 )
-            if attempt["state"] == "breach":
+            if state == "breach":
                 raise SpendAttemptUnsettled(
                     "review exceeded its reserved maximum", recoverable=False
                 )
-            if attempt["state"] == "settled":
+            if state == "settled":
                 # #1838: an aged orphaned reservation settled at its
                 # bound by job resurrection is accounted money, never
                 # a reusable answer — and must not poison recovery
