@@ -3039,6 +3039,20 @@ class DeliveryWorker:
                 "status": "blocked",
                 "reason": "PR head changed or no longer open",
             }
+        except HTTPError as exc:
+            # #440: a definitive 404 (PR deleted, repo gone, app
+            # uninstalled) can never become reviewable; block at once
+            # instead of burning the full lease/attempt budget. Other
+            # HTTP statuses stay transient and propagate to retry_later.
+            if exc.code != 404:
+                raise
+            if not self._finish(claim, now=now, state="blocked"):
+                return {"job_id": claim.job_id, "status": "lease_lost"}
+            return {
+                "job_id": claim.job_id,
+                "status": "blocked",
+                "reason": "PR head changed or no longer open",
+            }
         # #1794: dedupe a clean-PR approval BEFORE the billed model call.
         # When the ledger was reset/restored behind GitHub state, a head
         # that already carries the head-stable LGTM marker would otherwise
