@@ -4286,6 +4286,41 @@ def test_benchmark_experiment_cap_enforced_for_experiment_only_bindings_182(
     assert state["blocked"] is True
 
 
+def test_head_lookup_plain_index_serves_spawn_aware_lookups_2213(tmp_path):
+    """Regression #2213: after #2101 the only tuple index was the partial
+    idx_review_jobs_head (WHERE received_at IS NULL), so spawn-aware
+    lookups (head_leftover, enqueue existing-head probes) scanned the
+    repo's whole history. A plain lookup index must exist and be used."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    conn = store._connect()
+    try:
+        idx = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='index' "
+            "AND name='idx_review_jobs_head_lookup'"
+        ).fetchone()
+        assert idx is not None
+        assert "WHERE" not in idx[0].upper(), idx[0]
+        probes = [
+            (
+                "SELECT job_id, state FROM review_jobs "
+                "WHERE repo = ? AND number = ? AND head_sha = ? AND pass_mode = ?",
+                ("owner/repo", 17, "a" * 40, "single"),
+            ),
+            (
+                "SELECT job_id FROM review_jobs WHERE repo = ? AND number = ? "
+                "AND head_sha = ? AND prompt_version = ? AND pass_mode = ?",
+                ("owner/repo", 17, "a" * 40, "v1", "single"),
+            ),
+        ]
+        for sql, args in probes:
+            plan = " ".join(
+                str(row) for row in conn.execute(f"EXPLAIN QUERY PLAN {sql}", args)
+            )
+            assert "idx_review_jobs_head_lookup" in plan, plan
+    finally:
+        conn.close()
+
+
 def test_save_review_result_rejects_non_initial_state(tmp_path):
     """#913: save_review_result only accepts initial states
     (ready/dry_run/blocked) — state='posted' (or any other) cannot

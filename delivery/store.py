@@ -2186,6 +2186,21 @@ class DeliveryStore:
             finally:
                 conn.execute("PRAGMA foreign_keys=ON")
 
+        # #2213: plain (non-partial) tuple lookup index for the per-head
+        # probes (enqueue_review existing-head lookup, head_leftover,
+        # has_other_prompt_version_jobs). idx_review_jobs_head is partial
+        # (WHERE received_at IS NULL), so queries that must also see
+        # spawned takeover rows cannot use it and fell back to scanning
+        # the repo's whole history. Created after migrations so pre-
+        # pass_mode databases (which lack the column until the #47
+        # rebuild) construct cleanly.
+        with closing(self._connect()) as conn:
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_review_jobs_head_lookup "
+                "ON review_jobs(repo, number, head_sha, prompt_version, pass_mode)"
+            )
+            conn.commit()
+
     def _connect(self) -> sqlite3.Connection:
         if self.read_only:
             uri = f"{self.path.resolve().as_uri()}?mode=ro"
