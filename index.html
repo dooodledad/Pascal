@@ -54,6 +54,7 @@ a{color:inherit}
 .skip:focus{left:12px;top:12px}
 /* #681: visually hidden live region for copy feedback (WCAG 4.1.3). */
 .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+section:focus{outline:none}
 .wrap{max-width:1080px;margin:0 auto;padding:0 24px}
 code,pre,.mono{font-family:var(--mono)}
 
@@ -183,7 +184,7 @@ footer a:hover{color:var(--ink)}
       </figure>
     </div>
 
-    <section id="why">
+    <section id="why" tabindex="-1">
       <h2>Built to be quiet and right</h2>
       <p class="sub">Most review bots comment on everything. Pascal checks each finding before it reaches your PR.</p>
       <ul class="features">
@@ -196,7 +197,7 @@ footer a:hover{color:var(--ink)}
       </ul>
     </section>
 
-    <section id="how">
+    <section id="how" tabindex="-1">
       <h2>How a review happens</h2>
       <p class="sub">From pull request to comment in five steps. Live posting is the default; set <code>REVIEW_DRY_RUN=true</code> to review without posting.</p>
       <ol class="flow">
@@ -212,7 +213,7 @@ footer a:hover{color:var(--ink)}
       </ul>
     </section>
 
-    <section id="start">
+    <section id="start" tabindex="-1">
       <h2>Quick start</h2>
       <p class="sub">You need Python 3.12+ and a GitHub App with Pull requests: Read &amp; Write, Contents: Read, Commit statuses: Read &amp; Write, Issues: Read &amp; Write, and Webhooks: Active.</p>
       <div class="term">

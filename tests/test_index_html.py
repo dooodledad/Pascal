@@ -297,6 +297,17 @@ def test_quick_start_copy_range_selection_shows_ctrl_c_hint():
     assert data["appended"] is False  # primary path; no textarea created
 
 
+def test_in_page_nav_section_targets_are_focusable_1669() -> None:
+    """Regression #1669: in-page nav links target plain <section>s with
+    no tabindex, so WebKit leaves sequential focus on the nav link after
+    activation. Each destination must be focusable and suppress the
+    whole-section focus ring."""
+    html = PAGE.read_text(encoding="utf-8")
+    for sid in ("why", "how", "start"):
+        assert f'<section id="{sid}" tabindex="-1">' in html, sid
+    assert "section:focus{outline:none}" in html
+
+
 def test_landing_page_a11y_skip_link_live_region_and_focusable_pre_681():
     """Regression #681: three WCAG gaps — no skip link past the nav
     (2.4.1), copy feedback never announced (4.1.3), and scrollable
