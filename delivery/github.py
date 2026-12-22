@@ -207,16 +207,22 @@ class GitHubApp:
         # unreadable by the container uid and GitHub downloads land 0644).
         try:
             mode = stat.S_IMODE(key_path.stat().st_mode)
-        except OSError:
-            mode = None
-        if mode is None or mode & 0o077:
+        except OSError as exc:
             logging.getLogger(__name__).warning(
-                "GitHub App private key %s is group/world-accessible "
-                "(mode %04o); chmod 600 it so other local users cannot "
-                "read the signing credential",
+                "Could not stat GitHub App private key %s to verify "
+                "permissions (%s); ensure it is mode 0600",
                 key_path,
-                mode if mode is not None else 0,
+                exc,
             )
+        else:
+            if mode & 0o077:
+                logging.getLogger(__name__).warning(
+                    "GitHub App private key %s is group/world-accessible "
+                    "(mode %04o); chmod 600 it so other local users cannot "
+                    "read the signing credential",
+                    key_path,
+                    mode,
+                )
         # #307: parse the key at construction so a garbage, truncated or
         # public-key file fails fast with a named ValueError instead of
         # crashing the first token mint with a PyJWT InvalidKeyError.
