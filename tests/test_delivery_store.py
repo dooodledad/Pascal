@@ -4699,6 +4699,38 @@ def test_claim_next_rejects_non_list_dead_lettered_up_front(tmp_path):
     assert [d.job_id for d in out] == [job.job_id]
 
 
+def test_loads_spend_details_sanitizes_nested_non_finite_1375(tmp_path):
+    """Regression #1375: nested Infinity/NaN in persisted details_json
+    crashed the attestation save and settle/record re-dump with
+    allow_nan=False, wedging recovery. Sanitize the whole tree at load."""
+    from delivery.store import _loads_spend_details
+
+    parsed = _loads_spend_details(
+        '{"meta": [Infinity, -Infinity, NaN, 1.5], "q": {"x": Infinity, "ok": "y"}}'
+    )
+    assert parsed == {"meta": [None, None, None, 1.5], "q": {"x": None, "ok": "y"}}
+    # Deep nesting beyond the parser's recursion limit degrades to {}.
+    assert _loads_spend_details("[" * 100000 + "]" * 100000) == {}
+    # Settle/record merge self-heals a reserved row with nested Infinity.
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    job = _enqueue(store)
+    store.set_review_budget(job.job_id, "0.50")
+    assert store.reserve_attempt(job.job_id, "a1", "0.01") is True
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "UPDATE spend_attempts SET details_json = ? "
+            "WHERE job_id = ? AND attempt_id = 'a1'",
+            ('{"meta": [Infinity], "generation_id": "g1"}', job.job_id),
+        )
+        conn.commit()
+    assert (
+        store.settle_attempt(job.job_id, "a1", "0.01", details={"generation_id": "g1"})
+        is True
+    )
+    assert store.spend_attempts(job.job_id)[0]["details"]["meta"] == [None]
+
+
 def test_finish_rejected_after_same_token_lease_expiry_1409(tmp_path):
     """Regression #1409: the finish() lease_until > now conjunct had no
     coverage with the SAME token after expiry (nobody reclaimed yet).
