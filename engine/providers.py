@@ -1237,6 +1237,22 @@ def provider_pin(
         endpoints, est_prompt_tokens, allowed_providers, max_rate
     )
     if not slug:
+        # #1399: an explicit non-empty allowlist binds the legacy pin.
+        # A readable catalog (endpoints present) whose providers are all
+        # disallowed must refuse rather than return None — None means
+        # "run unpinned", and OpenRouter would then pick an unchosen,
+        # possibly disallowed provider. Blank-only allowlists, an
+        # unavailable/empty catalog, and a slug-less catalog keep the
+        # historical unpinned degradation.
+        approved = (
+            {str(p).strip().lower() for p in allowed_providers if str(p or "").strip()}
+            if allowed_providers
+            else set()
+        )
+        if approved and endpoints:
+            raise UnpriceableRoute(
+                "catalog has no eligible provider matching the route allowlist"
+            )
         return None
     return {"provider": {"only": [slug], "allow_fallbacks": False}}
 

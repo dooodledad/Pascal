@@ -938,6 +938,56 @@ def test_group_serves_any_members_cached_answer_on_price_flip(tmp_path, monkeypa
     assert seen.get("n", 0) == 0  # $0 reuse — no billed call
 
 
+def test_legacy_allowlist_disallowed_only_catalog_refuses_sync_and_batch_1399(
+    tmp_path, monkeypatch
+):
+    """Regression #1399: with allowed_providers=("Good",) and a readable
+    catalog containing only Bad, the legacy sync and batch paths sent
+    unpinned (no provider pin). Both must refuse with zero SDK calls /
+    zero batch POSTs."""
+    monkeypatch.chdir(tmp_path)
+    calls = {"n": 0}
+    _install_fake_openai(monkeypatch, calls)
+    providers = client_mod.providers
+    endpoints = [
+        {
+            "provider_name": "Bad",
+            "status": 0,
+            "pricing": {"prompt": "0.0000001", "completion": "0.0000001"},
+        }
+    ]
+    monkeypatch.setattr(providers, "fetch_endpoints", lambda *a: endpoints)
+    providers._catalog_cache.clear()
+
+    def settings_for(model):
+        route = Route(
+            provider="openrouter",
+            base_url="https://openrouter.ai/api/v1",
+            api_key="k",
+            models=(model,),
+            allowed_providers=("Good",),
+        )
+        return _settings(routes=(route,))
+
+    messages = [{"role": "user", "content": "hi"}]
+    with pytest.raises(providers.UnpriceableRoute):
+        client_mod.chat(messages, settings_for("m/x"), "v1")
+    assert calls["n"] == 0
+
+    import engine.batch as batch_mod
+
+    batch_calls = []
+
+    def fake_batch_call(**kwargs):
+        batch_calls.append(kwargs)
+        return "[]"
+
+    monkeypatch.setattr(batch_mod, "call", fake_batch_call)
+    with pytest.raises(providers.UnpriceableRoute):
+        client_mod.chat(messages, settings_for("m/x:batch"), "v1")
+    assert batch_calls == []
+
+
 def test_group_cached_member_beats_over_cap_winner(tmp_path, monkeypatch):
     """Round-1 finding 1 (leg b): an over-cap winner must never strand a
     free cached answer behind it — the cached member serves and the route
