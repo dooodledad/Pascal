@@ -11353,6 +11353,56 @@ def test_worker_records_verify_skipped_in_result_1775(tmp_path, monkeypatch):
     assert store.get_review_result(job.job_id)["result"]["verify_skipped"] is True
 
 
+def test_retry_after_seconds_header_branches_437():
+    """Regression #437: pin _retry_after_seconds' HTTP-date branch,
+    X-RateLimit-Reset fallback, clamping and 60s default."""
+    from datetime import datetime, timezone
+    from email.utils import format_datetime
+
+    now = 1_700_000_000.0
+
+    def err(headers):
+        message = Message()
+        for key, value in headers.items():
+            message[key] = value
+        return HTTPError("https://api.github.com", 429, "rate", message, None)
+
+    # Numeric Retry-After unchanged.
+    assert worker_module._retry_after_seconds(err({"Retry-After": "5"}), now) == 5.0
+    # HTTP-date in the future -> delay until that instant.
+    future = format_datetime(
+        datetime.fromtimestamp(now + 120, tz=timezone.utc), usegmt=True
+    )
+    delay = worker_module._retry_after_seconds(err({"Retry-After": future}), now)
+    assert delay == pytest.approx(120.0, abs=2.0)
+    # HTTP-date in the past clamps to the 1s floor.
+    past = format_datetime(
+        datetime.fromtimestamp(now - 100, tz=timezone.utc), usegmt=True
+    )
+    assert worker_module._retry_after_seconds(err({"Retry-After": past}), now) == 1.0
+    # X-RateLimit-Reset epoch fallback.
+    reset = worker_module._retry_after_seconds(
+        err({"X-RateLimit-Reset": str(int(now + 30))}), now
+    )
+    assert reset == pytest.approx(30.0, abs=0.01)
+    # Far-future reset clamps to 86400s.
+    assert (
+        worker_module._retry_after_seconds(
+            err({"X-RateLimit-Reset": str(int(now + 1_000_000))}), now
+        )
+        == 86400.0
+    )
+    # Unparseable fallbacks and missing headers -> 60s default.
+    assert worker_module._retry_after_seconds(err({"Retry-After": "soon"}), now) == 60.0
+    assert (
+        worker_module._retry_after_seconds(
+            err({"X-RateLimit-Reset": "not-a-number"}), now
+        )
+        == 60.0
+    )
+    assert worker_module._retry_after_seconds(err({}), now) == 60.0
+
+
 def test_lease_seconds_and_run_once_now_huge_int_are_valueerror_1471(tmp_path):
     """Regression #1471: unguarded math.isfinite(lease_seconds) and
     float(now) let 10**400 escape as raw OverflowError; both sites now
