@@ -1053,6 +1053,30 @@ def test_access_log_includes_request_line_and_splits_error_path(tmp_path):
     assert "PUT /healthz" in joined, records
 
 
+def test_zero_byte_connections_do_not_orphan_header_watchdogs_1491(tmp_path):
+    """Regression #1491: the header-deadline Timer was cancelled only in
+    parse_request()'s finally, but handle_one_request reads the request
+    line before parse_request — a connect-then-close (FIN, empty readline)
+    exited the handler without cancelling, orphaning a 10s Timer thread
+    per connection. finish() must cancel the watchdog too."""
+    import socket
+    import time
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+        before = sum(1 for t in threading.enumerate() if isinstance(t, threading.Timer))
+        for _ in range(30):
+            with socket.create_connection(("127.0.0.1", server.server_port), timeout=2):
+                pass  # connect then close: FIN with zero request bytes
+        time.sleep(0.5)
+        after = sum(1 for t in threading.enumerate() if isinstance(t, threading.Timer))
+        assert after - before <= 2, f"{after - before} orphaned header watchdog timers"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_history_limit_is_clamped_to_bounds(tmp_path):
     """Regression #950: /api/history clamps limit to [1, 100] —
     deleting the clamp dropped the connection on limit=0/-5 (store

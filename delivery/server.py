@@ -814,6 +814,18 @@ def create_server(
             self._header_watchdog.daemon = True
             self._header_watchdog.start()
 
+        def finish(self) -> None:
+            # #1491: handle_one_request() reads the request line BEFORE
+            # parse_request() runs; a connect-then-close (FIN -> empty
+            # readline) or RST leaves the handler without ever reaching
+            # parse_request's cancel, orphaning the 10s Timer thread per
+            # connection. finish() always runs from BaseRequestHandler's
+            # finally, so cancel here too.
+            watchdog = getattr(self, "_header_watchdog", None)
+            if watchdog is not None:
+                watchdog.cancel()
+            super().finish()
+
         def _expire_header_deadline(self) -> None:
             try:
                 self.connection.shutdown(2)  # SHUT_RDWR
