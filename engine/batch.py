@@ -44,7 +44,6 @@ standard route. reconcile() runs at chat() entry and via
 from __future__ import annotations
 
 import argparse
-import fcntl
 import json
 import logging
 import os
@@ -54,6 +53,11 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # #2633: fcntl is Unix-only; Windows must still import this module
+    fcntl = None  # type: ignore[assignment]
 
 from . import cache, providers
 from .safe_repr import bounded_repr
@@ -324,7 +328,11 @@ def _record(key: str, batch_id: str, owner: str = "") -> None:
         with f:
             # Lock inside the cleanup scope: if acquisition fails, the
             # with-block closes the descriptor and finally unlinks tmp.
-            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+            # On Windows there is no fcntl; the lock is defense-in-depth
+            # only (#2633: the 1h age bound and unique mkstemp names still
+            # keep fresh temp files safe).
+            if fcntl is not None:
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX)
             f.write(
                 json.dumps(
                     {
@@ -774,6 +782,13 @@ def reconcile(base_url: str, api_key: str) -> list[str]:
     for p in sorted(ledger.glob("*.tmp")):
         try:
             if now - p.stat().st_mtime <= TMP_ORPHAN_AGE_S:
+                continue
+            if fcntl is None:
+                # #2633 review: Windows refuses unlink while a handle to
+                # the file is open, so close before removing; an active
+                # _record's own temp file fails with PermissionError and
+                # the OSError guard below skips it to the next sweep.
+                os.unlink(p)
                 continue
             # #787 review: an active _record holds LOCK_EX on its temp
             # file until replace, even if paused past the age bound.

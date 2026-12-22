@@ -1481,6 +1481,59 @@ def test_reconcile_length_truncated_answer_not_cached_claim_kept(tmp_path, monke
     assert (tmp_path / "data" / "batch" / f"{KEY}.json").exists()
 
 
+def test_batch_imports_on_windows_without_fcntl_2633():
+    """Regression #2633: top-level `import fcntl` (Unix-only) crashed every
+    Windows launch at import time. With fcntl unavailable the module must
+    still import and degrade the lock to a no-op."""
+    import subprocess
+    import sys
+
+    code = (
+        "import sys; sys.modules['fcntl'] = None; "
+        "import engine.client, engine.batch as b; "
+        "assert b.fcntl is None"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        cwd=Path(__file__).resolve().parents[1],
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_record_and_aged_tmp_sweep_work_without_fcntl_2633(tmp_path, monkeypatch):
+    """Without fcntl, _record still writes the claim atomically and reconcile's
+    sweep still removes aged tmp orphans.
+
+    Note: the no-fcntl sweep closes the file before unlinking so it works
+    with Windows deletion semantics (unlink while a handle is open raises
+    PermissionError there); this POSIX run cannot enforce that part."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(batch, "fcntl", None)
+    (tmp_path / "data" / "batch").mkdir(parents=True, exist_ok=True)
+    batch._record("key-nolock", "batch-nolock", "owner")
+    claim = tmp_path / "data" / "batch" / "key-nolock.json"
+    assert json.loads(claim.read_text())["batch_id"] == "batch-nolock"
+
+    claim.unlink()  # no *.json claims for reconcile to poll
+    orphan = claim.with_suffix(".tmp")
+    orphan.write_text("stale")
+    old = batch.time.time() - batch.TMP_ORPHAN_AGE_S - 1
+    os.utime(orphan, (old, old))
+    unlinked = []
+    real_unlink = os.unlink
+
+    def track(path):
+        unlinked.append(Path(path).name)
+        return real_unlink(path)
+
+    monkeypatch.setattr(batch.os, "unlink", track)
+    assert batch.reconcile(OR, "k") == []
+    assert not orphan.exists()
+    assert orphan.name in unlinked
+
+
 def test_submit_202_without_batch_id_refuses_and_keeps_claim(tmp_path, monkeypatch):
     """#895: a 202 response carrying no usable batch id must stop at
     submit — do not poll a None id, and keep the claim so the possibly
