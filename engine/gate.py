@@ -239,6 +239,20 @@ def changed_right_lines(patch: str | None) -> set[int]:
     return added
 
 
+def _normalize_relative_path(path: str) -> str:
+    """POSIX-normalize a relative repo path: './src/a.py', 'src//a.py'
+    and 'src/./a.py' all become 'src/a.py' (#403). Preconditions: the
+    caller already rejected absolute paths and '..' components; a '.'
+    result means the path named no file → ''."""
+    if not path:
+        return ""
+    try:
+        normalized = PurePosixPath(path).as_posix()
+    except ValueError:
+        return ""
+    return "" if normalized == "." else normalized
+
+
 def filter_added_line_comments(
     comments: Iterable[Comment],
     files: Iterable[dict],
@@ -247,6 +261,8 @@ def filter_added_line_comments(
 
     A comment is kept only if its line is an added line (derived from
     the patch hunks by `changed_right_lines`) in a changed file.
+    Equivalent path spellings (``./src/a.py``, ``src//a.py``,
+    ``src/./a.py``) resolve onto the changed file's key (#403).
     """
     # #775: collect the merged patch list per path, but compute
     # changed_right_lines lazily only for paths a comment actually
@@ -275,6 +291,15 @@ def filter_added_line_comments(
             added_by_path[path] = lines
         return added_by_path[path]
 
+    # #403: alias normalized spellings of changed-file keys to the same
+    # patches so a finding naming './src/a.py' resolves to 'src/a.py'.
+    canonical_path: dict[str, str] = {}
+    for raw_path in list(patches_by_path):
+        norm = _normalize_relative_path(raw_path)
+        if norm and norm not in patches_by_path:
+            patches_by_path[norm] = patches_by_path[raw_path]
+            canonical_path[norm] = raw_path
+
     valid = []
     rejected = []
     for comment in comments:
@@ -293,7 +318,9 @@ def filter_added_line_comments(
                 # whitespace (#1907): exact changed-file key first, then
                 # the stripped form as a fallback for padded model output
                 # (#580). Normalize only when the exact key is absent.
-                resolved = path if path in patches_by_path else None
+                resolved = (
+                    canonical_path.get(path, path) if path in patches_by_path else None
+                )
                 if resolved is None:
                     stripped = path.strip()
                     if stripped:
@@ -301,7 +328,18 @@ def filter_added_line_comments(
                         if pure_stripped.is_absolute() or ".." in pure_stripped.parts:
                             reason = "invalid_path"
                         elif stripped in patches_by_path:
-                            resolved = stripped
+                            resolved = canonical_path.get(stripped, stripped)
+                        else:
+                            # #403: normalize equivalent spellings (./, //,
+                            # /./); the comment is re-anchored to the changed
+                            # file's canonical path.
+                            for candidate in (
+                                _normalize_relative_path(path),
+                                _normalize_relative_path(stripped),
+                            ):
+                                if candidate and candidate in patches_by_path:
+                                    resolved = canonical_path.get(candidate, candidate)
+                                    break
                 if reason is None:
                     if resolved is None:
                         reason = "file_not_changed"

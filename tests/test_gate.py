@@ -949,6 +949,48 @@ def test_apply_gate_survives_a_malformed_comment():
 # --- a confidence too large for a float (#1294 follow-up) -------------------
 
 
+def test_added_line_filter_normalizes_equivalent_path_spellings_403():
+    """Regression #403: comments naming a changed file with equivalent
+    POSIX spellings ('./src/a.py', 'src//a.py', 'src/./a.py') were
+    rejected file_not_changed because lookup used the raw string while
+    only the absolute/'..' guards used PurePosixPath. Resolved paths are
+    normalized onto the changed file's key; unsafe spellings stay
+    invalid_path and unchanged files still fail lookup."""
+    patch = "@@ -0,0 +10 @@\n+x\n"
+    files = [{"filename": "src/a.py", "patch": patch}]
+    comments = [
+        _c(path="./src/a.py", line=10, title="dot prefix"),
+        _c(path="src//a.py", line=10, title="double slash"),
+        _c(path="src/./a.py", line=10, title="dot segment"),
+    ]
+    kept, rejected = filter_added_line_comments(comments, files)
+    assert [c.title for c in kept] == ["dot prefix", "double slash", "dot segment"]
+    assert [c.path for c in kept] == ["src/a.py"] * 3
+    assert rejected == []
+
+    # Unsafe / unchanged spellings stay rejected.
+    bad = [
+        _c(path="/src/a.py", line=10, title="abs"),
+        _c(path="./../a.py", line=10, title="escape"),
+        _c(path="./src/b.py", line=10, title="unchanged"),
+    ]
+    kept, rejected = filter_added_line_comments(bad, files)
+    assert kept == []
+    assert [(r["title"], r["reason"]) for r in rejected] == [
+        ("abs", "invalid_path"),
+        ("escape", "invalid_path"),
+        ("unchanged", "file_not_changed"),
+    ]
+
+    # A changed-file key that itself is spelled redundantly still matches
+    # exact and normalized spellings (keys normalized alongside lookup).
+    files_odd = [{"filename": "./src/a.py", "patch": patch}]
+    kept, rejected = filter_added_line_comments(
+        [_c(path="src/a.py", line=10, title="reverse")], files_odd
+    )
+    assert [c.path for c in kept] == ["./src/a.py"] and rejected == []
+
+
 def test_a_huge_int_confidence_is_dropped_not_raised():
     """math.isfinite raises OverflowError on 10**400, so the guard converts first."""
     junk = Comment("db.py", 10, "minor", "security", "sql injection", "body", 10**400)
