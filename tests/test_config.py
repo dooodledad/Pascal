@@ -2532,6 +2532,20 @@ def test_load_dotenv_multiline_quoted_values_1533(tmp_path, monkeypatch):
     assert os.environ["M1533_AFTER"] == "still-loaded"
 
 
+def test_category_thresholds_env_parsing_reaches_settings_432(tmp_path, monkeypatch):
+    """Regression #432: nothing pinned the valid-value path of
+    REVIEW_CATEGORY_THRESHOLDS from env to Settings. Making
+    _parse_category_thresholds return None unconditionally left the whole
+    suite green. Settings.from_env must surface the parsed mapping."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("REVIEW_CATEGORY_THRESHOLDS", raising=False)
+    assert Settings.from_env().category_thresholds is None
+
+    monkeypatch.setenv("REVIEW_CATEGORY_THRESHOLDS", '{"correctness": 0.99}')
+    assert Settings.from_env().category_thresholds == {"correctness": 0.99}
+
+
 def test_load_dotenv_multiline_review_findings_1533(tmp_path, monkeypatch):
     """Regression #1533 (Pascal review): multiline closing-line
     indentation is preserved, an unterminated quote skips only its own
