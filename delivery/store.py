@@ -1967,7 +1967,6 @@ class DeliveryStore:
         # partial index (whose predicate it does not model); the
         # per-head dedup guarantee moves to idx_review_jobs_head.
         with closing(self._connect()) as conn:
-<<<<<<< HEAD
             conn.execute("PRAGMA foreign_keys=OFF")
             try:
                 # #2200: detection must happen under the write lock, like
@@ -1978,71 +1977,53 @@ class DeliveryStore:
                 conn.execute("BEGIN IMMEDIATE")
                 columns = [
                     row[1] for row in conn.execute("PRAGMA table_info(review_jobs)")
-=======
-            columns = [row[1] for row in conn.execute("PRAGMA table_info(review_jobs)")]
-            # #2221: do not trust the index name alone — a same-named
-            # index over other columns (or a non-partial one) must not
-            # skip the #2101 rebuild, or received_at is never added and
-            # the 5-col UNIQUE keeps blocking spawned takeover rows.
-            _five_cols = [
-                "repo",
-                "number",
-                "head_sha",
-                "prompt_version",
-                "pass_mode",
-            ]
-            index_rows = list(conn.execute("PRAGMA index_list(review_jobs)"))
-            has_partial = any(
-                row[1] == "idx_review_jobs_head"
-                and bool(row[4])
-                and [
-                    r[0]
-                    for r in conn.execute(
-                        "SELECT name FROM pragma_index_info(?)", (row[1],)
-                    )
                 ]
-                == _five_cols
-                for row in index_rows
-            )
-            # #2272: _SCHEMA creates the partial index before this
-            # migration runs, so its presence alone no longer proves the
-            # table was rebuilt. A legacy table-level 5-col UNIQUE still
-            # blocks spawn rows and must be rebuilt away.
-            has_table_unique = any(
-                row[3] == "u"
-                and [
-                    r[0]
-                    for r in conn.execute(
-                        "SELECT name FROM pragma_index_info(?)", (row[1],)
-                    )
+                # #2221: do not trust the index name alone — a same-named
+                # index over other columns (or a non-partial one) must not
+                # skip the #2101 rebuild, or received_at is never added and
+                # the 5-col UNIQUE keeps blocking spawned takeover rows.
+                _five_cols = [
+                    "repo",
+                    "number",
+                    "head_sha",
+                    "prompt_version",
+                    "pass_mode",
                 ]
-                == _five_cols
-                for row in index_rows
-            )
-            # The rebuild's own ALTER ADD received_at is guarded by
-            # `"received_at" not in columns`, so a ledger that already has
-            # the column but a wrong-shaped index still migrates cleanly
-            # (no duplicate-column boot failure).
-            if columns and (not has_partial or has_table_unique):
-                # The 5-col UNIQUE predicates below are replaced by the
-                # partial index, so none of them may be replayed.
-                index_sql = [
-                    row[0]
-                    for row in conn.execute(
-                        "SELECT sql FROM sqlite_master WHERE type = 'index' "
-                        "AND tbl_name = 'review_jobs' AND sql IS NOT NULL "
-                        "AND name NOT IN ('uq_review_jobs_unique', "
-                        "'idx_review_jobs_head')"
-                    ).fetchall()
->>>>>>> origin/main
-                ]
+                index_rows = list(conn.execute("PRAGMA index_list(review_jobs)"))
                 has_partial = any(
                     row[1] == "idx_review_jobs_head"
-                    for row in conn.execute("PRAGMA index_list(review_jobs)")
+                    and bool(row[4])
+                    and [
+                        r[0]
+                        for r in conn.execute(
+                            "SELECT name FROM pragma_index_info(?)", (row[1],)
+                        )
+                    ]
+                    == _five_cols
+                    for row in index_rows
                 )
-                if columns and not has_partial:
-                    # The 5-col UNIQUE predicates below are replaced by
-                    # the partial index, so none may be replayed.
+                # #2272: _SCHEMA creates the partial index before this
+                # migration runs, so its presence alone no longer proves the
+                # table was rebuilt. A legacy table-level 5-col UNIQUE still
+                # blocks spawn rows and must be rebuilt away.
+                has_table_unique = any(
+                    row[3] == "u"
+                    and [
+                        r[0]
+                        for r in conn.execute(
+                            "SELECT name FROM pragma_index_info(?)", (row[1],)
+                        )
+                    ]
+                    == _five_cols
+                    for row in index_rows
+                )
+                # The rebuild's own ALTER ADD received_at is guarded by
+                # `"received_at" not in columns`, so a ledger that already has
+                # the column but a wrong-shaped index still migrates cleanly
+                # (no duplicate-column boot failure).
+                if columns and (not has_partial or has_table_unique):
+                    # The 5-col UNIQUE predicates below are replaced by the
+                    # partial index, so none of them may be replayed.
                     index_sql = [
                         row[0]
                         for row in conn.execute(
