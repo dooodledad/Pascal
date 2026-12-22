@@ -1,5 +1,6 @@
 import base64
 import json
+from pathlib import Path
 import pytest
 from datetime import datetime, timezone
 from urllib.parse import unquote, parse_qs, urlsplit
@@ -2841,6 +2842,56 @@ def test_github_app_directory_key_path_raises_valueerror_1500(tmp_path):
         GitHubApp(app_id="12345", private_key_path=key_dir)
 
 
+def test_github_app_warns_on_loose_private_key_mode_1503(tmp_path, caplog):
+    """Regression #1503: a group/world-readable private key constructed
+    silently. Construction now logs a warning naming the path (never
+    refuses: #416 depends on 0644 keys still working)."""
+    import logging
+
+    key_file, _public_key = _key_file(tmp_path)
+    key_file.chmod(0o644)
+    with caplog.at_level(logging.WARNING, logger="delivery.github"):
+        GitHubApp(app_id="12345", private_key_path=key_file)
+    assert any(
+        "group/world-accessible" in rec.getMessage()
+        and str(key_file) in rec.getMessage()
+        for rec in caplog.records
+    )
+
+    caplog.clear()
+    key_file.chmod(0o600)
+    with caplog.at_level(logging.WARNING, logger="delivery.github"):
+        GitHubApp(app_id="12345", private_key_path=key_file)
+    assert not any(
+        "group/world-accessible" in rec.getMessage() for rec in caplog.records
+    )
+
+
+def test_github_app_stat_failure_has_distinct_permission_warning_1503(
+    tmp_path, caplog, monkeypatch
+):
+    """A failed stat must not claim the key has mode 0000."""
+    import logging
+
+    key_file, _public_key = _key_file(tmp_path)
+    key_file.chmod(0o600)
+    original_stat = Path.stat
+
+    def fail_key_stat(path, *args, **kwargs):
+        if path == key_file:
+            raise OSError("permission denied")
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", fail_key_stat)
+    with caplog.at_level(logging.WARNING, logger="delivery.github"):
+        GitHubApp(app_id="12345", private_key_path=key_file)
+    message = " ".join(rec.getMessage() for rec in caplog.records)
+    assert "Could not stat" in message
+    assert "permission denied" in message
+    assert "group/world-accessible" not in message
+    assert "mode 0000" not in message
+
+
 def test_single_no_redirect_handler_definition_1456():
     """Regression #1456: _NoRedirectHandler was duplicated in delivery.github
     and engine.providers (and imported by gitlab through delivery.github).
@@ -2850,6 +2901,35 @@ def test_single_no_redirect_handler_definition_1456():
 
     assert github._NoRedirectHandler is providers._NoRedirectHandler
     assert gitlab._NoRedirectHandler is providers._NoRedirectHandler
+
+
+def test_github_app_private_key_read_is_capped_1499(tmp_path):
+    """Regression #1499: the startup key read had no bound, buffering a
+    32MiB file and retaining it for process life; it is now capped at
+    64 KiB with a named ValueError (exact cap still accepted)."""
+    cap = github.MAX_PRIVATE_KEY_BYTES
+    # A real PEM (#307 parses the key at construction); the accepted
+    # case must retain the parsed key, not a size-capped blob.
+    ok, _public_key = _key_file(tmp_path)
+    app = GitHubApp(app_id="123", private_key_path=ok)
+    assert app._private_key == ok.read_bytes()
+    # The boundary is `> cap`, not `>= cap`: a real PEM padded with
+    # trailing newlines to exactly the cap must still be accepted (and
+    # parsed), so a future off-by-one cannot pass unnoticed.
+    pem = ok.read_bytes()
+    exact = tmp_path / "exact.pem"
+    exact.write_bytes(pem + b"\n" * (cap - len(pem)))
+    # #1503 warns (never refuses) on a group/world-accessible key, but the
+    # fixture is a real credential: keep it 0600 so the boundary case
+    # exercises only the size cap.
+    exact.chmod(0o600)
+    assert exact.stat().st_size == cap
+    exact_app = GitHubApp(app_id="123", private_key_path=exact)
+    assert exact_app._private_key == exact.read_bytes()
+    huge = tmp_path / "huge.pem"
+    huge.write_bytes(b"k" * (cap + 1))
+    with pytest.raises(ValueError, match="exceeds"):
+        GitHubApp(app_id="123", private_key_path=huge)
 
 
 def test_installation_token_cache_expires_on_monotonic_clock_after_backward_step_492(
