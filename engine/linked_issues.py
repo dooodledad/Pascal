@@ -18,11 +18,10 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 import time
 from bisect import bisect_right
-from concurrent.futures import ThreadPoolExecutor
-from concurrent.futures import TimeoutError as FuturesTimeoutError
-from concurrent.futures import as_completed
+from collections import deque
 
 from .prompt import _utf8_len, _utf8_prefix
 
@@ -602,31 +601,54 @@ def fetch_linked_issues(
     # applied afterwards in `numbers` order, so results (including
     # budget truncation) are identical to the old serial loop.
     deadline = time.monotonic() + _FETCH_DEADLINE_S
-    by_number: dict[int, object] = {}
-    ex = ThreadPoolExecutor(max_workers=min(len(selected), MAX_LINKED_ISSUES))
-    futures = {}
-    try:
-        futures = {ex.submit(fetch_one, n): n for n in selected}
-        try:
-            for fut in as_completed(futures, timeout=_FETCH_DEADLINE_S):
-                if time.monotonic() > deadline:
-                    break
-                try:
-                    by_number[futures[fut]] = fut.result()
-                except Exception:  # noqa: BLE001 — fetch_one already swallows
-                    by_number[futures[fut]] = None
-        except FuturesTimeoutError:
-            # Deadline passed with futures outstanding: degrade to the
-            # results collected so far; missing numbers skip below.
-            pass
-    finally:
-        # Cancel what never started and do NOT wait for in-flight calls:
-        # shutdown(wait=True) would drain a hung fetch and defeat the
-        # deadline. In-flight threads end on their own client timeout;
-        # their results are simply unused.
-        for fut in futures:
-            fut.cancel()
-        ex.shutdown(wait=False, cancel_futures=True)
+    lock = threading.Lock()
+
+    # Daemon worker threads (#1436): a ThreadPoolExecutor's non-daemon
+    # workers persist until the client call returns and join at
+    # interpreter exit, so deadline-expired fetches accumulated and
+    # could block exit. Daemon threads let the caller return at the
+    # deadline and never hold up exit; results land in ``collected``
+    # under a lock and are snapshotted after the joins. ``collected``
+    # is never rebound, so a late worker can only write into the
+    # internal dict, never into the snapshot the caller reads (#2683).
+    collected: dict[int, object] = {}
+    pending: deque[int] = deque(selected)  # popleft is thread-safe
+
+    def worker() -> None:
+        while True:
+            try:
+                number = pending.popleft()
+            except IndexError:
+                return
+            if time.monotonic() > deadline:
+                return
+            result = fetch_one(number)
+            with lock:
+                collected[number] = result
+
+    # Cap concurrent fetches at MAX_LINKED_ISSUES (#2683 finding), like
+    # the old pool's max_workers=min(len(selected), MAX_LINKED_ISSUES):
+    # selected can exceed the cap when max_issues is raised, and one
+    # thread per number would burst the API and spawn unbounded threads.
+    worker_count = min(len(selected), MAX_LINKED_ISSUES)
+    threads: list[threading.Thread] = [
+        threading.Thread(
+            target=worker,
+            name=f"linked-issue-worker-{i}",
+            daemon=True,
+        )
+        for i in range(worker_count)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if thread.is_alive():
+            thread.join(remaining)
+    with lock:
+        by_number = dict(collected)
 
     fetched: list[dict] = []
     budget = total_chars
