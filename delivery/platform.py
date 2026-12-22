@@ -18,7 +18,7 @@ summaries are not available in discussion payloads).
 
 from __future__ import annotations
 
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 
 class PageBoundExceeded(ValueError):
@@ -32,6 +32,7 @@ class PageBoundExceeded(ValueError):
     """
 
 
+@runtime_checkable
 class DeliveryClient(Protocol):
     """Normalized pull-request operations used by worker/webhook paths."""
 

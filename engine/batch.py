@@ -26,8 +26,8 @@ Never two submissions for one review request — the hard invariant:
   answers it; the orphaned batch, if any, was one tiny inference). The
   error message names the claim file so an operator who knows the POST
   failed can delete it deliberately.
-- Definitive synchronous rejections (400/404/422 — nothing was
-  persisted) clear the claim and allow a later resubmit; ambiguous
+- Definitive synchronous rejections (400/401/403/404/422/429 — nothing
+  was created) clear the claim and allow a later resubmit; ambiguous
   failures (transport errors, 5xx) keep it. A batch whose inference
   failed (per-request error, failed/cancelled/expired status) also
   clears — it produced no answer, so a retry is not a repeat. A batch
@@ -44,7 +44,6 @@ standard route. reconcile() runs at chat() entry and via
 from __future__ import annotations
 
 import argparse
-import fcntl
 import json
 import logging
 import os
@@ -55,13 +54,41 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+try:
+    import fcntl
+except ImportError:  # #2633: fcntl is Unix-only; Windows must still import this module
+    fcntl = None  # type: ignore[assignment]
+
 from . import cache, providers
 from .safe_repr import bounded_repr
 from .config import Settings
 
 logger = logging.getLogger(__name__)
 
-LEDGER_DIR = Path("data/batch")
+_DEFAULT_LEDGER_DIR = Path("data/batch")
+# Kept as a module-level name so tests/internal callers can override it
+# directly; production resolves through batch_dir() lazily (#217).
+LEDGER_DIR = _DEFAULT_LEDGER_DIR
+
+
+def batch_dir() -> Path:
+    """The batch claim ledger directory, resolved lazily per use (#217).
+
+    Claims, the response cache, and reconcile must agree across working
+    directories: an explicit REVIEW_BATCH_DIR wins, otherwise the ledger
+    is the sibling ``batch`` of the configured review cache dir (which
+    itself defaults to cwd-relative ``data/cache`` → ``data/batch``).
+    Like cache.cache_dir(), this is resolved at each use rather than at
+    import so .env values loaded later still apply.
+    """
+    if LEDGER_DIR != _DEFAULT_LEDGER_DIR:
+        return LEDGER_DIR
+    override = (os.environ.get("REVIEW_BATCH_DIR") or "").strip()
+    if override:
+        return Path(override).expanduser()
+    return cache.cache_dir().parent / "batch"
+
+
 # Aged unique *.tmp temp files left by a crashed _record are swept by
 # reconcile (#787); fresh ones may belong to an active writer, and a
 # unique mkstemp name is never reopened by a later writer (#787 review).
@@ -139,11 +166,16 @@ def _http(
             return resp.status, json.loads(raw) if raw else None
     except urllib.error.HTTPError as e:
         try:
-            return e.code, json.loads(
-                providers.read_bounded(e, cap=_ERROR_BODY_CAP, timeout_s=_TIMEOUT_S)
-            )
-        except Exception:  # noqa: BLE001 — unreadable/oversized error body
-            return e.code, None
+            try:
+                return e.code, json.loads(
+                    providers.read_bounded(e, cap=_ERROR_BODY_CAP, timeout_s=_TIMEOUT_S)
+                )
+            except Exception:  # noqa: BLE001 — unreadable/oversized error body
+                return e.code, None
+        finally:
+            # #789: open() raised before any with-block; close the error
+            # response body so the socket is released now, not at GC.
+            e.close()
 
 
 def _batch_of(body) -> dict:
@@ -167,14 +199,31 @@ def _status_of(status: int, body) -> str | None:
 
 
 def _claim_path(key: str) -> Path:
-    return LEDGER_DIR / f"{key}.json"
+    return batch_dir() / f"{key}.json"
 
 
 def _read_claim(key: str) -> dict | None:
-    try:
-        return json.loads(_claim_path(key).read_text())
-    except (OSError, ValueError):
+    path = _claim_path(key)
+    # #1590: never block on a non-regular file (FIFO, device); the
+    # O_NONBLOCK open + fstat S_ISREG in cache.read_regular_text closes
+    # the check-then-open race of Path.is_file() + read_text().
+    text = cache.read_regular_text(path)
+    if text is None:
         return None
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError):
+        # #688: deeply nested JSON raises RecursionError (not ValueError);
+        # treat it as an unreadable claim so call() stands down instead of
+        # raising a raw RecursionError that escapes the BatchError contract.
+        return None
+    # #688 residual: a claim file must hold a JSON object. A parser that
+    # accepts depth 5000 (newer CPython C decoders do) returns the nested
+    # array instead of raising, and any other non-object body parses
+    # cleanly too — either would reach claim.get(...) in call() and
+    # escape the BatchError contract as an AttributeError. reconcile()
+    # already skips non-dict claims; match it here.
+    return data if isinstance(data, dict) else None
 
 
 def _describe(value: object) -> str:
@@ -223,8 +272,9 @@ def _create_claim(key: str, owner: str = "") -> bool:
     submits for a key; every other caller adopts or stands down.
     """
     path = _claim_path(key)
+    ledger = path.parent
     try:
-        LEDGER_DIR.mkdir(parents=True, exist_ok=True)
+        ledger.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         raise BatchError(f"failed to create batch claim for {key}: {exc}") from exc
     try:
@@ -250,7 +300,7 @@ def _create_claim(key: str, owner: str = "") -> bool:
             )
             f.flush()
             os.fsync(f.fileno())
-        _fsync_dir(LEDGER_DIR)
+        _fsync_dir(ledger)
     except OSError as exc:
         if fd_owned:
             try:
@@ -272,9 +322,9 @@ def _record(key: str, batch_id: str, owner: str = "") -> None:
     # held from creation until replace. reconcile's aged sweep only
     # removes files it can lock non-blockingly, so even a writer paused
     # for over an hour keeps its temp file.
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f"{_claim_path(key).stem}-", suffix=".tmp", dir=LEDGER_DIR
-    )
+    path = _claim_path(key)
+    ledger = path.parent
+    fd, tmp_name = tempfile.mkstemp(prefix=f"{path.stem}-", suffix=".tmp", dir=ledger)
     tmp = Path(tmp_name)
     try:
         try:
@@ -285,7 +335,11 @@ def _record(key: str, batch_id: str, owner: str = "") -> None:
         with f:
             # Lock inside the cleanup scope: if acquisition fails, the
             # with-block closes the descriptor and finally unlinks tmp.
-            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+            # On Windows there is no fcntl; the lock is defense-in-depth
+            # only (#2633: the 1h age bound and unique mkstemp names still
+            # keep fresh temp files safe).
+            if fcntl is not None:
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX)
             f.write(
                 json.dumps(
                     {
@@ -298,14 +352,14 @@ def _record(key: str, batch_id: str, owner: str = "") -> None:
             )
             f.flush()
             os.fsync(f.fileno())
-            os.replace(tmp, _claim_path(key))
+            os.replace(tmp, path)
     finally:
         # #787: never leak a temp file on a failed write/replace.
         try:
             tmp.unlink()
         except FileNotFoundError:
             pass
-    _fsync_dir(LEDGER_DIR)
+    _fsync_dir(ledger)
 
 
 def _clear(key: str) -> None:
@@ -321,6 +375,52 @@ def _clear(key: str) -> None:
     except OSError as e:
         logger.warning(
             "batch claim clear failed for %s (%s) — claim kept; reconcile will retry",
+            key,
+            e,
+        )
+
+
+def _tombstone(key: str, claim: dict | None = None) -> None:
+    """Mark a purged (410) claim dead in place, keeping the file (#179).
+
+    The claim must stay so the never-resubmit invariant holds (the batch
+    billed), but re-polling a 410 on every reconcile/chat pass grows
+    without bound as the ledger ages. Record ``dead: true`` atomically;
+    reconcile and call() skip dead claims without an HTTP poll. FS faults
+    are logged and never raised: the claim stays, and the next pass
+    retries the tombstone.
+    """
+    data = dict(claim) if isinstance(claim, dict) else (_read_claim(key) or {})
+    data.setdefault("custom_id", key)
+    data["dead"] = True
+    data["dead_at"] = time.time()
+    try:
+        LEDGER_DIR.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f"{_claim_path(key).stem}-", suffix=".tmp", dir=LEDGER_DIR
+        )
+        tmp = Path(tmp_name)
+        try:
+            try:
+                f = os.fdopen(fd, "w")
+            except BaseException:
+                os.close(fd)
+                raise
+            with f:
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+                f.write(json.dumps(data))
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, _claim_path(key))
+        finally:
+            try:
+                tmp.unlink()
+            except FileNotFoundError:
+                pass
+        _fsync_dir(LEDGER_DIR)
+    except OSError as e:
+        logger.warning(
+            "batch claim tombstone failed for %s (%s) — next pass will retry",
             key,
             e,
         )
@@ -388,6 +488,14 @@ def _extract(body, batch_id: str, custom_id: str) -> str:
                 f"batch {batch_label} answer for {custom_label} was truncated "
                 f"(finish_reason=length) — not cached; claim kept"
             )
+        if finish_reason == "content_filter":
+            # A filtered answer is not a clean review: caching "" would
+            # pin a false-clean result to the key forever (#1536). Like
+            # length, plain BatchError keeps the claim (the batch billed).
+            raise BatchError(
+                f"batch {batch_label} answer for {custom_label} was filtered "
+                f"(finish_reason=content_filter) — not cached; claim kept"
+            )
         message = choice.get("message")
         content = message.get("content") if isinstance(message, dict) else None
         if not isinstance(content, str):
@@ -395,6 +503,16 @@ def _extract(body, batch_id: str, custom_id: str) -> str:
             # cache.read then refuses, and broke the reviewer's parsers (#1293).
             raise BatchRequestError(
                 f"batch {batch_label} returned no text content for {custom_label}"
+            )
+        if not content.strip():
+            # An empty or whitespace-only answer is never a successful
+            # review: caching "" (or "\n") served false-clean [] forever
+            # for that key (#1536). Match the legacy client's
+            # `not content.strip()` guard. Keep the claim like the other
+            # completed-but-unusable shapes.
+            raise BatchError(
+                f"batch {batch_label} returned empty content for {custom_label} "
+                f"— not cached; claim kept"
             )
         return content
     raise BatchError(f"completed batch {batch_label} has no result for {custom_label}")
@@ -423,6 +541,10 @@ def call(
     chat-completions shape; it must NOT set ``model`` (it inherits the
     batch-level value) or ``stream`` (rejected in batch).
     """
+    # #284: validate the wait budget before any claim/HTTP work. NaN/inf
+    # never expire the poll deadline (status always in_progress) and a
+    # negative wait was accepted; mirror providers._validate_deadline.
+    wait_s = providers._validate_deadline(wait_s, "wait_s")
     # Reject str/bytes pins before iteration (#865): list("Slug")
     # would submit the pin char-by-char. Fail before any submit.
     if isinstance(provider_only, (str, bytes)):
@@ -446,6 +568,11 @@ def call(
             f"not {_describe(owner)} — refusing cross-pin adoption; delete "
             f"{_claim_path(custom_id)} to reset if intended"
         )
+    if claim is not None and claim.get("dead") is True:
+        # #179: a purged (410) claim was tombstoned in place. Keep the
+        # file (the batch billed — never resubmit) but never poll it
+        # again; it can never produce an answer.
+        raise BatchError(f"batch {claim.get('batch_id')} results are gone (410)")
     if claim is not None and not claim.get("batch_id"):
         # Unresolved crash window (or a concurrent claimant mid-submit):
         # the fate of a previous POST may be unknown, and the list
@@ -498,24 +625,47 @@ def call(
             status, body = _http("POST", base_url, api_key, "/batches", payload)
         except Exception as e:  # noqa: BLE001 — ambiguous fate: claim kept
             raise BatchError(f"batch submit failed ambiguously: {e}") from e
-        if status in (400, 404, 422, 429):
+        if status in (400, 401, 403, 404, 422, 429):
             # Definitive synchronous rejection — nothing was persisted.
             # 429 belongs here too (#2219): the rate limiter refused the
             # submit before any batch existed, so keeping the null-id claim
             # would poison the key forever for no uncertainty to protect.
+            # 401/403 (#343) likewise reject before any batch is created
+            # (auth-before-handler); a bad/rotated-key window must not
+            # permanently burn batch eligibility for every key it touched.
             _clear(custom_id)
             raise BatchError(
                 f"batch submit rejected (HTTP {status}): {json.dumps(body)[:200]}"
             )
         batch_id = _batch_of(body).get("id") if body else None
-        if status != 202 or not batch_id:
-            # 5xx or a body without an id: the batch may exist — keep the
-            # claim and let the chain answer this request.
-            raise BatchError(f"batch submit returned HTTP {status} without a usable id")
+        # A non-empty string id is the documented shape; positive numeric
+        # ids were accepted by the old truthiness check on 202 and must
+        # stay accepted (Pascal review: providers/gateways return them).
+        usable_id = (isinstance(batch_id, str) and bool(batch_id)) or (
+            isinstance(batch_id, int)
+            and not isinstance(batch_id, bool)
+            and batch_id > 0
+        )
+        if status not in (200, 201, 202) or not usable_id:
+            # 200/201 are OR-compatible acceptances of a created batch
+            # (#1537): accept them when a usable string id was returned,
+            # record and poll it as with 202. Other statuses, or a body
+            # without a usable string id, may still have created a batch
+            # — keep the claim and let the chain answer this request.
+            # Include any returned id so an operator can recover the
+            # created batch without resubmitting.
+            detail = (
+                f" (returned id: {_safe_id(batch_id)[:200]})"
+                if batch_id is not None
+                else ""
+            )
+            raise BatchError(
+                f"batch submit returned HTTP {status} without a usable id{detail}"
+            )
         try:
             _record(custom_id, batch_id, owner)
         except OSError as e:
-            # The submit SUCCEEDED (202) — this id is the only handle
+            # The submit SUCCEEDED (2xx) — this id is the only handle
             # to a billed batch. Log it at error level and carry it
             # in the ambiguous-fate BatchError so it survives even if
             # logs are lost (#657). The claim file stays with a null
@@ -550,9 +700,19 @@ def call(
         except Exception as e:  # noqa: BLE001 — poll blips are transient
             logger.warning("batch %s poll failed (%s) — retrying", batch_id, e)
             status, body = 0, None  # 0 is never a real status
+        if status in (401, 403):
+            # #170: an auth rejection is definitive — retrying this poll
+            # cannot succeed. Fail the route now instead of looping for
+            # the whole wait budget; keep the claim because the batch
+            # may exist and have billed.
+            raise BatchError(
+                f"batch {batch_id} poll rejected (HTTP {status}) — claim kept"
+            )
         if status == 410:
             # Results purged after retention: the batch billed, so a
-            # resubmit would be a repeat — keep the claim forever.
+            # resubmit would be a repeat — keep the claim, tombstoned so
+            # later passes stop polling it (#179).
+            _tombstone(custom_id, claim)
             raise BatchError(f"batch {batch_id} results are gone (410)")
         s = _status_of(status, body)
         if s == "completed":
@@ -564,8 +724,22 @@ def call(
             # #2113: only clear the claim when the answer was actually
             # persisted — a silently skipped write (unusable cache dir)
             # must keep the claim so the next call adopts this batch
-            # instead of billing a second one.
-            if cache.write(custom_id, content):
+            # instead of billing a second one. #670: a transient cache
+            # OSError must not escape into route fallthrough (a second
+            # billed call for an already-paid answer) — log, keep the
+            # claim for reconcile, and still return the extracted answer.
+            try:
+                written = cache.write(custom_id, content)
+            except OSError as e:
+                logger.warning(
+                    "batch %s answered %s but the response cache write failed "
+                    "(%s) — claim kept; reconcile will retry",
+                    batch_id,
+                    custom_id,
+                    e,
+                )
+                return content
+            if written:
                 _clear(custom_id)
             else:
                 logger.warning(
@@ -578,12 +752,21 @@ def call(
         if s in _FINAL_DEAD:
             _clear(custom_id)  # no answer will ever come
             raise BatchError(f"batch {batch_id} {s}")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise BatchPendingError(
+                f"batch {batch_id} still open after {wait_s}s — claim kept; "
+                f"a later reconcile files the answer when it lands"
+            )
+        # #242: never sleep past the wait budget — a small wait_s was
+        # overshot by a full POLL_INTERVAL_S (15s). Once that sleep
+        # lands at the deadline, fail without firing an extra poll.
+        time.sleep(min(POLL_INTERVAL_S, remaining))
         if time.monotonic() >= deadline:
             raise BatchPendingError(
                 f"batch {batch_id} still open after {wait_s}s — claim kept; "
                 f"a later reconcile files the answer when it lands"
             )
-        time.sleep(POLL_INTERVAL_S)
 
 
 def reconcile(base_url: str, api_key: str) -> list[str]:
@@ -600,11 +783,19 @@ def reconcile(base_url: str, api_key: str) -> list[str]:
     here (#787).
     """
     filed = []
-    LEDGER_DIR.mkdir(parents=True, exist_ok=True)
+    ledger = batch_dir()
+    ledger.mkdir(parents=True, exist_ok=True)
     now = time.time()
-    for p in sorted(LEDGER_DIR.glob("*.tmp")):
+    for p in sorted(ledger.glob("*.tmp")):
         try:
             if now - p.stat().st_mtime <= TMP_ORPHAN_AGE_S:
+                continue
+            if fcntl is None:
+                # #2633 review: Windows refuses unlink while a handle to
+                # the file is open, so close before removing; an active
+                # _record's own temp file fails with PermissionError and
+                # the OSError guard below skips it to the next sweep.
+                os.unlink(p)
                 continue
             # #787 review: an active _record holds LOCK_EX on its temp
             # file until replace, even if paused past the age bound.
@@ -616,10 +807,18 @@ def reconcile(base_url: str, api_key: str) -> list[str]:
                 os.unlink(p)
         except OSError:
             continue
-    for p in sorted(LEDGER_DIR.glob("*.json")):
+    for p in sorted(ledger.glob("*.json")):
+        # #1590: skip a non-regular entry (FIFO) without blocking;
+        # read_regular_text opens O_NONBLOCK and fstat-checks S_ISREG
+        # so a swap after the directory listing cannot wedge chat().
+        text = cache.read_regular_text(p)
+        if text is None:
+            continue
         try:
-            claim = json.loads(p.read_text())
-        except (OSError, ValueError):
+            claim = json.loads(text)
+        except (ValueError, RecursionError):
+            # #688: one deeply nested claim file used to abort every
+            # reconcile pass with RecursionError before later claims ran.
             continue
         if not isinstance(claim, dict):
             continue
@@ -637,19 +836,44 @@ def reconcile(base_url: str, api_key: str) -> list[str]:
         batch_id = claim.get("batch_id")
         if not key or not batch_id:
             continue
+        if not cache.is_cache_key(key):
+            # #1296: cache.write raises for a non-40-hex key, and a claim
+            # file is operator-writable storage — a corrupt claim must not
+            # crash the whole sweep (every later claim stays unpolled).
+            logger.warning("batch claim %s has a non-cache-key stem — skipped", p.name)
+            continue
         owner = claim.get("owner")
-        if owner and owner.split("|", 1)[0] != base_url:
+        # #1352: a well-formed claim with a non-str owner (123/True/[]/…)
+        # crashed the whole pass on .split; skip it like another route's
+        # claim instead of wedging reconcile forever.
+        if owner is not None and (
+            not isinstance(owner, str) or owner.split("|", 1)[0] != base_url
+        ):
             continue  # #983: another route's batch — its reconcile owns it
         if cache.read(key) is not None:
             _clear(key)  # already filed — drop the claim
+            continue
+        if claim.get("dead") is True:
+            # #179: a purged (410) claim tombstoned earlier can never
+            # produce an answer; skip the poll forever.
             continue
         try:
             status, body = _http("GET", base_url, api_key, f"/batches/{batch_id}")
         except Exception as e:  # noqa: BLE001 — next pass retries
             logger.warning("batch reconcile poll failed for %s (%s)", batch_id, e)
             continue
+        if status in (401, 403):
+            # #170: auth rejection is definitive for this pass; leave the
+            # claim in place (the batch may have billed) and stop polling.
+            logger.warning(
+                "batch %s poll rejected (HTTP %s) — claim kept", batch_id, status
+            )
+            continue
         if status == 410:
-            logger.warning("batch %s results are gone (410) — claim kept", batch_id)
+            logger.warning(
+                "batch %s results are gone (410) — claim tombstoned", batch_id
+            )
+            _tombstone(key, claim)
             continue
         s = _status_of(status, body)
         if s in _FINAL_DEAD:
@@ -669,7 +893,20 @@ def reconcile(base_url: str, api_key: str) -> list[str]:
             continue
         # #2113: a skipped cache write means the answer was NOT filed —
         # keep the claim (and out of `filed`) so the next pass retries.
-        if not cache.write(key, content):
+        # #670: a cache OSError here must keep this claim and let the
+        # rest of the pass continue instead of aborting every later claim.
+        try:
+            written = cache.write(key, content)
+        except OSError as e:
+            logger.warning(
+                "batch %s answered %s but the response cache write failed "
+                "(%s) — claim kept",
+                batch_id,
+                key,
+                e,
+            )
+            continue
+        if not written:
             logger.warning(
                 "batch %s answered %s but the response cache write was "
                 "skipped — claim kept",

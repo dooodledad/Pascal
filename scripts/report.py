@@ -16,6 +16,8 @@ a database, and a missing ledger is a clean error (exit 1).
 
 from __future__ import annotations
 
+from scripts._cli import quiet_broken_pipe
+
 import argparse
 import csv
 import json
@@ -68,6 +70,7 @@ def _csv_rows(metrics: dict) -> list[dict]:
     ]
 
 
+@quiet_broken_pipe
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="report",
