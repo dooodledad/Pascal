@@ -471,6 +471,14 @@ class ProviderCostBounds:
     # modestly-capped review before sending (#768). ``None`` prices the
     # reservation at ``max_prompt_tokens``.
     reserve_prompt_tokens: int | None = None
+    # The worst-row equal-weight blended rate among the priced catalog
+    # rows behind these bounds (#452). Selection gates the cap on the
+    # slug's dearest row; per-attempt rechecks (#1651) must use the same
+    # metric, not the blend of the per-field maxima (which is >= and
+    # differs when the max prompt and max completion rates come from
+    # different rows). None for direct routes / hand-built bounds with
+    # no catalog rows: callers fall back to the blend of field rates.
+    worst_row_blended_rate: Decimal | None = None
 
     def __post_init__(self) -> None:
         # #1262: reject negative/NaN/bool rates and token bounds at
@@ -506,6 +514,29 @@ class ProviderCostBounds:
             or self.reserve_prompt_tokens > self.max_prompt_tokens
         ):
             raise ValueError("reserve_prompt_tokens must be within max_prompt_tokens")
+        if self.worst_row_blended_rate is not None and (
+            not isinstance(self.worst_row_blended_rate, Decimal)
+            or not self.worst_row_blended_rate.is_finite()
+            or self.worst_row_blended_rate < 0
+        ):
+            raise ValueError(
+                "worst_row_blended_rate must be a finite non-negative Decimal"
+            )
+
+    def blended_rate_for_cap(self) -> float:
+        """The equal-weight blended rate compared to MAX_BLENDED_RATE.
+
+        The worst-row blend when the bounds know their catalog rows
+        (#1651): selection approved the route by that metric (#452), so
+        a per-attempt recheck must not reject it on the first attempt
+        with no catalog change just because the maximum prompt and
+        completion rates came from different rows. Bounds without row
+        data (direct routes) fall back to the blend of their rates.
+        """
+        rate = self.worst_row_blended_rate
+        if rate is None:
+            rate = (self.prompt_rate + self.completion_rate) / 2
+        return float(rate)
 
     def rates_for_prompt_tokens(self, prompt_tokens: int) -> tuple[Decimal, Decimal]:
         if (
@@ -1366,6 +1397,9 @@ def provider_cost_bounds(
         # reporting the dated snapshot, the tier variant, or the requested
         # alias is all attested by the same priced catalog entry.
         served_model_names=tuple(sorted(served_names)),
+        # Selection prices the pinned slug at its worst row (#452), so
+        # the cap recheck must compare that same worst-row blend.
+        worst_row_blended_rate=max((item[0] + item[1]) / 2 for item in possible),
     )
 
 

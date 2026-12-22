@@ -1230,6 +1230,50 @@ def test_cost_bound_covers_every_live_quantization_for_pinned_provider(monkeypat
     assert bounds.quantization == "not-reported"
 
 
+def test_cost_bound_carries_worst_row_blend_not_blend_of_maxima(monkeypatch):
+    """#1651 finding: bounds must carry the worst-row equal-weight blend
+    selection used (#452), not the blend of the per-field maxima. With
+    asymmetric rows whose max prompt and max completion rates come from
+    different rows, the two metrics differ (2e-6 vs 3e-6) and a recheck
+    on the blend of maxima rejects a route selection already approved."""
+    eps = [
+        _ep(
+            "Pinned",
+            "0.000003",
+            "0.000001",
+            context_length=4000,
+            max_prompt_tokens=3000,
+            supported_parameters=["max_completion_tokens"],
+        ),
+        _ep(
+            "Pinned",
+            "0.000001",
+            "0.000003",
+            context_length=4000,
+            max_prompt_tokens=3000,
+            supported_parameters=["max_completion_tokens"],
+        ),
+    ]
+    monkeypatch.setattr(providers, "fetch_endpoints", lambda *a: eps)
+    bounds = providers.provider_cost_bounds(
+        "https://openrouter.ai/api/v1", "m/x", "Pinned", "k"
+    )
+    assert bounds.prompt_rate == Decimal("0.000003")
+    assert bounds.completion_rate == Decimal("0.000003")
+    assert bounds.worst_row_blended_rate == Decimal("0.000002")
+    assert bounds.blended_rate_for_cap() == pytest.approx(0.000002)
+    # Direct / hand-built bounds without row data keep the field blend.
+    stub = providers.ProviderCostBounds(
+        Decimal("0.000003"),
+        Decimal("0.000001"),
+        1000,
+        price_policy_id="test:price-policy",
+        quantization="not-reported",
+    )
+    assert stub.worst_row_blended_rate is None
+    assert stub.blended_rate_for_cap() == pytest.approx(0.000002)
+
+
 def test_cost_bound_carries_the_catalog_served_model_names(monkeypatch):
     """The bound must name the served models the priced catalog entry can
     serve. A tier route serves the dated snapshot with the tier suffix

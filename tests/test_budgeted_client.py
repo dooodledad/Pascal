@@ -5516,6 +5516,217 @@ def test_recovery_reuses_settled_local_route_response_2263(tmp_path, monkeypatch
     )
 
 
+def test_budgeted_retry_rechecks_rate_cap_when_catalog_re_prices(tmp_path, monkeypatch):
+    """Regression #1651: the cap was checked once per route before the
+    retry loop. A catalog TTL lapse between attempts could re-price attempt
+    2 above MAX_BLENDED_RATE and send it anyway. The per-attempt bounds
+    must be rechecked against the cap before reserving/sending."""
+    monkeypatch.chdir(tmp_path)
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = store.enqueue_review(
+        delivery_id="delivery-1",
+        payload_sha256="a" * 64,
+        repo="owner/repo",
+        number=1,
+        head_sha="b" * 40,
+        installation_id=1,
+        prompt_version="v5",
+    )
+    store.set_review_budget(job.job_id, "0.01")
+    budget = ReviewBudget(ledger=store, job_id=job.job_id, max_completion_tokens=100)
+    route = Route(
+        provider="openrouter",
+        base_url="https://openrouter.ai/api/v1",
+        api_key="key",
+        models=("model-x",),
+        allowed_providers=("ProviderX",),
+    )
+    settings = Settings(
+        base_url=route.base_url,
+        api_key=route.api_key,
+        model=route.model,
+        min_confidence=0.5,
+        allow_nits=False,
+        routes=(route,),
+        max_blended_rate=2.0,
+        timeout_s=30,
+    )
+    cheap = _bound("0.000001", "0.000002", served_model_names=("model-x",))
+    dear = _bound("0.000005", "0.000005", served_model_names=("model-x",))
+    bounds_calls = []
+
+    def bounds(*a, **kw):
+        bounds_calls.append(len(bounds_calls) + 1)
+        return cheap if len(bounds_calls) == 1 else dear
+
+    monkeypatch.setattr(
+        client_mod.providers,
+        "select_target",
+        lambda *a, **kw: ("model-x", "ProviderX", 0.0000015),
+    )
+    monkeypatch.setattr(client_mod.providers, "provider_cost_bounds", bounds)
+    monkeypatch.setattr(
+        client_mod.providers, "get_generation_stats", lambda *a, **kw: {}
+    )
+
+    class RateLimited(Exception):
+        status_code = 429
+
+    sent = []
+
+    class FakeCompletion:
+        def create(self, **kwargs):
+            sent.append(kwargs)
+            if len(sent) == 1:
+                # Not sent (provably-not-sent 429) — the route retries.
+                raise RateLimited("slow down")
+            return _openrouter_inline_response()
+
+    class FakeOpenAI:
+        def __init__(self, **kwargs):
+            self.chat = types.SimpleNamespace(completions=FakeCompletion())
+
+        def close(self):
+            pass
+
+    fake_openai = types.ModuleType("openai")
+    setattr(fake_openai, "OpenAI", FakeOpenAI)
+    setattr(fake_openai, "DefaultHttpxClient", lambda **kwargs: object())
+    monkeypatch.setitem(__import__("sys").modules, "openai", fake_openai)
+    monkeypatch.setattr(client_mod.time, "sleep", lambda *_a: None)
+
+    from engine.providers import OverBudgetError
+
+    with pytest.raises(OverBudgetError):
+        client_mod._call_route(
+            route,
+            [{"role": "user", "content": "hi"}],
+            settings,
+            "model-x",
+            "ProviderX",
+            0.0000015,
+            "v5",
+            [route],
+            budget=budget,
+            route_index=0,
+        )
+    # Attempt 1 (cheap) was sent and refused; attempt 2 (dear, above the
+    # $2/Mtok cap) was refused before any RPC or reservation.
+    assert len(sent) == 1
+    assert len(bounds_calls) == 2
+    state = store.spend_state(job.job_id)
+    assert Decimal(str(state["reserved_usd"])) == 0
+    assert Decimal(str(state["charged_usd"])) == 0
+
+
+def test_retry_cap_recheck_uses_worst_row_blend_not_blend_of_maxima_2668(
+    tmp_path, monkeypatch
+):
+    """#1651 finding: the per-attempt MAX_BLENDED_RATE recheck must use
+    the same worst-row blend selection used (#452), not the blend of the
+    per-field maxima. With asymmetric rows whose max prompt and max
+    completion rates come from different rows, blend-of-maxima (3e-6)
+    exceeds the cap while every row's blend (2e-6) is exactly at it —
+    the old recheck rejected a route selection approved on the first
+    attempt, with no catalog change."""
+    monkeypatch.chdir(tmp_path)
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = store.enqueue_review(
+        delivery_id="delivery-2668",
+        payload_sha256="a" * 64,
+        repo="owner/repo",
+        number=1,
+        head_sha="b" * 40,
+        installation_id=1,
+        prompt_version="v5",
+    )
+    store.set_review_budget(job.job_id, "0.01")
+    budget = ReviewBudget(ledger=store, job_id=job.job_id, max_completion_tokens=100)
+    route = Route(
+        provider="openrouter",
+        base_url="https://openrouter.ai/api/v1",
+        api_key="key",
+        models=("model-x",),
+        allowed_providers=("Pinned",),
+    )
+    settings = Settings(
+        base_url=route.base_url,
+        api_key=route.api_key,
+        model=route.model,
+        min_confidence=0.5,
+        allow_nits=False,
+        routes=(route,),
+        max_blended_rate=2.0,
+        timeout_s=30,
+    )
+    rows = [
+        {
+            "name": "Pinned | model-x",
+            "provider_name": "Pinned",
+            "status": 0,
+            "pricing": {"prompt": "0.000003", "completion": "0.000001"},
+            "context_length": 4000,
+            "max_prompt_tokens": 3000,
+            "supported_parameters": ["max_completion_tokens"],
+        },
+        {
+            "name": "Pinned | model-x",
+            "provider_name": "Pinned",
+            "status": 0,
+            "pricing": {"prompt": "0.000001", "completion": "0.000003"},
+            "context_length": 4000,
+            "max_prompt_tokens": 3000,
+            "supported_parameters": ["max_completion_tokens"],
+        },
+    ]
+    monkeypatch.setattr(
+        client_mod.providers,
+        "_fetch_endpoints_cached",
+        lambda *a, **kw: rows,
+    )
+    monkeypatch.setattr(
+        client_mod.providers, "get_generation_stats", lambda *a, **kw: {}
+    )
+
+    class Refused(Exception):
+        status_code = 400
+
+    sent = []
+
+    class FakeCompletion:
+        def create(self, **kwargs):
+            sent.append(kwargs)
+            raise Refused("bad request")
+
+    class FakeOpenAI:
+        def __init__(self, **kwargs):
+            self.chat = types.SimpleNamespace(completions=FakeCompletion())
+
+        def close(self):
+            pass
+
+    fake_openai = types.ModuleType("openai")
+    setattr(fake_openai, "OpenAI", FakeOpenAI)
+    setattr(fake_openai, "DefaultHttpxClient", lambda **kwargs: object())
+    monkeypatch.setitem(__import__("sys").modules, "openai", fake_openai)
+
+    # The recheck passes (worst-row blend == cap), so the attempt reaches
+    # the RPC; the deterministic 400 then releases the reservation.
+    with pytest.raises(SpendAttemptUnsettled):
+        client_mod._call_budgeted_route(
+            route,
+            [{"role": "user", "content": "hi"}],
+            settings,
+            "model-x",
+            "Pinned",
+            "v5",
+            budget,
+            0,
+        )
+    assert len(sent) == 1
+    assert Decimal(str(store.spend_state(job.job_id)["reserved_usd"])) == 0
+
+
 def test_budgeted_verify_request_in_same_job_reserves_new_attempt(
     tmp_path, monkeypatch
 ):
