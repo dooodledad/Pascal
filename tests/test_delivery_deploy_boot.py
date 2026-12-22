@@ -164,6 +164,22 @@ def test_dockerfile_runs_nonroot_with_deps_split():
     )
 
 
+def test_dockerfile_app_root_dir_is_pascal_writable_419():
+    """Regression #419: dashboard backup-model save writes a temp file in
+    the parent of .env (/app), so /app itself must be pascal-owned while
+    the code trees stay root-owned."""
+    dockerfile = (REPO_ROOT / "Dockerfile").read_text()
+    assert "chown pascal:pascal /app" in dockerfile
+    # still no recursive chown of the code trees (#988)
+    assert (
+        "--chown=pascal"
+        not in dockerfile.split("RUN mkdir -p data")[0].split("# Copy only", 1)[1]
+    )
+    assert dockerfile.index("chown pascal:pascal /app") < dockerfile.index(
+        "USER pascal"
+    )
+
+
 def _dockerignore_ignored(path: str, patterns: list[str]) -> bool:
     """Minimal matcher for the pattern shapes .dockerignore uses:
     patterns without a slash anchor at the context root; `**/`
@@ -231,6 +247,30 @@ def test_dockerignore_excludes_nested_secrets_and_sqlite_sidecars():
         assert not _dockerignore_ignored(path, patterns), path
 
 
+def test_dockerignore_excludes_nested_pycache_and_egg_info():
+    """Regression #763: bare `__pycache__/` and `*.egg-info/` only match at
+    the build-context root, so nested bytecode/build artifacts inside the
+    explicitly COPYed trees (engine/, delivery/, scripts/) still entered the
+    image. The any-depth forms must exclude them while leaving source
+    files in-context."""
+    patterns = (REPO_ROOT / ".dockerignore").read_text().splitlines()
+    ignored = [
+        "__pycache__",
+        "__pycache__/x.pyc",
+        "engine/__pycache__",
+        "engine/__pycache__/reviewer.cpython-312.pyc",
+        "delivery/nested/__pycache__/store.cpython-312.pyc",
+        "scripts/__pycache__/review.cpython-312.pyc",
+        "engine/pascal.egg-info",
+        "delivery/pascal.egg-info/PKG-INFO",
+        "engine/nested/pkg.egg-info/SOURCES.txt",
+    ]
+    for path in ignored:
+        assert _dockerignore_ignored(path, patterns), path
+    for path in ("engine/config.py", "delivery/server.py", "scripts/review.py"):
+        assert not _dockerignore_ignored(path, patterns), path
+
+
 def test_both_loopback_curls_bypass_proxy():
     """Regression #701 (+ #531 follow-up): both loopback curl probes —
     the Dockerfile HEALTHCHECK and the entrypoint's readiness wait —
@@ -238,14 +278,12 @@ def test_both_loopback_curls_bypass_proxy():
     deployment routes the health probe to the proxy and fails
     against a healthy server."""
     dockerfile = (REPO_ROOT / "Dockerfile").read_text()
-    assert (
-        'curl -fsS --noproxy "*" "http://$probe:${GITHUB_WEBHOOK_PORT:-8765}/healthz"'
-        in dockerfile
-    )
+    assert 'curl -fsS --noproxy "*" "http://$probe:$port/healthz"' in dockerfile
+    assert "effective_webhook_port" in dockerfile
     entrypoint = (REPO_ROOT / "delivery/entrypoint.sh").read_text()
     assert (
-        'curl -fsS --noproxy "*" "http://${_PROBE_HOST}:${GITHUB_WEBHOOK_PORT:-8765}/healthz"'
-        in entrypoint
+        'curl -fsS --noproxy "*" --connect-timeout 2 --max-time 3 '
+        '"http://${_PROBE_HOST}:${GITHUB_WEBHOOK_PORT:-8765}/healthz"' in entrypoint
     )
 
 
@@ -283,3 +321,41 @@ def test_worker_once_empty_queue_exits_cleanly(tmp_path, monkeypatch):
     )
     result = worker.run_once(worker_id="boot-check")
     assert result is None
+
+
+def test_gitignore_and_dockerignore_cover_keys_and_artifacts_325(tmp_path):
+    """Regression #325: SECURITY.md promises private keys are never
+    committed and draft_rules outputs go to ./draft-rules/, but
+    .gitignore did not cover *.pem, .env.*, draft-rules/, or sqlite
+    databases/WAL sidecars; .dockerignore lacked an explicit root-level
+    *.pem/.env.* pattern. .gitignore also had a duplicated /.tmp/ line
+    and a dead !.hermes/plans/ negation overridden by /.hermes/plans/."""
+    import shutil
+    import subprocess
+
+    lines = (REPO_ROOT / ".gitignore").read_text().splitlines()
+    assert lines.count("/.tmp/") == 1
+    assert "!.hermes/plans/" not in lines
+    assert "/.hermes/plans/" not in lines
+
+    repo = tmp_path / "ignorecheck"
+    repo.mkdir()
+    shutil.copy(REPO_ROOT / ".gitignore", repo / ".gitignore")
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    for ignored in (
+        "private-key.pem",
+        ".env.local",
+        "draft-rules/x.md",
+        "delivery.sqlite3",
+        "data.sqlite3-wal",
+        "data.sqlite3-shm",
+    ):
+        result = subprocess.run(["git", "check-ignore", "-q", ignored], cwd=repo)
+        assert result.returncode == 0, ignored
+    # The documented template must stay committable.
+    template = subprocess.run(["git", "check-ignore", "-q", ".env.example"], cwd=repo)
+    assert template.returncode != 0
+
+    docker_lines = (REPO_ROOT / ".dockerignore").read_text().splitlines()
+    assert "*.pem" in docker_lines
+    assert ".env.*" in docker_lines

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from scripts._cli import quiet_broken_pipe
+
 import json
 import math
 import sys
@@ -13,22 +15,33 @@ from scripts.review import _cli_settings
 def _load_pr(path: Path) -> dict:
     if not path.is_file():
         raise FileNotFoundError(f"PR file not found: {path}")
+    text = path.read_text()
+
+    def _parse(raw: str) -> dict:
+        try:
+            pr = json.loads(raw)
+        except RecursionError as exc:
+            raise ValueError(
+                f"PR file {path} exceeds maximum JSON nesting depth"
+            ) from exc
+        # Valid JSON that is not an object (a JSONL array export, a bare
+        # number) reaches review_pr's pr.get() and tracebacks there; fail
+        # here instead so the CLI reports it like any other bad file (#730).
+        if not isinstance(pr, dict):
+            raise ValueError("PR file must be a JSON object")
+        return pr
+
+    # #467: pretty-printed JSON is a valid PR file; try the whole document
+    # before falling back to the first non-empty line of a JSONL export.
+    try:
+        return _parse(text)
+    except json.JSONDecodeError:
+        pass
     # JSONL records use LF (CRLF is translated by read_text), not Unicode separators.
-    for raw in path.read_text().split("\n"):
+    for raw in text.split("\n"):
         line = raw.strip()
         if line:
-            try:
-                pr = json.loads(line)
-            except RecursionError as exc:
-                raise ValueError(
-                    f"PR file {path} exceeds maximum JSON nesting depth"
-                ) from exc
-            # Valid JSON that is not an object (a JSONL array export, a bare
-            # number) reaches review_pr's pr.get() and tracebacks there; fail
-            # here instead so the CLI reports it like any other bad file (#730).
-            if not isinstance(pr, dict):
-                raise ValueError("PR file must be a JSON object")
-            return pr
+            return _parse(line)
     raise ValueError(f"PR file {path} contains no JSON data")
 
 
@@ -61,15 +74,31 @@ def _serialize_comments(comments: list[Comment]) -> str:
         row["line"] = _bounded_number(row.get("line"))
         row["confidence"] = _bounded_number(row.get("confidence"))
         rows.append(row)
-    return json.dumps(rows, ensure_ascii=False, indent=2, allow_nan=False)
+    # #1367: ensure_ascii=False emitted raw lone surrogates (legitimate
+    # JSON \ud800 escapes from model output), and print() then crashed
+    # with UnicodeEncodeError. Escaped ASCII is always encodable.
+    return json.dumps(rows, indent=2, allow_nan=False)
 
 
+@quiet_broken_pipe
 def main(argv: list[str] | None = None) -> int:
+    # #1487: valid Unicode findings must not crash under an ascii stdout
+    # locale after the billed review; guarded for streams without
+    # reconfigure() (pytest capsys, embedded runners).
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except (AttributeError, ValueError):
+        pass
     # Explicit [] means "no args" (usage error), not "read sys.argv" (#62).
     argv = sys.argv[1:] if argv is None else argv
     # Exactly one argument (#1723): anything after the PR path -- a
     # --help, a typo'd flag, a stray second path -- must be a usage
     # error, never a billed review run as if it were not there.
+    if len(argv) == 1 and argv[0] in ("--help", "-h"):
+        # #254: --help/-h was treated as a file path and exited 1; print
+        # usage and exit 0 like the sibling argparse scripts.
+        print("Usage: python -m scripts.simple_review <pr_jsonl>")
+        return 0
     if len(argv) != 1:
         print("Usage: python -m scripts.simple_review <pr_jsonl>", file=sys.stderr)
         return 2

@@ -97,6 +97,55 @@ def test_read_bounded_enforces_cap_and_exact_boundary():
     assert github._read_bounded(_Chunky(b""), cap=cap) == b""
 
 
+def test_read_bounded_keeps_partial_on_incomplete_chunked_read():
+    """Regression #1494: github/gitlab _api_json uses the same reader;
+    an IncompleteRead with a decoded .partial must yield those bytes
+    (capped) instead of discarding a complete JSON body."""
+    import http.client as _hc
+
+    class _PartialReader:
+        chunked = True
+
+        def __init__(self, chunks, partial):
+            self._chunks = list(chunks)
+            self._partial = partial
+
+        def read(self, size=-1):
+            if self._chunks:
+                return self._chunks.pop(0)
+            raise _hc.IncompleteRead(self._partial)
+
+    payload = b'{"ok": true}'
+    assert github._read_bounded(_PartialReader([], payload), cap=100) == payload
+    assert (
+        github._read_bounded(_PartialReader([b'{"o'], b'k":1}'), cap=100) == b'{"ok":1}'
+    )
+    with pytest.raises(ValueError, match="exceeds 5 byte cap"):
+        github._read_bounded(_PartialReader([], b"xxxxxx"), cap=5)
+
+
+def test_read_bounded_reraise_incomplete_read_on_content_length_truncation():
+    """Regression #2674 twin: only chunked responses may recover .partial;
+    a Content-Length body cut short must still raise IncompleteRead."""
+    import http.client as _hc
+
+    class _CutShort:
+        chunked = False
+
+        def read(self, size=-1):
+            raise _hc.IncompleteRead(b'{"ok": true}', 1000)
+
+    with pytest.raises(_hc.IncompleteRead):
+        github._read_bounded(_CutShort(), cap=1000)
+
+    class _Bare:
+        def read(self, size=-1):
+            raise _hc.IncompleteRead(b"prefix", 1000)
+
+    with pytest.raises(_hc.IncompleteRead):
+        github._read_bounded(_Bare(), cap=1000)
+
+
 def test_read_bounded_slow_drip_times_out():
     """#547: same total-deadline contract as providers.read_bounded.
 
@@ -125,6 +174,51 @@ def test_read_bounded_slow_drip_times_out():
     finally:
         drip._stop.set()
     assert _time.monotonic() - started < 2.0
+
+
+def test_github_api_closes_http_error_responses_789(tmp_path, monkeypatch):
+    """Regression #789: an HTTPError raised by opener.open() is never
+    entered as a with-block, so _api_json, _api_text and the token fetch
+    must close its response body before propagating while keeping code
+    and headers available to callers."""
+    import email.message
+    import io
+    import urllib.error
+
+    path, _ = _key_file(tmp_path)
+    headers = email.message.Message()
+    headers["X-Probe"] = "1"
+
+    def make_app():
+        fp = io.BytesIO(b'{"message":"Not Found"}')
+
+        class Opener:
+            def open(self, request, timeout):
+                raise urllib.error.HTTPError(
+                    request.full_url, 404, "Not Found", headers, fp
+                )
+
+        app = GitHubApp(app_id="12345", private_key_path=path)
+        app._opener = Opener()
+        return app, fp
+
+    def check(call, *, patch_token=True):
+        app, fp = make_app()
+        if patch_token:
+            monkeypatch.setattr(app, "installation_token", lambda _i: "tok")
+        with pytest.raises(urllib.error.HTTPError) as excinfo:
+            call(app)
+        assert excinfo.value.code == 404
+        assert excinfo.value.headers["X-Probe"] == "1"
+        assert fp.closed
+
+    check(lambda app: app._api_json("GET", "/repos/o/r/pulls/1", 3))
+    check(
+        lambda app: app._api_text(
+            "GET", "/repos/o/r/pulls/1", 3, accept="application/vnd.github.diff"
+        )
+    )
+    check(lambda app: app.installation_token(3), patch_token=False)
 
 
 def test_api_json_refuses_oversized_response(tmp_path, monkeypatch):
@@ -374,6 +468,120 @@ def test_installation_token_concurrent_same_id_fetches_once(tmp_path, monkeypatc
     assert len(calls) == 1
 
 
+def test_installation_token_follower_rechecks_with_fresh_now_797(tmp_path, monkeypatch):
+    """Regression #797: a follower sampled `now` before waiting on the
+    per-installation lock and reused it for the inner cache recheck, so a
+    leader fetch that advanced the wall clock could hand it a token inside
+    the final skew window. The inner recheck must refresh time.time()."""
+    import threading
+
+    path, _ = _key_file(tmp_path)
+    base = 1_800_000_000
+    clock = {"now": base}
+    follower_thread = [None]
+    follower_calls = [0]
+
+    def fake_time():
+        if (
+            follower_thread[0] is not None
+            and threading.current_thread() is follower_thread[0]
+        ):
+            follower_calls[0] += 1
+            if follower_calls[0] >= 2:
+                return base + 20
+            return base
+        return clock["now"]
+
+    monkeypatch.setattr(github.time, "time", fake_time)
+    calls = []
+    started = threading.Event()
+    release = threading.Event()
+    follower_queued = threading.Event()
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            calls.append(1)
+            if len(calls) == 1:
+                started.set()
+                assert release.wait(timeout=10)
+                # Token has 75s of true life at base, but by the time
+                # the follower rechecks the clock is base+20 (55s < 60s skew).
+                expiry = (
+                    datetime.fromtimestamp(base + 75, tz=timezone.utc)
+                    .isoformat()
+                    .replace("+00:00", "Z")
+                )
+                return _Response({"token": "tok-leader", "expires_at": expiry})
+            expiry = (
+                datetime.fromtimestamp(base + 3600, tz=timezone.utc)
+                .isoformat()
+                .replace("+00:00", "Z")
+            )
+            return _Response({"token": "tok-fresh", "expires_at": expiry})
+
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    app._opener = FakeOpener()
+
+    def hook(_iid):
+        if (
+            follower_thread[0] is not None
+            and threading.current_thread() is follower_thread[0]
+        ):
+            follower_queued.set()
+
+    app._token_wait_hook = hook
+    results = {}
+
+    leader = threading.Thread(
+        target=lambda: results.__setitem__(1, app.installation_token(7))
+    )
+    leader.start()
+    assert started.wait(timeout=5)
+
+    def follower():
+        follower_thread[0] = threading.current_thread()
+        results[2] = app.installation_token(7)
+
+    follower_t = threading.Thread(target=follower)
+    follower_t.start()
+    assert follower_queued.wait(timeout=5)
+    release.set()
+    leader.join(timeout=5)
+    follower_t.join(timeout=5)
+
+    assert results == {1: "tok-leader", 2: "tok-fresh"}, results
+    assert len(calls) == 2
+
+
+def test_installation_token_post_fetch_guard_uses_fresh_now_797(tmp_path, monkeypatch):
+    """Regression #797: the cacheability guard ran with the `now` sampled
+    before the HTTP fetch, so a slow fetch could cache a token already
+    inside the final skew window. Refresh now after the fetch."""
+    path, _ = _key_file(tmp_path)
+    base = 1_800_000_000
+    clock = {"now": base}
+    monkeypatch.setattr(github.time, "time", lambda: clock["now"])
+    calls = []
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            calls.append(1)
+            expiry = (
+                datetime.fromtimestamp(base + 75, tz=timezone.utc)
+                .isoformat()
+                .replace("+00:00", "Z")
+            )
+            # Slow fetch advances the wall clock 20s; only 55s remain.
+            clock["now"] = base + 20
+            return _Response({"token": "tok-slow", "expires_at": expiry})
+
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    app._opener = FakeOpener()
+    assert app.installation_token(7) == "tok-slow"
+    assert 7 not in app._tokens
+    assert len(calls) == 1
+
+
 def test_installation_token_registries_stay_bounded(tmp_path, monkeypatch):
     """Regression #111: lock/token registries clear on overflow."""
     path, _ = _key_file(tmp_path)
@@ -450,6 +658,55 @@ def test_installation_token_late_store_does_not_regress_cache(tmp_path, monkeypa
     slow.join(timeout=5)
     assert results[1] == "OLD-token"  # the evicted holder still returns its token
     assert app._tokens[1][0] == "NEW-token"  # ...but must not regress the cache
+
+
+def test_installation_token_rejects_naive_expiry_783(tmp_path, monkeypatch):
+    """Regression #783: an expires_at without a timezone must be refused
+    with ValueError instead of being interpreted in local time (wrong
+    cache expiry on non-UTC hosts). Mutation-verified: deleting the
+    tzinfo check accepts the token."""
+    path, _ = _key_file(tmp_path)
+    monkeypatch.setattr(github.time, "time", lambda: 1_800_000_000)
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            return _Response(
+                {"token": "tok-naive", "expires_at": "2030-01-01T00:00:00"}
+            )
+
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    app._opener = FakeOpener()
+    with pytest.raises(ValueError, match="invalid token expiry"):
+        app.installation_token(3)
+
+
+def test_installation_token_near_expiry_returned_uncached_783(tmp_path, monkeypatch):
+    """Regression #783/#1628: a token minted with only seconds of life
+    left is returned (GitHub is the expiry authority; #1628 replaced the
+    old raise) but never cached — the cacheability guard must keep a
+    token inside the skew window out of the cache, or later calls serve
+    it past expiry. Mutation-verified: forcing cacheable=True caches it."""
+    path, _ = _key_file(tmp_path)
+    now = 1_800_000_000
+    monkeypatch.setattr(github.time, "time", lambda: now)
+    expires = (
+        datetime.fromtimestamp(now + 5, tz=timezone.utc)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+    calls = []
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            calls.append(request.full_url)
+            return _Response({"token": "tok-short", "expires_at": expires})
+
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    app._opener = FakeOpener()
+    assert app.installation_token(3) == "tok-short"
+    assert 3 not in app._tokens
+    assert app.installation_token(3) == "tok-short"
+    assert len(calls) == 2
 
 
 def test_installation_token_mint_after_forward_clock_step_returns_uncached(
@@ -1542,6 +1799,38 @@ def test_create_review_rejects_events_outside_comment_approve(tmp_path, monkeypa
     assert [c["event"] for c in calls] == ["COMMENT", "APPROVE"]
 
 
+def test_create_review_rejects_non_list_comments_container_302(tmp_path, monkeypatch):
+    """Regression #302 (GitHub twin): create_review's list guard must
+    refuse None/non-list containers with the named ValueError before
+    any API call, never AttributeError/TypeError."""
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    calls = []
+
+    def fake_api(method, api_path, installation_id, payload=None):
+        calls.append(payload)
+        return {"id": 42}
+
+    monkeypatch.setattr(app, "_api_json", fake_api)
+    for bad in (
+        None,
+        123,
+        {},
+        "abc",
+        ({"path": "src/a.py", "line": 1, "side": "RIGHT", "body": "finding"},),
+    ):
+        with pytest.raises(ValueError, match="comments must be a list"):
+            app.create_review(
+                "owner/repo",
+                17,
+                3,
+                commit_id="a" * 40,
+                body="b",
+                comments=bad,
+            )
+    assert calls == []  # nothing was posted
+
+
 def test_create_review_rejects_non_dict_inline_comments(tmp_path, monkeypatch):
     """Regression #1332: a non-dict inline comment escaped as a raw
     AttributeError ('int' has no 'get') while every other malformed
@@ -1706,6 +1995,39 @@ def test_list_pull_files_malformed_counts_mark_patch_omitted_1575(
     )
     assert app.list_pull_files("owner/repo", 17, 3) == [
         {"filename": "b.bin", "patch": ""}
+    ]
+
+
+def test_compare_pull_files_rejects_truncated_result_725(tmp_path, monkeypatch):
+    """Regression #725: GitHub's compare endpoint caps the files array at
+    300 with no truncation flag, reporting the true count only in
+    total_files. A truncated result must fail loud so _update_scope
+    falls back to full-PR scope rather than silently reviewing only the
+    first 300 files; a complete result still maps."""
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    record = {
+        "filename": "src/f.py",
+        "patch": "@@ -1 +1 @@\n-a\n+b",
+        "additions": 1,
+        "deletions": 1,
+        "changes": 2,
+    }
+    monkeypatch.setattr(
+        app,
+        "_api_json",
+        lambda *a, **k: {"files": [dict(record)] * 300, "total_files": 450},
+    )
+    with pytest.raises(ValueError, match="truncated at 300 of 450"):
+        app.compare_pull_files("owner/repo", 17, 3, "b" * 40, "a" * 40)
+
+    monkeypatch.setattr(
+        app,
+        "_api_json",
+        lambda *a, **k: {"files": [dict(record)], "total_files": 1},
+    )
+    assert app.compare_pull_files("owner/repo", 17, 3, "b" * 40, "a" * 40) == [
+        {"filename": "src/f.py", "patch": record["patch"]}
     ]
 
 
@@ -2001,6 +2323,99 @@ def test_list_pull_files_fills_trailing_space_filename_from_diff(tmp_path, monke
     ]
 
 
+def test_list_installation_repos_uses_jwt_and_paginates_1780(tmp_path, monkeypatch):
+    """Regression #1780: repos with zero ledger history need app-JWT
+    discovery — GET /app/installations then each installation's
+    /repositories (paginated 100/page), returning (full_name, id)."""
+    path, _ = _key_file(tmp_path)
+    requests = []
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            requests.append(request)
+            url = urlsplit(request.full_url)
+            page = int(parse_qs(url.query)["page"][0])
+            if url.path == "/app/installations":
+                assert page == 1
+                return _Response([{"id": 7}, {"id": 9}])
+            if url.path == "/app/installations/7/repositories":
+                if page == 1:
+                    repos = [{"full_name": f"owner/r{i}"} for i in range(100)]
+                    return _Response({"total_count": 101, "repositories": repos})
+                return _Response(
+                    {"total_count": 101, "repositories": [{"full_name": "owner/last"}]}
+                )
+            if url.path == "/app/installations/9/repositories":
+                return _Response(
+                    {"total_count": 1, "repositories": [{"full_name": "other/repo"}]}
+                )
+            raise AssertionError(url.path)
+
+    monkeypatch.setattr(github.urllib.request, "build_opener", lambda *_: FakeOpener())
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    # Discovery must use the app JWT, never an installation token.
+    monkeypatch.setattr(
+        app, "installation_token", lambda _id: (_ for _ in ()).throw(AssertionError())
+    )
+    pairs = app.list_installation_repos()
+    assert len(pairs) == 102
+    assert pairs[0] == ("owner/r0", 7)
+    assert pairs[100] == ("owner/last", 7)
+    assert pairs[101] == ("other/repo", 9)
+    assert all(
+        r.headers.get("Authorization", "").startswith("Bearer ") for r in requests
+    )
+    assert requests[0].method == "GET"
+
+
+def test_list_installation_repos_rejects_malformed_pages_1780(tmp_path, monkeypatch):
+    """Regression #1780: a malformed discovery page raises ValueError so
+    the worker falls back to its ledger repos instead of crashing."""
+    path, _ = _key_file(tmp_path)
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            return _Response({"not": "a list"})
+
+    monkeypatch.setattr(github.urllib.request, "build_opener", lambda *_: FakeOpener())
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    with pytest.raises(ValueError, match="invalid app installations"):
+        app.list_installation_repos()
+
+    class BadRepoOpener:
+        def open(self, request, timeout):
+            if "/repositories" in request.full_url:
+                return _Response([{"full_name": ""}])
+            return _Response([{"id": 7}])
+
+    monkeypatch.setattr(
+        github.urllib.request, "build_opener", lambda *_: BadRepoOpener()
+    )
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    with pytest.raises(ValueError, match="invalid installation repositories"):
+        app.list_installation_repos()
+
+
+def test_list_installation_repos_rejects_malformed_envelope_1780(tmp_path, monkeypatch):
+    """Regression #1780 (Pascal review): the repositories endpoint returns
+    a {total_count, repositories} envelope; a missing/non-list wrapped
+    value still raises ValueError (no silent empty result)."""
+    path, _ = _key_file(tmp_path)
+
+    class BadEnvelopeOpener:
+        def open(self, request, timeout):
+            if "/repositories" in request.full_url:
+                return _Response({"total_count": 1, "repositories": "nope"})
+            return _Response([{"id": 7}])
+
+    monkeypatch.setattr(
+        github.urllib.request, "build_opener", lambda *_: BadEnvelopeOpener()
+    )
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    with pytest.raises(ValueError, match="invalid installation repositories"):
+        app.list_installation_repos()
+
+
 def test_list_pull_files_fills_cquoted_diff_filenames(tmp_path, monkeypatch):
     """#1868: git C-quotes non-ASCII bytes as octal escapes and control
     characters as \\t/\\n in diff headers; decode them so they match
@@ -2198,3 +2613,141 @@ def test_single_no_redirect_handler_definition_1456():
 
     assert github._NoRedirectHandler is providers._NoRedirectHandler
     assert gitlab._NoRedirectHandler is providers._NoRedirectHandler
+
+
+def test_installation_token_cache_expires_on_monotonic_clock_after_backward_step_492(
+    tmp_path, monkeypatch
+):
+    """Regression #492: token-cache expiry was wall-clock only. After a
+    backward clock step the wall comparison kept serving a token that
+    GitHub had already expired (real elapsed time is tracked only by
+    monotonic). The cache must also invalidate on the monotonic deadline
+    recorded at fetch."""
+    path, _ = _key_file(tmp_path)
+    window = {"wall": 1_800_000_000.0, "mono": 1000.0}
+    monkeypatch.setattr(github.time, "time", lambda: window["wall"])
+    monkeypatch.setattr(github.time, "monotonic", lambda: window["mono"])
+    calls = []
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            calls.append(request.full_url)
+            expires = (
+                datetime.fromtimestamp(window["wall"] + 3600, tz=timezone.utc)
+                .isoformat()
+                .replace("+00:00", "Z")
+            )
+            return _Response({"token": f"tok-{len(calls)}", "expires_at": expires})
+
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    app._opener = FakeOpener()
+    assert app.installation_token(7) == "tok-1"
+    # Steady state serves from cache.
+    window["mono"] += 10
+    window["wall"] += 10
+    assert app.installation_token(7) == "tok-1"
+    assert len(calls) == 1
+    # Real elapsed time passes the token's lifetime, AND the wall clock
+    # steps backward 2h: the wall check alone would still say "fresh".
+    window["mono"] += 4000
+    window["wall"] -= 7200
+    assert app.installation_token(7) == "tok-2"
+    assert len(calls) == 2
+
+
+def test_make_jwt_normalizes_key_parse_failures_to_valueerror_1498(tmp_path):
+    """Regression #1498: a garbage/unsupported key surfaced raw
+    InvalidKeyError/TypeError/AttributeError from jwt.encode, escaping
+    the worker's ValueError blocked path; it is now a chained ValueError."""
+    bad = tmp_path / "garbage.pem"
+    bad.write_bytes(b"not a pem key")
+    app = GitHubApp(app_id="123", private_key_path=bad)
+    with pytest.raises(ValueError, match="not usable") as excinfo:
+        app._make_jwt()
+    assert excinfo.value.__cause__ is not None
+
+
+def test_make_jwt_does_not_masquerade_unrelated_exceptions_1498(tmp_path, monkeypatch):
+    """Regression #1498 review: only key-related failures become
+    ValueError; unrelated encode errors keep their retry semantics."""
+    import delivery.github as github_mod
+
+    key = tmp_path / "garbage.pem"
+    key.write_bytes(b"not a pem key")
+    app = github_mod.GitHubApp(app_id="123", private_key_path=key)
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("transient signer failure")
+
+    monkeypatch.setattr(github_mod.jwt, "encode", boom)
+    with pytest.raises(RuntimeError, match="transient signer failure"):
+        app._make_jwt()
+
+
+def test_search_code_validates_repo_qualifier_306(tmp_path, monkeypatch):
+    """Regression #306: search_code interpolated `repo` into the GitHub
+    search query without validation, so a malformed repo searched
+    'None'/wrong repos and an injected string added arbitrary search
+    qualifiers. It must validate like every sibling method (via
+    _repo_path) before any API call, and keep valid names untouched."""
+    from urllib.parse import parse_qs, urlsplit
+
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    seen = []
+
+    def fake_api(method, api_path, installation_id, payload=None, **kw):
+        seen.append(api_path)
+        return {"items": []}
+
+    monkeypatch.setattr(app, "_api_json", fake_api)
+    for bad in (
+        None,
+        123,
+        "not-a-pair",
+        "a/b user:evil-org",
+        "a/../b",
+        "a/b/c",
+        "owner/",
+        "/name",
+    ):
+        with pytest.raises(ValueError, match="repo must be an owner/name pair"):
+            app.search_code(bad, "sym", 3)
+    assert seen == []  # nothing searched
+    app.search_code("Own_er/re.po-name", "sym", 3)
+    assert len(seen) == 1
+    q = parse_qs(urlsplit(seen[0]).query)["q"][0]
+    assert q == "sym repo:Own_er/re.po-name"
+    assert seen[0].startswith("/search/code?")
+
+
+def test_list_pull_files_invalid_filename_on_counted_change_is_omitted_1359(
+    tmp_path, monkeypatch
+):
+    """Regression #1359: a counted change with a non-str/missing filename
+    was passed through and normalized to "", then dropped downstream —
+    a silently unreviewed change. It must fail closed like a withheld
+    patch, while zero-count entries still normalize to "" unmarked."""
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    monkeypatch.setattr(app, "_api_text", _raise_no_diff)
+    malformed = [
+        {"filename": 123, "additions": 1, "deletions": 0, "patch": "@@ -0,0 +1 @@\n+x"},
+        {"additions": 2, "deletions": 0, "patch": "@@ -0,0 +1 @@\n+x"},
+        {"filename": "", "additions": 0, "deletions": 1, "patch": "@@ -1 +0,0 @@\n-x"},
+    ]
+    monkeypatch.setattr(app, "_api_json", lambda *a, **k: [dict(f) for f in malformed])
+    out = app.list_pull_files("owner/repo", 17, 3)
+    assert len(out) == 3, out
+    for row in out:
+        assert row["filename"] == ""
+        assert row.get("patch_omitted") is True
+    # Zero-count malformed filename stays unmarked (existing contract).
+    monkeypatch.setattr(
+        app,
+        "_api_json",
+        lambda *a, **k: [
+            {"filename": 42, "patch": None, "additions": 0, "deletions": 0}
+        ],
+    )
+    assert app.list_pull_files("owner/repo", 17, 3) == [{"filename": "", "patch": ""}]
