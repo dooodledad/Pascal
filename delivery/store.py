@@ -99,7 +99,12 @@ def _to_float(value) -> float:
     try:
         return float(value)
     except OverflowError as exc:
-        raise ValueError(f"value must be finite: {value!r}") from exc
+        # #1489: bound the formatted value — repr(10**5000) itself raises
+        # the 4300-digit ValueError, masking this documented message.
+        raise ValueError(
+            f"value must be finite: "
+            f"{bounded_repr(value, limit=40, fallback='<unrepresentable value>')}"
+        ) from exc
 
 
 def _command_now(now, label: str = "now") -> float:
@@ -2891,13 +2896,20 @@ class DeliveryStore:
                         explicit_retry or allow_draft
                     ):
                         settled_rows = conn.execute(
-                            "SELECT attempt_id, details_json FROM spend_attempts "
+                            "SELECT attempt_id, actual_usd, details_json "
+                            "FROM spend_attempts "
                             "WHERE job_id = ? AND state = 'settled'",
                             (job_id,),
                         ).fetchall()
-                        for settled_id, settled_json in settled_rows:
+                        for settled_id, actual_usd, settled_json in settled_rows:
                             sdetails = _loads_spend_details(settled_json)
-                            if sdetails.get("attestation_valid") is True:
+                            # A verified answer is replayed only when asking
+                            # again would cost money: a $0 one may be why the
+                            # job blocked (an advert instead of JSON).
+                            if (
+                                sdetails.get("attestation_valid") is True
+                                and _finite_money_text(actual_usd) != 0
+                            ):
                                 continue
                             if sdetails.get("resurrection_superseded") is True:
                                 continue
@@ -3058,6 +3070,37 @@ class DeliveryStore:
             (json.dumps(settled_details, sort_keys=True), now, job_id, attempt_id),
         )
         return cursor.rowcount
+
+    def takeover_generations(
+        self,
+        repo: str,
+        number: int,
+        head_sha: str,
+        *,
+        pass_mode: str = "single",
+        origin: str | None = None,
+    ) -> int:
+        """Count worker-spawned takeover incarnations for one head (#2254).
+
+        Takeover deliveries carry the ``takeover:<origin>:`` prefix
+        (readable or digested, both start with it), so joining
+        webhook_deliveries to review_jobs scopes the count to this
+        (repo, number, head_sha, pass_mode) without counting webhook
+        deliveries or explicit command spawns. ``origin`` scopes the
+        count to one spawning path (leash, attempt_hold, dead_letter) so
+        a legitimate leash hand-on cannot consume the dead-letter
+        chain's budget (#2254 Pascal review); None counts all origins.
+        """
+        prefix = "takeover:%" if origin is None else f"takeover:{origin}:%"
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM webhook_deliveries d "
+                "JOIN review_jobs j ON j.job_id = d.job_id "
+                "WHERE d.delivery_id LIKE ? AND j.repo = ? "
+                "AND j.number = ? AND j.head_sha = ? AND j.pass_mode = ?",
+                (prefix, repo, number, head_sha, pass_mode),
+            ).fetchone()
+        return int(row[0]) if row is not None else 0
 
     def head_leftover(
         self, repo: str, number: int, head_sha: str, *, pass_mode: str = "single"
