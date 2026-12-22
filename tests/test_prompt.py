@@ -1777,6 +1777,52 @@ def test_payload_caps_huge_single_line_context_chars():
     assert len(ctx) <= MAX_CONTEXT_CHARS
 
 
+def test_prompt_payloads_drop_huge_int_numbers_and_counts_1369():
+    """Regression #1369: huge-int linked-issue numbers and memory counts
+    passed the sign checks then crashed json.dumps with the 4300-digit
+    ValueError, killing the whole prompt build."""
+    files = [{"path": "a.py", "patch": "+x"}]
+    huge = 10**5000
+    msgs = build_messages(
+        "t",
+        "",
+        files,
+        linked_issues=[{"number": huge, "title": "t", "body": "b"}],
+        memory=[
+            {
+                "path": "a.py",
+                "finding_title": "t",
+                "signal": "confirmed-useful",
+                "positive": huge,
+                "negative": 0,
+            }
+        ],
+    )
+    assert msgs
+    first_payload = _payload(msgs[1]["content"])
+    assert first_payload.get("linked_issues", []) == []
+    assert first_payload.get("feedback_memory", []) == []
+    # Valid entries at the boundary (2**63 - 1) still pass through.
+    msgs = build_messages(
+        "t",
+        "",
+        files,
+        linked_issues=[{"number": 2**63 - 1, "title": "t", "body": "b"}],
+        memory=[
+            {
+                "path": "a.py",
+                "finding_title": "t",
+                "signal": "confirmed-useful",
+                "positive": 2**63 - 1,
+                "negative": 2**63 - 1,
+            }
+        ],
+    )
+    payload = _payload(msgs[1]["content"])
+    assert payload["linked_issues"][0]["number"] == 2**63 - 1
+    assert payload["feedback_memory"][0]["positive"] == 2**63 - 1
+
+
 def test_payload_total_patch_chars_bounded_across_files():
     """Regression #151 (total arm): many moderately-huge files cannot
     sum past the overall character budget even when each file is
