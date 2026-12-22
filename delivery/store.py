@@ -1113,6 +1113,50 @@ def _is_in_memory_sqlite_path(path: str) -> bool:
     return mode == "memory"
 
 
+def _supersede_nonposted_marker(
+    conn: sqlite3.Connection, marker: str, new_job_id: str
+) -> None:
+    """Free a marker held by a never-posted result so a fresh job can save (#2210).
+
+    A blocked/dry_run result was never posted, but the head-stable LGTM
+    marker it carried made every later clean save for the same head raise
+    SpendSettlementConflict and re-bill forever. Rename the non-posted
+    owner's marker deterministically and leave its row intact.
+
+    ``ready`` is deliberately NOT superseded: it is the pre-post state a
+    worker may be about to hand to the git host (ready -> posting), so a
+    duplicate marker owned by a ready/posting/posted row still conflicts
+    (there may be an in-flight or remote review to reconcile against);
+    existing marker-uniqueness tests pin that contract.
+    """
+    row = conn.execute(
+        "SELECT job_id, state FROM review_results WHERE marker = ?", (marker,)
+    ).fetchone()
+    if row is None or row[0] == new_job_id or row[1] not in {"blocked", "dry_run"}:
+        return
+    old_job_id, _state = row
+    original = _marker_text(marker)
+    taken = {
+        _marker_text(r[0]) for r in conn.execute("SELECT marker FROM review_results")
+    }
+    suffix = f"#superseded-by:{new_job_id}"
+    counter = 0
+    while True:
+        tail = suffix if counter == 0 else f"#{counter}{suffix}"
+        # Truncate the prefix so the unique tail (including the counter)
+        # always survives the 256-char marker cap; the candidate can
+        # never equal the original marker because the tail is appended.
+        base = original[: max(0, 256 - len(tail))]
+        candidate = base + tail
+        if candidate not in taken and candidate != original:
+            break
+        counter += 1
+    conn.execute(
+        "UPDATE review_results SET marker = ?, updated_at = ? WHERE job_id = ?",
+        (candidate, time.time(), old_job_id),
+    )
+
+
 class DeliveryStore:
     """Durable queue with delivery and PR-head idempotency boundaries."""
 
@@ -4086,6 +4130,7 @@ class DeliveryStore:
                     conn.commit()
                     return False
                 raise SpendSettlementConflict("review result is immutable")
+            _supersede_nonposted_marker(conn, marker, job_id)
             conn.execute(
                 "INSERT INTO review_results "
                 "(job_id, marker, result_json, state, reason, created_at, updated_at) "
@@ -4154,6 +4199,7 @@ class DeliveryStore:
                     conn.commit()
                     return False
                 raise SpendSettlementConflict("review result is immutable")
+            _supersede_nonposted_marker(conn, marker, job_id)
             conn.execute(
                 "INSERT INTO review_results "
                 "(job_id, marker, result_json, state, review_id, created_at, updated_at) "
