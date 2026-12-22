@@ -35,6 +35,7 @@ from engine.config import (
 )
 from engine.prompt import EXPERTS_PROMPT_VERSION, PROMPT_VERSION, _utf8_len
 from engine.reviewer import UnparseableReviewError, review_pr
+from .finding_text import parse_finding_header, strip_finding_header
 from engine.linked_issues import fetch_linked_issues, parse_linked_issue_numbers
 from engine.rules import (
     effective_settings,
@@ -532,19 +533,30 @@ def _path_skipped(file: dict, globs: tuple[str, ...]) -> bool:
     return path_skipped(file, globs)
 
 
-_TITLE_LINE_RE = re.compile(r"^\*\*\[[^\]]*\]\s*(.*?)\*\*\s*$")
-
-
 def _parsed_title(comment: dict) -> str:
-    """Finding title parsed from the posted body's first line."""
+    """Finding title parsed from the posted body's header (#991/#1263).
+
+    Uses the same full-body, severity/category-aware parser as
+    ``DeliveryStore.finding_clusters`` so feedback memory and addressed
+    tracking agree with draft-rule clustering on what the title is.
+    Malformed header lines never leak as a title; non-header bodies
+    keep the first-line fallback (split on LF only, one trailing CR
+    dropped, so \x0c/\u2028 inside a title survive — #1901).
+    """
     body = comment.get("body") if isinstance(comment.get("body"), str) else ""
-    # Split on LF only: splitlines() breaks on \x0c/\x0b/\u2028 etc. and
-    # truncates titles carrying them (#1901).
+    header = parse_finding_header(body)
+    if header is not None:
+        return header[1]
     first_line = body.split("\n", 1)[0] if body else ""
     if first_line.endswith("\r"):
         first_line = first_line[:-1]
-    match = _TITLE_LINE_RE.match(first_line)
-    return match.group(1).strip() if match else first_line.strip()
+    stripped = first_line.strip()
+    if stripped.startswith("**["):
+        # Header-shaped but invalid (missing severity/category, blank
+        # line inside title, trailing text after **): the store skips
+        # these, so do not manufacture an identity from the fragment.
+        return ""
+    return stripped
 
 
 def _normalized_title(comment: dict) -> str:
@@ -750,9 +762,7 @@ def compose_explain_reply(finding: dict, index: int, total: int) -> str:
     # surface) and renders the reader's identity in italic. Strip the
     # prefix from the quoted body (the reply already states its number
     # and location).
-    first_line = body.split("\n", 1)[0].removesuffix("\r")
-    if _TITLE_LINE_RE.match(first_line):
-        body = body.split("\n", 1)[1].lstrip("\r\n") if "\n" in body else ""
+    body = strip_finding_header(body)
 
     # #1700: a stored finding can carry a huge-int line (legacy/imported
     # result_json row) whose str() raises ValueError past the int digit
