@@ -10,6 +10,12 @@
 # with -15 and orphans the server child.
 set -e
 
+# Run from the repository root derived from this script's own location
+# (#319): `python -m delivery.*` and the default relative ledger path
+# require the repo root, whatever cwd the caller/container `-w` chose.
+_SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+cd "$_SCRIPT_DIR/.." || exit 1
+
 # In the container the published port must reach the listener, so bind all
 # interfaces by default; local direct runs keep the code's loopback default.
 export GITHUB_WEBHOOK_HOST="${GITHUB_WEBHOOK_HOST:-0.0.0.0}"
@@ -166,7 +172,10 @@ case "${GITHUB_WEBHOOK_HOST:-0.0.0.0}" in
 esac
 
 i=0
-while ! curl -fsS --noproxy "*" "http://${_PROBE_HOST}:${GITHUB_WEBHOOK_PORT:-8765}/healthz" >/dev/null 2>&1; do
+# --connect-timeout/--max-time (#201): a server that accepts the
+# connection but never answers must not block curl past the
+# HEALTH_WAIT_TRIES cap (the counter only advances after curl returns).
+while ! curl -fsS --noproxy "*" --connect-timeout 2 --max-time 3 "http://${_PROBE_HOST}:${GITHUB_WEBHOOK_PORT:-8765}/healthz" >/dev/null 2>&1; do
     if _server_exited; then
         SERVER_RC=0
         wait "$SERVER_PID" || SERVER_RC=$?

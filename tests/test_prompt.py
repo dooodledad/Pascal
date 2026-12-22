@@ -16,6 +16,7 @@ from engine.prompt import (
     _compute_caps,
     _truncate,
     _utf8_len,
+    _FOLLOWUP_SCOPE_INSTRUCTION,
     build_messages,
     build_messages_v15,
     build_messages_v16,
@@ -575,8 +576,12 @@ def test_repository_context_is_bounded_and_marked_as_untrusted_source():
     assert "external-library assumptions" in system
     context = _payload(user)["files"][0]["source_context"]
     assert "0| source 0" in context
-    assert "599| source 599" in context
+    # The truncation marker now counts inside MAX_CONTEXT_LINES (#1534),
+    # so the window is 599 content lines + marker = 600 lines.
+    assert "598| source 598" in context
+    assert "599| source 599" not in context
     assert "600| source 600" not in context
+    assert "... [truncated 201 more lines]" in context
     assert PROMPT_VERSION == "v16"
 
 
@@ -782,6 +787,69 @@ def test_build_payload_files_shapes_each_patch_and_context_once(monkeypatch):
     assert calls == {"compute_caps": 1, "truncate": 1, "cap_line_chars": 2}
 
 
+def test_followup_files_and_update_diff_share_one_line_budget_671():
+    """Regression #671: files and update_diff were each shaped under an
+    independent MAX_TOTAL_LINES cap, jointly admitting 2x the budget.
+    Both sides together must fit the single shared budget (patches and
+    source context), while a small update_diff must not starve files."""
+    files = [
+        {
+            "path": f"f{i}.py",
+            "patch": "\n".join(f"+line {j}" for j in range(300)),
+            "context": "\n".join(f"ctx {j}" for j in range(200)),
+        }
+        for i in range(10)
+    ]
+    update = [
+        {
+            "path": f"f{i}.py",
+            "patch": "\n".join(f"+upd {j}" for j in range(300)),
+            "context": "\n".join(f"uctx {j}" for j in range(200)),
+        }
+        for i in range(10)
+    ]
+    msgs = build_messages_v15("t", "b", files, update_diff=update)
+    payload = _payload(msgs[1]["content"])
+    diff_lines = sum(len(f["patch"].splitlines()) for f in payload["files"])
+    upd_lines = sum(len(f["patch"].splitlines()) for f in payload["update_diff"])
+    assert diff_lines + upd_lines <= MAX_TOTAL_LINES
+    assert diff_lines > 0 and upd_lines > 0
+    ctx_lines = sum(
+        len(f.get("source_context", "").splitlines()) for f in payload["files"]
+    ) + sum(
+        len(f.get("source_context", "").splitlines()) for f in payload["update_diff"]
+    )
+    assert ctx_lines <= MAX_CONTEXT_LINES
+    # Same shared cap holds through the other follow-up builders.
+    from engine.prompt import build_messages_checklist
+
+    for builder in (build_messages_v16, build_messages_checklist):
+        p = _payload(builder("t", "b", files, update_diff=update)[1]["content"])
+        total = sum(
+            len(f["patch"].splitlines())
+            for f in list(p["files"]) + list(p["update_diff"])
+        )
+        assert total <= MAX_TOTAL_LINES
+
+
+def test_followup_small_update_diff_keeps_primary_budget_671():
+    """Regression #671: sharing the budget must not starve the primary
+    diff when the incremental update_diff is tiny."""
+    files = [
+        {"path": f"f{i}.py", "patch": "\n".join(f"+line {j}" for j in range(300))}
+        for i in range(10)
+    ]
+    update = [{"path": "f0.py", "patch": "\n".join("+upd" for _ in range(5))}]
+    payload = _payload(
+        build_messages_v15("t", "b", files, update_diff=update)[1]["content"]
+    )
+    diff_lines = sum(len(f["patch"].splitlines()) for f in payload["files"])
+    upd_lines = sum(len(f["patch"].splitlines()) for f in payload["update_diff"])
+    assert upd_lines == 5
+    assert diff_lines > 1000
+    assert diff_lines + upd_lines <= MAX_TOTAL_LINES
+
+
 def test_v15_followup_summary_scoped_to_update_diff():
     """Regression #634: follow-up rounds summarize only the
     incremental diff since the last reviewed head, not the whole
@@ -826,10 +894,32 @@ def test_truncation_marker_counts_toward_total_budget():
     out = _truncate(patch, 3).splitlines()
     assert len(out) == 3
     assert out[-1] == "... [truncated 8 more lines]"
-    # Zero/one caps: marker alone, no leading blank line, omitted
+    # One-line cap: marker alone, no leading blank line, omitted
     # counts exactly the lines not sent (reviewer finding).
     assert _truncate(patch, 1) == "... [truncated 10 more lines]"
-    assert _truncate(patch, 0) == "... [truncated 10 more lines]"
+    # #669: a zero/negative cap cannot hold content or a marker line;
+    # emitting the marker re-broke total <= MAX_TOTAL_LINES when the
+    # file count exceeded the budget.
+    assert _truncate(patch, 0) == ""
+    assert _truncate(patch, -1) == ""
+
+
+def test_zero_cap_files_do_not_emit_marker_lines_669():
+    """Regression #669: with more files than MAX_TOTAL_LINES, zero-capped
+    files each emitted their truncation marker line, so the payload
+    exceeded the total line budget (2000 one-line files -> 2000 lines).
+    Zero-cap truncation must contribute nothing and the zero-cap entry
+    must be omitted from the payload."""
+    files = [{"path": f"f{i}.py", "patch": "+x"} for i in range(2000)]
+    payload = _payload(build_messages("t", "b", files)[1]["content"])
+    assert len(payload["files"]) == MAX_TOTAL_LINES
+    assert all(f["patch"] for f in payload["files"])
+    total = sum(len(f["patch"].splitlines()) for f in payload["files"])
+    assert total <= MAX_TOTAL_LINES
+    assert (
+        build_payload_files(files)
+        and len(build_payload_files(files)) == MAX_TOTAL_LINES
+    )
 
 
 def test_v16_prompt_instructs_intent_and_proof():
@@ -1010,6 +1100,41 @@ def test_rules_payload_skips_empty_text_entries():
     assert _rules_payload([_Rule()]) == []
 
 
+def test_pr_title_and_body_capped_in_prompt_payload_293():
+    """Regression #293: a 100k-char title/body passed verbatim into the
+    prompt payload, bypassing the line/patch budgets and crowding out the
+    diff. The shared payload boundary caps both with a truncation marker."""
+    from engine.prompt import MAX_PR_BODY_CHARS, MAX_PR_TITLE_CHARS
+
+    title = "T" + "t" * 100000
+    body = "B" + "b" * 100000
+    message = build_messages(title, body, [{"path": "a.py", "patch": "+x=1"}])[1][
+        "content"
+    ]
+    payload = _payload(message)
+    assert 0 < len(payload["title"]) <= MAX_PR_TITLE_CHARS
+    assert payload["title"].endswith("... [truncated]")
+    assert 0 < len(payload["description"]) <= MAX_PR_BODY_CHARS
+    assert payload["description"].endswith("... [truncated]")
+    assert len(message) < 20000
+
+    # Expert/checklist/v16 builders share the same payload boundary.
+    v16_payload = _payload(
+        build_messages_v16("T" * 5000, "B" * 5000, [{"path": "a.py", "patch": "+x"}])[
+            1
+        ]["content"]
+    )
+    assert len(v16_payload["title"]) <= MAX_PR_TITLE_CHARS
+    assert len(v16_payload["description"]) <= MAX_PR_BODY_CHARS
+
+    # Short inputs are untouched.
+    short = _payload(
+        build_messages("ttl", "desc", [{"path": "a.py", "patch": "+x"}])[1]["content"]
+    )
+    assert short["title"] == "ttl"
+    assert short["description"] == "desc"
+
+
 def test_linked_issues_payload_drops_nonpositive_numbers():
     """#931: linked issues with number <= 0 are dropped at the prompt
     boundary, never injected as #0/#-3."""
@@ -1023,6 +1148,43 @@ def test_linked_issues_payload_drops_nonpositive_numbers():
         assert _linked_issues_payload([dict(good, number=bad)]) == []
     mixed = [dict(good, number=0), dict(good, number=-3), good]
     assert [e["number"] for e in _linked_issues_payload(mixed)] == [5]
+
+
+def test_linked_issues_payload_enforces_total_budget_234():
+    """Regression #234: _linked_issues_payload capped each issue field
+    but had no entry-count or total budget, so 100 max-size valid
+    entries produced ~425k JSON chars at the prompt boundary."""
+    from engine.prompt import (
+        MAX_LINKED_ISSUES_ENTRIES,
+        MAX_LINKED_ISSUES_TOTAL_CHARS,
+        _linked_issues_payload,
+        _utf8_len,
+    )
+
+    issues = [
+        {"number": i + 1, "title": "T" * 200, "body": "B" * 4000} for i in range(100)
+    ]
+    payload = _linked_issues_payload(issues)
+    assert payload
+    assert len(payload) <= MAX_LINKED_ISSUES_ENTRIES
+    assert len(payload) < len(issues)
+    charged = sum(
+        _utf8_len(e["title"]) + _utf8_len(e["body"]) + _utf8_len(e.get("state", ""))
+        for e in payload
+    )
+    assert charged <= MAX_LINKED_ISSUES_TOTAL_CHARS
+    assert payload[0] == {"number": 1, "title": "T" * 200, "body": "B" * 4000}
+    assert len(json.dumps(payload)) < 60_000
+
+    cjk = _linked_issues_payload(
+        [{"number": i + 1, "title": "中" * 200, "body": "文" * 4000} for i in range(20)]
+    )
+    assert cjk
+    assert (
+        sum(_utf8_len(e["title"]) + _utf8_len(e["body"]) for e in cjk)
+        <= MAX_LINKED_ISSUES_TOTAL_CHARS
+    )
+    assert all(e["body"].encode("utf-8").decode("utf-8") == e["body"] for e in cjk)
 
 
 def test_memory_payload_drops_negative_counts():
@@ -1052,6 +1214,69 @@ def test_memory_payload_drops_negative_counts():
         assert _memory_payload([bad]) == []
     # Zero counts are valid controls.
     assert _memory_payload([dict(good, positive=0, negative=0)])[0]["positive"] == 0
+
+
+def test_zero_cap_files_do_not_emit_over_budget_truncation_markers_296():
+    """Regression #296: with thousands of files, _compute_caps assigns 0
+    lines to many of them, but _truncate(patch, 0) still emitted one
+    marker line per zero-cap file — 3000 files shipped 3000 patch lines
+    against a 1500-line budget. Zero-cap entries must not ship (dropped),
+    so actual payload patch lines stay within MAX_TOTAL_LINES."""
+    files = [
+        {"path": f"f{i}.py", "patch": "@@ -1 +1,2 @@\n-a\n+b\n+c"} for i in range(3000)
+    ]
+    payload = _payload(build_messages("t", "b", files)[1]["content"])
+    patch_lines = sum(len(f["patch"].splitlines()) for f in payload["files"])
+    assert patch_lines <= MAX_TOTAL_LINES, patch_lines
+    assert all(f["patch"] for f in payload["files"])
+
+    # Control: a normal-sized set still carries every file.
+    small = _files([3] * 5)
+    kept = _payload(build_messages("t", "b", small)[1]["content"])
+    assert [f["path"] for f in kept["files"]] == [f"f{i}.py" for i in range(5)]
+
+
+def test_linked_and_memory_payload_drop_huge_digit_int_fields_300():
+    """Regression #300: linked-issue numbers and memory counts were only
+    range-checked with isinstance(int)/>0, so a >4300-digit int passed the
+    prompt boundary and crashed json.dumps with CPython's int-digit-limit
+    ValueError. Out-of-int64 ints are dropped like any malformed field."""
+    from engine.prompt import _linked_issues_payload, _memory_payload
+
+    huge = 10**5000
+    limit = 2**63 - 1
+    good_issue = {"number": 5, "title": "t", "body": "b"}
+    assert _linked_issues_payload([dict(good_issue, number=huge)]) == []
+    assert _linked_issues_payload([dict(good_issue, number=limit + 1)]) == []
+    assert _linked_issues_payload([dict(good_issue, number=limit)]) == [
+        {"number": limit, "title": "t", "body": "b"}
+    ]
+    good_mem = {
+        "signal": "confirmed-useful",
+        "path": "a.py",
+        "finding_title": "t",
+        "positive": 1,
+        "negative": 0,
+    }
+    for kw in (
+        {"positive": huge},
+        {"negative": huge},
+        {"positive": limit + 1},
+        {"negative": limit + 1},
+    ):
+        assert _memory_payload([dict(good_mem, **kw)]) == []
+    kept = _memory_payload([dict(good_mem, positive=limit, negative=limit)])
+    assert kept[0]["positive"] == limit and kept[0]["negative"] == limit
+    msgs = build_messages(
+        "t",
+        "b",
+        [{"path": "src/a.py", "patch": "+x"}],
+        linked_issues=[dict(good_issue, number=huge)],
+        memory=[dict(good_mem, positive=huge)],
+    )
+    payload = _payload(msgs[1]["content"])
+    assert "linked_issues" not in payload
+    assert "feedback_memory" not in payload
 
 
 def test_payload_helpers_reject_non_iterable_containers():
@@ -1101,6 +1326,80 @@ def test_build_payload_files_drops_malformed_entries():
     ) == [{"path": "a.py", "patch": "+x"}]
 
 
+def test_compute_context_caps_reserves_per_file_floor_and_water_fills_1534():
+    """Regression #1534: proportional-only context splitting floored
+    small files to 0 lines (silently omitted from the payload). Every
+    context-bearing file now keeps a floor and unused budget water-fills
+    files still over cap."""
+    from engine import prompt as p
+
+    caps = p._compute_context_caps(
+        [{"context": "\n".join(["x"] * 5000)}, {"context": "y"}]
+    )
+    assert caps == [p.MAX_CONTEXT_LINES - 1, 1]
+    assert sum(caps) <= p.MAX_CONTEXT_LINES
+
+    files = [{"context": "\n".join(f"l{j}" for j in range(2000))} for _ in range(4)] + [
+        {"context": "\n".join(f"s{j}" for j in range(12))} for _ in range(16)
+    ]
+    caps = p._compute_context_caps(files)
+    assert all(c >= 1 for c in caps)
+    assert sum(caps) <= p.MAX_CONTEXT_LINES
+    assert sum(caps) == p.MAX_CONTEXT_LINES
+
+
+def test_build_payload_files_marks_truncated_source_context_1534():
+    """Regression #1534: when a file's context window is cut (by line
+    or char budget), the payload signals it with the same truncation
+    marker _truncate uses so the model knows the window is partial."""
+    from engine import prompt as p
+
+    files = [
+        {
+            "path": "big.py",
+            "patch": "+x",
+            "context": "\n".join(f"b{j}" for j in range(1000)),
+        },
+        {
+            "path": "small.py",
+            "patch": "+y",
+            "context": "\n".join(f"s{j}" for j in range(3)),
+        },
+    ]
+    out = p.build_payload_files(files)
+    big = out[0]["source_context"]
+    small = out[1]["source_context"]
+    assert "truncated" in big and big.endswith(" more lines]")
+    assert small == "\n".join(f"s{j}" for j in range(3))
+    assert sum(len(f["source_context"].split("\n")) for f in out) <= p.MAX_CONTEXT_LINES
+
+    # Char-cut context still carries a marker within its byte cap.
+    long_lines = [
+        {
+            "path": "cjk.js",
+            "patch": "+x",
+            "context": "\n".join(["漢" * 500] * 200),
+        }
+    ]
+    ctx = p.build_payload_files(long_lines)[0]["source_context"]
+    assert len(ctx.encode("utf-8")) <= p.MAX_CONTEXT_CHARS
+    assert "truncated" in ctx
+
+
+def test_context_caps_waterfill_spends_rounding_remainder_1534():
+    """Regression #1534 (Pascal review): when the proportional share
+    rounds to zero, the water-fill fallback must still spend the freed
+    budget across the over-cap files (not stop after one line each)."""
+    from engine.prompt import MAX_CONTEXT_LINES, _compute_context_caps
+
+    counts = [1] + [1000] * 19
+    files = [{"context": "\n".join(["x"] * n)} for n in counts]
+    caps = _compute_context_caps(files)
+    assert sum(caps) == MAX_CONTEXT_LINES
+    assert all(0 <= cap <= n for cap, n in zip(caps, counts))
+    assert caps[0] == 1
+
+
 def test_build_payload_files_takes_files_none():
     assert build_payload_files(None) == []
 
@@ -1139,6 +1438,88 @@ def test_payload_canonical_path_malformed_filename_defers_to_path():
     f = {"path": "a.py", "filename": 123, "patch": "@@ -1 +1 @@\n+x"}
     out = build_payload_files([f])
     assert out[0]["path"] == file_path_key(f) == "a.py"
+
+
+def test_payload_drops_overlong_paths_and_bounds_path_chars_1661():
+    """Regression #1661: every file path was emitted verbatim with no
+    length cap, so long paths alone could dwarf the patch budget."""
+    at_cap = "a" * 497 + ".py"  # 500 bytes: kept
+    over_cap = "a" * 498 + ".py"  # 501 bytes: dropped
+    payload = build_payload_files(
+        [
+            {"path": "ok.py", "patch": "+x"},
+            {"path": at_cap, "patch": "+y"},
+            {"path": over_cap, "patch": "+z"},
+        ]
+    )
+    assert [f["path"] for f in payload] == ["ok.py", at_cap]
+    # Non-ASCII measured in UTF-8 bytes: 251 x 2-byte chars > 500.
+    cjk = "中" * 251
+    assert build_payload_files([{"path": cjk, "patch": "+x"}]) == []
+    # Aggregate cap: 1000 files x ~200-byte paths would be ~200KB of
+    # paths alone; the payload keeps only as many as fit the budget.
+    from engine.prompt import MAX_TOTAL_PATH_CHARS
+
+    files = [{"path": f"{'d' * 190}/{i:05d}.py", "patch": "+x"} for i in range(1000)]
+    payload = build_payload_files(files)
+    total_path_bytes = sum(len(f["path"].encode()) for f in payload)
+    assert total_path_bytes <= MAX_TOTAL_PATH_CHARS
+    assert 0 < len(payload) < 1000
+
+
+def test_build_messages_normalizes_non_str_title_and_body():
+    """Regression #1394: typed junk title/body or huge ints reached the
+    billed prompt or crashed json.dumps; non-str values become ""."""
+    files = [{"path": "a.py", "patch": "@@ -1 +1 @@\n-x\n+y"}]
+    msgs = build_messages(123, ["x"], files)
+    payload = _payload(msgs[1]["content"])
+    assert payload["title"] == "" and payload["description"] == ""
+    assert build_messages(object(), 10**5000, files)[1]["content"]
+    payload = _payload(build_messages(True, {"a": 1}, files)[1]["content"])
+    assert payload["title"] == "" and payload["description"] == ""
+    # Valid strings still pass through.
+    payload = _payload(build_messages("T", "B", files)[1]["content"])
+    assert payload["title"] == "T" and payload["description"] == "B"
+
+
+def test_prompt_builders_delegate_normalization_1394():
+    """#1394 follow-up: the builders pinned by the issue (build_messages
+    at the original lines and build_messages_v16) both delegate to
+    _build_messages_with_system, so non-str title/body are normalized to
+    "" on every entry point rather than only one of them."""
+    files = [{"path": "a.py", "patch": "@@ -1 +1 @@\n-x\n+y"}]
+    for builder in (build_messages, build_messages_v15, build_messages_v16):
+        payload = _payload(builder(123, {"a": 1}, files)[1]["content"])
+        assert payload["title"] == "" and payload["description"] == ""
+        payload = _payload(builder("T", "B", files)[1]["content"])
+        assert payload["title"] == "T" and payload["description"] == "B"
+
+
+def test_verify_prompt_normalizes_non_str_title_and_body():
+    """The verify-pass builder shares the normalization (#1394)."""
+    from engine.verify import build_verify_messages
+
+    msgs = build_verify_messages(
+        {
+            "title": {"junk": 1},
+            "files": [{"path": "a.py", "patch": "@@ -1 +1 @@\n-x\n+y"}],
+        },
+        [],
+    )
+    assert '"title": ""' in msgs[1]["content"]
+
+
+def test_payload_path_budget_skips_patchless_entries_2502():
+    """Regression #2502 finding: patchless entries must not consume the
+    aggregate path budget and starve later patched files."""
+    from engine.prompt import MAX_TOTAL_PATH_CHARS, build_payload_files
+
+    # 300 x 200-byte paths exactly exhaust the 60,000 budget on patchless
+    # entries, leaving no room for the patched file below.
+    patchless = [{"path": f"{'d' * 191}/{i:05d}.py", "patch": ""} for i in range(300)]
+    payload = build_payload_files(patchless + [{"path": "real.py", "patch": "+x"}])
+    assert [f["path"] for f in payload] == ["real.py"]
+    assert sum(len(f["path"].encode()) for f in payload) < MAX_TOTAL_PATH_CHARS
 
 
 def test_payload_pathless_patched_file_dropped():
@@ -1375,20 +1756,50 @@ def test_build_messages_equivalence_and_shared_assembly():
     kw = dict(rules=rules, update_diff=ud)
     a = build_messages("t", "b", files, **kw)
     b = _build_messages_with_system(
-        SYSTEM, "t", "b", files, rules=rules, update_diff=ud
+        SYSTEM,
+        "t",
+        "b",
+        files,
+        rules=rules,
+        update_diff=ud,
+        followup_instruction=_FOLLOWUP_SCOPE_INSTRUCTION,
     )
-    # Same system, same user JSON payload (byte-identical).
-    assert a[0] == b[0] == {"role": "system", "content": SYSTEM}
+    # Same system (base + follow-up scope, #2419), same user JSON payload.
+    assert a[0] == b[0]
+    assert a[0]["content"] == SYSTEM + _FOLLOWUP_SCOPE_INSTRUCTION
     assert a[1]["content"] == b[1]["content"]
     payload = json.loads(a[1]["content"].split("\n", 1)[1])
     assert payload["update_diff"][0]["patch"] == "@@ -1 +1 @@\n+y"
     assert payload["review_rules"] == [{"source": "r.md", "text": "be nice"}]
-    # v15/v16 still route through the same payload (system swapped).
-    from engine.prompt import build_messages_v15, build_messages_v16
+    # #2419: no update_diff must leave the base system prompt unchanged.
+    base = build_messages("t", "b", files, rules=rules)
+    assert base[0] == {"role": "system", "content": SYSTEM}
+    # v15/v16 still route through the same payload (system swapped);
+    # compare the whole payload, not just two keys, so drift in files/
+    # memory/contracts/caps is still detected.
+    from engine.prompt import (
+        SYSTEM_V15,
+        SYSTEM_V16,
+        _FOLLOWUP_INTENT_INSTRUCTION,
+        _FOLLOWUP_SUMMARY_INSTRUCTION,
+        build_messages_v15,
+        build_messages_v16,
+    )
 
-    for builder in (build_messages_v15, build_messages_v16):
+    cases = (
+        (build_messages_v15, SYSTEM_V15, _FOLLOWUP_SUMMARY_INSTRUCTION),
+        (build_messages_v16, SYSTEM_V16, _FOLLOWUP_INTENT_INSTRUCTION),
+    )
+    for builder, base_system, instruction in cases:
         msgs = builder("t", "b", files, rules=rules, update_diff=ud)
-        assert json.loads(msgs[1]["content"].split("\n", 1)[1]) == payload
+        payload_v = json.loads(msgs[1]["content"].split("\n", 1)[1])
+        assert payload_v == payload, builder
+        assert msgs[0]["content"] == base_system + instruction, builder
+        # No update_diff: the base system prompt is unchanged, exactly as
+        # before #2419. The shared builder appends the instruction only
+        # when an update_diff entry actually reaches the payload.
+        no_diff = builder("t", "b", files, rules=rules)
+        assert no_diff[0] == {"role": "system", "content": base_system}, builder
 
 
 def test_payload_caps_huge_single_line_patch_chars():
@@ -1419,6 +1830,52 @@ def test_payload_caps_huge_single_line_context_chars():
     out = build_payload_files(files)
     ctx = out[0].get("source_context", "")
     assert len(ctx) <= MAX_CONTEXT_CHARS
+
+
+def test_prompt_payloads_drop_huge_int_numbers_and_counts_1369():
+    """Regression #1369: huge-int linked-issue numbers and memory counts
+    passed the sign checks then crashed json.dumps with the 4300-digit
+    ValueError, killing the whole prompt build."""
+    files = [{"path": "a.py", "patch": "+x"}]
+    huge = 10**5000
+    msgs = build_messages(
+        "t",
+        "",
+        files,
+        linked_issues=[{"number": huge, "title": "t", "body": "b"}],
+        memory=[
+            {
+                "path": "a.py",
+                "finding_title": "t",
+                "signal": "confirmed-useful",
+                "positive": huge,
+                "negative": 0,
+            }
+        ],
+    )
+    assert msgs
+    first_payload = _payload(msgs[1]["content"])
+    assert first_payload.get("linked_issues", []) == []
+    assert first_payload.get("feedback_memory", []) == []
+    # Valid entries at the boundary (2**63 - 1) still pass through.
+    msgs = build_messages(
+        "t",
+        "",
+        files,
+        linked_issues=[{"number": 2**63 - 1, "title": "t", "body": "b"}],
+        memory=[
+            {
+                "path": "a.py",
+                "finding_title": "t",
+                "signal": "confirmed-useful",
+                "positive": 2**63 - 1,
+                "negative": 2**63 - 1,
+            }
+        ],
+    )
+    payload = _payload(msgs[1]["content"])
+    assert payload["linked_issues"][0]["number"] == 2**63 - 1
+    assert payload["feedback_memory"][0]["positive"] == 2**63 - 1
 
 
 def test_payload_total_patch_chars_bounded_across_files():

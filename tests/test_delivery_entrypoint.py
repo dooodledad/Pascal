@@ -481,6 +481,43 @@ def test_entrypoint_health_wait_bypasses_proxy(tmp_path):
                 proc.wait()
 
 
+def test_entrypoint_health_wait_curl_has_timeouts(tmp_path):
+    """Regression #201: the readiness curl had no connect/max timeout, so
+    a server that accepts connections but never answers blocked curl
+    forever and the HEALTH_WAIT_TRIES cap never fired."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    args_log = tmp_path / "curl-args.txt"
+    fake_curl = bin_dir / "curl"
+    fake_curl.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" > {args_log}\nexit 0\n')
+    fake_curl.chmod(0o755)
+    fake_python = tmp_path / "python"
+    fake_python.write_text("#!/bin/sh\nexit 0\n")
+    fake_python.chmod(0o755)
+    env = dict(os.environ)
+    env.update(
+        {
+            "PATH": str(bin_dir) + os.pathsep + env.get("PATH", ""),
+            "PYTHON": str(fake_python),
+            "GITHUB_WEBHOOK_PORT": str(_free_port()),
+            "HEALTH_WAIT_TRIES": "2",
+        }
+    )
+    proc = subprocess.run(
+        ["sh", str(ENTRYPOINT)],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert proc.returncode == 0, proc.stderr
+    args = args_log.read_text()
+    assert "--connect-timeout 2" in args
+    assert "--max-time 3" in args
+    assert "--noproxy *" in args
+
+
 def test_entrypoint_health_timeout_reaps_term_ignoring_server(tmp_path):
     """Regression #1000: the health-wait timeout path TERM-killed the
     server and exited immediately — no wait, no grace/KILL escalation —
@@ -550,6 +587,52 @@ def test_entrypoint_health_timeout_reaps_term_ignoring_server(tmp_path):
         except (ProcessLookupError, PermissionError):
             pass
         proc.wait(timeout=5)
+
+
+def test_entrypoint_runs_from_any_cwd_and_dockerfile_is_absolute_319(tmp_path):
+    """Regression #319: the entrypoint shell script assumed cwd == repo
+    root (`python -m delivery.*`), and the Dockerfile used a relative
+    ENTRYPOINT path. The script must cd to the repo root derived from
+    its own location, and the Dockerfile must invoke the absolute path."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    fake_curl = bindir / "curl"
+    fake_curl.write_text("#!/bin/sh\nexit 0\n")
+    fake_curl.chmod(0o755)
+    pwd_log = tmp_path / "pwd.log"
+    fake_python = bindir / "python"
+    fake_python.write_text(
+        "#!/bin/sh\n"
+        f'pwd >> "{pwd_log}"\n'
+        'case "$2" in\n'
+        "  delivery.server) sleep 0.2; exit 42 ;;\n"
+        "  delivery.worker) exit 0 ;;\n"
+        "esac\n"
+    )
+    fake_python.chmod(0o755)
+    env = dict(os.environ)
+    env["PYTHON"] = str(fake_python)
+    env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
+    env["GITHUB_WEBHOOK_PORT"] = str(_free_port())
+    env["TERM_GRACE_S"] = "1"
+
+    proc = subprocess.run(
+        ["sh", str(ENTRYPOINT)],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 42, proc.stderr
+    logged = pwd_log.read_text().splitlines()
+    assert logged, "entrypoint never spawned its children"
+    assert all(
+        os.path.realpath(line) == os.path.realpath(REPO_ROOT) for line in logged
+    ), logged
+
+    dockerfile = (REPO_ROOT / "Dockerfile").read_text()
+    assert 'ENTRYPOINT ["sh", "/app/delivery/entrypoint.sh"]' in dockerfile
 
 
 def test_entrypoint_midrun_child_sigterm_is_failure_not_graceful(tmp_path):
@@ -912,8 +995,13 @@ def test_entrypoint_reads_webhook_port_from_dotenv_415(_boot_env, tmp_path):
     fake_curl.chmod(0o755)
     env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
     (tmp_path / ".env").write_text(f"GITHUB_WEBHOOK_PORT={port}\n")
+    # #319: the script runs from its own repo root, so install a copy under
+    # tmp_path to make that directory (and its .env) the root.
+    copy = tmp_path / "delivery" / "entrypoint.sh"
+    copy.parent.mkdir()
+    copy.write_text(ENTRYPOINT.read_text())
     proc = subprocess.Popen(
-        ["sh", str(ENTRYPOINT)],
+        ["sh", str(copy)],
         cwd=tmp_path,
         env=env,
         stdout=subprocess.PIPE,

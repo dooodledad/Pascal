@@ -100,6 +100,32 @@ def test_run_check_timeout_preserves_stderr_evidence(tmp_path):
     assert "pre-hang-diag" in result.evidence_text()
 
 
+def test_run_check_without_killpg_still_kills_and_returns(tmp_path, monkeypatch):
+    """Regression #726: run_check called os.killpg unguarded on both the
+    timeout and clean-exit kill paths. On Windows os.killpg does not
+    exist, so every invocation raised AttributeError (breaking the
+    never-raises contract on both paths). Simulate a build without
+    killpg: both paths must fall back to killing the child and return a
+    normal ExecutionResult."""
+    from engine import executor as executor_mod
+
+    monkeypatch.delattr(executor_mod.os, "killpg", raising=False)
+    ok = run_check(
+        [sys.executable, "-c", "print('ok')"], workspace=tmp_path, timeout_s=10
+    )
+    assert ok.returncode == 0
+    assert ok.timed_out is False
+    assert ok.error is None
+    assert ok.stdout_tail.strip() == "ok"
+    slow = run_check(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        workspace=tmp_path,
+        timeout_s=0.3,
+    )
+    assert slow.timed_out is True
+    assert slow.returncode is None
+
+
 def test_run_check_env_is_scrubbed(tmp_path, monkeypatch):
     monkeypatch.setenv("SUPER_SECRET_TOKEN", "leak-me-not")
     result = run_check(
@@ -252,6 +278,38 @@ def test_run_check_spawn_failure_is_result_not_raise(tmp_path):
     assert result.error
 
 
+def test_drain_stream_evicts_chunks_in_flight_779():
+    """Regression #779: _drain_stream must evict chunks while reading so
+    a chatty child's whole output is never buffered in memory; the final
+    [-MAX_OUTPUT_CHARS:] slice alone would hide an unbounded buffer.
+    Mutation-verified: deleting the while-eviction loop raises the
+    tracemalloc peak from a few KB to ~20 MB."""
+    import tracemalloc
+
+    from engine import executor as executor_mod
+
+    class _Chatty:
+        def __init__(self, count):
+            self.count = count
+            self.i = 0
+
+        def read(self, n):
+            if self.i >= self.count:
+                return ""
+            self.i += 1
+            return "abcdefgh" * 512  # 4096 chars per read, ~20 MB total
+
+    sink: dict = {}
+    tracemalloc.start()
+    try:
+        executor_mod._drain_stream(_Chatty(5120), sink, "out")
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert sink["out"] == ("abcdefgh" * 500)[:4000]
+    assert peak < 2_000_000, f"in-flight capture peak {peak} bytes"
+
+
 def test_run_check_output_is_capped(tmp_path):
     result = run_check(
         [sys.executable, "-c", "print('x' * 100000)"],
@@ -359,6 +417,27 @@ def test_ephemeral_workspace_prefix_collision_raises_valueerror_before_write():
         with pytest.raises(ValueError):
             with ephemeral_workspace(files):
                 pass
+
+
+def test_ephemeral_workspace_rejects_case_folded_collisions_235(tmp_path):
+    """Regression #235: on case-insensitive filesystems (APFS/NTFS)
+    A.txt and a.txt are the same target, so write_text silently
+    overwrote one file's content. Detect case-folded duplicates and
+    file/dir prefix collisions up front as ValueError."""
+    with pytest.raises(ValueError, match="collides"):
+        with ephemeral_workspace({"A.txt": "one", "a.txt": "two"}):
+            pass
+    with pytest.raises(ValueError, match="collides"):
+        with ephemeral_workspace({"pkg/Mod.py": "one", "PKG/mod.py": "two"}):
+            pass
+    # File/dir prefix collisions that differ only by case also collide.
+    with pytest.raises(ValueError, match="collides"):
+        with ephemeral_workspace({"Src/x.py": "one", "src": "two"}):
+            pass
+    # Distinct case-insensitive paths still work.
+    with ephemeral_workspace({"A.txt": "one", "b.txt": "two"}) as root:
+        assert (root / "A.txt").read_text() == "one"
+        assert (root / "b.txt").read_text() == "two"
 
 
 def test_ephemeral_workspace_collision_check_is_not_quadratic():
@@ -560,3 +639,41 @@ def test_run_check_rejects_invalid_workspace_shape_and_absolutises_home_1437(
     assert result.error is None and result.returncode == 0
     lines = result.stdout_tail.strip().splitlines()
     assert lines == [str((tmp_path / "ws").resolve())] * 2, lines
+
+
+def test_run_check_post_kill_wait_is_bounded_566(tmp_path, monkeypatch):
+    """Regression #566: a refused SIGKILL (PermissionError against a
+    uid-dropping check) must not leave the post-timeout wait unbounded —
+    the scripts/review.py twin already caps it, the engine copy did not."""
+    import io
+    import subprocess
+
+    from engine import executor as executor_mod
+
+    class _StubProc:
+        def __init__(self):
+            self.pid = 999999
+            self.returncode = None
+            self.stdout = io.StringIO("")
+            self.stderr = io.StringIO("")
+            self.wait_calls: list[float | None] = []
+
+        def wait(self, timeout=None):
+            self.wait_calls.append(timeout)
+            raise subprocess.TimeoutExpired("cmd", timeout)
+
+    stub = _StubProc()
+    monkeypatch.setattr(executor_mod.subprocess, "Popen", lambda *a, **k: stub)
+    monkeypatch.setattr(
+        executor_mod.os,
+        "killpg",
+        lambda *a, **k: (_ for _ in ()).throw(PermissionError("uid-dropping")),
+    )
+    result = executor_mod.run_check(["x"], workspace=tmp_path, timeout_s=0.5)
+    assert result.timed_out is True
+    assert result.returncode is None
+    # The second wait (after the kill attempt) must carry a finite bound,
+    # never None (the old unbounded `proc.wait()`).
+    assert stub.wait_calls[0] == 0.5
+    assert stub.wait_calls[1] is not None
+    assert 0 < stub.wait_calls[1] <= executor_mod.KILL_WAIT_TIMEOUT_S
