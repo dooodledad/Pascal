@@ -7499,4 +7499,3 @@ def test_worker_heartbeat_heals_corrupt_text_and_inf_rows_2447(tmp_path):
         live = store.worker_liveness(now=3001.0)
         assert live["worker_last_seen_at"] == 3000.0, bad
         assert live["worker_alive"] is True
->>>>>>> origin/main
