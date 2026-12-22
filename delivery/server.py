@@ -6,6 +6,7 @@ import argparse
 import hmac
 import json
 import logging
+import math
 import os
 import socket
 import stat
@@ -44,17 +45,38 @@ _HEADER_DEADLINE_S = 10.0
 # half so the blocked recv unwinds and the handler can still answer
 # the existing structured 400 truncated_body.
 _BODY_DEADLINE_S = 10.0
+# Short total deadline for draining an unread request body after an
+# early error response (#1525), so close() does not send RST.
+_EARLY_DRAIN_DEADLINE_S = 0.5
 # Bounded shutdown drain for in-flight handler threads (#1665).
 # daemon_threads=True keeps stdlib block_on_close from tracking
 # handlers, so server_close() alone returns while a handler is still
 # mid-request; main() joins tracked handlers up to this fixed deadline
 # so in-flight writes finish without hanging shutdown on a slow client.
 _HANDLER_DRAIN_TIMEOUT_S = 2.0
+# Dashboard auth throttling (#1594): the X-Pascal-Secret header is the
+# only gate for /api/* and the backup-model POST, and it doubles as the
+# webhook HMAC key. Unlimited wrong guesses could dictionary-attack a
+# human-chosen secret at line rate. After this many consecutive failures
+# from one peer, deny with 429 until an exponentially growing lockout
+# (capped) expires; a successful auth clears the counter.
+_AUTH_FAILURE_THRESHOLD = 5
+_AUTH_LOCKOUT_BASE_S = 1.0
+_AUTH_LOCKOUT_MAX_S = 60.0
+_AUTH_RETRY_AFTER_MAX_S = 60
+# Bound the per-IP failure map so unauthenticated churn cannot grow it
+# without limit (no auth needed to reach the endpoint).
+_AUTH_STATE_MAX_IPS = 1024
 
 
 class _DeliveryHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    # #735: TCPServer's default listen backlog is 5, far below the
+    # _MAX_ACTIVE_REQUESTS (32) handler semaphore; a burst overflowed the
+    # kernel accept queue and got RSTs with no log line before admission
+    # control ever ran. Let the semaphore, not the kernel queue, be the limit.
+    request_queue_size = 64
 
     def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True):
         self._request_slots = threading.BoundedSemaphore(_MAX_ACTIVE_REQUESTS)
@@ -202,6 +224,96 @@ def _env_port() -> int:
     return port
 
 
+def effective_webhook_port() -> int:
+    """The port the server will listen on, including .env (#415).
+
+    Reads .env through the same loader as main() so the entrypoint and
+    Docker HEALTHCHECK probe the address the server actually binds.
+    """
+    load_dotenv()
+    return _env_port()
+
+
+_ENV_TMP_ORPHAN_AGE_S = 3600.0
+_ENV_TMP_SUFFIX_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789_"
+
+
+def _is_env_tmp_orphan_name(name: str) -> bool:
+    """True iff `name` matches a temp file _set_env_model can leave.
+
+    mkstemp(prefix=".env.", suffix=".tmp") emits `.env.<8 random>.tmp`
+    (#788); only that exact shape is swept, never operator files like
+    `.env.backup.tmp`.
+    """
+    if not (name.startswith(".env.") and name.endswith(".tmp")):
+        return False
+    middle = name[len(".env.") : -len(".tmp")]
+    return len(middle) == 8 and all(c in _ENV_TMP_SUFFIX_CHARS for c in middle)
+
+
+def _sweep_env_tmp_orphans(
+    env_path: str | Path = ".env",
+    *,
+    now: float | None = None,
+    max_age_s: float = _ENV_TMP_ORPHAN_AGE_S,
+) -> None:
+    """Remove aged ``.env.<random>.tmp`` orphans left by a crash (#788).
+
+    _set_env_model unlinks its temp file on exceptions, but kill -9 or
+    power loss between mkstemp and replace leaves it behind forever.
+    Only writer-shaped names older than a grace cutoff are removed, so
+    a concurrent dashboard save's in-flight temp file is safe. Best-effort:
+    an unreadable directory must never block server startup.
+    """
+    path = Path(env_path)
+    directories = {path.parent}
+    try:
+        if path.is_symlink():
+            # A symlinked .env is replaced at its resolved target (#2176),
+            # so its temp file lives in the target's directory.
+            directories.add(path.resolve().parent)
+    except OSError:
+        pass
+    cutoff = (time.time() if now is None else now) - max_age_s
+    for directory in directories:
+        try:
+            with os.scandir(directory) as scanner:
+                for entry in scanner:
+                    if not _is_env_tmp_orphan_name(entry.name):
+                        continue
+                    try:
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        if entry.stat(follow_symlinks=False).st_mtime >= cutoff:
+                            continue
+                        os.unlink(entry.path)
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+
+
+def _is_savable_model_token(model: object) -> bool:
+    """True when ``model`` can be persisted as one REVIEW_MODEL token (#1646).
+
+    Mirrors the writer's #889 guard: a non-empty single token with no
+    whitespace, control characters, quotes, or un-encodable surrogates.
+    """
+    if (
+        not isinstance(model, str)
+        or not model
+        or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in model)
+        or '"' in model
+        or "'" in model
+    ):
+        return False
+    try:
+        model.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _set_env_model(env_path: str | Path, model: str) -> None:
     """Persist REVIEW_MODEL=<model> in the .env file (backup selection, #76).
 
@@ -218,13 +330,7 @@ def _set_env_model(env_path: str | Path, model: str) -> None:
     # the first-wins loader means an injected line placed before the
     # real key (e.g. REVIEW_API_KEY) hijacks it on restart. Refuse such
     # values at the writer, before touching the file.
-    if (
-        not isinstance(model, str)
-        or not model
-        or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in model)
-        or '"' in model
-        or "'" in model
-    ):
+    if not _is_savable_model_token(model):
         raise ValueError("model must be a single token without whitespace or quotes")
     path = Path(env_path)
     # Split ONLY on "\n" (#1873, #1814): the loader splits on "\n"
@@ -320,9 +426,12 @@ def _set_env_model(env_path: str | Path, model: str) -> None:
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
             fh.write("".join(out))
             fh.flush()
+            # #818: chmod BEFORE the file fsync so the preserved mode is
+            # durable with the data; a chmod after fsync is metadata the
+            # directory fsync does not cover.
+            if existing_mode is not None:
+                os.chmod(tmp, existing_mode)
             os.fsync(fh.fileno())
-        if existing_mode is not None:
-            os.chmod(tmp, existing_mode)
         os.replace(tmp, target)
         # fsync the parent directory so the rename itself is durable
         # (#754), mirroring engine/cache.py's flush+fsync-before-replace.
@@ -353,7 +462,7 @@ def _dashboard_status(store: DeliveryStore, settings) -> dict:
                 {
                     "provider": route.provider,
                     "base_url": route.base_url,
-                    "models": list(route.models),
+                    "models": [m for m in route.models if _is_savable_model_token(m)],
                     "allowed_providers": list(route.allowed_providers),
                 }
             )
@@ -479,6 +588,7 @@ tr:hover td{background:rgba(34,211,238,.05)}
 <section class="panel">
   <h2>Pipeline</h2>
   <div id="counts" class="counts"></div>
+  <p id="worker" class="worker"></p>
 </section>
 <section class="panel">
   <h2>Model / provider chain</h2>
@@ -543,6 +653,17 @@ tr:hover td{background:rgba(34,211,238,.05)}
         pill.className = 'count is-' + state;
         counts.appendChild(pill);
       });
+      // #674: render worker liveness in the shipped dashboard, not just
+      // in the secret-authenticated /api/status payload.
+      var workerPanel = document.getElementById('worker');
+      var age = status.worker_last_seen_age_s;
+      var ageText = age == null
+        ? ''
+        : ' (last heartbeat ' + Math.round(age) + 's ago)';
+      workerPanel.textContent = status.worker_alive
+        ? 'Worker: alive' + ageText
+        : 'Worker: dead' + (age == null ? ' (no heartbeat recorded)' : ageText);
+      workerPanel.className = 'worker ' + (status.worker_alive ? 'is-alive' : 'is-dead');
       var routes = document.getElementById('routes');
       routes.textContent = '';
       routes.appendChild(renderTable(status.routes, ['provider', 'base_url', 'models']));
@@ -584,17 +705,49 @@ tr:hover td{background:rgba(34,211,238,.05)}
     });
   }
   document.getElementById('reload').addEventListener('click', load);
+  var saveSeq = 0;
   document.getElementById('save-backup').addEventListener('click', function () {
+    // Sequence guard (#1547, mirroring loadSeq/#996): a slow first
+    // save must not overwrite a newer second save's result when the
+    // POSTs resolve out of order. Disable the button while in flight
+    // so a second click cannot send a stale POST at all; finish()
+    // always re-enables it (including stale/unsettled completions,
+    // via the fallback timer) so the control can never stay locked.
+    var seq = ++saveSeq;
+    var button = document.getElementById('save-backup');
     var model = document.getElementById('backup-model').value;
+    button.disabled = true;
+    var finished = false;
+    var fallback = setTimeout(function () {
+      // Only this save's own timer may re-enable the button: a stale
+      // timer must not unlock a newer in-flight save (#1547 review).
+      if (seq === saveSeq) finish();
+    }, 30000);
+    function finish() {
+      if (finished) return;
+      finished = true;
+      clearTimeout(fallback);
+      button.disabled = false;
+    }
     api('/api/backup-model', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({model: model})
     }).then(function () {
+      if (seq !== saveSeq) {
+        finish();
+        return;
+      }
       document.getElementById('backup-result').textContent =
         'Saved ' + model + ' (restart server/worker to apply).';
+      finish();
     }).catch(function (err) {
+      if (seq !== saveSeq) {
+        finish();
+        return;
+      }
       document.getElementById('backup-result').textContent = 'Failed: ' + err.message;
+      finish();
     });
   });
   if (secretInput.value) load();
@@ -631,6 +784,9 @@ def create_server(
     if not isinstance(secret, str) or not secret.strip():
         raise ValueError("GitHub webhook secret is required")
     secret = secret.strip()
+    # Per-peer auth-failure state shared by all handler threads.
+    auth_state: dict[str, dict] = {}
+    auth_lock = threading.Lock()
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "ReviewAgentDelivery/1"
@@ -702,7 +858,55 @@ def create_server(
             finally:
                 watchdog.cancel()
 
-        def _send(self, status: int, value: dict) -> None:
+        def _send_early(
+            self, status: int, value: dict, extra_headers: dict | None = None
+        ) -> None:
+            """Answer an early-exit path, then drain the unread body (#1525).
+
+            Closing a socket that still has unread received bytes makes
+            the kernel send RST, so a sequential send-then-read client
+            loses the generated JSON status to BrokenPipe/Reset. Shut the
+            write half so the client can read, then discard the declared
+            Content-Length under a short total deadline before the
+            handler returns. Only call this where the body was not read.
+            """
+            self._send(status, value, extra_headers)
+            try:
+                self.wfile.flush()
+            except OSError:
+                return
+            try:
+                self.connection.shutdown(socket.SHUT_WR)
+            except OSError:
+                return
+            raw_length = self.headers.get("Content-Length")
+            if raw_length is None or not raw_length.isdecimal() or len(raw_length) > 10:
+                return
+            remaining = int(raw_length)
+            if remaining <= 0:
+                return
+            deadline = time.monotonic() + _EARLY_DRAIN_DEADLINE_S
+            try:
+                while remaining > 0:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        break
+                    self.connection.settimeout(left)
+                    chunk = self.rfile.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+            except OSError:
+                pass
+
+        def _send(
+            self,
+            status: int,
+            value: dict,
+            extra_headers: dict | None = None,
+            *,
+            head_only: bool = False,
+        ) -> None:
             try:
                 raw = json.dumps(value, separators=(",", ":")).encode("utf-8")
             except (TypeError, ValueError, RecursionError):
@@ -715,10 +919,13 @@ def create_server(
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("X-Content-Type-Options", "nosniff")
+                for name, header_value in (extra_headers or {}).items():
+                    self.send_header(name, header_value)
                 self.send_header("Content-Length", str(len(raw)))
                 self.send_header("Connection", "close")
                 self.end_headers()
-                self.wfile.write(raw)
+                if not head_only:
+                    self.wfile.write(raw)
             except ConnectionError:
                 pass  # peer gone (#987): nothing to report to
 
@@ -739,26 +946,153 @@ def create_server(
             except ConnectionError:
                 pass  # peer gone (#987)
 
+        def _peer_ip(self) -> str:
+            try:
+                return str(self.client_address[0])
+            except (IndexError, TypeError):
+                return ""
+
+        def _auth_remaining(self) -> float:
+            """Seconds until this peer's lockout expires (0 when not locked)."""
+            ip = self._peer_ip()
+            now = time.monotonic()
+            with auth_lock:
+                entry = auth_state.get(ip)
+                if not entry:
+                    return 0.0
+                remaining = entry["until"] - now
+                return remaining if remaining > 0 else 0.0
+
+        def _record_auth_failure(self) -> None:
+            ip = self._peer_ip()
+            now = time.monotonic()
+            with auth_lock:
+                entry = auth_state.get(ip)
+                if entry is None:
+                    if len(auth_state) >= _AUTH_STATE_MAX_IPS:
+                        # Evict already-expired lockouts first; if still
+                        # full, drop the oldest quarter so a flood of
+                        # failing peers cannot grow memory unboundedly.
+                        expired = [
+                            key
+                            for key, value in auth_state.items()
+                            if value["until"] <= now
+                        ]
+                        for key in expired:
+                            auth_state.pop(key, None)
+                        if len(auth_state) >= _AUTH_STATE_MAX_IPS:
+                            for key in list(auth_state)[: _AUTH_STATE_MAX_IPS // 4]:
+                                auth_state.pop(key, None)
+                    entry = {"failures": 0, "until": 0.0}
+                    auth_state[ip] = entry
+                entry["failures"] += 1
+                if entry["failures"] >= _AUTH_FAILURE_THRESHOLD:
+                    exponent = min(entry["failures"] - _AUTH_FAILURE_THRESHOLD, 6)
+                    delay = min(
+                        _AUTH_LOCKOUT_BASE_S * (2**exponent),
+                        _AUTH_LOCKOUT_MAX_S,
+                    )
+                    entry["until"] = now + delay
+
+        def _clear_auth_failures(self) -> None:
+            ip = self._peer_ip()
+            with auth_lock:
+                auth_state.pop(ip, None)
+
+        def _reject_unauthorized(self) -> None:
+            """401, or 429 with Retry-After while a peer is locked out."""
+            remaining = self._auth_remaining()
+            if remaining > 0:
+                retry_after = max(1, math.ceil(remaining))
+                retry_after = min(retry_after, _AUTH_RETRY_AFTER_MAX_S)
+                self._send_early(
+                    429,
+                    {
+                        "status": "too_many_attempts",
+                        "retry_after": retry_after,
+                    },
+                    extra_headers={"Retry-After": str(retry_after)},
+                )
+                return
+            self._send_early(401, {"status": "unauthorized"})
+
         def _authorized(self) -> bool:
+            # #1594: refuse while locked out before comparing the secret,
+            # so a wrong guess at line rate is throttled.
+            if self._auth_remaining() > 0:
+                return False
             provided = self.headers.get("X-Pascal-Secret", "")
             # Compare as bytes: str compare_digest raises TypeError on
             # non-ASCII headers (latin-1 decoded by http.server).
             try:
-                return hmac.compare_digest(
+                ok = hmac.compare_digest(
                     provided.encode("latin-1"), secret.encode("utf-8")
                 )
             except (UnicodeEncodeError, TypeError):
-                return False
+                ok = False
+            if ok:
+                self._clear_auth_failures()
+                return True
+            self._record_auth_failure()
+            return False
+
+        def _parsed_target(self) -> ParseResult | None:
+            """Normalize the request target for every method (#1512).
+
+            Absolute-form ("POST http://host/path") is proxy-emitted and
+            valid per RFC 7230 §5.3.1; urlparse extracts its path. A
+            malformed absolute (bad IPv6 literal) yields None so the
+            caller answers a clean 404 instead of raising.
+            """
+            try:
+                return urlparse(self.path)
+            except ValueError:
+                return None
+
+        def _healthz_payload(self) -> dict:
+            """The /healthz body shared by GET and HEAD.
+
+            #674: the unauthenticated probe used by Docker
+            HEALTHCHECK/entrypoint/monitors must expose worker liveness
+            so a dead worker is visible outside the secret-protected
+            /api/status payload. A ledger read failure must not drop
+            the health response.
+            """
+            try:
+                liveness = store.worker_liveness()
+            except Exception:
+                logger.exception("/healthz liveness read failed")
+                liveness = {
+                    "worker_alive": False,
+                    "worker_last_seen_at": None,
+                    "worker_last_seen_age_s": None,
+                }
+            return {"status": "ok", **liveness}
+
+        def do_HEAD(self) -> None:
+            # #418: external HEAD health monitors must see 200 for
+            # /healthz; headers only, and the advertised Content-Length
+            # must be the one GET answers with (#2856: HEAD used to
+            # advertise the pre-liveness body length). #1512: the target
+            # is parsed like GET/POST so absolute-form probes route too.
+            parsed = self._parsed_target()
+            if parsed is not None and parsed.path == "/healthz":
+                self._send(200, self._healthz_payload(), head_only=True)
+            else:
+                self._send(404, {"status": "not_found"}, head_only=True)
 
         def do_GET(self) -> None:
-            parsed = urlparse(self.path)
+            parsed = self._parsed_target()
+            if parsed is None:
+                self._send(404, {"status": "not_found"})
+                return
             if parsed.path == "/healthz":
-                self._send(200, {"status": "ok"})
+                self._send(200, self._healthz_payload())
             elif parsed.path == "/":
                 self._send_html(200, DASHBOARD_HTML)
             elif parsed.path in ("/api/status", "/api/history"):
                 if not self._authorized():
-                    self._send(401, {"status": "unauthorized"})
+                    self._reject_unauthorized()
                     return
                 try:
                     self._handle_api_get(parsed)
@@ -775,7 +1109,10 @@ def create_server(
             if parsed.path == "/api/status":
                 self._send(200, _dashboard_status(store, settings))
                 return
-            params = parse_qs(parsed.query)
+            # #1384: keep present-but-blank values so ?limit= and
+            # ?limit reach int() and 400 invalid_limit instead of
+            # silently falling back to the default.
+            params = parse_qs(parsed.query, keep_blank_values=True)
             try:
                 limit = int(params.get("limit", ["20"])[0])
             except ValueError:
@@ -790,22 +1127,27 @@ def create_server(
 
         def _handle_backup_model(self) -> None:
             if not self._authorized():
-                self._send(401, {"status": "unauthorized"})
+                self._reject_unauthorized()
                 return
             # Mirror the webhook route's three-way Content-Length
             # split (#870): missing -> 411, non-decimal -> 400,
             # oversize -> 413 (this route's own 65536 limit).
             raw_length = self.headers.get("Content-Length")
             if raw_length is None:
-                self._send(411, {"status": "content_length_required"})
+                self._send_early(411, {"status": "content_length_required"})
                 return
             if not raw_length.isdecimal():
-                self._send(400, {"status": "invalid_content_length"})
+                self._send_early(400, {"status": "invalid_content_length"})
                 return
-            if len(raw_length) > 10 or int(raw_length) > 65536:
-                self._send(413, {"status": "body_too_large"})
+            # #1385: leading zeros are legal decimal padding — judge the
+            # significant digits, not the raw header width (a small value
+            # padded past 10 chars was 413'd). The digit bound still
+            # guards int()'s 4300-digit limit.
+            significant = raw_length.lstrip("0") or "0"
+            if len(significant) > 10 or int(significant) > 65536:
+                self._send_early(413, {"status": "body_too_large"})
                 return
-            length = int(raw_length)
+            length = int(significant)
             body = self._read_body(length)
             # Stalled sender (#453), body-deadline expiry (#1933), and
             # half-closed framing (#348) all answer the same structured
@@ -816,15 +1158,36 @@ def create_server(
                 return
             try:
                 payload = json.loads(body)
-            except (UnicodeDecodeError, json.JSONDecodeError):
+            except (UnicodeDecodeError, ValueError, RecursionError):
+                # #272: ValueError covers JSONDecodeError and the
+                # >4300-digit int limit; RecursionError covers deep
+                # nesting — both must answer 400, not drop the socket.
                 self._send(400, {"status": "invalid_json"})
                 return
-            model = payload.get("model") if isinstance(payload, dict) else None
+            if not isinstance(payload, dict):
+                # A valid-JSON non-object body (e.g. a deep array the C
+                # decoder accepted under a raised recursion limit) is
+                # malformed input for this route, not an unknown model
+                # (#1289).
+                self._send(400, {"status": "invalid_json"})
+                return
+            model = payload.get("model")
+            if not _is_savable_model_token(model):
+                # #1646: unsavable tokens (whitespace/quotes/control/
+                # surrogates) are not write failures; reject them before
+                # membership so they never surface as 500 env_write_failed.
+                self._send(400, {"status": "invalid_model"})
+                return
             if settings is None:
                 self._send(503, {"status": "settings_unavailable"})
                 return
-            known_models = {m for route in settings.routes for m in route.models}
-            if not isinstance(model, str) or model not in known_models:
+            known_models = {
+                m
+                for route in settings.routes
+                for m in route.models
+                if _is_savable_model_token(m)
+            }
+            if model not in known_models:
                 self._send(400, {"status": "unknown_model"})
                 return
             try:
@@ -859,29 +1222,38 @@ def create_server(
             return False
 
         def do_POST(self) -> None:
-            if self.path == "/api/backup-model":
+            # #1512: parse the target like GET so an absolute-form
+            # ("POST http://host/path", RFC 7230 §5.3.1) request routes to
+            # the same handler; #277: the parsed path also drops any query
+            # string proxies may append. A malformed absolute (bad IPv6
+            # literal) parses to None and falls through to the 404 below.
+            parsed = self._parsed_target()
+            path = parsed.path if parsed is not None else None
+            if path == "/api/backup-model":
                 if self._reject_ambiguous_framing():
                     return
                 self._handle_backup_model()
                 return
-            if self.path != WEBHOOK_PATH:
-                self._send(404, {"status": "not_found"})
+            if path != WEBHOOK_PATH:
+                self._send_early(404, {"status": "not_found"})
                 return
             if self._reject_ambiguous_framing():
                 return
             raw_length = self.headers.get("Content-Length")
             if raw_length is None:
-                self._send(411, {"status": "content_length_required"})
+                self._send_early(411, {"status": "content_length_required"})
                 return
             if not raw_length.isdecimal():
-                self._send(400, {"status": "invalid_content_length"})
+                self._send_early(400, {"status": "invalid_content_length"})
                 return
-            if len(raw_length) > 10:
-                self._send(413, {"status": "body_too_large"})
+            # #1385: same leading-zero handling as the backup-model route.
+            significant = raw_length.lstrip("0") or "0"
+            if len(significant) > 10:
+                self._send_early(413, {"status": "body_too_large"})
                 return
-            length = int(raw_length)
+            length = int(significant)
             if length > MAX_BODY_BYTES:
-                self._send(413, {"status": "body_too_large"})
+                self._send_early(413, {"status": "body_too_large"})
                 return
             body = self._read_body(length)
             # Stalled sender (#453), body-deadline expiry (#1933), and
@@ -931,7 +1303,11 @@ def create_server(
             # #753: keep the request line; the old log_message kept only
             # args[1] (the status), making every entry identical.
             # Request bodies, signatures, and credentials are never logged.
-            logger.info("webhook %s %s", _sanitize_log_text(self.requestline), code)
+            logger.info(
+                "webhook %s %s",
+                _sanitize_log_text(getattr(self, "requestline", "-")),
+                code,
+            )
 
         def log_error(self, format, *args) -> None:
             # send_error routes here with (code, message) args; log the
@@ -943,7 +1319,7 @@ def create_server(
                 text = format
             logger.info(
                 "webhook %s %s",
-                _sanitize_log_text(self.requestline),
+                _sanitize_log_text(getattr(self, "requestline", "-")),
                 _sanitize_log_text(text),
             )
 
@@ -956,7 +1332,7 @@ def create_server(
                 text = format
             logger.info(
                 "webhook %s %s",
-                _sanitize_log_text(self.requestline),
+                _sanitize_log_text(getattr(self, "requestline", "-")),
                 _sanitize_log_text(text),
             )
 
@@ -973,6 +1349,8 @@ def main(argv=None) -> int:
     parser.parse_args([] if argv is None else argv)
     load_dotenv()
     configure_logging(log_to=log_file("server"))
+    # #788: reclaim temp files left by a crash mid-.env rewrite.
+    _sweep_env_tmp_orphans()
     secret = (os.environ.get("GITHUB_WEBHOOK_SECRET") or "").strip()
     if not secret:
         raise SystemExit("GITHUB_WEBHOOK_SECRET is required")
@@ -980,6 +1358,10 @@ def main(argv=None) -> int:
     try:
         port = _env_port()
     except ValueError as exc:
+        # #1310: keep _env_port's accurate out-of-range message instead
+        # of overwriting every ValueError with the integer text.
+        if "must be in 1..65535" in str(exc):
+            raise SystemExit(str(exc)) from exc
         raise SystemExit("GITHUB_WEBHOOK_PORT must be an integer") from exc
     platform = os.environ.get("PASCAL_PLATFORM", "github").lower()
     if platform not in ("github", "gitlab"):

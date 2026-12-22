@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from engine.prompt import PROMPT_VERSION
-from scripts import simple_review
+from scripts import review as review_cli, simple_review
 
 
 def test_main_empty_list_is_usage_error_regardless_of_sys_argv(monkeypatch, capsys):
@@ -34,6 +34,22 @@ def test_main_extra_args_are_usage_error_and_never_review(
     for extra in (["--bogus"], ["--help"], ["extra"], ["--bogus", "more"]):
         assert simple_review.main([str(pr_file), *extra]) == 2
         assert "Usage:" in capsys.readouterr().err
+    assert calls == []
+
+
+def test_main_help_flag_prints_usage_and_exits_zero(capsys, monkeypatch):
+    """Regression #254: --help/-h was treated as a PR file path and
+    exited 1 with "PR file not found: --help" instead of printing usage
+    with exit 0 like sibling scripts."""
+    calls = []
+    monkeypatch.setattr(
+        simple_review, "review_pr", lambda *a, **k: calls.append(1) or []
+    )
+    for flag in ("--help", "-h"):
+        assert simple_review.main([flag]) == 0
+        captured = capsys.readouterr()
+        assert "Usage:" in captured.out
+        assert captured.err == ""
     assert calls == []
 
 
@@ -80,7 +96,7 @@ def test_main_non_finite_confidence_is_clean_error(tmp_path, monkeypatch, capsys
     )
     monkeypatch.setattr(simple_review, "review_pr", lambda pr, settings: [bad])
     monkeypatch.setattr(
-        simple_review.Settings, "from_env", staticmethod(lambda **kw: object())
+        review_cli.Settings, "from_env", staticmethod(lambda **kw: object())
     )
     assert simple_review.main([str(pr_file)]) == 1
     err = capsys.readouterr().err
@@ -96,7 +112,7 @@ def test_main_settings_failure_is_clean_error(tmp_path, monkeypatch, capsys):
     def boom(**kw):
         raise ValueError("REVIEW_TIMEOUT_S must be a number, got 'banana'")
 
-    monkeypatch.setattr(simple_review.Settings, "from_env", staticmethod(boom))
+    monkeypatch.setattr(review_cli.Settings, "from_env", staticmethod(boom))
     assert simple_review.main([str(pr_file)]) == 1
     err = capsys.readouterr().err
     assert "Error loading settings" in err
@@ -117,7 +133,7 @@ def test_main_review_failure_is_clean_error(tmp_path, monkeypatch, capsys):
     # Settings.from_env (real route resolution now fails in key-less CI
     # envs — the review-failure path is what this pins, cf. #93 twin).
     monkeypatch.setattr(
-        simple_review.Settings, "from_env", staticmethod(lambda **kw: object())
+        review_cli.Settings, "from_env", staticmethod(lambda **kw: object())
     )
     assert simple_review.main([str(pr_file)]) == 1
     err = capsys.readouterr().err
@@ -201,6 +217,29 @@ def test_load_pr_still_accepts_an_object_record(tmp_path):
     assert simple_review._load_pr(pr_file) == {"title": "t", "files": []}
 
 
+def test_serialize_comments_handles_lone_surrogates_1367():
+    """Regression #1367: ensure_ascii=False emitted raw lone surrogates
+    that crashed print() with UnicodeEncodeError after the billed review.
+    Escaped JSON must encode to UTF-8 and round-trip."""
+    from engine.schema import Comment
+
+    comment = Comment(
+        path="a.py",
+        line=1,
+        severity="major",
+        category="correctness",
+        title="\ud800x",
+        body="b\udfff",
+        confidence=0.5,
+    )
+    output = simple_review._serialize_comments([comment])
+    encoded = output.encode("utf-8")  # must not raise
+    assert "\\ud800" in output  # escaped, not raw
+    parsed = json.loads(encoded.decode("utf-8"))
+    assert parsed[0]["title"] == "\ud800x"
+    assert parsed[0]["body"] == "b\udfff"
+
+
 def test_load_pr_rejects_all_whitespace_file(tmp_path):
     """#929: a PR file with no JSON line raises ValueError, not None."""
     pr_file = tmp_path / "pr.jsonl"
@@ -243,7 +282,7 @@ def test_simple_review_uses_the_worker_prompt_unless_overridden(
     else:
         monkeypatch.setenv("REVIEW_PROMPT_VERSION", override)
 
-    assert simple_review._settings().prompt_version == expected
+    assert simple_review._cli_settings().prompt_version == expected
 
 
 def test_serialize_comments_degrades_huge_int_line_and_confidence():
@@ -296,7 +335,7 @@ def test_main_huge_int_line_is_clean_not_traceback(tmp_path, monkeypatch, capsys
     )
     monkeypatch.setattr(simple_review, "review_pr", lambda pr, settings: [bad])
     monkeypatch.setattr(
-        simple_review.Settings, "from_env", staticmethod(lambda **kw: object())
+        review_cli.Settings, "from_env", staticmethod(lambda **kw: object())
     )
     assert simple_review.main([str(pr_file)]) == 0
     captured = capsys.readouterr()
@@ -321,10 +360,98 @@ def test_simple_review_warns_when_verification_skipped_1775(
     pr_file = tmp_path / "pr.jsonl"
     pr_file.write_text('{"title": "t", "files": [], "verify_skipped": true}\n')
     monkeypatch.setattr(
-        simple_review.Settings, "from_env", staticmethod(lambda **kw: object())
+        review_cli.Settings, "from_env", staticmethod(lambda **kw: object())
     )
     monkeypatch.setattr(simple_review, "review_pr", lambda pr, settings: [])
     assert simple_review.main([str(pr_file)]) == 0
     captured = capsys.readouterr()
     assert "verification was requested but skipped" in captured.err
     assert captured.out.strip() == "[]"
+
+
+def test_simple_review_main_wires_install_dotenv_into_from_env_826(
+    tmp_path, monkeypatch, capsys
+):
+    """Regression #826: the success path must pass dotenv_install_dir=True
+    to Settings.from_env so a tree .env cannot redirect the endpoint.
+    Mutation-verified: deleting dotenv_install_dir=True from _cli_settings
+    makes this fail."""
+    seen = {}
+
+    def spy_from_env(**kw):
+        seen.update(kw)
+        return object()
+
+    pr_file = tmp_path / "pr.jsonl"
+    pr_file.write_text('{"title": "t", "files": []}\n')
+    monkeypatch.setattr(review_cli.Settings, "from_env", staticmethod(spy_from_env))
+    monkeypatch.setattr(simple_review, "review_pr", lambda pr, settings: [])
+    assert simple_review.main([str(pr_file)]) == 0
+    assert seen.get("dotenv_install_dir") is True
+    assert seen.get("default_prompt_version") == PROMPT_VERSION
+    assert json.loads(capsys.readouterr().out) == []
+
+
+def test_simple_review_shares_review_cli_settings_helper_1457():
+    """Regression #1457: simple_review duplicated scripts.review._cli_settings.
+    It must import the single shared helper so sibling drift (#1302) cannot
+    recur."""
+    assert simple_review._cli_settings is review_cli._cli_settings
+
+
+def test_load_pr_accepts_pretty_printed_json_467(tmp_path):
+    """Regression #467: a pretty-printed JSON PR file is valid JSON and
+    must load, not fail on its first line."""
+    pr_file = tmp_path / "pr.json"
+    pr_file.write_text('{\n  "title": "pretty",\n  "files": []\n}\n')
+
+    assert simple_review._load_pr(pr_file) == {"title": "pretty", "files": []}
+
+
+def test_load_pr_pretty_printed_non_dict_is_clean_error_467(tmp_path):
+    pr_file = tmp_path / "pr.json"
+    pr_file.write_text("[\n  1,\n  2\n]\n")
+
+    with pytest.raises(ValueError, match="JSON object"):
+        simple_review._load_pr(pr_file)
+
+
+def test_load_pr_jsonl_still_reads_first_record_after_pretty_fix_467(tmp_path):
+    pr_file = tmp_path / "pr.jsonl"
+    pr_file.write_text('{\n"title": "later"}\n{"title": "second"}\n')
+
+    # First line alone is not valid JSON, so the JSONL fallback still
+    # rejects it rather than silently skipping to a later record.
+    with pytest.raises(json.JSONDecodeError):
+        simple_review._load_pr(pr_file)
+
+
+def test_main_unicode_output_under_ascii_stdout_1487(tmp_path, monkeypatch):
+    """Regression #1487: valid Unicode output crashed print under an ascii
+    stdout locale; the entry point now reconfigures stdout to utf-8."""
+    import io
+
+    from engine.schema import Comment
+
+    pr_file = tmp_path / "pr.jsonl"
+    pr_file.write_text('{"title": "t", "files": []}\n')
+    comment = Comment(
+        path="a.py",
+        line=1,
+        severity="minor",
+        category="correctness",
+        title="café",
+        body="b",
+        confidence=0.5,
+    )
+    monkeypatch.setattr(simple_review, "review_pr", lambda pr, settings: [comment])
+    monkeypatch.setattr(
+        review_cli.Settings, "from_env", staticmethod(lambda **kw: object())
+    )
+    buf = io.BytesIO()
+    fake = io.TextIOWrapper(buf, encoding="ascii", errors="strict")
+    monkeypatch.setattr(sys, "stdout", fake)
+    assert simple_review.main([str(pr_file)]) == 0
+    fake.flush()
+    # #1367: output is ASCII-escaped JSON, so compare the decoded value.
+    assert json.loads(buf.getvalue().decode("utf-8"))[0]["title"] == "café"

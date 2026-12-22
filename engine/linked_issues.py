@@ -18,11 +18,10 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 import time
 from bisect import bisect_right
-from concurrent.futures import ThreadPoolExecutor
-from concurrent.futures import TimeoutError as FuturesTimeoutError
-from concurrent.futures import as_completed
+from collections import deque
 
 from .prompt import _utf8_len, _utf8_prefix
 
@@ -46,9 +45,21 @@ _KEYWORD_RE = re.compile(
     r"\b(?:clos(?:e|es|ed)|fix(?:es|ed)?|resolv(?:e|es|ed)|refs|references)\b",
     re.IGNORECASE,
 )
-# Same-line only: [ \t] (not \s) so a bare #N on a following line is
-# not swept into the previous keyword's list as a continuation.
-_NUMBER_LIST_RE = re.compile(r"(?:[ \t]*#(\d+)[ \t]*(?:,|\band\b)?)+", re.IGNORECASE)
+# Same-line only: horizontal Unicode whitespace (not \s) so a bare #N
+# on a following line is not swept into the previous keyword's list as
+# a continuation, while NBSP/em-space pasted from web/Word still count
+# (#1417).
+# Horizontal whitespace only: exclude every character Python treats as
+# a line boundary (\r, \n, \v, \f, \x1c-\x1e, \x85, U+2028, U+2029)
+# so "Closes #1<sep>#2" keeps the same-line-only invariant for all
+# separators splitlines() recognizes (#1417 Pascal review).
+# Separators between numbers: an optional comma, optional `and`, or
+# `, and` (Oxford comma, #231) — plus the plain whitespace continuation
+# `#12 #34`.
+_HWS = r"[^\S\r\n\u2028\u2029\x0b\x0c\x1c-\x1e\x85]"
+_NUMBER_LIST_RE = re.compile(
+    rf"(?:{_HWS}*#(\d+){_HWS}*(?:,(?:{_HWS}*\band\b)?|\band\b)?)+", re.IGNORECASE
+)
 
 # Markdown code constructs (#1039): a keyword+#N inside a code span,
 # fenced block, or blank-line-preceded indented block is documentation,
@@ -445,7 +456,6 @@ def _strip_code_constructs(text: str) -> str:
     degrades to scanning the (partially) stripped text — never raises.
     """
     try:
-        text = _HTML_COMMENT_RE.sub(" ", text)
         text = _blank_fenced_blocks(text)
         # Indented blocks next (before unterminated-fence blanking, so
         # a fence run inside an indented block cannot swallow following
@@ -458,6 +468,10 @@ def _strip_code_constructs(text: str) -> str:
         # literal prose (see helper).
         text = _blank_unterminated_fences(text)
         text = _blank_inline_spans(text)
+        # Run HTML-comment stripping last (#3059) so an unmatched `<!--`
+        # inside a code fence, indented block, or inline span is already
+        # blanked and cannot pair with a later `-->` across prose.
+        text = _HTML_COMMENT_RE.sub(" ", text)
     except Exception:  # noqa: BLE001 — best-effort sanitize, scan raw on failure
         return text
     return text
@@ -536,18 +550,37 @@ def fetch_linked_issues(
     across all issues (titles, bodies, state, and JSON overhead) never
     exceed ``total_chars``.
     """
+    # #1370: the three budget params were used directly as slice bounds
+    # and arithmetic: floats/strings raised TypeError and a negative
+    # max_issues silently mis-sliced. Validate them like the numbers list.
+    for _name, _value in (
+        ("max_issues", max_issues),
+        ("per_issue_chars", per_issue_chars),
+        ("total_chars", total_chars),
+    ):
+        if isinstance(_value, bool) or not isinstance(_value, int) or _value < 0:
+            raise ValueError(f"{_name} must be a non-negative integer")
     # A bytes/bytearray container iterates as ints (49, 50, ...), so
     # every byte value would become a "requested" issue number and
     # silently fetch unrelated issues (#1722). It never means that --
     # mirrors the str outcome below (no numbers -> no context).
-    if isinstance(numbers, (bytes, bytearray)) or not numbers:
+    # A non-iterable container (int/None/object) previously escaped raw
+    # TypeError at the loop below (#1439): anything that cannot be
+    # iterated means no numbers -> no context. Keep accepting arbitrary
+    # iterables (generators, dict_keys, range, custom sequences), not
+    # just concrete collections (Pascal review).
+    if isinstance(numbers, (str, bytes, bytearray)) or not numbers:
+        return []
+    try:
+        iterator = iter(numbers)
+    except TypeError:
         return []
     # Input hygiene (#1251): only real positive ints, deduped in
     # order — bools (True == 1), floats and duplicates previously
     # passed straight through, triple-charging the total budget.
     seen: set[int] = set()
     cleaned: list[int] = []
-    for n in numbers:
+    for n in iterator:
         if isinstance(n, bool) or not isinstance(n, int) or n <= 0 or n in seen:
             continue
         seen.add(n)
@@ -568,31 +601,54 @@ def fetch_linked_issues(
     # applied afterwards in `numbers` order, so results (including
     # budget truncation) are identical to the old serial loop.
     deadline = time.monotonic() + _FETCH_DEADLINE_S
-    by_number: dict[int, object] = {}
-    ex = ThreadPoolExecutor(max_workers=min(len(selected), MAX_LINKED_ISSUES))
-    futures = {}
-    try:
-        futures = {ex.submit(fetch_one, n): n for n in selected}
-        try:
-            for fut in as_completed(futures, timeout=_FETCH_DEADLINE_S):
-                if time.monotonic() > deadline:
-                    break
-                try:
-                    by_number[futures[fut]] = fut.result()
-                except Exception:  # noqa: BLE001 — fetch_one already swallows
-                    by_number[futures[fut]] = None
-        except FuturesTimeoutError:
-            # Deadline passed with futures outstanding: degrade to the
-            # results collected so far; missing numbers skip below.
-            pass
-    finally:
-        # Cancel what never started and do NOT wait for in-flight calls:
-        # shutdown(wait=True) would drain a hung fetch and defeat the
-        # deadline. In-flight threads end on their own client timeout;
-        # their results are simply unused.
-        for fut in futures:
-            fut.cancel()
-        ex.shutdown(wait=False, cancel_futures=True)
+    lock = threading.Lock()
+
+    # Daemon worker threads (#1436): a ThreadPoolExecutor's non-daemon
+    # workers persist until the client call returns and join at
+    # interpreter exit, so deadline-expired fetches accumulated and
+    # could block exit. Daemon threads let the caller return at the
+    # deadline and never hold up exit; results land in ``collected``
+    # under a lock and are snapshotted after the joins. ``collected``
+    # is never rebound, so a late worker can only write into the
+    # internal dict, never into the snapshot the caller reads (#2683).
+    collected: dict[int, object] = {}
+    pending: deque[int] = deque(selected)  # popleft is thread-safe
+
+    def worker() -> None:
+        while True:
+            try:
+                number = pending.popleft()
+            except IndexError:
+                return
+            if time.monotonic() > deadline:
+                return
+            result = fetch_one(number)
+            with lock:
+                collected[number] = result
+
+    # Cap concurrent fetches at MAX_LINKED_ISSUES (#2683 finding), like
+    # the old pool's max_workers=min(len(selected), MAX_LINKED_ISSUES):
+    # selected can exceed the cap when max_issues is raised, and one
+    # thread per number would burst the API and spawn unbounded threads.
+    worker_count = min(len(selected), MAX_LINKED_ISSUES)
+    threads: list[threading.Thread] = [
+        threading.Thread(
+            target=worker,
+            name=f"linked-issue-worker-{i}",
+            daemon=True,
+        )
+        for i in range(worker_count)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if thread.is_alive():
+            thread.join(remaining)
+    with lock:
+        by_number = dict(collected)
 
     fetched: list[dict] = []
     budget = total_chars

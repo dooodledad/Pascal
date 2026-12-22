@@ -19,14 +19,18 @@ from __future__ import annotations
 
 import bisect
 import fnmatch
+import os
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import replace
+from functools import lru_cache
 from pathlib import PurePosixPath
 
 from .schema import Comment, is_finite_number
 
-NIT_CATEGORIES = {"style"}
+# #1365: prompt v12/v14 emit `formatting` for the same style/formatting
+# noise the gate drops via `style`; both need >=0.9 confidence.
+NIT_CATEGORIES = {"style", "formatting"}
 
 
 def file_path_key(file) -> str | None:
@@ -50,6 +54,24 @@ def file_path_key(file) -> str | None:
     return path if isinstance(path, str) and path else None
 
 
+@lru_cache(maxsize=64)
+def _combined_skip_matcher(globs: tuple[str, ...]) -> re.Pattern[str]:
+    """One alternation regex for a skip-glob set (#774).
+
+    fnmatch.translate already emits ``(?s:...)\\Z`` patterns, so the
+    alternation keeps fnmatch.fnmatch's semantics exactly; globs are
+    normcased at compile time and the path at match time so fnmatch's
+    OS-case folding is preserved (same approach as Rule._matcher, #749).
+    """
+    normcased = [os.path.normcase(g) for g in globs]
+    combined = (
+        "(?:"
+        + "|".join(fnmatch.translate(g).removesuffix("\\Z") for g in normcased)
+        + ")\\Z"
+    )
+    return re.compile(combined)
+
+
 def path_skipped(file, globs) -> bool:
     """True when this file's path matches one of the repo's skip globs.
 
@@ -69,7 +91,15 @@ def path_skipped(file, globs) -> bool:
     if not globs_list or not isinstance(file, dict):
         return False
     path = file_path_key(file)
-    return path is not None and any(fnmatch.fnmatch(path, g) for g in globs_list)
+    if path is None:
+        return False
+    # #774: match against one compiled alternation instead of fanning out
+    # fnmatch per glob per file (~115ms/review at the documented caps of
+    # 100 globs x 3000 files).
+    return (
+        _combined_skip_matcher(tuple(globs_list)).match(os.path.normcase(path))
+        is not None
+    )
 
 
 _HUNK = re.compile(r"^@@ -[0-9]+(?:,[0-9]+)? \+([0-9]+)(?:,([0-9]+))? @@")
@@ -114,6 +144,15 @@ def _lf_lines(text: str) -> list[str]:
     return [line[:-1] if line.endswith("\r") else line for line in lines]
 
 
+def _hunk_count(match) -> int | None:
+    """int() of a hunk's new-side line count (default 1), None on junk."""
+    try:
+        raw = match.group(2)
+        return 1 if raw is None else int(raw)
+    except (ValueError, IndexError):
+        return None
+
+
 def changed_right_lines(patch: str | None) -> set[int]:
     """Return new-side added lines from a unified diff patch.
 
@@ -126,16 +165,36 @@ def changed_right_lines(patch: str | None) -> set[int]:
     added: set[int] = set()
     right_line: int | None = None
     combined = False
+    # Remaining new-side line count for the current hunk (#1416): when a
+    # full-diff text is fed whole, the next file's `---`/`+++` headers
+    # appear outside any hunk and must not be counted as body lines.
+    remaining: int | None = None
     for line in _lf_lines(patch):
+        if line.startswith(("diff --git ", "diff --cc ", "diff --combined ")):
+            # #1416: a new file section resets numbering; identifiers
+            # from the previous file must not carry across.
+            right_line = None
+            combined = False
+            remaining = None
+            continue
         if line.startswith("@@@"):
             match = _COMBINED_HUNK.match(line)
             right_line = _hunk_start(match) if match else None
             combined = right_line is not None
+            remaining = _hunk_count(match) if match else None
             continue
         if line.startswith("@@"):
             match = _HUNK.match(line)
             right_line = _hunk_start(match) if match else None
             combined = False
+            remaining = _hunk_count(match) if match else None
+            continue
+        if line.startswith(("--- ", "+++ ")) and (remaining is None or remaining <= 0):
+            # File headers outside a hunk (e.g. after a +0,0 deletion
+            # hunk left right_line=0): not added lines.
+            right_line = None
+            combined = False
+            remaining = None
             continue
         if right_line is None or line.startswith("\\"):
             continue
@@ -152,10 +211,14 @@ def changed_right_lines(patch: str | None) -> set[int]:
             # shift every later addition in the hunk (#449 review).
             if prefix[1] in "+ " and prefix[0] != "-":
                 right_line += 1
+                if remaining is not None:
+                    remaining -= 1
             continue
         if line.startswith("+"):
             added.add(right_line)
             right_line += 1
+            if remaining is not None:
+                remaining -= 1
         elif line.startswith("-"):
             continue
         elif line.startswith(" ") or line == "":
@@ -163,6 +226,8 @@ def changed_right_lines(patch: str | None) -> set[int]:
             # was stripped in transit; git apply treats it as
             # context, so it advances the counter (#227).
             right_line += 1
+            if remaining is not None:
+                remaining -= 1
     return added
 
 
@@ -175,7 +240,11 @@ def filter_added_line_comments(
     A comment is kept only if its line is an added line (derived from
     the patch hunks by `changed_right_lines`) in a changed file.
     """
-    added_by_path = {}
+    # #775: collect the merged patch list per path, but compute
+    # changed_right_lines lazily only for paths a comment actually
+    # targets. The old loop scanned every file in the diff on every
+    # gate pass (3000x waste for a 3000-file diff with one comment).
+    patches_by_path: dict[str, list[str]] = {}
     for file in files:
         if not isinstance(file, dict):
             continue
@@ -187,7 +256,16 @@ def filter_added_line_comments(
                 # assignment kept only the last entry's hunks, so a
                 # finding on an earlier entry's added line was
                 # rejected line_not_added.
-                added_by_path.setdefault(path, set()).update(changed_right_lines(patch))
+                patches_by_path.setdefault(path, []).append(patch)
+    added_by_path: dict[str, set[int]] = {}
+
+    def _added_lines(path: str) -> set[int]:
+        if path not in added_by_path:
+            lines: set[int] = set()
+            for patch in patches_by_path[path]:
+                lines.update(changed_right_lines(patch))
+            added_by_path[path] = lines
+        return added_by_path[path]
 
     valid = []
     rejected = []
@@ -207,14 +285,14 @@ def filter_added_line_comments(
                 # whitespace (#1907): exact changed-file key first, then
                 # the stripped form as a fallback for padded model output
                 # (#580). Normalize only when the exact key is absent.
-                resolved = path if path in added_by_path else None
+                resolved = path if path in patches_by_path else None
                 if resolved is None:
                     stripped = path.strip()
                     if stripped:
                         pure_stripped = PurePosixPath(stripped)
                         if pure_stripped.is_absolute() or ".." in pure_stripped.parts:
                             reason = "invalid_path"
-                        elif stripped in added_by_path:
+                        elif stripped in patches_by_path:
                             resolved = stripped
                 if reason is None:
                     if resolved is None:
@@ -222,7 +300,7 @@ def filter_added_line_comments(
                     elif (
                         isinstance(comment.line, bool)
                         or not isinstance(comment.line, int)
-                        or comment.line not in added_by_path[resolved]
+                        or comment.line not in _added_lines(resolved)
                     ):
                         reason = "line_not_added"
                     else:
