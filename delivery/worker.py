@@ -3488,6 +3488,20 @@ class DeliveryWorker:
         if update_files:
             pr["update_diff"] = update_files
             pr["previous_head_sha"] = previous_head_sha
+        # #247: fetches above (rules, context, file list, cross-repo)
+        # can span a push, and review_pr is the billed call. Revalidate
+        # the queued head right before spending; a drifted head is a
+        # blocked stale job, never a review stamped with the old head.
+        try:
+            self._current_pr(claim)
+        except _StalePullRequest:
+            if not self._finish(claim, now=now, state="blocked"):
+                return {"job_id": claim.job_id, "status": "lease_lost"}
+            return {
+                "job_id": claim.job_id,
+                "status": "blocked",
+                "reason": "PR head changed before review submission",
+            }
         try:
             findings = review_pr(pr, run_settings, budget=budget)
         except UnparseableReviewError:
