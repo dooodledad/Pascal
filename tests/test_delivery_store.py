@@ -4307,6 +4307,71 @@ def test_mark_review_posted_rejects_wrong_marker(tmp_path):
     assert result["review_id"] == 42
 
 
+def test_legacy_review_jobs_rebuild_opens_with_real_infinity_number_2179(tmp_path):
+    """Regression #2179: a legacy row holding SQLite REAL infinity
+    (9e999) passed the MAX(number) filter, made int(max) raise raw
+    OverflowError, and wedged every boot. Init must renumber it and open."""
+    path = _legacy_jobs_no_check_db(
+        tmp_path / "inf.sqlite3",
+        [
+            ("valid-job", "owner/repo", 1, "a" * 40, 3, "v5", "queued", 1.0, 2.0, 0),
+        ],
+    )
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "INSERT INTO review_jobs (job_id, repo, number, head_sha, installation_id, "
+        "prompt_version, state, created_at, updated_at, allow_draft) "
+        "VALUES ('inf-job', 'owner/repo', 9e999, ?, 3, 'v5', 'queued', 1.0, 2.0, 0)",
+        ("b" * 40,),
+    )
+    conn.commit()
+    stored = conn.execute(
+        "SELECT typeof(number) FROM review_jobs WHERE job_id = 'inf-job'"
+    ).fetchone()
+    conn.close()
+    assert stored == ("real",)
+    store = DeliveryStore(path)
+    conn = sqlite3.connect(path)
+    rows = dict(conn.execute("SELECT job_id, number FROM review_jobs").fetchall())
+    conn.close()
+    assert rows["valid-job"] == 1
+    assert 0 < rows["inf-job"] < 2**63
+    assert store is not None
+
+
+def test_legacy_review_jobs_rebuild_opens_with_max_int64_number_2179(tmp_path):
+    """Regression #2179: with the largest valid row at SQLite INTEGER max
+    the pre-pass computed number_base + offset = 2**63, which raised raw
+    OverflowError at bind time while renumbering a corrupt row. Init must
+    choose a safe in-range base and still open."""
+    path = _legacy_jobs_no_check_db(
+        tmp_path / "max.sqlite3",
+        [
+            (
+                "max-job",
+                "owner/repo",
+                2**63 - 1,
+                "a" * 40,
+                3,
+                "v5",
+                "queued",
+                1.0,
+                2.0,
+                0,
+            ),
+            ("bad-job", "owner/repo", 0, "b" * 40, 3, "v5", "queued", 1.0, 2.0, 0),
+        ],
+    )
+    store = DeliveryStore(path)
+    conn = sqlite3.connect(path)
+    rows = dict(conn.execute("SELECT job_id, number FROM review_jobs").fetchall())
+    conn.close()
+    assert rows["max-job"] == 2**63 - 1
+    assert 0 < rows["bad-job"] <= 2**63 - 1
+    assert rows["bad-job"] != rows["max-job"]
+    assert store is not None
+
+
 def test_block_review_result_refuses_posted_and_dry_run(tmp_path):
     """#918: block_review_result's state allowlist refuses states
     other than ready/posting — a posted result (live GitHub review)

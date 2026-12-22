@@ -1590,22 +1590,36 @@ class DeliveryStore:
                             # constraints yet, and base+k is unique
                             # across the table, so the 4-col UNIQUE
                             # cannot collide either.
+                            # #2179: a legacy row holding 9e999 stores
+                            # REAL infinity (typeof='real', number > 0), so
+                            # MAX(number) returned inf and int() raised raw
+                            # OverflowError inside the migration. A valid
+                            # row at the SQLite INTEGER maximum also made
+                            # number_base + offset overflow at bind time.
+                            _max_safe_real = 9e18
                             max_row = conn.execute(
                                 "SELECT MAX(number) FROM review_jobs "
-                                "WHERE typeof(number) IN ('integer', 'real') "
-                                "AND number > 0"
+                                "WHERE (typeof(number) = 'integer' "
+                                "AND number > 0 AND number <= ?) "
+                                "OR (typeof(number) = 'real' "
+                                "AND number > 0 AND number < ?)",
+                                (_SQLITE_INT64_MAX - 1, _max_safe_real),
                             ).fetchone()
-                            number_base = (
-                                int(max_row[0])
-                                if max_row is not None and max_row[0] is not None
-                                else 0
-                            )
+                            number_base = 0
+                            if max_row is not None and max_row[0] is not None:
+                                try:
+                                    number_base = max(0, int(max_row[0]))
+                                except (OverflowError, TypeError, ValueError):
+                                    number_base = 0
                             bad_number_rows = [
                                 (r[0], r[1])
                                 for r in conn.execute(
                                     "SELECT rowid, job_id FROM review_jobs "
                                     "WHERE typeof(number) NOT IN ('integer', 'real') "
-                                    "OR number <= 0 ORDER BY rowid"
+                                    "OR number <= 0 "
+                                    "OR (typeof(number) = 'real' AND number >= ?) "
+                                    "ORDER BY rowid",
+                                    (_max_safe_real,),
                                 )
                             ]
                             # Capture the number-only repairs here: the
@@ -1615,12 +1629,41 @@ class DeliveryStore:
                             number_repaired_jobs = [
                                 job_id for _, job_id in bad_number_rows
                             ]
-                            for offset, (rowid, _job_id) in enumerate(
-                                bad_number_rows, start=1
-                            ):
+                            used_numbers = {
+                                row[0]
+                                for row in conn.execute(
+                                    "SELECT number FROM review_jobs "
+                                    "WHERE typeof(number) = 'integer' AND number > 0"
+                                )
+                            }
+                            candidate = number_base
+                            for rowid, _job_id in bad_number_rows:
+                                candidate += 1
+                                # Bounded search: in any realistic ledger a
+                                # free positive number is found within a few
+                                # probes; cap at len(used_numbers) + 2 so a
+                                # dense run up to INT64_MAX cannot spin
+                                # forever inside the migration transaction.
+                                probes = 0
+                                max_probes = len(used_numbers) + 2
+                                while (
+                                    candidate > _SQLITE_INT64_MAX
+                                    or candidate in used_numbers
+                                ):
+                                    probes += 1
+                                    if probes > max_probes:
+                                        raise RuntimeError(
+                                            "cannot allocate a free review number "
+                                            "during migration"
+                                        )
+                                    if candidate > _SQLITE_INT64_MAX:
+                                        candidate = 1
+                                    else:
+                                        candidate += 1
+                                used_numbers.add(candidate)
                                 conn.execute(
                                     "UPDATE review_jobs SET number = ? WHERE rowid = ?",
-                                    (number_base + offset, rowid),
+                                    (candidate, rowid),
                                 )
                         if repair_predicates:
                             repaired_jobs = [
