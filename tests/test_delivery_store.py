@@ -621,6 +621,73 @@ def test_head_sha_and_prompt_version_are_normalized_270(tmp_path):
     assert leftover is not None and leftover["has_reserved"] is True
 
 
+def test_malformed_scalar_types_raise_valueerror_267(tmp_path):
+    """Regression #267: malformed scalar types must surface as the store's
+    ValueError/KeyError contract, not bool coercion, raw TypeError from
+    unhashable membership tests, or Decimal/float arithmetic failures."""
+    from decimal import Decimal
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+
+    # Bool and non-(int, float) clocks/leases are rejected up front.
+    for bad in (True, False, "1000", [], {}, object(), Decimal("10")):
+        with pytest.raises(ValueError):
+            store.claim_next(worker_id="w", now=bad)
+        with pytest.raises(ValueError):
+            store.claim_next(worker_id="w", lease_seconds=bad)
+    with pytest.raises(ValueError):
+        store.claim_next(worker_id="w", now=1000, takeover_not_before=True)
+    # Rejected calls must not have claimed the job.
+    claim = store.claim_next(worker_id="w", now=1000)
+    assert claim is not None and claim.job_id == job.job_id
+
+    # Malformed clocks and enum values raise ValueError, not TypeError.
+    for bad_now in (True, [], {}):
+        with pytest.raises(ValueError):
+            store.finish(job.job_id, claim.lease_token, now=bad_now)
+    for bad in (True, [], {}, 123):
+        with pytest.raises(ValueError):
+            store.finish(job.job_id, claim.lease_token, now=1001, state=bad)
+        with pytest.raises(ValueError):
+            store.record_command(
+                repo="owner/repo", number=17, installation_id=3, command=bad
+            )
+        with pytest.raises(ValueError):
+            store.record_feedback(
+                repo="owner/repo",
+                number=17,
+                comment_id=1,
+                sentiment=bad,
+                reaction_count=1,
+            )
+
+    # Non-bindable ids keep their documented surfaces.
+    with pytest.raises(ValueError):
+        store.spend_state([])
+    with pytest.raises(ValueError):
+        store.spend_state({})
+    with pytest.raises(KeyError):
+        store.get_review_result([])
+    with pytest.raises(KeyError):
+        store.get_review_result({})
+
+    # Non-JSON-serializable details raise ValueError before mutating rows.
+    store.set_review_budget(job.job_id, "5")
+    assert store.reserve_attempt(job.job_id, "attempt-267", "0.10") is True
+    with pytest.raises(ValueError):
+        store.record_attempt_response(job.job_id, "attempt-267", {"x": Decimal("1")})
+    with pytest.raises(ValueError):
+        store.settle_attempt(
+            job.job_id, "attempt-267", "0.05", details={"x": Decimal("1")}
+        )
+    assert (
+        store.settle_attempt(job.job_id, "attempt-267", "0.05", details={"x": "ok"})
+        is True
+    )
+    assert store.finish(job.job_id, claim.lease_token, now=1001, state="complete")
+
+
 def test_previous_review_result_skips_blocked_and_dry_run(tmp_path):
     """Regression #79: undelivered results are not the prior review."""
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
