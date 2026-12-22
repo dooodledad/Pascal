@@ -2951,6 +2951,24 @@ def test_inline_spend_facts_accepts_decimal_cost_and_dict_usage_283():
     assert facts["inline_completion_tokens"] == 8
 
 
+def test_select_target_rejects_string_models_and_handles_none_1355(monkeypatch):
+    """Regression #1355: models as a bare string was iterated
+    char-by-char (burning one catalog fetch per character, then failing
+    open to unpinned); None crashed raw instead of returning None."""
+    import pytest
+
+    fetches = []
+    monkeypatch.setattr(
+        providers,
+        "fetch_endpoints",
+        lambda base, model, key: (fetches.append(model), [])[1],
+    )
+    with pytest.raises(TypeError, match="models must be a sequence"):
+        providers.select_target("https://openrouter.ai/api/v1", "m/x", "k")
+    assert fetches == []
+    assert providers.select_target("https://openrouter.ai/api/v1", None, "k") is None
+
+
 def test_inline_spend_facts_still_rejects_bad_costs_283():
     import types as _types
     from decimal import Decimal
