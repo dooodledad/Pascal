@@ -233,11 +233,18 @@ _RETENTION_INTERVAL_S = 3600.0
 # degrades to webhook-only behavior instead of a hot loop.
 _RECONCILE_INTERVAL_S = 300.0
 _RECONCILE_FAILURE_RETRY_S = 60.0
-# Per-sweep bounds: repos rescanned, open heads examined, and PRs
-# enqueued per pass, so a huge install cannot monopolize a tick (the
-# next pass continues). Examined counts already-delivered heads too: a
-# busy repo returning thousands of open PRs must not turn a pass into
-# thousands of store checks (#1813).
+# Per-sweep bounds: repos rescanned, open heads examined PER REPO,
+# and PRs enqueued per pass, so a huge install cannot monopolize a
+# tick (the next pass continues). Examined counts already-delivered
+# heads too: a busy repo returning thousands of open PRs must not turn
+# a pass into thousands of store checks (#1813). The examined bound
+# is per-repo, not one global budget: known_repos() is ordered
+# most-recently-active first, so a single global budget is burned by
+# the busiest repo every pass and later repos (and that repo's own
+# PRs past the first slice) are never swept — a lost webhook then
+# strands their heads outside the queue indefinitely (#2178). Writes
+# stay capped globally by enqueues; the per-repo pull cursor resumes
+# a truncated listing on the next pass.
 _RECONCILE_MAX_REPOS = 20
 _RECONCILE_MAX_ENQUEUES = 100
 _RECONCILE_MAX_EXAMINED = 200
@@ -773,6 +780,7 @@ class DeliveryWorker:
         attempt_hold_s: float | None = None,
         takeover_ramp_s: float | None = None,
         app_slug: str | None = None,
+        reconcile: bool = True,
     ):
         budget = self._validate_budget(budget_usd)
         if (
@@ -784,6 +792,8 @@ class DeliveryWorker:
             raise ValueError("max_completion_tokens must be a positive integer")
         if not isinstance(dry_run, bool):
             raise ValueError("dry_run must be a boolean")
+        if not isinstance(reconcile, bool):
+            raise ValueError("reconcile must be a boolean")
         if (
             isinstance(lease_seconds, bool)
             or not isinstance(lease_seconds, (int, float))
@@ -813,6 +823,11 @@ class DeliveryWorker:
         self.budget_usd = budget
         self.max_completion_tokens = max_completion_tokens
         self.dry_run = dry_run
+        # A multi-worker pool runs the expensive open-PR reconcile sweep
+        # on one worker only: duplicate sweeps would multiply GitHub
+        # list calls without enqueueing anything extra (dedupe is in
+        # the store), while every worker still drains commands/claims.
+        self.reconcile_enabled = reconcile
         if attempt_hold_s is not None and (
             isinstance(attempt_hold_s, bool)
             or not isinstance(attempt_hold_s, (int, float))
@@ -854,6 +869,14 @@ class DeliveryWorker:
         self._follow_up: list[tuple[dict, str]] = []
         self._last_reconcile_at: float | None = None
         self._reconcile_cursor: int = 0
+        # #2178: per-repo open-PR listing cursor so an examined-cap
+        # truncation resumes at the next entry on the following pass
+        # instead of restarting at the head forever.
+        # Keyed by the last examined PR number rather than a list index:
+        # the open-PR list is re-fetched each pass and shifts when PRs
+        # close/merge, so a positional index would skip shifted entries
+        # (Pascal #2178). If the key disappeared, rescan from the start.
+        self._reconcile_pull_cursor: dict[tuple[str, int], int] = {}
         self._reconcile_pair_failures: dict[tuple[str, int], int] = {}
         self._reconcile_pair_next_try: dict[tuple[str, int], float] = {}
         self._reconcile_retry: list[tuple[str, int]] = []
@@ -871,6 +894,10 @@ class DeliveryWorker:
         # so a timed-out join cannot let an in-flight renewal overwrite it
         # (#2228).
         self._lease_write_lock = threading.Lock()
+        # #187: set per tick; True when run_once sampled its own live
+        # clock (production), False when a caller injected a fixed `now`
+        # (tests). In live mode _finish judges against a finish-time clock.
+        self._finish_uses_live_clock = False
 
     @staticmethod
     def _validate_budget(budget_usd) -> Decimal:
@@ -928,8 +955,9 @@ class DeliveryWorker:
         # #1822: a one-shot `--once` tick is "process one job and exit";
         # the reconciliation sweep's throttle is per-process, so every
         # short-lived process would incur a full repo listing/enqueue
-        # pass before its one claim. Only continuous workers sweep.
-        if not once:
+        # pass before its one claim. Only continuous workers sweep, and
+        # in a parallel pool only the primary worker enables it.
+        if not once and self.reconcile_enabled:
             self._maybe_reconcile(current)
         # #1612: the command drain is best-effort like the heartbeat and
         # retention sweeps; a transient store error (e.g. database is
@@ -944,6 +972,7 @@ class DeliveryWorker:
         # command drain (#980): reusing tick-start `current` would make
         # lease_until = tick_start + lease_seconds, so a slow drain
         # could leave the claim born expired and immediately reclaimable.
+        self._finish_uses_live_clock = now is None
         claim_now = time.time() if now is None else current
         try:
             claim = self.store.claim_next(
@@ -976,6 +1005,12 @@ class DeliveryWorker:
         # another job or this pass cannot reclaim. Only the immediate
         # recursive claim below is gated on claim is None and reclaim.
         ready = self._requeue_dead_letters(dead_lettered) if dead_lettered else set()
+        # #2485: retry wedged follow-up marks every tick, like
+        # _requeue_dead_letters, instead of only inside the unclaimed
+        # branch: a busy queue that kept returning claims otherwise
+        # stranded a head whose takeover enqueue had failed, and
+        # once=True exited without ever retrying it.
+        follow_ready = self._retry_follow_ups()
         if claim is None:
             if not reclaim:
                 return None
@@ -985,7 +1020,7 @@ class DeliveryWorker:
             # again as a takeover. A head whose last attempt may still be
             # billed is held for one ramp; the others are claimed by this
             # very tick (reclaim=True), so the PR is not left waiting.
-            ready.update(self._retry_follow_ups())
+            ready.update(follow_ready)
             if ready:
                 # The head is queued again: claim it now, with the ramp
                 # left to the scan that would otherwise be behind it.
@@ -1313,7 +1348,6 @@ class DeliveryWorker:
                 )
             known = kept
         enqueued = 0
-        examined = 0
         failed = False
         # Rotating window (Pascal, PR #1774): the scan bound is
         # per-pass, not a permanent cut-off — advance a cursor over
@@ -1344,38 +1378,24 @@ class DeliveryWorker:
             : _RECONCILE_MAX_REPOS - len(carried_slot)
         ]
         window = carried_slot + ordered_new
-        if rotated:
-            # #2114: advance the cursor only over the ordered entries
-            # actually consumed in this window. Carried (failed) pairs
-            # occupy window slots but must not consume rotating
-            # positions, or the displaced tail is skipped forever.
-            # Every rotated pass has total > 20 while the window holds
-            # at most 20 entries, so at least one non-carried entry is
-            # left for the next window and last < total - 1; the cursor
-            # therefore always moves forward and never wraps to offset.
-            if ordered_new:
-                positions = {pair: i for i, pair in enumerate(ordered)}
-                advance = max(positions[pair] for pair in ordered_new) + 1
-                # Clamp the advance to a single position should it ever
-                # reach the end of the rotated ordering (which would wrap
-                # the cursor back onto offset and stall the sweep).
-                if advance >= total:
-                    advance = 1
-                self._reconcile_cursor = (offset + advance) % total
-            else:
-                # Every slot was carried; still rotate by one position so
-                # other repos are not starved by permanently failing
-                # pairs, without striding past unscanned ones.
-                self._reconcile_cursor = (offset + 1) % total
+        # #2114: the cursor advances only over ordered entries actually
+        # consumed in this window; carried (failed) pairs occupy window
+        # slots but must not consume rotating positions, or the
+        # displaced tail is skipped forever. #2178: it must also not
+        # advance past ordered entries the examined/enqueue cap cut
+        # off, and a repo whose listing was truncated stays at the
+        # cursor so the next pass resumes it from its saved entry.
+        positions = {pair: i for i, pair in enumerate(ordered)} if rotated else {}
+        ordered_new_set = set(ordered_new)
+        last_processed_pos: int | None = None
+        truncated_repo: tuple[str, int] | None = None
         failed_repos: list[tuple[str, int]] = []
         for repo, installation_id in window:
-            # Enqueue or examined budget spent: stop listing further
-            # repos too, not just enqueueing from them (each list_open
-            # is paginated).
-            if (
-                enqueued >= _RECONCILE_MAX_ENQUEUES
-                or examined >= _RECONCILE_MAX_EXAMINED
-            ):
+            # Enqueue budget spent: stop listing further repos too,
+            # not just enqueueing from them (each list_open is
+            # paginated). The examined bound is per-repo (below), so
+            # it no longer stops the sweep from reaching later repos.
+            if enqueued >= _RECONCILE_MAX_ENQUEUES:
                 break
             pair = (repo, installation_id)
             # #1791: a permanently dead (repo, installation_id) pair (e.g.
@@ -1412,14 +1432,53 @@ class DeliveryWorker:
                 continue
             self._reconcile_pair_failures.pop(pair, None)
             self._reconcile_pair_next_try.pop(pair, None)
+            if rotated and pair in ordered_new_set:
+                pos = positions[pair]
+                last_processed_pos = (
+                    pos if last_processed_pos is None else max(last_processed_pos, pos)
+                )
+            # #2178: resume the listing after the last PR examined by
+            # the previous pass's per-repo examined cap so PRs past the
+            # cap are reached. The cursor holds the PR number (not an
+            # index) so entries shifting when another PR closes cannot
+            # be skipped; if that PR is gone, rescan from the start
+            # (dedupe makes the rescan cheap and nothing is missed).
+            # The cap is per-repo: every repo in the window is examined
+            # each pass, and a truncated repo's cursor lets the next
+            # pass pick up where this one stopped.
+            cursor_number = self._reconcile_pull_cursor.get(pair)
+            start = 0
+            if cursor_number is not None:
+                for index, pull in enumerate(pulls):
+                    if isinstance(pull, dict) and pull.get("number") == cursor_number:
+                        start = index + 1
+                        break
+            if start >= len(pulls):
+                start = 0
+            ordered_pulls = pulls[start:]
             candidates = []
-            for pull in pulls:
-                if examined >= _RECONCILE_MAX_EXAMINED:
+            examined_here = 0
+            last_examined: int | None = None
+            truncated = False
+            for pull in ordered_pulls:
+                if examined_here >= _RECONCILE_MAX_EXAMINED:
+                    truncated = True
                     break
-                examined += 1
+                examined_here += 1
+                if isinstance(pull, dict) and isinstance(pull.get("number"), int):
+                    last_examined = pull["number"]
                 candidate = self._reconcile_candidate(repo, pull)
                 if candidate is not None:
                     candidates.append(candidate)
+            if (
+                truncated
+                and start + examined_here < len(pulls)
+                and last_examined is not None
+            ):
+                self._reconcile_pull_cursor[pair] = last_examined
+                truncated_repo = pair
+            else:
+                self._reconcile_pull_cursor.pop(pair, None)
             if not candidates:
                 continue
             # #1813: one read-only batch lookup per repo keeps the sweep
@@ -1475,6 +1534,29 @@ class DeliveryWorker:
                     repo, installation_id, number, head_sha, delivery_id
                 ):
                     enqueued += 1
+        if rotated:
+            if truncated_repo is not None and truncated_repo in ordered_new_set:
+                # Resume this repo's listing next pass before moving on.
+                # positions[] is relative to the rotated `ordered` list,
+                # so convert back to absolute coordinates (#2178).
+                self._reconcile_cursor = (offset + positions[truncated_repo]) % total
+            elif last_processed_pos is not None:
+                advance = last_processed_pos + 1
+                if advance >= total:
+                    advance = 1
+                self._reconcile_cursor = (offset + advance) % total
+            elif ordered_new:
+                # No ordered entry was reachable this pass (e.g. all
+                # skipped by per-pair backoff): keep the old stride.
+                advance = max(positions[pair] for pair in ordered_new) + 1
+                if advance >= total:
+                    advance = 1
+                self._reconcile_cursor = (offset + advance) % total
+            else:
+                # Every slot was carried; still rotate by one position so
+                # other repos are not starved by permanently failing
+                # pairs, without striding past unscanned ones.
+                self._reconcile_cursor = (offset + 1) % total
         # Cadence on every pass, failure or not (Pascal, PR #1774):
         # a clean pass waits the full interval; a pass with a
         # failing repo waits a bounded retry delay instead of being
@@ -2115,6 +2197,16 @@ class DeliveryWorker:
         except Exception:  # noqa: BLE001 — feedback polling is best-effort
             logger.debug("reaction feedback poll skipped for %s#%s", claim.repo, number)
             return
+        # #275: a shape-violating client (None/int/dict) must not raise
+        # outside the best-effort guard and burn the job's attempts.
+        if not isinstance(remote, list):
+            logger.debug(
+                "reaction feedback skipped non-list response for %s#%s (%s)",
+                claim.repo,
+                number,
+                type(remote).__name__,
+            )
+            return
         wanted = {}
         for comment in stored:
             if not isinstance(comment, dict):
@@ -2495,15 +2587,20 @@ class DeliveryWorker:
                     )
                     return False
         token = claim.lease_token
-        if token == self._gate_lease_token:
-            # The renewal thread may have restamped the row past the
-            # tick's timestamp: judge the lease against the clock.
+        if self._finish_uses_live_clock:
+            # #187: a production tick judges the lease against the clock
+            # at finish time, never the claim-start snapshot that may sit
+            # before a long review/drain or a failed renewal. A lease
+            # that expired unrenewed must not be completed after the fact.
             finished = self.store.finish(claim.job_id, token, state=state)
+        elif token == self._gate_lease_token:
+            # The renewal thread may have restamped the row past the
+            # tick's timestamp: judge the lease against the clock, with
+            # the fake-clock fallback for tests.
+            finished = self.store.finish(claim.job_id, token, state=state)
+            if not finished:
+                finished = self.store.finish(claim.job_id, token, now=now, state=state)
         else:
-            finished = self.store.finish(claim.job_id, token, now=now, state=state)
-        if not finished and token == self._gate_lease_token:
-            # The fake-clock seam: a test may drive a tick's stamp past
-            # the real clock, which no renewal could have reached.
             finished = self.store.finish(claim.job_id, token, now=now, state=state)
         if not finished:
             logger.warning("lost lease finishing job %s state=%s", claim.job_id, state)
@@ -4005,6 +4102,17 @@ class DeliveryWorker:
             logger.warning("review post preflight deferred (%s)", _describe(exc))
             self._retry_shorten_pending = True
             return {"job_id": claim.job_id, "status": "retry_later"}
+        # #275: list_reviews must be a list. A dict iterated its keys
+        # (found no marker, then POSTed a duplicate) and None/int raised
+        # past the preflight guard; route non-list answers through the
+        # same retryable preflight failure instead.
+        if not isinstance(remote_reviews, list):
+            logger.warning(
+                "review post preflight deferred (list_reviews returned %s)",
+                type(remote_reviews).__name__,
+            )
+            self._retry_shorten_pending = True
+            return {"job_id": claim.job_id, "status": "retry_later"}
         # A missing/non-str stored head_sha can never equal the
         # PR's current head — route it to the head-changed block
         # instead of raising KeyError to the catch-all (#875).
@@ -4261,7 +4369,9 @@ def _parse_dry_run_env() -> bool:
     raise SystemExit(f"REVIEW_DRY_RUN must be true/false, got {raw!r}")
 
 
-def _sleep_poll_slice(worker, poll_seconds: float) -> None:
+def _sleep_poll_slice(
+    worker, poll_seconds: float, stop_event: threading.Event | None = None
+) -> None:
     """Sleep between ticks in heartbeat-fresh slices (#568 review).
 
     The staleness threshold is a fixed 60s but poll intervals up to
@@ -4272,9 +4382,12 @@ def _sleep_poll_slice(worker, poll_seconds: float) -> None:
     (test fakes) simply sleep. KeyboardInterrupt propagates."""
     refresh = getattr(worker, "_record_heartbeat", None)
     remaining = poll_seconds
-    while remaining > 0:
+    while remaining > 0 and (stop_event is None or not stop_event.is_set()):
         step = min(remaining, _HEARTBEAT_REFRESH_S)
-        time.sleep(step)
+        if stop_event is None:
+            time.sleep(step)
+        elif stop_event.wait(step):
+            return
         remaining -= step
         if refresh is not None:
             # run_worker_loop ticks under run_once's default worker_id.
@@ -4282,7 +4395,11 @@ def _sleep_poll_slice(worker, poll_seconds: float) -> None:
 
 
 def run_worker_loop(
-    worker, *, once: bool = False, poll_seconds: float = 5.0
+    worker,
+    *,
+    once: bool = False,
+    poll_seconds: float = 5.0,
+    stop_event: threading.Event | None = None,
 ) -> dict | None:
     """Run a queue worker continuously, or process exactly one item."""
     if not isinstance(once, bool):
@@ -4293,7 +4410,7 @@ def run_worker_loop(
         or not _poll_seconds_plausible(poll_seconds)
     ):
         raise ValueError("poll_seconds must be finite, positive, and <= 3600")
-    while True:
+    while stop_event is None or not stop_event.is_set():
         try:
             result = worker.run_once(once=True) if once else worker.run_once()
         except sqlite3.Error as exc:
@@ -4302,7 +4419,7 @@ def run_worker_loop(
             logger.warning("worker tick skipped (%s)", exc)
             if once:
                 return None
-            _sleep_poll_slice(worker, poll_seconds)
+            _sleep_poll_slice(worker, poll_seconds, stop_event)
             continue
         if result is None:
             logger.debug("delivery queue empty")
@@ -4322,7 +4439,93 @@ def run_worker_loop(
             "post_uncertain",
             "post_claim_unavailable",
         }:
-            _sleep_poll_slice(worker, poll_seconds)
+            _sleep_poll_slice(worker, poll_seconds, stop_event)
+    return None
+
+
+def run_worker_pool(
+    workers,
+    *,
+    once: bool = False,
+    poll_seconds: float = 5.0,
+) -> None:
+    """Run several single-job workers concurrently, one loop per worker.
+
+    Each thread owns a distinct DeliveryWorker instance because the
+    worker keeps per-tick handles (attempt gate, follow-up queue, lease
+    renewal) on ``self``; the shared DeliveryStore uses short-lived
+    SQLite connections and atomic claims, and the GitHub client guards
+    its token cache with locks. One thread per worker lets reviews run
+    truly in parallel instead of serialising the whole queue behind a
+    single claim/review/post tick.
+    """
+    workers = list(workers)
+    if not workers:
+        raise ValueError("workers must not be empty")
+    if len(workers) == 1:
+        return run_worker_loop(workers[0], once=once, poll_seconds=poll_seconds)
+    stop_event = threading.Event()
+    errors: list[BaseException] = []
+    errors_lock = threading.Lock()
+
+    def run_one(worker) -> None:
+        try:
+            run_worker_loop(
+                worker,
+                once=once,
+                poll_seconds=poll_seconds,
+                stop_event=stop_event,
+            )
+        except KeyboardInterrupt:
+            stop_event.set()
+        except BaseException as exc:  # noqa: BLE001 — re-raised on the caller
+            with errors_lock:
+                errors.append(exc)
+            stop_event.set()
+
+    threads = [
+        threading.Thread(target=run_one, args=(worker,), daemon=True)
+        for worker in workers
+    ]
+    for thread in threads:
+        thread.start()
+    try:
+        while True:
+            alive = [thread for thread in threads if thread.is_alive()]
+            if not alive:
+                break
+            alive[0].join(timeout=0.2)
+    except KeyboardInterrupt:
+        stop_event.set()
+        raise
+    if errors:
+        raise errors[0]
+
+
+def _resolve_worker_concurrency(cli_value, env_value) -> int:
+    """Parse --concurrency / REVIEW_WORKER_CONCURRENCY fail-closed."""
+    raw = env_value if cli_value is None else cli_value
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return 1
+    if isinstance(raw, bool):
+        raise SystemExit("worker concurrency must be an integer between 1 and 64")
+    if isinstance(raw, int):
+        value = raw
+    else:
+        text = str(raw).strip()
+        if not re.fullmatch(r"[0-9]+", text):
+            raise SystemExit(
+                f"worker concurrency must be an integer between 1 and 64, got {raw!r}"
+            )
+        # Strip leading zeros before int() so an absurdly long env value
+        # cannot raise ValueError from Python's int-string digit limit.
+        digits = text.lstrip("0") or "0"
+        value = int(digits) if len(digits) <= 2 else 65
+    if value < 1 or value > 64:
+        raise SystemExit(
+            f"worker concurrency must be an integer between 1 and 64, got {value}"
+        )
+    return value
 
 
 def main(argv=None) -> int:
@@ -4339,10 +4542,22 @@ def main(argv=None) -> int:
         default=5.0,
         help="sleep interval when the queue is empty or deferred",
     )
+    parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=None,
+        help="parallel review workers in this process (default: "
+        "REVIEW_WORKER_CONCURRENCY or 1; max 64)",
+    )
     args = parser.parse_args(argv)
     if not _poll_seconds_plausible(args.poll_seconds):
         parser.error("--poll-seconds must be finite, positive, and <= 3600")
     load_dotenv()
+    concurrency = _resolve_worker_concurrency(
+        args.concurrency, os.environ.get("REVIEW_WORKER_CONCURRENCY")
+    )
+    if args.once and concurrency != 1:
+        raise SystemExit("--once cannot be combined with worker concurrency > 1")
     configure_logging(
         log_to=log_file("worker")
     )  # without this every worker INFO log is dropped (#386); after dotenv so REVIEW_DELIVERY_DB from .env anchors the log dir
@@ -4405,10 +4620,7 @@ def main(argv=None) -> int:
     comment_body = os.environ.get(
         "REVIEW_COMMENT_BODY", "Pascal at your service 🐶\n\n"
     )
-    worker = DeliveryWorker(
-        store,
-        app,
-        settings,
+    worker_kwargs = dict(
         budget_usd=budget_usd,
         max_completion_tokens=max_tokens,
         dry_run=dry_run,
@@ -4416,8 +4628,26 @@ def main(argv=None) -> int:
         comment_body=comment_body,
         retention_days=retention_days,
     )
+    if concurrency == 1:
+        worker = DeliveryWorker(store, app, settings, **worker_kwargs)
+        try:
+            run_worker_loop(worker, once=args.once, poll_seconds=args.poll_seconds)
+        except KeyboardInterrupt:
+            logger.info("delivery worker stopped")
+        return 0
+    workers = [
+        DeliveryWorker(
+            store,
+            app,
+            settings,
+            reconcile=(index == 0),
+            **worker_kwargs,
+        )
+        for index in range(concurrency)
+    ]
+    logger.info("delivery worker pool starting concurrency=%d", concurrency)
     try:
-        run_worker_loop(worker, once=args.once, poll_seconds=args.poll_seconds)
+        run_worker_pool(workers, once=args.once, poll_seconds=args.poll_seconds)
     except KeyboardInterrupt:
         logger.info("delivery worker stopped")
     return 0

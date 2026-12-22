@@ -408,9 +408,11 @@ class FakeRulesGitHub:
         self.listing = listing or []
         self.fail_paths = set(fail_paths)
         self.refs = []
+        self.paths = []
 
     def get_file_contents(self, repo, path, ref, installation_id):
         self.refs.append(ref)
+        self.paths.append(path)
         if path in self.fail_paths:
             raise RuntimeError("boom")
         return self.files.get(path)
@@ -1086,3 +1088,55 @@ def test_parse_rule_file_inline_paths_respect_quotes_with_commas_367():
     # Unterminated quote does not crash or drop the tail.
     rule = parse_rule_file("r.md", '---\npaths: ["a,b.py]\n---\nbody')
     assert rule.paths == ("a,b.py",)
+
+
+def test_fetch_repo_rules_stops_fetching_after_budget_exhausted_295():
+    """Regression #295: add(source, fetch(path)) evaluated fetch() before
+    add checked the budget, so once the 8000-char rule budget was spent
+    every remaining rule/auto file was still downloaded and discarded.
+    The budget must be checked before fetching (like contracts)."""
+    from engine.rules import AUTO_RULE_FILES, RULES_DIR
+
+    big = "x" * (MAX_RULES_TOTAL_CHARS + 5000)
+    github = FakeRulesGitHub(
+        files={
+            f"{RULES_DIR}/a.md": big,
+            f"{RULES_DIR}/b.md": "second rule",
+            f"{RULES_DIR}/c.md": "third rule",
+            "AGENTS.md": "agent rule",
+            "CLAUDE.md": "claude rule",
+            ".cursorrules": "cursor rule",
+        },
+        listing=["a.md", "b.md", "c.md"],
+    )
+    _config, rules, _contracts = fetch_repo_rules(
+        github, "owner/repo", BASE_SHA, 3, config=RepoConfig()
+    )
+    assert [r.source for r in rules] == [f"{RULES_DIR}/a.md"]
+    assert github.paths == [f"{RULES_DIR}/a.md"]
+    assert not any(auto in github.paths for auto in AUTO_RULE_FILES)
+
+
+def test_bracket_heavy_rule_glob_parses_in_linear_time_1364():
+    """Regression #1364: a bracket-heavy paths glob stalled
+    parse_rule_file super-quadratically (the suffix scan called
+    _class_start for every trailing "]"). A 1000-char glob now parses
+    in well under the old >8s."""
+    import time
+
+    from engine.rules import _glob_literal_runs, parse_rule_file
+
+    for depth in (100, 250, 500):
+        glob = "[" * depth + "]" * depth
+        # Semantics preserved: the leading `[` opens a complete class
+        # (scanning to the first `]`), so the prefix stops there, while
+        # the last `]]` are literals (no `[` can close at the very end).
+        prefix, suffix = _glob_literal_runs(glob)
+        assert prefix == ""  # starts with a class
+        assert suffix == "]" * (depth - 2)
+    started = time.perf_counter()
+    rule_text = "---\npaths: [" + "[" * 1000 + "]" * 1000 + "]\n---\nbody\n"
+    rule = parse_rule_file("s", rule_text)
+    elapsed = time.perf_counter() - started
+    assert rule.paths
+    assert elapsed < 1.0

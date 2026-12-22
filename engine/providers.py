@@ -77,6 +77,7 @@ API costs one timeout window, not one per candidate.
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import math
@@ -85,6 +86,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, Overflow, ROUND_CEILING
@@ -366,7 +368,33 @@ def read_bounded(
     chunks: list[bytes] = []
     total = 0
     while True:
-        chunk = response.read(65536)
+        try:
+            chunk = response.read(65536)
+        except http.client.IncompleteRead as exc:
+            # #1494: a chunked body missing only its terminating zero-
+            # length chunk makes http.client raise IncompleteRead with
+            # the fully decoded payload in .partial. Discarding it lost
+            # complete JSON (and wedged an ambiguous-fate batch claim).
+            # Keep the received bytes under the same cap/deadline.
+            # #2674: a Content-Length body cut short ALSO raises
+            # IncompleteRead, but .partial is then only a prefix of a
+            # truncated body; accepting it silently returned corrupted
+            # data to callers that do not json.loads the bytes. Only
+            # chunked responses are recoverable; re-raise otherwise.
+            if not getattr(response, "chunked", False):
+                raise
+            chunk = exc.partial or b""
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > cap:
+                raise ValueError(f"provider response exceeds {cap} byte cap")
+            chunks.append(chunk)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"provider response exceeded {timeout_s}s total read deadline"
+                )
+            break
         if not chunk:
             break
         total += len(chunk)
@@ -913,13 +941,19 @@ def estimate_prompt_tokens(messages: list[dict]) -> int:
 
 
 def _check_provider_sequence(value, name: str) -> None:
-    """Reject str/bytes where a sequence of provider slugs is
-    annotated (#865): iterating a string yields its characters,
-    silently degrading an allowlist into a char set (fail-open
-    pin) or a batch pin into single letters. Real sequences
-    (list/tuple/set) and None pass through untouched."""
-    if isinstance(value, (str, bytes)):
+    """Reject str/bytes, mappings, and non-iterables where a sequence of
+    provider slugs is annotated (#865, #2497): iterating a string yields
+    its characters, iterating a dict yields its keys, and a truthy
+    non-iterable crashes raw inside comprehensions. Real iterables
+    (list/tuple/set/generator) and None pass through untouched."""
+    if value is None:
+        return
+    if isinstance(value, (str, bytes, bytearray)):
         raise TypeError(f"{name} must be a sequence of provider slugs, not a string")
+    if isinstance(value, Mapping) or not isinstance(value, Iterable):
+        raise TypeError(
+            f"{name} must be a sequence of provider slugs, got {type(value).__name__}"
+        )
 
 
 def _endpoint_candidates(
@@ -1485,10 +1519,17 @@ def openrouter_inline_spend_facts(response: object, base_url: str) -> dict:
     facts: dict = {}
 
     usage = getattr(response, "usage", None)
-    raw_cost = getattr(usage, "cost", None) if usage is not None else None
-    if raw_cost is None and isinstance(usage, dict):
-        raw_cost = usage.get("cost")
-    if not isinstance(raw_cost, bool) and isinstance(raw_cost, (int, float, str)):
+
+    def _usage_field(name: str):
+        # #283: usage may be an object or a plain dict; read both.
+        if isinstance(usage, dict):
+            return usage.get(name)
+        return getattr(usage, name, None) if usage is not None else None
+
+    raw_cost = _usage_field("cost")
+    if not isinstance(raw_cost, bool) and isinstance(
+        raw_cost, (int, float, str, Decimal)
+    ):
         try:
             amount = Decimal(str(raw_cost))
         except (InvalidOperation, TypeError, ValueError):
@@ -1533,10 +1574,8 @@ def openrouter_inline_spend_facts(response: object, base_url: str) -> dict:
                 if selected is not None:
                     facts["selected_model"] = selected
 
-    prompt_tokens = getattr(usage, "prompt_tokens", None) if usage is not None else None
-    completion_tokens = (
-        getattr(usage, "completion_tokens", None) if usage is not None else None
-    )
+    prompt_tokens = _usage_field("prompt_tokens")
+    completion_tokens = _usage_field("completion_tokens")
     if isinstance(prompt_tokens, int) and not isinstance(prompt_tokens, bool):
         facts["inline_prompt_tokens"] = prompt_tokens
     if isinstance(completion_tokens, int) and not isinstance(completion_tokens, bool):
@@ -1584,6 +1623,7 @@ def get_generation_stats(
                 )
             time.sleep(delay)
             waited += delay
+        attempt_started = time.monotonic()
         try:
             request = urllib.request.Request(
                 f"{base_url.rstrip('/')}/generation?{query}",
@@ -1603,6 +1643,9 @@ def get_generation_stats(
             exc.close()
             if exc.code != 404:
                 raise
+            # Charge the request's own duration against wait_s (#222):
+            # a slow endpoint must not stretch the wait several-fold.
+            waited += max(0.0, time.monotonic() - attempt_started)
             last_404 = exc
             continue
         break

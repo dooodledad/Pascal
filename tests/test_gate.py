@@ -870,7 +870,9 @@ def test_filter_expert_agreement_drops_malformed_comments_at_one_expert():
 )
 def test_sort_key_never_raises_on_a_malformed_field(bad):
     key = _comment(**bad).sort_key()
-    assert len(key) == 4
+    # #1440: the key grew deterministic tiebreak fields beyond the
+    # documented 4-tuple prefix; the point here is purely no-raise.
+    assert isinstance(key, tuple) and len(key) >= 4
 
 
 def test_apply_gate_survives_a_malformed_comment():
@@ -1099,4 +1101,59 @@ def test_passes_gate_enforces_per_category_threshold_1428():
     assert (
         passes_gate(c, min_confidence=0.1, allow_nits=True, category_thresholds={})
         is True
+    )
+
+
+def test_dedupe_exact_tie_resolved_deterministically_1440():
+    """Regression #1440: sort_key stopped at (severity, confidence, path,
+    line), so distinct comments with equal keys let input order decide
+    the dedupe survivor. Tiebreaks must make the result order-independent."""
+    a = _c(
+        path="a.py",
+        line=32,
+        severity="blocker",
+        category="testing",
+        title="Bug X",
+        body="body-A",
+        confidence=1.0,
+    )
+    b = _c(
+        path="a.py",
+        line=32,
+        severity="blocker",
+        category="correctness",
+        title="",
+        body="body-B",
+        confidence=1.0,
+    )
+    assert a.sort_key() != b.sort_key()
+    assert dedupe([a, b]) == dedupe([b, a])
+    assert len(dedupe([a, b])) == 1
+
+
+def test_changed_right_lines_full_diff_headers_not_counted_1416():
+    """Regression #1416: feeding a full multi-file diff counted the next
+    file's `+++` header as an added line 0 after a +0,0 deletion hunk,
+    and let numbering carry across file boundaries. Headers outside a
+    hunk must never produce additions."""
+    diff = (
+        "diff --git a/gone.py b/gone.py\n"
+        "deleted file mode 100644\n"
+        "--- a/gone.py\n"
+        "+++ /dev/null\n"
+        "@@ -1,2 +0,0 @@\n"
+        "-x = 1\n"
+        "-y = 2\n"
+        "diff --git a/new.py b/new.py\n"
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        "+++ b/new.py\n"
+        "@@ -0,0 +1 @@\n"
+        "+z = 3\n"
+    )
+    assert changed_right_lines(diff) == {1}
+    # A deletion-only file followed by a header pair with no diff line.
+    assert (
+        changed_right_lines("@@ -1 +0,0 @@\n-a\n+++ b/other.py\n--- a/other.py\n")
+        == set()
     )

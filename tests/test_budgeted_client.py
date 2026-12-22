@@ -506,6 +506,43 @@ def test_budgeted_non_text_content_settles_at_bound_279(tmp_path, monkeypatch, b
     assert store.spend_state(job.job_id)["reserved_usd"] == "0"
 
 
+@pytest.mark.parametrize(
+    "usage",
+    [
+        {"cost": Decimal("0.0003"), "prompt_tokens": 10, "completion_tokens": 20},
+        types.SimpleNamespace(
+            cost=Decimal("0.0003"), prompt_tokens=10, completion_tokens=20
+        ),
+    ],
+    ids=["dict-usage", "object-decimal-cost"],
+)
+def test_budgeted_decimal_cost_and_dict_usage_attest_283(tmp_path, monkeypatch, usage):
+    """Regression #283: Decimal usage.cost and dict-shaped usage used to be
+    dropped by inline fact extraction, settling at the reservation bound with
+    an invalid attestation instead of the billed amount."""
+    response = _openrouter_inline_response()
+    response.usage = usage
+    store, job, budget, settings, sent = _openrouter_harness(
+        monkeypatch,
+        tmp_path,
+        generation_stats=_unavailable_generation_record,
+        response=response,
+    )
+
+    assert (
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], settings, "v5", budget=budget
+        )
+        == "[]"
+    )
+    attempt = store.spend_attempts(job.job_id)[-1]
+    assert attempt["state"] == "settled"
+    assert attempt["details"]["attestation_valid"] is True
+    assert Decimal(attempt["details"]["actual_cost_usd"]) == Decimal("0.0003")
+    assert attempt["details"]["prompt_tokens"] == 10
+    assert attempt["details"]["completion_tokens"] == 20
+
+
 def test_recovery_refuses_a_record_that_disagrees_with_the_journalled_response(
     tmp_path, monkeypatch
 ):
@@ -2019,7 +2056,10 @@ def test_budgeted_rate_limit_releases_the_reservation_402_retains_it(
 
     def respond_429(request):
         return httpx2.Response(
-            429, request=request, json={"error": {"message": "synthetic rate limit"}}
+            429,
+            request=request,
+            headers={"Retry-After": "60"},
+            json={"error": {"message": "synthetic rate limit"}},
         )
 
     default_client = openai.DefaultHttpxClient
@@ -2046,6 +2086,7 @@ def test_budgeted_rate_limit_releases_the_reservation_402_retains_it(
     assert exc_info.value.status_code == 429
     assert exc_info.value.recoverable is True
     assert exc_info.value.not_sent_proof is not None
+    assert exc_info.value.retry_after_s == 60.0
     assert "synthetic rate limit" not in str(exc_info.value)
 
     state = store.spend_state(job.job_id)
@@ -5230,6 +5271,114 @@ def test_cached_response_skip_continues_to_older_valid_answer():
     assert budget.cached_response() == "older-answer"
 
 
+def test_cached_response_continues_past_latest_invalid_settlement_687():
+    """Regression #687: the newest settled attempt was invalid (e.g. a
+    cost-disagree refusal from another request in the same job budget),
+    so cached_response raised before scanning an older valid attested
+    answer. It must continue past invalid settled attempts and return the
+    older valid answer (single-invalid still raises — covered above)."""
+    ledger = _TwoAttemptLedger(
+        [
+            {
+                "attempt_id": "old",
+                "reserved_usd": "0.001",
+                "actual_usd": "0.001",
+                "state": "settled",
+                "details": {
+                    "attestation_valid": True,
+                    "response_content": "ANSWER-A",
+                },
+            },
+            {
+                "attempt_id": "new",
+                "reserved_usd": "0.001",
+                "actual_usd": "0.001",
+                "state": "settled",
+                "details": {
+                    "attestation_valid": False,
+                    "response_content": "unattested",
+                },
+            },
+        ]
+    )
+    budget = ReviewBudget(ledger=ledger, job_id="job-1", max_completion_tokens=100)
+    assert budget.cached_response() == "ANSWER-A"
+
+
+def test_recovery_continues_past_latest_invalid_settlement_687(tmp_path, monkeypatch):
+    """Regression #687 end to end: an invalid newer settlement (even on a
+    route/model that no longer matches the configured routes) must not
+    block recovery of an older valid attested answer matching the
+    current request."""
+    monkeypatch.chdir(tmp_path)
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = store.enqueue_review(
+        delivery_id="delivery-1",
+        payload_sha256="a" * 64,
+        repo="owner/repo",
+        number=1,
+        head_sha="b" * 40,
+        installation_id=1,
+        prompt_version="v15",
+    )
+    store.set_review_budget(job.job_id, "0.01")
+    budget = ReviewBudget(ledger=store, job_id=job.job_id, max_completion_tokens=100)
+    messages = [{"role": "user", "content": "hi"}]
+    fingerprint = client_mod._budget_request_fingerprint(
+        "model-x", "v15", None, messages, "ProviderX", 100, "max_tokens", 0, "single"
+    )
+    assert store.reserve_attempt(
+        job.job_id, "old-valid", "0.001", request_fingerprint=fingerprint
+    )
+    store.settle_attempt(
+        job.job_id,
+        "old-valid",
+        "0.001",
+        details={
+            "request_fingerprint": fingerprint,
+            "requested_model": "model-x",
+            "requested_provider": "ProviderX",
+            "base_url": "https://openrouter.ai/api/v1",
+            "temperature": 0,
+            "completion_limit_parameter": "max_tokens",
+            "attestation_valid": True,
+            "response_content": "older valid answer",
+            "actual_cost_usd": "0.001",
+        },
+    )
+    assert store.reserve_attempt(
+        job.job_id, "new-invalid", "0.001", request_fingerprint="f" * 64
+    )
+    store.settle_attempt(
+        job.job_id,
+        "new-invalid",
+        "0.001",
+        details={
+            "request_fingerprint": "f" * 64,
+            "requested_model": "other-model",
+            "requested_provider": "OtherProvider",
+            "base_url": "https://other.example/v1",
+            "temperature": 0.7,
+            "completion_limit_parameter": "max_tokens",
+            "attestation_valid": False,
+            "response_content": "unattested",
+            "actual_cost_usd": "0.001",
+        },
+    )
+    routes = (
+        Route(
+            provider="openrouter",
+            base_url="https://openrouter.ai/api/v1",
+            api_key="key",
+            models=("model-x",),
+        ),
+    )
+    assert (
+        client_mod._recover_budgeted_response(budget, routes, messages, "v15", None)
+        == "older valid answer"
+    )
+
+
 def test_recovery_reuse_skips_superseded_settlement(tmp_path, monkeypatch):
     """Regression #1905: _recover_budgeted_response's reuse tail
     re-validates settled rows newest-first; a resurrection-
@@ -6441,6 +6590,74 @@ def test_budgeted_deterministic_not_sent_status_falls_through_without_retry(
     assert sleeps == []
 
 
+def test_budgeted_retry_honors_retry_after_on_unsettled_718(tmp_path, monkeypatch):
+    """Regression #718: the budgeted retry loop ignored Retry-After on
+    SpendAttemptUnsettled. It must sleep max(backoff, retry_after)."""
+    monkeypatch.chdir(tmp_path)
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = store.enqueue_review(
+        delivery_id="retry-after-718",
+        payload_sha256="a" * 64,
+        repo="owner/repo",
+        number=1,
+        head_sha="b" * 40,
+        installation_id=1,
+        prompt_version="v5",
+    )
+    store.set_review_budget(job.job_id, "0.01")
+    budget = ReviewBudget(ledger=store, job_id=job.job_id, max_completion_tokens=100)
+    route = Route(
+        provider="openrouter",
+        base_url="https://openrouter.ai/api/v1",
+        api_key="key",
+        models=("model-x",),
+    )
+    settings = Settings(
+        base_url=route.base_url,
+        api_key=route.api_key,
+        model=route.model,
+        min_confidence=0.5,
+        allow_nits=False,
+        routes=(route,),
+        max_blended_rate=10.0,
+    )
+    monkeypatch.setattr(
+        client_mod.providers,
+        "select_target",
+        lambda _base, models, *_a, **_kw: ("model-x", "ProviderX", 0.000001),
+    )
+    monkeypatch.setattr(
+        client_mod.providers, "provider_cost_bounds", lambda *a, **kw: _bound()
+    )
+    calls = {"n": 0}
+
+    def fake_budgeted_route(
+        route, messages, settings_, model, slug, prompt_version, budget_, route_index
+    ):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise SpendAttemptUnsettled(
+                "rate limited",
+                recoverable=True,
+                status_code=429,
+                not_sent_proof="RateLimitError status=429",
+                retry_after_s=60.0,
+            )
+        return "ok"
+
+    sleeps = []
+    monkeypatch.setattr(client_mod, "_call_budgeted_route", fake_budgeted_route)
+    monkeypatch.setattr(client_mod.time, "sleep", lambda s: sleeps.append(s))
+    assert (
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], settings, "v5", budget=budget
+        )
+        == "ok"
+    )
+    assert len(sleeps) == 1
+    assert sleeps[0] >= 60.0
+
+
 def test_budgeted_429_still_retries_same_route_before_falling_through(
     tmp_path, monkeypatch
 ):
@@ -6903,3 +7120,141 @@ def test_recovery_tolerates_non_dict_journalled_facts_1589(tmp_path, monkeypatch
     attempt = store.spend_attempts(job.job_id)[-1]
     assert attempt["state"] == "settled"
     assert Decimal(attempt["actual_usd"]) == Decimal("0.0003")
+
+
+def test_direct_openai_rate_cap_uses_high_context_tier_342():
+    """Regression #342: _resolve_target priced a direct route's blended
+    cap rate from the base prompt/completion rates, ignoring the
+    high-context tier that rates_for_prompt_tokens / maximum_charge
+    apply above 272k tokens. A large prompt whose conservative bound
+    crosses the threshold must report the tier blend ($0.475/Mtok for
+    gpt-6-luna, not $0.30) so REVIEW_MAX_BLENDED_RATE cannot be bypassed
+    for exactly the largest prompts."""
+    from engine import providers
+
+    route = Route(
+        provider="openai",
+        base_url="https://api.openai.com/v1",
+        api_key="k",
+        models=("gpt-6-luna",),
+    )
+    messages = [{"role": "user", "content": "x" * 300_000}]
+    bounds = providers.direct_cost_bounds(
+        "openai", "https://api.openai.com/v1", "gpt-6-luna", messages
+    )
+    assert bounds.max_prompt_tokens > bounds.high_context_threshold
+    model, slug, rate = client_mod._resolve_target(route, messages, budget=object())
+    assert (model, slug) == ("gpt-6-luna", "openai")
+    prompt_rate, completion_rate = bounds.rates_for_prompt_tokens(
+        bounds.max_prompt_tokens
+    )
+    assert rate == pytest.approx(float((prompt_rate + completion_rate) / 2))
+    assert rate > 3e-7  # base blend would have been exactly $0.30/Mtok
+
+    # Small prompts stay on the base rates (unchanged behavior).
+    small = [{"role": "user", "content": "hi"}]
+    small_bounds = providers.direct_cost_bounds(
+        "openai", "https://api.openai.com/v1", "gpt-6-luna", small
+    )
+    assert small_bounds.max_prompt_tokens <= small_bounds.high_context_threshold
+    _m, _s, small_rate = client_mod._resolve_target(route, small, budget=object())
+    assert small_rate == pytest.approx(3e-7)  # $0.30/Mtok base blend
+
+
+def test_review_budget_translates_store_unresolved_spend_attempt_1372(tmp_path):
+    """Regression #1372: the store's UnresolvedSpendAttempt escaped
+    reserve()/request_response() untranslated, so chat() fell back to
+    the next route and the worker misclassified it as a generic retry."""
+    from delivery.store import UnresolvedSpendAttempt
+
+    class _Ledger:
+        def __init__(self):
+            self.reserve_calls = 0
+
+        def reserve_attempt(self, *a, **k):
+            self.reserve_calls += 1
+            raise UnresolvedSpendAttempt(
+                "a possibly billed attempt must be settled before retry or fallback"
+            )
+
+        def request_response(self, job_id, fingerprint):
+            raise UnresolvedSpendAttempt(
+                "a possibly billed attempt must be settled before retry or fallback"
+            )
+
+    ledger = _Ledger()
+    budget = ReviewBudget(ledger=ledger, job_id="job-1", max_completion_tokens=100)
+    with pytest.raises(SpendAttemptUnsettled) as excinfo:
+        budget.reserve("a1", Decimal("0.01"))
+    assert excinfo.value.recoverable is False
+    with pytest.raises(SpendAttemptUnsettled) as excinfo:
+        budget.request_response("f" * 64)
+    assert excinfo.value.recoverable is False
+    assert ledger.reserve_calls == 1
+
+
+def test_chat_does_not_fall_back_on_store_unresolved_spend_attempt_1372(
+    tmp_path, monkeypatch
+):
+    """Regression #1372: from a two-route OpenRouter chain, a store
+    UnresolvedSpendAttempt from reserve must raise the typed
+    SpendAttemptUnsettled immediately with a single reserve call —
+    never "trying next route" and a second reserve."""
+    from delivery.store import UnresolvedSpendAttempt
+
+    monkeypatch.chdir(tmp_path)
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = store.enqueue_review(
+        delivery_id="delivery-1372",
+        payload_sha256="c" * 64,
+        repo="owner/repo",
+        number=1,
+        head_sha="d" * 40,
+        installation_id=1,
+        prompt_version="v5",
+    )
+    store.set_review_budget(job.job_id, "0.10")
+    reserve_calls = []
+    real_reserve = store.reserve_attempt
+
+    def reserve_raises(*args, **kwargs):
+        reserve_calls.append(args)
+        raise UnresolvedSpendAttempt(
+            "a possibly billed attempt must be settled before retry or fallback"
+        )
+
+    monkeypatch.setattr(store, "reserve_attempt", reserve_raises)
+    budget = ReviewBudget(ledger=store, job_id=job.job_id, max_completion_tokens=100)
+    route = Route(
+        provider="openrouter",
+        base_url="https://openrouter.ai/api/v1",
+        api_key="key",
+        models=("model-x",),
+        allowed_providers=("ProviderX",),
+    )
+    routes = (route, route)
+    settings = Settings(
+        base_url=route.base_url,
+        api_key="key",
+        model=route.model,
+        min_confidence=0.5,
+        allow_nits=False,
+        routes=routes,
+        max_blended_rate=10.0,
+    )
+    quote = _bound(served_model_names=("model-x-20260826",))
+    monkeypatch.setattr(client_mod.batch, "reconcile", lambda *a, **k: None)
+    monkeypatch.setattr(
+        client_mod.providers,
+        "select_target",
+        lambda *a, **kw: ("model-x", "ProviderX", 0.0000015),
+    )
+    monkeypatch.setattr(
+        client_mod.providers, "provider_cost_bounds", lambda *a, **kw: quote
+    )
+    messages = [{"role": "user", "content": "hi"}]
+    with pytest.raises(SpendAttemptUnsettled) as excinfo:
+        client_mod.chat(messages, settings, "v5", budget=budget)
+    assert excinfo.value.recoverable is False
+    assert len(reserve_calls) == 1
+    monkeypatch.setattr(store, "reserve_attempt", real_reserve)

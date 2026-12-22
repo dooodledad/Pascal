@@ -782,6 +782,69 @@ def test_build_payload_files_shapes_each_patch_and_context_once(monkeypatch):
     assert calls == {"compute_caps": 1, "truncate": 1, "cap_line_chars": 2}
 
 
+def test_followup_files_and_update_diff_share_one_line_budget_671():
+    """Regression #671: files and update_diff were each shaped under an
+    independent MAX_TOTAL_LINES cap, jointly admitting 2x the budget.
+    Both sides together must fit the single shared budget (patches and
+    source context), while a small update_diff must not starve files."""
+    files = [
+        {
+            "path": f"f{i}.py",
+            "patch": "\n".join(f"+line {j}" for j in range(300)),
+            "context": "\n".join(f"ctx {j}" for j in range(200)),
+        }
+        for i in range(10)
+    ]
+    update = [
+        {
+            "path": f"f{i}.py",
+            "patch": "\n".join(f"+upd {j}" for j in range(300)),
+            "context": "\n".join(f"uctx {j}" for j in range(200)),
+        }
+        for i in range(10)
+    ]
+    msgs = build_messages_v15("t", "b", files, update_diff=update)
+    payload = _payload(msgs[1]["content"])
+    diff_lines = sum(len(f["patch"].splitlines()) for f in payload["files"])
+    upd_lines = sum(len(f["patch"].splitlines()) for f in payload["update_diff"])
+    assert diff_lines + upd_lines <= MAX_TOTAL_LINES
+    assert diff_lines > 0 and upd_lines > 0
+    ctx_lines = sum(
+        len(f.get("source_context", "").splitlines()) for f in payload["files"]
+    ) + sum(
+        len(f.get("source_context", "").splitlines()) for f in payload["update_diff"]
+    )
+    assert ctx_lines <= MAX_CONTEXT_LINES
+    # Same shared cap holds through the other follow-up builders.
+    from engine.prompt import build_messages_checklist
+
+    for builder in (build_messages_v16, build_messages_checklist):
+        p = _payload(builder("t", "b", files, update_diff=update)[1]["content"])
+        total = sum(
+            len(f["patch"].splitlines())
+            for f in list(p["files"]) + list(p["update_diff"])
+        )
+        assert total <= MAX_TOTAL_LINES
+
+
+def test_followup_small_update_diff_keeps_primary_budget_671():
+    """Regression #671: sharing the budget must not starve the primary
+    diff when the incremental update_diff is tiny."""
+    files = [
+        {"path": f"f{i}.py", "patch": "\n".join(f"+line {j}" for j in range(300))}
+        for i in range(10)
+    ]
+    update = [{"path": "f0.py", "patch": "\n".join("+upd" for _ in range(5))}]
+    payload = _payload(
+        build_messages_v15("t", "b", files, update_diff=update)[1]["content"]
+    )
+    diff_lines = sum(len(f["patch"].splitlines()) for f in payload["files"])
+    upd_lines = sum(len(f["patch"].splitlines()) for f in payload["update_diff"])
+    assert upd_lines == 5
+    assert diff_lines > 1000
+    assert diff_lines + upd_lines <= MAX_TOTAL_LINES
+
+
 def test_v15_followup_summary_scoped_to_update_diff():
     """Regression #634: follow-up rounds summarize only the
     incremental diff since the last reviewed head, not the whole
@@ -1113,6 +1176,49 @@ def test_memory_payload_drops_negative_counts():
     assert _memory_payload([dict(good, positive=0, negative=0)])[0]["positive"] == 0
 
 
+def test_linked_and_memory_payload_drop_huge_digit_int_fields_300():
+    """Regression #300: linked-issue numbers and memory counts were only
+    range-checked with isinstance(int)/>0, so a >4300-digit int passed the
+    prompt boundary and crashed json.dumps with CPython's int-digit-limit
+    ValueError. Out-of-int64 ints are dropped like any malformed field."""
+    from engine.prompt import _linked_issues_payload, _memory_payload
+
+    huge = 10**5000
+    limit = 2**63 - 1
+    good_issue = {"number": 5, "title": "t", "body": "b"}
+    assert _linked_issues_payload([dict(good_issue, number=huge)]) == []
+    assert _linked_issues_payload([dict(good_issue, number=limit + 1)]) == []
+    assert _linked_issues_payload([dict(good_issue, number=limit)]) == [
+        {"number": limit, "title": "t", "body": "b"}
+    ]
+    good_mem = {
+        "signal": "confirmed-useful",
+        "path": "a.py",
+        "finding_title": "t",
+        "positive": 1,
+        "negative": 0,
+    }
+    for kw in (
+        {"positive": huge},
+        {"negative": huge},
+        {"positive": limit + 1},
+        {"negative": limit + 1},
+    ):
+        assert _memory_payload([dict(good_mem, **kw)]) == []
+    kept = _memory_payload([dict(good_mem, positive=limit, negative=limit)])
+    assert kept[0]["positive"] == limit and kept[0]["negative"] == limit
+    msgs = build_messages(
+        "t",
+        "b",
+        [{"path": "src/a.py", "patch": "+x"}],
+        linked_issues=[dict(good_issue, number=huge)],
+        memory=[dict(good_mem, positive=huge)],
+    )
+    payload = _payload(msgs[1]["content"])
+    assert "linked_issues" not in payload
+    assert "feedback_memory" not in payload
+
+
 def test_payload_helpers_reject_non_iterable_containers():
     """Regression #868: _linked_issues_payload, _memory_payload
     and _contracts_payload guarded only `if not x: return []`
@@ -1198,6 +1304,46 @@ def test_payload_canonical_path_malformed_filename_defers_to_path():
     f = {"path": "a.py", "filename": 123, "patch": "@@ -1 +1 @@\n+x"}
     out = build_payload_files([f])
     assert out[0]["path"] == file_path_key(f) == "a.py"
+
+
+def test_payload_drops_overlong_paths_and_bounds_path_chars_1661():
+    """Regression #1661: every file path was emitted verbatim with no
+    length cap, so long paths alone could dwarf the patch budget."""
+    at_cap = "a" * 497 + ".py"  # 500 bytes: kept
+    over_cap = "a" * 498 + ".py"  # 501 bytes: dropped
+    payload = build_payload_files(
+        [
+            {"path": "ok.py", "patch": "+x"},
+            {"path": at_cap, "patch": "+y"},
+            {"path": over_cap, "patch": "+z"},
+        ]
+    )
+    assert [f["path"] for f in payload] == ["ok.py", at_cap]
+    # Non-ASCII measured in UTF-8 bytes: 251 x 2-byte chars > 500.
+    cjk = "中" * 251
+    assert build_payload_files([{"path": cjk, "patch": "+x"}]) == []
+    # Aggregate cap: 1000 files x ~200-byte paths would be ~200KB of
+    # paths alone; the payload keeps only as many as fit the budget.
+    from engine.prompt import MAX_TOTAL_PATH_CHARS
+
+    files = [{"path": f"{'d' * 190}/{i:05d}.py", "patch": "+x"} for i in range(1000)]
+    payload = build_payload_files(files)
+    total_path_bytes = sum(len(f["path"].encode()) for f in payload)
+    assert total_path_bytes <= MAX_TOTAL_PATH_CHARS
+    assert 0 < len(payload) < 1000
+
+
+def test_payload_path_budget_skips_patchless_entries_2502():
+    """Regression #2502 finding: patchless entries must not consume the
+    aggregate path budget and starve later patched files."""
+    from engine.prompt import MAX_TOTAL_PATH_CHARS, build_payload_files
+
+    # 300 x 200-byte paths exactly exhaust the 60,000 budget on patchless
+    # entries, leaving no room for the patched file below.
+    patchless = [{"path": f"{'d' * 191}/{i:05d}.py", "patch": ""} for i in range(300)]
+    payload = build_payload_files(patchless + [{"path": "real.py", "patch": "+x"}])
+    assert [f["path"] for f in payload] == ["real.py"]
+    assert sum(len(f["path"].encode()) for f in payload) < MAX_TOTAL_PATH_CHARS
 
 
 def test_payload_pathless_patched_file_dropped():

@@ -1853,3 +1853,54 @@ def test_gitlab_client_validates_base_url_at_construction_309():
     client._opener = FakeOpener([("/user", record)])
     assert client._api_json("GET", "/user") == {"id": 1}
     assert seen == ["https://gitlab.example/api/v4/user"]
+
+
+def test_gitlab_mr_normalization_guards_wrong_typed_fields_310():
+    """Regression #310: _mr_to_pr passed a wrong-typed iid through as
+    number, non-str shas/ref through as-is, and coerced string draft
+    signals; get_issue passed a wrong-typed iid through too. Core
+    protocol fields must keep their declared types (or reject)."""
+    bad_mr = dict(MR)
+    bad_mr.update(
+        {
+            "iid": "7",
+            "draft": "false",
+            "target_branch": 999,
+            "diff_refs": {"head_sha": 12345, "base_sha": 678, "start_sha": "c" * 40},
+        }
+    )
+    client = _client([("/merge_requests/7", bad_mr)])
+    with pytest.raises(ValueError, match="invalid merge request record"):
+        client.get_pull_request("group/sub/proj", 7, 99)
+
+    coerced = dict(MR)
+    coerced.update(
+        {
+            "draft": "false",
+            "target_branch": 999,
+            "diff_refs": {
+                "head_sha": 12345,
+                "base_sha": 678,
+                "start_sha": "c" * 40,
+            },
+        }
+    )
+    client = _client([("/merge_requests/7", coerced)])
+    pr = client.get_pull_request("group/sub/proj", 7, 99)
+    assert pr["number"] == 7
+    assert pr["draft"] is False
+    assert pr["head"]["sha"] == ""
+    assert pr["base"] == {"sha": "", "ref": ""}
+
+    # Non-str sha fields fall back to a usable str when one exists.
+    fallback = dict(MR)
+    fallback.update({"sha": "d" * 40, "diff_refs": {"head_sha": 12345}})
+    client = _client([("/merge_requests/7", fallback)])
+    pr = client.get_pull_request("group/sub/proj", 7, 99)
+    assert pr["head"]["sha"] == "d" * 40
+    assert pr["base"]["sha"] == ""
+
+    bad_issue = {"iid": "3", "title": "Bug", "description": "d", "state": "opened"}
+    client = _client([("/issues/3", bad_issue)])
+    with pytest.raises(ValueError, match="invalid issue record"):
+        client.get_issue("g/p", 3, 1)

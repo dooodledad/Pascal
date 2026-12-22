@@ -681,6 +681,103 @@ def test_latest_review_comments_skips_dry_run_and_blocked(tmp_path):
     assert store.latest_review_comments("owner/repo", 17) == [{"body": "posted"}]
 
 
+def test_claim_next_uses_ordered_index_without_backlog_sort_773(tmp_path):
+    """Regression #773: the single OR query in claim_next temp-sorted the
+    entire queued backlog on every claim under BEGIN IMMEDIATE. The queued
+    candidate query must be an ordered index seek with no TEMP B-TREE."""
+    from delivery import store as store_module
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    conn = store._connect()
+    try:
+        for ignore_ramp in (True, False):
+            sql = store_module._claim_queued_sql(ignore_ramp)
+            params = () if ignore_ramp else (2000.0, "[]")
+            plan = " | ".join(
+                str(row[-1])
+                for row in conn.execute(f"EXPLAIN QUERY PLAN {sql}", params)
+            )
+            assert "TEMP B-TREE" not in plan, plan
+            assert "idx_review_jobs_queued_order" in plan, plan
+            expired_sql = store_module._claim_expired_sql(ignore_ramp)
+            expired_params = (1000.0,) if ignore_ramp else (1000.0, 2000.0, "[]")
+            expired_plan = " | ".join(
+                str(row[-1])
+                for row in conn.execute(
+                    f"EXPLAIN QUERY PLAN {expired_sql}", expired_params
+                )
+            )
+            # Don't pin one index name: with the new ordered index the
+            # planner may legitimately scan it in created_at order and stop
+            # at the first expired row (no temp B-tree) — assert the
+            # planner-independent property instead (#773 review).
+            assert (
+                "idx_review_jobs_claim" in expired_plan
+                or "idx_review_jobs_queued_order" in expired_plan
+            ), expired_plan
+        indexes = {
+            row[1]
+            for row in conn.execute(
+                "SELECT type, name FROM sqlite_master WHERE type = 'index'"
+            )
+        }
+        assert "idx_review_jobs_queued_order" in indexes
+    finally:
+        conn.close()
+
+
+def test_claim_next_picks_oldest_across_queued_and_expired_773(tmp_path):
+    """#773 guard: splitting the OR into two LIMIT 1 candidates must keep
+    exact oldest-by-(created_at, job_id) ordering across both branches."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    jobs = {}
+    for i, head in enumerate(("a" * 40, "b" * 40, "c" * 40), start=1):
+        job = store.enqueue_review(
+            delivery_id=f"order-{i}",
+            payload_sha256=f"{i}" * 64,
+            repo="owner/repo",
+            number=i,
+            head_sha=head,
+            installation_id=1,
+            prompt_version="v5",
+        )
+        jobs[head[0]] = job.job_id
+    conn = sqlite3.connect(store.path)
+    try:
+        # a=300 (newest), b=100 (oldest), c=200.
+        conn.execute(
+            "UPDATE review_jobs SET created_at = 300 WHERE job_id = ?",
+            (jobs["a"],),
+        )
+        conn.execute(
+            "UPDATE review_jobs SET created_at = 100 WHERE job_id = ?",
+            (jobs["b"],),
+        )
+        conn.execute(
+            "UPDATE review_jobs SET created_at = 200 WHERE job_id = ?",
+            (jobs["c"],),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    # All queued: oldest is b.
+    first = store.claim_next(worker_id="w1", now=1000.0, lease_seconds=10.0)
+    assert first is not None and first.job_id == jobs["b"]
+    # b's lease expired at 1010 (created 100) and is still older than
+    # queued c (200) and a (300): the expired branch must win.
+    second = store.claim_next(worker_id="w2", now=1020.0, lease_seconds=60.0)
+    assert second is not None and second.job_id == jobs["b"]
+    # b is now leased until 1080; next oldest is queued c.
+    third = store.claim_next(worker_id="w3", now=1030.0, lease_seconds=10.0)
+    assert third is not None and third.job_id == jobs["c"]
+    # c's lease expired at 1040 (created 200) but queued a (created 300)
+    # is newer, so expired c still wins.
+    fourth = store.claim_next(worker_id="w4", now=1040.0, lease_seconds=60.0)
+    assert fourth is not None and fourth.job_id == jobs["c"]
+    fifth = store.claim_next(worker_id="w5", now=1050.0, lease_seconds=60.0)
+    assert fifth is not None and fifth.job_id == jobs["a"]
+
+
 def test_pre_pass_mode_db_migrates_and_allows_two_pass_modes(tmp_path):
     """Regression #47: old 4-col TABLE unique must not survive migration."""
     path = tmp_path / "old.sqlite3"
@@ -2492,6 +2589,41 @@ def test_shared_cap_cannot_be_bound_after_review_spend_268(tmp_path):
     assert row == ("cap-1",)
 
 
+def test_command_and_feedback_timestamps_must_be_finite_258(tmp_path):
+    """Regression #258: NaN/inf/bool/non-numeric now values bound into
+    command/feedback timestamps (NaN as NULL) and caused double claims,
+    wedged polls, re-execution, or IntegrityError."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    cid = store.record_command(
+        repo="owner/repo",
+        number=17,
+        installation_id=3,
+        command="review",
+    )
+    bad_nows = [float("nan"), float("inf"), -float("inf"), True, "1000", 10**400]
+    for bad in bad_nows:
+        with pytest.raises(ValueError):
+            store.pending_commands(now=bad)
+        with pytest.raises(ValueError):
+            store.claim_command(cid, "tok", now=bad)
+        # Failed validation must not have claimed the command.
+        assert store.pending_commands(now=1000.0)[0]["command_id"] == cid
+        with pytest.raises(ValueError):
+            store.mark_command_processed(cid, claim_token="tok", now=bad)
+        with pytest.raises(ValueError):
+            store.record_feedback(
+                repo="owner/repo",
+                number=17,
+                comment_id=1,
+                sentiment="positive",
+                reaction_count=1,
+                now=bad,
+            )
+    assert store.claim_command(cid, "tok", now=1000.0) is True
+    assert store.mark_command_processed(cid, claim_token="tok", now=1001.0) is True
+    assert store.pending_commands(now=1002.0) == []
+
+
 def test_only_proven_unsent_attempt_can_release_reservation(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     job = _enqueue(store)
@@ -4259,6 +4391,26 @@ def test_claim_next_rejects_non_list_dead_lettered_up_front(tmp_path):
     assert [d.job_id for d in out] == [job.job_id]
 
 
+def test_spend_cap_state_validates_cap_id_like_siblings(tmp_path):
+    """Regression #677: spend_cap_state took any cap_id straight into
+    sqlite (or raised KeyError for non-str via #854), while its siblings
+    register_spend_cap/close_spend_cap validate first and raise ValueError.
+    Use the same non-empty-str/bounded validator so all three agree, while
+    a valid but unknown id still reports KeyError."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    for bad in (["x"], 10**30, None, "", "   ", "x" * 129):
+        with pytest.raises(ValueError, match="spend cap id"):
+            store.spend_cap_state(bad)
+        # Siblings must agree on EVERY rejected input, not just one:
+        # same bad set through register/close proves the parity claim.
+        with pytest.raises(ValueError, match="spend cap id"):
+            store.register_spend_cap(bad, "1")
+        with pytest.raises(ValueError, match="spend cap id"):
+            store.close_spend_cap(bad)
+    with pytest.raises(KeyError, match="unknown shared spend cap"):
+        store.spend_cap_state("missing-cap")
+
+
 def test_webhook_deliveries_received_at_index_covers_prune(tmp_path):
     """Regression #858: the retention sweep DELETE full-scanned
     webhook_deliveries (no received_at index existed; only the PK
@@ -4343,7 +4495,6 @@ def test_unbindable_identity_params_take_unknown_id_surface(tmp_path):
             lambda b=bad: store.block_review_result(b, "m854", "r"),
             lambda b=bad: store.mark_review_posted(b, "m854", 1),
             lambda b=bad: store.get_review_result(b),
-            lambda b=bad: store.spend_cap_state(b),
         ):
             with pytest.raises(KeyError):
                 fn()
@@ -4352,6 +4503,10 @@ def test_unbindable_identity_params_take_unknown_id_surface(tmp_path):
             store.reserve_attempt(bad, "att-854z", "0.10")
         with pytest.raises(ValueError):
             store.spend_state(bad)
+        # #677: spend_cap_state now uses the sibling cap-id validator
+        # (ValueError) instead of the #854 KeyError/raw binding surface.
+        with pytest.raises(ValueError):
+            store.spend_cap_state(bad)
     # None claim_token on mark_command_processed stays valid.
     assert store.mark_command_processed("cmd-x", claim_token=None) is False
 
@@ -4807,6 +4962,20 @@ def test_unhashable_enum_params_and_decimal_lease_take_value_error(tmp_path):
     # Valid control: a real int/float lease still renews (False: the job
     # was never claimed, so no live lease row matches).
     assert store.renew_lease(job.job_id, "tok", now=100.0, lease_seconds=60.0) is False
+
+
+def test_claim_next_rejects_bool_and_non_numeric_lease_seconds_640(tmp_path):
+    """Regression #640: bool lease_seconds passed the isfinite/<=0 guard
+    (math.isfinite(True) is True, True > 0), writing a 1-second lease —
+    claim_next must reject bool like renew_lease and the worker ctor do."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _enqueue(store, number=640, head_sha="d" * 40, delivery_id="delivery-640")
+    for bad in (True, False, "60", None):
+        with pytest.raises(ValueError):
+            store.claim_next(worker_id="w", now=1000.0, lease_seconds=bad)
+    claimed = store.claim_next(worker_id="w", now=1000.0, lease_seconds=60.0)
+    assert claimed is not None
+    assert claimed.lease_until == pytest.approx(1060.0)
 
 
 def test_renew_lease_after_lock_wait_refuses_expired_lease_794(tmp_path):
@@ -5301,6 +5470,24 @@ def test_memory_path_is_rejected_with_clear_value_error():
     contract; reject it explicitly instead of RuntimeError mid-init."""
     with pytest.raises(ValueError, match="in-memory"):
         DeliveryStore(":memory:")
+
+
+def test_blank_store_paths_are_rejected_with_value_error(tmp_path, monkeypatch):
+    """Regression #552: "" died as a raw sqlite OperationalError and "   "
+    silently created a space-named ledger in the cwd. Both must raise a
+    named ValueError before any filesystem access, and an existing
+    directory is rejected the same way."""
+    monkeypatch.chdir(tmp_path)
+    for blank in ("", "   ", "\t\n"):
+        with pytest.raises(ValueError, match="must be non-empty"):
+            DeliveryStore(blank)
+        with pytest.raises(ValueError, match="must be non-empty"):
+            DeliveryStore(blank, read_only=True)
+    assert list(tmp_path.iterdir()) == []
+    directory = tmp_path / "ledgerdir"
+    directory.mkdir()
+    with pytest.raises(ValueError, match="is a directory"):
+        DeliveryStore(directory)
 
 
 @pytest.mark.parametrize(
@@ -6635,6 +6822,46 @@ def test_reconcile_replay_with_pruned_job_row_does_not_crash(tmp_path):
     assert res.duplicate_delivery is True
 
 
+def test_fresh_store_schema_skips_2101_rebuild_2272(tmp_path, monkeypatch):
+    """Regression #2272: _SCHEMA still declared the old table-level
+    5-col UNIQUE and no partial head index, so every fresh DeliveryStore
+    init opened an extra connection and ran the #2101 table rebuild."""
+    statements = []
+    real_connect = sqlite3.connect
+
+    def tracing_connect(*args, **kwargs):
+        conn = real_connect(*args, **kwargs)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(_store_module.sqlite3, "connect", tracing_connect)
+    store = DeliveryStore(tmp_path / "fresh.sqlite3")
+    monkeypatch.setattr(_store_module.sqlite3, "connect", real_connect)
+    joined = "\n".join(statements).lower()
+    assert "review_jobs_spawn" not in joined
+    assert "review_jobs_new" not in joined
+    # The partial index still enforces delivery-row dedup while
+    # allowing a spawn row for the same head beside it.
+    _enqueue(store, delivery_id="d1", digest="a" * 64, head_sha="a" * 40)
+    conn = sqlite3.connect(tmp_path / "fresh.sqlite3")
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "INSERT INTO review_jobs (job_id, repo, number, head_sha, "
+            "installation_id, prompt_version, pass_mode, state, created_at, "
+            "updated_at) VALUES ('dupe', 'owner/repo', 17, ?, 3, 'v5', "
+            "'single', 'queued', 1, 1)",
+            ("a" * 40,),
+        )
+    conn.execute(
+        "INSERT INTO review_jobs (job_id, repo, number, head_sha, "
+        "installation_id, prompt_version, pass_mode, state, created_at, "
+        "updated_at, received_at) VALUES ('spawn', 'owner/repo', 17, ?, 3, "
+        "'v5', 'single', 'queued', 1, 1, 5.0)",
+        ("a" * 40,),
+    )
+    conn.close()
+
+
 def test_partial_head_index_survives_reinit_and_convergence(tmp_path):
     """#2101 (Pascal review): the partial per-head index is not a
     duplicate of itself — re-init keeps it, and convergence beside a
@@ -7071,16 +7298,59 @@ def test_review_metrics_tolerates_text_and_blob_created_at_1464(tmp_path):
     store.reserve_attempt(job.job_id, "a1", "1")
     store.settle_attempt(job.job_id, "a1", "0.20", details={})
     conn = sqlite3.connect(store.path)
-    for poison in ("abc", b"\x01\x02"):
-        conn.execute(
-            "UPDATE review_jobs SET created_at = ? WHERE job_id = ?",
-            (poison, job.job_id),
-        )
+    try:
+        for poison in ("abc", b"\x01\x02"):
+            conn.execute(
+                "UPDATE review_jobs SET created_at = ? WHERE job_id = ?",
+                (poison, job.job_id),
+            )
+            conn.commit()
+            metrics = store.review_metrics()
+            assert metrics["jobs_by_state"].get("queued") == 1
+            assert metrics["cost_usd_total"] == "0.20"
+            assert [d["day"] for d in metrics["daily"]] == ["unknown"]
+    finally:
+        conn.close()
+
+
+def test_review_metrics_skips_non_canonical_settled_money_spellings_1462(tmp_path):
+    """Regression #1462: review_metrics summed non-canonical money text
+    (1e2, +1.50, .5, 00.50, -0.00) as settled cost; only _money_text
+    output counts now."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    store.set_review_budget(job.job_id, "5")
+    store.reserve_attempt(job.job_id, "a1", "1")
+    store.settle_attempt(job.job_id, "a1", "0.20", details={})
+    conn = sqlite3.connect(store.path)
+    for bad in ("1e2", "1E+2", "+1.50", ".5", "5.", "00.50", "-0.00"):
+        conn.execute("UPDATE spend_attempts SET actual_usd = ?", (bad,))
         conn.commit()
         metrics = store.review_metrics()
-        assert metrics["jobs_by_state"].get("queued") == 1
-        assert metrics["cost_usd_total"] == "0.20"
-        assert [d["day"] for d in metrics["daily"]] == ["unknown"]
+        assert metrics["cost_usd_total"] == "0", (bad, metrics["cost_usd_total"])
+    # Canonical spelling still sums.
+    conn.execute("UPDATE spend_attempts SET actual_usd = '0.20'")
+    conn.commit()
+    assert store.review_metrics()["cost_usd_total"] == "0.20"
+    # Legitimate canonical zero-cost rows written as "0.00" (and
+    # trailing-zero "0.20") still count — exact-text equality is safe
+    # because _money_text is a pure format(value, "f") with no
+    # quantisation (Pascal #1462 review).
+    conn.execute("UPDATE spend_attempts SET actual_usd = '0.00'")
+    conn.commit()
+    assert store.review_metrics()["cost_usd_total"] == "0.00"
+    conn.execute("UPDATE spend_attempts SET actual_usd = '0.20'")
+    conn.commit()
+    assert store.review_metrics()["cost_usd_total"] == "0.20"
+    # Pascal review: a finite, unsigned sub-_MAX_SANE_STORED_USD amount with
+    # a huge negative exponent must be rejected BEFORE _money_text expands
+    # it into a gigabyte-scale fixed-point string (the call must return
+    # promptly and contribute nothing).
+    conn.execute("UPDATE spend_attempts SET actual_usd = '1e-999999999'")
+    conn.commit()
+    started = time.monotonic()
+    assert store.review_metrics()["cost_usd_total"] == "0"
+    assert time.monotonic() - started < 2.0
     conn.close()
 
 
@@ -7142,3 +7412,64 @@ def test_posted_readers_order_by_post_time_not_creation_time_400(tmp_path):
     assert store.previous_review_result(
         "owner/repo", 17, exclude_head_sha="c" * 40
     ) == {"head_sha": "b" * 40, "result": {"comments": [{"body": "from B"}]}}
+
+
+def test_connect_enables_full_synchronous_durability_1324(tmp_path):
+    """Regression #1324: writable connections left PRAGMA synchronous at
+    SQLite's WAL default NORMAL (1), which can lose the last committed
+    reservation/settlement/dedupe rows on OS/power loss. _connect() must
+    pin synchronous=FULL (2) on every writable connection, not only the
+    init connection."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    conn = store._connect()
+    try:
+        assert conn.execute("PRAGMA synchronous").fetchone()[0] == 2
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+        second = store._connect()
+        try:
+            assert second.execute("PRAGMA synchronous").fetchone()[0] == 2
+        finally:
+            second.close()
+    finally:
+        conn.close()
+
+
+def test_worker_heartbeat_heals_corrupt_text_and_inf_rows_2447(tmp_path):
+    """Regression #2447: MAX(last_seen, excluded.last_seen) kept a
+    corrupt TEXT (or +inf) row forever because TEXT sorts above REAL, so
+    fresh ticks never healed worker_liveness. Non-finite/non-numeric
+    stored values now lose to the fresh tick."""
+    import sqlite3
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    store.record_worker_heartbeat("w1", now=1000.0)
+    with sqlite3.connect(store.path) as conn:
+        conn.execute(
+            "UPDATE worker_heartbeats SET last_seen = 'abc' WHERE worker_id = 'w1'"
+        )
+        conn.commit()
+    store.record_worker_heartbeat("w1", now=2000.0)
+    live = store.worker_liveness(now=2001.0)
+    assert live["worker_last_seen_at"] == 2000.0
+    assert live["worker_alive"] is True
+    with sqlite3.connect(store.path) as conn:
+        conn.execute(
+            "UPDATE worker_heartbeats SET last_seen = ? WHERE worker_id = 'w1'",
+            (float("inf"),),
+        )
+        conn.commit()
+    store.record_worker_heartbeat("w1", now=2500.0)
+    assert store.worker_liveness(now=2501.0)["worker_last_seen_at"] == 2500.0
+    # -inf and an out-of-range huge integer are non-finite timestamps
+    # too and must also lose to the fresh tick (#2447 review).
+    for bad in (float("-inf"), 1e309):
+        with sqlite3.connect(store.path) as conn:
+            conn.execute(
+                "UPDATE worker_heartbeats SET last_seen = ? WHERE worker_id = 'w1'",
+                (bad,),
+            )
+            conn.commit()
+        store.record_worker_heartbeat("w1", now=3000.0)
+        live = store.worker_liveness(now=3001.0)
+        assert live["worker_last_seen_at"] == 3000.0, bad
+        assert live["worker_alive"] is True

@@ -16,7 +16,7 @@ import pytest
 from delivery.github import GitHubApp
 from delivery.store import DeliveryStore
 from delivery import worker as worker_module
-from delivery.worker import DeliveryWorker, run_worker_loop
+from delivery.worker import DeliveryWorker, run_worker_loop, run_worker_pool
 from engine.budget import RpcBudgetExceeded, SpendAttemptUnsettled
 from engine.providers import OverBudgetError
 from engine.config import Route, Settings
@@ -1544,6 +1544,61 @@ def test_deliver_gitlab_matches_own_note_and_ignores_foreign_author_274(
         assert len(created) == (0 if author == "pascal-bot" else 1)
 
 
+def test_deliver_non_list_reviews_is_retryable_not_duplicate_post_275(
+    tmp_path, monkeypatch
+):
+    """Regression #275: list_reviews returning a dict iterated its keys,
+    found no marker, and POSTed a duplicate; a non-list answer must take
+    the existing retryable preflight path instead."""
+
+    class DictReviewsGitHub(FakeGitHub):
+        def list_reviews(self, repo, number, installation_id):
+            return {"id": 999, "body": f"already posted\n\n{marker}"}
+
+        def create_review(self, *args, **kwargs):
+            self.create_count += 1
+            return 88
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    marker = f"<!-- pascal:{job.job_id} -->"
+    store.save_review_result(
+        job.job_id,
+        marker,
+        {
+            "repo": "owner/repo",
+            "number": 17,
+            "head_sha": "a" * 40,
+            "summary": "Finding",
+            "comments": [
+                {
+                    "path": "src/a.py",
+                    "line": 1,
+                    "side": "RIGHT",
+                    "body": "Breaks.",
+                }
+            ],
+            "rejected_comments": [],
+            "attestation": {"valid": True},
+        },
+        state="ready",
+    )
+    github = DictReviewsGitHub()
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+        lease_seconds=10,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "retry_later", result
+    assert github.create_count == 0
+    assert store.get_review_result(job.job_id)["state"] == "ready"
+
+
 @pytest.mark.parametrize(
     "forged",
     [
@@ -1763,6 +1818,73 @@ def test_worker_loop_accepts_poll_seconds_at_bounds(monkeypatch):
     with pytest.raises(KeyboardInterrupt):
         run_worker_loop(FakeWorker(), poll_seconds=3600)
     assert calls == [False]
+
+
+def test_worker_pool_runs_each_worker_concurrently_and_stops_on_interrupt():
+    """A pool runs one loop per worker concurrently: reviews must not
+    serialise behind a single claim/review/post tick."""
+    count = 4
+    barrier = threading.Barrier(count)
+    lock = threading.Lock()
+    peak = 0
+    active = 0
+
+    class FakeWorker:
+        def run_once(self, *, once=False):
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            try:
+                barrier.wait(timeout=5)
+            finally:
+                with lock:
+                    active -= 1
+            raise KeyboardInterrupt
+
+    run_worker_pool([FakeWorker() for _ in range(count)], poll_seconds=0.01)
+    assert peak == count
+
+
+def test_worker_pool_rejects_empty_worker_list():
+    with pytest.raises(ValueError, match="workers"):
+        run_worker_pool([])
+
+
+def test_worker_pool_propagates_worker_failure(monkeypatch):
+    class BoomWorker:
+        def run_once(self, *, once=False):
+            raise RuntimeError("boom")
+
+    class EmptyWorker:
+        def run_once(self, *, once=False):
+            return None
+
+    sleeps = []
+    monkeypatch.setattr("delivery.worker.time.sleep", sleeps.append)
+    with pytest.raises(RuntimeError, match="boom"):
+        run_worker_pool([BoomWorker(), EmptyWorker()], poll_seconds=5.0)
+
+
+def test_secondary_worker_skips_reconcile_sweep(tmp_path, monkeypatch):
+    """Only the primary pool worker runs the expensive open-PR sweep;
+    the other concurrent workers still claim and review jobs."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    github = ReconcilingGitHub([_open_pull(99, "c" * 40)])
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+        reconcile=False,
+    )
+    result = worker.run_once(worker_id="secondary", now=time.time())
+    assert result is not None
+    assert github.list_calls == []
 
 
 def test_worker_fetches_repo_context_when_flag_enabled(tmp_path, monkeypatch):
@@ -5196,6 +5318,31 @@ def test_worker_reaction_poll_skips_non_scalar_comment_fields(tmp_path, monkeypa
     assert rows == [(100, "negative", 1), (100, "positive", 2)]
 
 
+def test_poll_reaction_feedback_tolerates_nonlist_remote_275(tmp_path, monkeypatch):
+    """Regression #275: a protocol-violating client returning a non-list
+    from list_review_comments (None, int, dict) must not raise outside
+    the poll's best-effort guard and burn the job's attempts."""
+    for idx, remote in enumerate((None, 123, {"id": 1, "body": "x"})):
+        store = DeliveryStore(tmp_path / f"delivery-{idx}.sqlite3")
+        _seed_stored_review(store, [_STORED_FINDING])
+        _job(store)
+
+        class RemoteShapeGitHub(ConversationalGitHub):
+            def list_review_comments(self, repo, number, installation_id):
+                return remote
+
+        monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+        worker = DeliveryWorker(
+            store,
+            cast(GitHubApp, RemoteShapeGitHub()),
+            _settings(),
+            budget_usd="0.01",
+            max_completion_tokens=100,
+        )
+        result = worker.run_once(worker_id="test", now=time.time())
+        assert result is not None and result["status"] == "dry_run", remote
+
+
 def test_reactions_on_another_recent_pr_are_recorded(tmp_path, monkeypatch):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     other = store.enqueue_review(
@@ -5994,6 +6141,43 @@ def test_worker_finish_reports_lease_lost_to_stale_worker(tmp_path, monkeypatch)
     result = worker._resume(stale, prior, now=1002.0)
     assert result == {"job_id": job.job_id, "status": "lease_lost"}
     assert github.create_count == 0
+
+
+def test_finish_uses_finish_time_clock_not_claim_snapshot_187(tmp_path, monkeypatch):
+    """Regression #187: a production tick (now=None) whose lease expired
+    unrenewed before finish must not complete the job using the stale
+    claim-start timestamp. The finish check runs against the clock at
+    finish time, so the expired job is reported lease_lost and left for
+    reclaim instead of being marked complete with a rewound updated_at."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    clock = {"now": 1000.0}
+    monkeypatch.setattr("delivery.store.time.time", lambda: clock["now"])
+    monkeypatch.setattr("delivery.worker.time.time", lambda: clock["now"])
+    base_review = _fake_review(store)
+
+    def slow_review(pr, settings, *, budget):
+        clock["now"] = 1200.0  # lease_until was 1000 + 100; expired
+        return base_review(pr, settings, budget=budget)
+
+    monkeypatch.setattr("delivery.worker.review_pr", slow_review)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=True,
+        lease_seconds=100,
+    )
+    result = worker.run_once(worker_id="test")  # live clock tick (now=None)
+
+    assert result == {"job_id": job.job_id, "status": "lease_lost"}
+    with sqlite3.connect(tmp_path / "delivery.sqlite3") as conn:
+        row = conn.execute(
+            "SELECT state FROM review_jobs WHERE job_id = ?", (job.job_id,)
+        ).fetchone()
+    assert row == ("processing",)
 
 
 def test_worker_finish_helper_true_for_current_owner(tmp_path):
@@ -9714,6 +9898,68 @@ def test_main_explicit_argv_once_flag_reaches_loop(monkeypatch, tmp_path):
     assert seen == {"once": True, "poll_seconds": 7.0}
 
 
+def test_main_concurrency_env_builds_worker_pool(monkeypatch, tmp_path):
+    """REVIEW_WORKER_CONCURRENCY builds one independent worker per
+    concurrent review, with the reconcile sweep on the primary only."""
+    _main_env(monkeypatch, tmp_path, REVIEW_WORKER_CONCURRENCY="3")
+    seen = {}
+
+    def fake_pool(workers, *, once, poll_seconds):
+        workers = list(workers)
+        seen["workers"] = workers
+        seen["once"] = once
+        seen["poll_seconds"] = poll_seconds
+        seen["reconcile"] = [w.reconcile_enabled for w in workers]
+
+    monkeypatch.setattr(worker_module, "run_worker_pool", fake_pool)
+
+    class _StubApp:
+        def __init__(self, **kwargs):
+            pass
+
+    monkeypatch.setattr(worker_module, "GitHubApp", _StubApp)
+    assert worker_module.main() == 0
+    assert len(seen["workers"]) == 3
+    assert seen["reconcile"] == [True, False, False]
+    assert seen["once"] is False
+    assert seen["poll_seconds"] == 5.0
+
+
+def test_main_cli_concurrency_overrides_env(monkeypatch, tmp_path):
+    _main_env(monkeypatch, tmp_path, REVIEW_WORKER_CONCURRENCY="4")
+    seen = {}
+
+    def fake_pool(workers, *, once, poll_seconds):
+        seen["workers"] = list(workers)
+
+    monkeypatch.setattr(worker_module, "run_worker_pool", fake_pool)
+
+    class _StubApp:
+        def __init__(self, **kwargs):
+            pass
+
+    monkeypatch.setattr(worker_module, "GitHubApp", _StubApp)
+    assert worker_module.main(["--concurrency", "2"]) == 0
+    assert len(seen["workers"]) == 2
+
+
+@pytest.mark.parametrize("bad", ["0", "65", "-1", "abc", "1.5", "true", "9" * 5000])
+def test_main_bad_concurrency_exits_cleanly_before_creating_ledger(
+    monkeypatch, tmp_path, bad
+):
+    _main_env(monkeypatch, tmp_path, REVIEW_WORKER_CONCURRENCY=bad)
+    db_path = tmp_path / "delivery.sqlite3"
+    with pytest.raises(SystemExit, match="concurrency"):
+        worker_module.main()
+    assert not db_path.exists()
+
+
+def test_main_once_rejects_concurrency_above_one(monkeypatch, tmp_path):
+    _main_env(monkeypatch, tmp_path)
+    with pytest.raises(SystemExit, match="--once"):
+        worker_module.main(["--once", "--concurrency", "2"])
+
+
 def test_changed_symbols_splits_patch_on_lf_only():
     """#1901: a U+2028 inside an added def line must not split it into
     phantom lines that drop the symbol."""
@@ -9919,7 +10165,23 @@ def test_reconcile_examined_cap_bounds_heads_per_pass(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     store.known_repos = lambda: [("owner/a", 3), ("owner/b", 3)]
     cap = worker_module._RECONCILE_MAX_EXAMINED
-    pulls = [_open_pull(i, f"{i:040x}") for i in range(1, cap + 51)]
+    pulls = []
+    for number in range(1, cap + 51):
+        sha = f"{number:040x}"
+        pulls.append(_open_pull(number, sha))
+        # Already delivered (the steady state): these heads dedupe to
+        # no-ops, so they burn examined budget but no enqueue budget.
+        delivery_id = f"reconcile:owner/a#{number}:{sha}:{PROMPT_VERSION}"
+        store.enqueue_review(
+            delivery_id=delivery_id,
+            payload_sha256=hashlib.sha256(delivery_id.encode("utf-8")).hexdigest(),
+            repo="owner/a",
+            number=number,
+            head_sha=sha,
+            installation_id=3,
+            prompt_version=PROMPT_VERSION,
+            pass_mode="single",
+        )
     github = _ListFakeGitHub(
         {
             "owner/a": pulls,
@@ -9942,9 +10204,13 @@ def test_reconcile_examined_cap_bounds_heads_per_pass(tmp_path):
 
     worker._reconcile_candidate = counting_candidate
     worker._maybe_reconcile(time.time())
-    assert github.list_calls == [("owner/a", 3)]
-    # Exactly cap heads were considered, not all cap+50.
-    assert len(examined) == cap
+    # #2178 follow-up: the examined cap is per-repo, so owner/b is
+    # still listed and examined in the same pass even though owner/a
+    # filled its own slice. The bound still holds per repo: owner/a
+    # contributed exactly cap heads, not all cap+50.
+    assert github.list_calls == [("owner/a", 3), ("owner/b", 3)]
+    assert len([e for e in examined if e[0] == "owner/a"]) == cap
+    assert len(examined) == cap + 1
     assert worker._last_reconcile_at is not None
 
 
@@ -10422,9 +10688,16 @@ def test_pending_follow_up_survives_a_tick_that_claims_a_job(tmp_path):
     }
     worker._follow_up = [(follow, "leash")]
     worker.run_once(worker_id="test")
-    # The tick claimed `other`, so the mark was never delivered; it must
-    # still be queued for the next tick.
-    assert worker._follow_up == [(follow, "leash")]
+    # #2485: the tick claimed a job, and the pending mark is now retried
+    # on that same tick (not only on an unclaimed one): it was durably
+    # delivered and cleared, and the takeover row is queued for the next
+    # claim.
+    assert worker._follow_up == []
+    with sqlite3.connect(store.path) as conn:
+        rows = conn.execute(
+            "SELECT COUNT(*) FROM review_jobs WHERE repo = 'owner/repo' AND number = 17"
+        ).fetchone()
+    assert rows[0] == 2
 
 
 def test_reconcile_cursor_always_advances_for_any_carried_layout(tmp_path):
@@ -10776,3 +11049,279 @@ def test_reconcile_version_check_uses_configured_prompt_version_2462(tmp_path):
     )
     worker._maybe_reconcile(time.time())
     assert seen == ["v15"]
+
+
+def test_failed_follow_up_mark_retried_on_claimed_tick_2485(tmp_path):
+    """Regression #2485: a failed follow-up mark was only retried on an
+    unclaimed tick; while claim_next kept handing out other jobs (or
+    with once=True), the lapped head's takeover stayed stranded."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)  # PR #17 queued -> the tick claims this one
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=True,
+    )
+    follow = {
+        "repo": "owner/repo",
+        "number": 2,
+        "head_sha": "c" * 40,
+        "installation_id": 3,
+        "pass_mode": "single",
+        "allow_draft": False,
+        "first_seen": 1.0,
+        "nonce": "n",
+    }
+    worker._follow_up = [(follow, "leash")]
+    worker.run_once(worker_id="t", now=time.time(), once=True)
+    assert worker._follow_up == []
+    with sqlite3.connect(store.path) as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM review_jobs WHERE number = 2 AND head_sha = ?",
+            ("c" * 40,),
+        ).fetchone()
+    assert row[0] == 1
+
+
+def test_reconcile_examined_cap_resumes_open_pr_listing_2178(tmp_path):
+    """Regression #2178: the examined cap permanently cut off PRs past
+    the first 200 entries because each pass restarted the open-PR
+    listing at entry 0; a per-repo scan cursor must resume at entry 201."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    pulls = []
+    for number in range(1, 202):
+        sha = f"{number:040x}"
+        delivery_id = f"reconcile:owner/repo#{number}:{sha}:{PROMPT_VERSION}"
+        pulls.append(_open_pull(number, sha))
+        if number <= 200:
+            store.enqueue_review(
+                delivery_id=delivery_id,
+                payload_sha256=hashlib.sha256(delivery_id.encode("utf-8")).hexdigest(),
+                repo="owner/repo",
+                number=number,
+                head_sha=sha,
+                installation_id=3,
+                prompt_version=PROMPT_VERSION,
+                pass_mode="single",
+            )
+    github = ReconcilingGitHub(pulls)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    t0 = time.time()
+    worker._maybe_reconcile(t0)
+    with sqlite3.connect(store.path) as conn:
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM review_jobs WHERE number = 201"
+            ).fetchone()[0]
+            == 0
+        )
+    worker._maybe_reconcile(t0 + 1000.0)
+    with sqlite3.connect(store.path) as conn:
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM review_jobs WHERE number = 201"
+            ).fetchone()[0]
+            == 1
+        )
+
+
+def test_reconcile_examined_cap_does_not_skip_later_repos_2178(tmp_path):
+    """Regression #2178: a repo filling the examined cap must not cause
+    the sweep to skip the repos behind it every pass; resuming its
+    listing lets the next repo be reached on the following pass."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    store.known_repos = lambda: [("owner/a", 3), ("owner/b", 3)]
+    pulls = []
+    for number in range(1, 202):
+        sha = f"{number:040x}"
+        delivery_id = f"reconcile:owner/a#{number}:{sha}:{PROMPT_VERSION}"
+        pulls.append(_open_pull(number, sha))
+        if number <= 200:
+            store.enqueue_review(
+                delivery_id=delivery_id,
+                payload_sha256=hashlib.sha256(delivery_id.encode("utf-8")).hexdigest(),
+                repo="owner/a",
+                number=number,
+                head_sha=sha,
+                installation_id=3,
+                prompt_version=PROMPT_VERSION,
+                pass_mode="single",
+            )
+    github = _ListFakeGitHub(
+        {
+            "owner/a": pulls,
+            "owner/b": [_open_pull(999, "f" * 40)],
+        }
+    )
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    t0 = time.time()
+    worker._maybe_reconcile(t0)
+    # Per-repo examined cap: owner/b is reached in the SAME pass, not
+    # only after owner/a's listing resumes on a later pass.
+    assert github.list_calls == [("owner/a", 3), ("owner/b", 3)]
+    with sqlite3.connect(store.path) as conn:
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM review_jobs WHERE repo = 'owner/b' AND number = 999"
+            ).fetchone()[0]
+            == 1
+        )
+
+
+def test_reconcile_examined_cap_cursor_stays_absolute_with_offset_2178(tmp_path):
+    """Regression #2178: when the repo rotation offset is non-zero, the
+    truncated repo's cursor must be converted from rotated-list position
+    back to absolute coordinates, or the next pass skips repos."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    repos = [(f"owner/r{i:02d}", 3) for i in range(25)]
+    store.known_repos = lambda: repos
+    pulls_by_repo = {}
+    for i, (repo, _) in enumerate(repos):
+        number_of_pulls = 205 if i == 5 else 1
+        pulls = []
+        for number in range(1, number_of_pulls + 1):
+            sha = f"{number:040x}"
+            delivery_id = f"reconcile:{repo}#{number}:{sha}:{PROMPT_VERSION}"
+            pulls.append(_open_pull(number, sha))
+            if i == 5 and number <= 200:
+                store.enqueue_review(
+                    delivery_id=delivery_id,
+                    payload_sha256=hashlib.sha256(
+                        delivery_id.encode("utf-8")
+                    ).hexdigest(),
+                    repo=repo,
+                    number=number,
+                    head_sha=sha,
+                    installation_id=3,
+                    prompt_version=PROMPT_VERSION,
+                    pass_mode="single",
+                )
+        pulls_by_repo[repo] = pulls
+    github = _ListFakeGitHub(pulls_by_repo)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    worker._reconcile_cursor = 20
+    t0 = time.time()
+    worker._maybe_reconcile(t0)
+    # absolute index 5 (owner/r05), not rotated position 10
+    assert worker._reconcile_cursor == 5
+
+
+def test_reconcile_every_repo_swept_despite_busy_first_repo_2178(tmp_path):
+    """Regression #2178 (deployment shape): known_repos() is ordered
+    most-recently-active first, so the busiest repo (Pascal, >cap open
+    PRs) is first every pass. A single global examined budget was
+    burned by that repo every pass — and the per-repo pull cursor is
+    in-memory, lost on every worker restart — so later repos and the
+    busiest repo's own tail were never swept and a lost webhook
+    stranded their heads outside the queue. The examined cap is now
+    per-repo: every known repo is examined every pass, starting from
+    a fresh worker (empty cursor)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    store.known_repos = lambda: [("owner/busy", 3), ("owner/small", 3)]
+    cap = worker_module._RECONCILE_MAX_EXAMINED
+    pulls = []
+    for number in range(1, cap + 51):
+        sha = f"{number:040x}"
+        pulls.append(_open_pull(number, sha))
+        # Already delivered (the deployment steady state): Pascal's
+        # open heads all have jobs, so they dedupe to no-ops and burn
+        # examined budget only — the global enqueue cap never binds.
+        delivery_id = f"reconcile:owner/busy#{number}:{sha}:{PROMPT_VERSION}"
+        store.enqueue_review(
+            delivery_id=delivery_id,
+            payload_sha256=hashlib.sha256(delivery_id.encode("utf-8")).hexdigest(),
+            repo="owner/busy",
+            number=number,
+            head_sha=sha,
+            installation_id=3,
+            prompt_version=PROMPT_VERSION,
+            pass_mode="single",
+        )
+    github = _ListFakeGitHub(
+        {
+            "owner/busy": pulls,
+            "owner/small": [_open_pull(999, "f" * 40)],
+        }
+    )
+    # Fresh worker: empty in-memory pull cursor, as after a restart.
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    worker._maybe_reconcile(time.time())
+    assert github.list_calls == [("owner/busy", 3), ("owner/small", 3)]
+    with sqlite3.connect(store.path) as conn:
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM review_jobs WHERE repo = 'owner/small' AND number = 999"
+            ).fetchone()[0]
+            == 1
+        )
+
+
+def test_reconcile_examined_cap_cursor_survives_list_shift_2178(tmp_path):
+    """Regression #2178: the cursor is keyed by PR number, so closing a
+    PR below the cursor does not shift the resumed window past an
+    unexamined PR."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    pulls = []
+    for number in range(1, 202):
+        sha = f"{number:040x}"
+        delivery_id = f"reconcile:owner/repo#{number}:{sha}:{PROMPT_VERSION}"
+        pulls.append(_open_pull(number, sha))
+        if number <= 200:
+            store.enqueue_review(
+                delivery_id=delivery_id,
+                payload_sha256=hashlib.sha256(delivery_id.encode("utf-8")).hexdigest(),
+                repo="owner/repo",
+                number=number,
+                head_sha=sha,
+                installation_id=3,
+                prompt_version=PROMPT_VERSION,
+                pass_mode="single",
+            )
+    github = ReconcilingGitHub(pulls)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    t0 = time.time()
+    worker._maybe_reconcile(t0)
+    # PR #1 closes: the list now has 200 entries (#2..#201) and #201 must
+    # still be examined on the very next pass.
+    github._pulls = pulls[1:]
+    worker._maybe_reconcile(t0 + 1000.0)
+    with sqlite3.connect(store.path) as conn:
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM review_jobs WHERE number = 201"
+            ).fetchone()[0]
+            == 1
+        )

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import http.client
 import json
 import re
 import threading
@@ -85,7 +86,33 @@ def _read_bounded(
     chunks: list[bytes] = []
     total = 0
     while True:
-        chunk = response.read(65536)
+        try:
+            chunk = response.read(65536)
+        except http.client.IncompleteRead as exc:
+            # #1494: a chunked body missing only its terminating zero-
+            # length chunk makes http.client raise IncompleteRead with
+            # the fully decoded payload in .partial. Discarding it lost
+            # complete JSON (and wedged an ambiguous-fate batch claim).
+            # Keep the received bytes under the same cap/deadline.
+            # #2674: a Content-Length body cut short ALSO raises
+            # IncompleteRead, but .partial is then only a prefix of a
+            # truncated body; accepting it silently returned corrupted
+            # data to callers that do not json.loads the bytes. Only
+            # chunked responses are recoverable; re-raise otherwise.
+            if not getattr(response, "chunked", False):
+                raise
+            chunk = exc.partial or b""
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > cap:
+                raise ValueError(f"API response exceeds {cap} byte cap")
+            chunks.append(chunk)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"API response exceeded {timeout_s}s total read deadline"
+                )
+            break
         if not chunk:
             break
         total += len(chunk)
@@ -642,24 +669,32 @@ class GitHubApp:
             for f in result:
                 patch = f.get("patch")
                 projected = self._project_file(f, patch)
-                if not isinstance(patch, str) or not patch.strip():
 
-                    def _count(key, _f=f):
-                        # #1575: absent counts mean a legitimately
-                        # patchless entry (binary/rename/mode-only);
-                        # a present but malformed count (float/str/
-                        # bool/negative) must fail closed as counted.
-                        if key not in _f:
-                            return 0
-                        v = _f.get(key)
-                        if isinstance(v, int) and not isinstance(v, bool) and v == 0:
-                            return 0
-                        return 1
+                def _count(key, _f=f):
+                    # #1575: absent counts mean a legitimately
+                    # patchless entry (binary/rename/mode-only);
+                    # a present but malformed count (float/str/
+                    # bool/negative) must fail closed as counted.
+                    if key not in _f:
+                        return 0
+                    v = _f.get(key)
+                    if isinstance(v, int) and not isinstance(v, bool) and v == 0:
+                        return 0
+                    return 1
 
-                    if _count("additions") + _count(
-                        "deletions"
-                    ) > 0 and not path_skipped(f, skip_globs):
-                        projected["patch_omitted"] = True
+                counted = _count("additions") + _count("deletions") > 0 and (
+                    not path_skipped(f, skip_globs)
+                )
+                # #1359: a counted change with a non-str/empty filename
+                # used to pass through raw, project to "", and silently
+                # vanish from the review. Fail closed like a withheld
+                # patch (the worker blocks naming <unknown path>).
+                filename_invalid = not isinstance(f.get("filename"), str) or not f.get(
+                    "filename"
+                )
+                patch_missing = not isinstance(patch, str) or not patch.strip()
+                if counted and (patch_missing or filename_invalid):
+                    projected["patch_omitted"] = True
                 files.append(projected)
             if len(result) < 100:
                 break
@@ -933,6 +968,11 @@ class GitHubApp:
         """
         if not isinstance(query, str) or not query.strip():
             raise ValueError("search query is required")
+        # #306: validate the repo like every sibling method before the
+        # repo: qualifier is interpolated — an unvalidated string could
+        # inject extra search qualifiers (e.g. "user:org") or silently
+        # search the wrong repo ("None", non-owner/name strings).
+        self._repo_path(repo)
         search_query = f"{query.strip()} repo:{repo}"
         # text_matches fragments are only returned with this media type.
         result = self._api_json(

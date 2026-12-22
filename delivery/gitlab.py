@@ -51,6 +51,14 @@ _SHA_RE = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})")
 _PROJECT_PART_RE = re.compile(r"[A-Za-z0-9_.-]+")
 
 
+def _first_str(*values: object) -> str:
+    """First non-empty str among `values`, else "" (#310)."""
+    for value in values:
+        if isinstance(value, str) and value:
+            return value
+    return ""
+
+
 class GitLabClient:
     """GitLab REST client satisfying the DeliveryClient protocol."""
 
@@ -190,18 +198,28 @@ class GitLabClient:
         diff_refs = mr.get("diff_refs") if isinstance(mr.get("diff_refs"), dict) else {}
         labels = mr.get("labels") if isinstance(mr.get("labels"), list) else []
         state = mr.get("state") if isinstance(mr.get("state"), str) else ""
+        # #310: keep the protocol field types. A wrong-typed iid (str,
+        # bool, float, non-positive) is an invalid record rather than a
+        # silently wrong `number`, and non-str shas/ref normalize to ""
+        # instead of leaking ints/lists into the worker's strict
+        # equality checks (which would false-block the job).
+        iid = mr.get("iid")
+        if isinstance(iid, bool) or not isinstance(iid, int) or iid <= 0:
+            raise ValueError("GitLab returned an invalid merge request record")
         return {
-            "number": mr.get("iid"),
+            "number": iid,
             "title": mr.get("title") if isinstance(mr.get("title"), str) else "",
             "body": mr.get("description")
             if isinstance(mr.get("description"), str)
             else "",
             "state": {"opened": "open"}.get(state, state),
             "draft": mr.get("draft") is True or mr.get("work_in_progress") is True,
-            "head": {"sha": diff_refs.get("head_sha") or mr.get("sha") or ""},
+            "head": {
+                "sha": _first_str(diff_refs.get("head_sha"), mr.get("sha")),
+            },
             "base": {
-                "sha": diff_refs.get("base_sha") or "",
-                "ref": mr.get("target_branch") or "",
+                "sha": _first_str(diff_refs.get("base_sha")),
+                "ref": _first_str(mr.get("target_branch")),
             },
             "labels": [{"name": label} for label in labels if isinstance(label, str)],
         }
@@ -466,8 +484,11 @@ class GitLabClient:
         )
         if not isinstance(result, dict):
             raise ValueError("GitLab returned an invalid issue record")
+        iid = result.get("iid")
+        if isinstance(iid, bool) or not isinstance(iid, int) or iid <= 0:
+            raise ValueError("GitLab returned an invalid issue record")
         return {
-            "number": result.get("iid"),
+            "number": iid,
             "title": result.get("title")
             if isinstance(result.get("title"), str)
             else "",

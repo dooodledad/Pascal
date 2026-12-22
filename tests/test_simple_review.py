@@ -401,3 +401,33 @@ def test_load_pr_jsonl_still_reads_first_record_after_pretty_fix_467(tmp_path):
     # rejects it rather than silently skipping to a later record.
     with pytest.raises(json.JSONDecodeError):
         simple_review._load_pr(pr_file)
+
+
+def test_main_unicode_output_under_ascii_stdout_1487(tmp_path, monkeypatch):
+    """Regression #1487: valid Unicode output crashed print under an ascii
+    stdout locale; the entry point now reconfigures stdout to utf-8."""
+    import io
+
+    from engine.schema import Comment
+
+    pr_file = tmp_path / "pr.jsonl"
+    pr_file.write_text('{"title": "t", "files": []}\n')
+    comment = Comment(
+        path="a.py",
+        line=1,
+        severity="minor",
+        category="correctness",
+        title="café",
+        body="b",
+        confidence=0.5,
+    )
+    monkeypatch.setattr(simple_review, "review_pr", lambda pr, settings: [comment])
+    monkeypatch.setattr(
+        review_cli.Settings, "from_env", staticmethod(lambda **kw: object())
+    )
+    buf = io.BytesIO()
+    fake = io.TextIOWrapper(buf, encoding="ascii", errors="strict")
+    monkeypatch.setattr(sys, "stdout", fake)
+    assert simple_review.main([str(pr_file)]) == 0
+    fake.flush()
+    assert "café" in buf.getvalue().decode("utf-8")

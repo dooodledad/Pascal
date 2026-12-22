@@ -111,9 +111,15 @@ KNOWN_PROMPT_VERSIONS = frozenset(
 
 
 def _env_float(name: str, default: float) -> float:
-    """Float env var with the variable NAMED in the error (#93)."""
+    """Float env var with the variable NAMED in the error (#93).
+
+    A blank-but-set value (``REVIEW_TIMEOUT_S=``) is treated as unset and
+    falls back to the default (#576), matching every other knob
+    (string knobs use ``or``, booleans/containers treat blank as unset).
+    Non-blank garbage still raises the named ValueError.
+    """
     raw = os.environ.get(name)
-    if raw is None:
+    if raw is None or not raw.strip():
         return default
     try:
         return float(raw)
@@ -263,6 +269,29 @@ def _env_switch(name: str, default: bool) -> bool:
     if raw is None or not raw.strip():
         return default
     return raw.strip().lower() not in _LOCAL_FALLBACK_DISABLED
+
+
+_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+_FALSE_VALUES = frozenset({"0", "false", "no", "off"})
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    """Strict boolean env var with the variable NAMED in the error (#288).
+
+    Whitespace-padded values (' true') used to compare unequal and silently
+    disable features, and typos/unrecognised spellings were silently False.
+    Strip and accept the common true/false spellings; anything else raises
+    a named ValueError so misconfiguration fails loudly at startup.
+    """
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    value = raw.strip().lower()
+    if value in _TRUE_VALUES:
+        return True
+    if value in _FALSE_VALUES:
+        return False
+    raise ValueError(f"{name} must be a boolean (true/false), got {raw!r}")
 
 
 def _env_positive_int(name: str, default: int) -> int:
@@ -511,14 +540,15 @@ def _resolve_routes(
 
     if base_url:
         _validate_base_url(base_url, "REVIEW_BASE_URL")
-        # Explicit single-route override; the key may come from REVIEW_API_KEY
-        # or fall back to the per-route env var already resolved.
+        # Explicit single-route override. The key comes from REVIEW_API_KEY
+        # or from a keyed route serving this exact endpoint; never from a
+        # different route (#174) — presenting NVIDIA/OpenRouter/first-keyed
+        # credentials to an operator-typed host leaks the key on a typo or
+        # hostile URL.
         key = (api_key or "").strip()
-        if not key and keyed:
-            match = next((r for r in keyed if r.base_url == base_url), None)
-            key = match.api_key if match else keyed[0].api_key
         if not key:
-            key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+            match = next((r for r in keyed if r.base_url == base_url), None)
+            key = match.api_key if match else ""
         # #728: never return an explicit route with an empty key — the
         # client substitutes "missing-key" and sends a doomed
         # unauthenticated RPC, surfacing a provider 401 instead of a
@@ -1033,7 +1063,7 @@ class Settings:
             allow_nits=(
                 allow_nits
                 if allow_nits is not None
-                else os.environ.get("REVIEW_ALLOW_NITS", "false").lower() == "true"
+                else _env_bool("REVIEW_ALLOW_NITS", False)
             ),
             reasoning=(
                 reasoning.strip()
@@ -1058,9 +1088,8 @@ class Settings:
                 if batch_wait_s is not None
                 else _env_float("REVIEW_BATCH_WAIT_S", 1800.0)
             ),
-            repo_context=os.environ.get("REVIEW_REPO_CONTEXT", "false").lower()
-            == "true",
-            verify=os.environ.get("REVIEW_VERIFY", "false").lower() == "true",
+            repo_context=_env_bool("REVIEW_REPO_CONTEXT", False),
+            verify=_env_bool("REVIEW_VERIFY", False),
             verify_exec_cmd=(
                 os.environ.get("REVIEW_VERIFY_EXEC_CMD", "").strip() or None
             ),

@@ -873,6 +873,74 @@ def test_read_bounded_boundary():
     assert providers.read_bounded(_Chunky(b""), cap=cap) == b""
 
 
+def test_read_bounded_keeps_parseable_partial_on_incomplete_chunked_read():
+    """Regression #1494: a chunked body missing only its terminal chunk
+    raised IncompleteRead from response.read() and discarded the complete
+    JSON payload in .partial. Keep it (still capped) so callers parse it."""
+    import http.client as _hc
+
+    class _PartialReader:
+        chunked = True
+
+        def __init__(self, chunks, partial, cap=None):
+            self._chunks = list(chunks)
+            self._partial = partial
+
+        def read(self, size=-1):
+            if self._chunks:
+                return self._chunks.pop(0)
+            raise _hc.IncompleteRead(self._partial)
+
+    payload = b'{"ok": true, "value": 1}'
+    # Payload arrives entirely in the .partial (one read raised).
+    assert providers.read_bounded(_PartialReader([], payload), cap=1000) == payload
+    # Earlier chunks plus the partial are combined.
+    assert (
+        providers.read_bounded(_PartialReader([b'{"ok":'], b" true}"), cap=1000)
+        == b'{"ok": true}'
+    )
+    # An empty partial still ends the read as b"".
+    assert providers.read_bounded(_PartialReader([], b""), cap=1000) == b""
+    # The cap still applies to the partial.
+    with pytest.raises(ValueError, match="exceeds 10 byte cap"):
+        providers.read_bounded(_PartialReader([], b"x" * 11), cap=10)
+    # A partial with nothing beyond an early EOF still returns what arrived.
+    assert providers.read_bounded(_PartialReader([b"a", b"b"], b"c"), cap=4) == b"abc"
+
+
+def test_read_bounded_reraise_incomplete_read_on_content_length_truncation():
+    """Regression #2674: a non-chunked (Content-Length) body cut short
+    also raises IncompleteRead, but its .partial is only a prefix of a
+    truncated body — not recoverable decoded payload. It must surface as
+    an error rather than being returned as a successful short read. A
+    real-like response without .chunked (or chunked=False) must raise."""
+    import http.client as _hc
+
+    class _CutShort:
+        chunked = False
+
+        def __init__(self, partial):
+            self._partial = partial
+            self._raised = False
+
+        def read(self, size=-1):
+            if not self._raised:
+                self._raised = True
+                raise _hc.IncompleteRead(self._partial, 1000)
+            return b""
+
+    with pytest.raises(_hc.IncompleteRead):
+        providers.read_bounded(_CutShort(b'{"ok": true}'), cap=1000)
+
+    # No chunked attribute at all is treated as non-chunked too.
+    class _Bare:
+        def read(self, size=-1):
+            raise _hc.IncompleteRead(b"prefix", 1000)
+
+    with pytest.raises(_hc.IncompleteRead):
+        providers.read_bounded(_Bare(), cap=1000)
+
+
 def test_read_bounded_slow_drip_times_out():
     """#547: a body dripping 1 byte per 0.05s must trip the total
     deadline (TimeoutError) instead of outliving the per-recv
@@ -1614,6 +1682,44 @@ def test_generation_stats_closes_http_error_body_789(monkeypatch):
         assert excinfo.value.code == code
         assert excinfo.value.headers["X-Probe"] == "1"
         assert fp.closed
+
+
+def test_generation_stats_charges_request_time_against_wait_s_222(monkeypatch):
+    """Regression #222: wait_s only charged the sleep schedule, so a slow
+    endpoint answering 404 (up to 30s per request) could stretch a 62s
+    wait to ~236s. Each attempt's duration must count against wait_s."""
+    attempts = []
+    clock = [0.0]
+
+    class SlowFakeOpener:
+        def open(self, request, timeout):
+            attempts.append(request)
+            clock[0] += 29.0  # slow 404 endpoint
+            raise urllib.error.HTTPError(
+                url=request.full_url,
+                code=404,
+                msg="not found",
+                hdrs=email.message.Message(),
+                fp=None,
+            )
+
+    monkeypatch.setattr(
+        providers.urllib.request, "build_opener", lambda *_: SlowFakeOpener()
+    )
+    monkeypatch.setattr(providers.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        providers.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s)
+    )
+
+    with pytest.raises(urllib.error.HTTPError):
+        providers.get_generation_stats(
+            "https://openrouter.ai/api/v1", "secret-test", "gen-abc", wait_s=62.0
+        )
+
+    # Attempt 1: 0-29s, sleep 2 -> 31, attempt 2: 31-60s. The 4s sleep would
+    # take spent time to 64 > 62, so polling stops after two attempts.
+    assert len(attempts) == 2
+    assert clock[0] <= 62.0
 
 
 def test_fetch_endpoints_does_not_forward_credentials_on_redirect():
@@ -2801,3 +2907,75 @@ def test_is_openrouter_rejects_non_official_url_components_1408(base_url, expect
     """Regression #1408: port, userinfo, query and fragment conjuncts
     must be pinned; dropping them accepted non-official URLs as official."""
     assert providers.is_openrouter(base_url) is expected
+
+
+def test_inline_spend_facts_accepts_decimal_cost_and_dict_usage_283():
+    """Regression #283: inline spend facts dropped Decimal usage.cost and
+    read token fields via getattr only (missing dict-shaped usage), which
+    overstated spend and falsely refused valid reviews."""
+    import types as _types
+    from decimal import Decimal
+
+    response = _types.SimpleNamespace(
+        usage=_types.SimpleNamespace(
+            cost=Decimal("0.01"), prompt_tokens=5, completion_tokens=6
+        ),
+        provider="ProviderX",
+        openrouter_metadata=None,
+    )
+    facts = providers.openrouter_inline_spend_facts(
+        response, "https://openrouter.ai/api/v1"
+    )
+    assert facts["total_cost"] == Decimal("0.01")
+    assert facts["inline_prompt_tokens"] == 5
+    assert facts["inline_completion_tokens"] == 6
+
+    response = _types.SimpleNamespace(
+        usage={"cost": 0.01, "prompt_tokens": 7, "completion_tokens": 8},
+        provider="ProviderX",
+        openrouter_metadata=None,
+    )
+    facts = providers.openrouter_inline_spend_facts(
+        response, "https://openrouter.ai/api/v1"
+    )
+    assert facts["total_cost"] == Decimal("0.01")
+    assert facts["inline_prompt_tokens"] == 7
+    assert facts["inline_completion_tokens"] == 8
+
+
+def test_inline_spend_facts_still_rejects_bad_costs_283():
+    import types as _types
+    from decimal import Decimal
+
+    for bad in (True, Decimal("-0.01"), Decimal("NaN"), Decimal("Infinity")):
+        response = _types.SimpleNamespace(
+            usage={"cost": bad, "prompt_tokens": 1, "completion_tokens": 2},
+            provider="ProviderX",
+            openrouter_metadata=None,
+        )
+        facts = providers.openrouter_inline_spend_facts(
+            response, "https://openrouter.ai/api/v1"
+        )
+        assert "total_cost" not in facts, bad
+
+
+@pytest.mark.parametrize("bad", [123, True, {"Provider": 1}, object()])
+def test_check_provider_sequence_rejects_non_iterable_and_mapping_2497(bad):
+    """Regression #2497: non-iterables and dicts passed as allowed_providers
+    must raise the named TypeError instead of crashing raw or treating
+    dict keys as an allowlist."""
+    with pytest.raises(
+        TypeError, match=r"allowed_providers must be a sequence of provider slugs"
+    ):
+        providers._endpoint_candidates([], None, bad)
+
+    with pytest.raises(
+        TypeError, match=r"allowed_providers must be a sequence of provider slugs"
+    ):
+        providers.provider_cost_bounds(
+            "https://openrouter.ai/api/v1",
+            "m/x",
+            "Pinned",
+            "k",
+            allowed_providers=bad,
+        )

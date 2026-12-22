@@ -644,6 +644,22 @@ def test_batch_poll_sleep_is_capped_to_remaining_wait_242(tmp_path, monkeypatch)
     assert len(polls) == 1  # no extra poll after the budget expired
 
 
+def test_wait_s_must_be_finite_and_non_negative_284(tmp_path, monkeypatch):
+    """Regression #284: wait_s=NaN/inf never expired the poll deadline
+    and a negative value was accepted; validate at call() entry before
+    any claim/HTTP work."""
+    monkeypatch.chdir(tmp_path)
+    fake = _install(monkeypatch, [])
+    for bad in (float("nan"), float("inf"), -float("inf"), -1, -0.5):
+        with pytest.raises(ValueError):
+            batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=bad)
+    for bad in ("30", True, None):
+        with pytest.raises(TypeError):
+            batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=bad)
+    assert fake.calls == []
+    assert not (tmp_path / "data" / "batch").exists()
+
+
 def test_deadline_expiry_keeps_claim(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     _install(monkeypatch, [_submitted("b-3"), _open()])
@@ -792,6 +808,53 @@ def test_purged_results_keep_claim(tmp_path, monkeypatch):
     assert (tmp_path / "data" / "batch" / f"{KEY}.json").exists()
 
 
+def test_purged_results_tombstone_claim_and_never_repoll_179(tmp_path, monkeypatch):
+    """Regression #179: a 410-purged claim is tombstoned in place (dead:
+    true, file kept so it is never resubmitted) and neither call() nor
+    reconcile() polls it again — no unbounded repeated GETs."""
+    monkeypatch.chdir(tmp_path)
+    fake = _install(
+        monkeypatch, [_submitted("b-179"), (410, {"error": {"message": "gone"}})]
+    )
+    with pytest.raises(batch.BatchError, match="410"):
+        batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
+    p = tmp_path / "data" / "batch" / f"{KEY}.json"
+    assert p.exists()
+    tomb = json.loads(p.read_text())
+    assert tomb["dead"] is True and tomb["batch_id"] == "b-179"
+    assert len(fake.calls) == 2
+
+    # A later call refuses from the tombstone without any HTTP poll.
+    with pytest.raises(batch.BatchError, match="410"):
+        batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=0)
+    assert len(fake.calls) == 2
+
+    # Reconcile likewise skips the dead claim with no GET.
+    assert batch.reconcile(OR, "k") == []
+    assert len(fake.calls) == 2
+
+
+def test_reconcile_tombstones_410_claim_so_next_pass_skips_it_179(
+    tmp_path, monkeypatch
+):
+    """Regression #179: reconcile's 410 arm tombstones the claim; a second
+    reconcile makes no HTTP call at all."""
+    monkeypatch.chdir(tmp_path)
+    key = "e" * 40
+    _claim_file(tmp_path, key, "b-dead")
+    fake = _install(monkeypatch, [(410, {"error": {"message": "gone"}})])
+    assert batch.reconcile(OR, "k") == []
+    assert len(fake.calls) == 1
+    p = tmp_path / "data" / "batch" / f"{key}.json"
+    assert p.exists()
+    tomb = json.loads(p.read_text())
+    assert tomb["dead"] is True and tomb["batch_id"] == "b-dead"
+
+    # No script left: any extra poll raises AssertionError inside the fake.
+    assert batch.reconcile(OR, "k") == []
+    assert len(fake.calls) == 1
+
+
 def test_reconcile_files_clears_and_leaves_open(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     key_a, key_b, key_c, key_d = "a" * 40, "b" * 40, "c" * 40, "d" * 40
@@ -816,6 +879,57 @@ def test_reconcile_files_clears_and_leaves_open(tmp_path, monkeypatch):
     p = tmp_path / "data" / "batch" / f"{key_d}.json"
     assert p.exists() and json.loads(p.read_text())["batch_id"] is None
     assert len(fake.calls) == 3  # unresolved claim: no GET
+
+
+def test_deeply_nested_claim_does_not_break_reconcile_688(tmp_path, monkeypatch):
+    """Regression #688: json.loads of a deeply nested claim raises
+    RecursionError, which reconcile only caught as ValueError — one poison
+    file aborted every pass before later claims could be filed."""
+    monkeypatch.chdir(tmp_path)
+    d = tmp_path / "data" / "batch"
+    d.mkdir(parents=True, exist_ok=True)
+    # Sorted first: with the bug it aborts before zzz is reached.
+    (d / "aaa.json").write_text("[" * 5000 + "]" * 5000)
+    _claim_file(tmp_path, KEY, "b-zzz")
+    fake = _install(monkeypatch, [_completed(KEY, "answer-zzz")])
+    assert batch.reconcile(OR, "k") == [KEY]
+    assert cache.read(KEY) == "answer-zzz"
+    assert len(fake.calls) == 1
+
+
+def test_deeply_nested_claim_does_not_escape_batch_call_688(tmp_path, monkeypatch):
+    """Regression #688: a deeply nested claim made _read_claim raise
+    RecursionError out of batch.call() instead of treating the claim as
+    unreadable. The unreadable file still blocks a new claim (the O_EXCL
+    invariant), so call() must stand down with the documented BatchError,
+    never a raw RecursionError, and never submit."""
+    monkeypatch.chdir(tmp_path)
+    path = batch._claim_path(KEY)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("[" * 5000 + "]" * 5000)
+    fake = _install(monkeypatch, [])
+    assert batch._read_claim(KEY) is None
+    with pytest.raises(batch.BatchError):
+        batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
+    assert fake.calls == []
+
+
+def test_non_dict_claim_json_is_unreadable_688(tmp_path, monkeypatch):
+    """Regression #688 residual: a claim file holding valid JSON that is
+    not an object (a deep array a newer CPython parses instead of raising
+    RecursionError, or any list/string/number) must read as unreadable so
+    call() stands down with BatchError instead of AttributeError."""
+    monkeypatch.chdir(tmp_path)
+    path = batch._claim_path(KEY)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    for body in ("[]", "[1, 2]", '"x"', "3"):
+        path.write_text(body)
+        assert batch._read_claim(KEY) is None, body
+    fake = _install(monkeypatch, [])
+    path.write_text('["not", "an", "object"]')
+    with pytest.raises(batch.BatchError):
+        batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
+    assert fake.calls == []
 
 
 def test_reconcile_ignores_tmp_orphans(tmp_path, monkeypatch):

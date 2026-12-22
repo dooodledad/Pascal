@@ -217,6 +217,65 @@ def effective_webhook_port() -> int:
     return _env_port()
 
 
+_ENV_TMP_ORPHAN_AGE_S = 3600.0
+_ENV_TMP_SUFFIX_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789_"
+
+
+def _is_env_tmp_orphan_name(name: str) -> bool:
+    """True iff `name` matches a temp file _set_env_model can leave.
+
+    mkstemp(prefix=".env.", suffix=".tmp") emits `.env.<8 random>.tmp`
+    (#788); only that exact shape is swept, never operator files like
+    `.env.backup.tmp`.
+    """
+    if not (name.startswith(".env.") and name.endswith(".tmp")):
+        return False
+    middle = name[len(".env.") : -len(".tmp")]
+    return len(middle) == 8 and all(c in _ENV_TMP_SUFFIX_CHARS for c in middle)
+
+
+def _sweep_env_tmp_orphans(
+    env_path: str | Path = ".env",
+    *,
+    now: float | None = None,
+    max_age_s: float = _ENV_TMP_ORPHAN_AGE_S,
+) -> None:
+    """Remove aged ``.env.<random>.tmp`` orphans left by a crash (#788).
+
+    _set_env_model unlinks its temp file on exceptions, but kill -9 or
+    power loss between mkstemp and replace leaves it behind forever.
+    Only writer-shaped names older than a grace cutoff are removed, so
+    a concurrent dashboard save's in-flight temp file is safe. Best-effort:
+    an unreadable directory must never block server startup.
+    """
+    path = Path(env_path)
+    directories = {path.parent}
+    try:
+        if path.is_symlink():
+            # A symlinked .env is replaced at its resolved target (#2176),
+            # so its temp file lives in the target's directory.
+            directories.add(path.resolve().parent)
+    except OSError:
+        pass
+    cutoff = (time.time() if now is None else now) - max_age_s
+    for directory in directories:
+        try:
+            with os.scandir(directory) as scanner:
+                for entry in scanner:
+                    if not _is_env_tmp_orphan_name(entry.name):
+                        continue
+                    try:
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        if entry.stat(follow_symlinks=False).st_mtime >= cutoff:
+                            continue
+                        os.unlink(entry.path)
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+
+
 def _set_env_model(env_path: str | Path, model: str) -> None:
     """Persist REVIEW_MODEL=<model> in the .env file (backup selection, #76).
 
@@ -781,33 +840,41 @@ def create_server(
             except (UnicodeEncodeError, TypeError):
                 return False
 
+        def _healthz_payload(self) -> dict:
+            """The /healthz body shared by GET and HEAD.
+
+            #674: the unauthenticated probe used by Docker
+            HEALTHCHECK/entrypoint/monitors must expose worker liveness
+            so a dead worker is visible outside the secret-protected
+            /api/status payload. A ledger read failure must not drop
+            the health response.
+            """
+            try:
+                liveness = store.worker_liveness()
+            except Exception:
+                logger.exception("/healthz liveness read failed")
+                liveness = {
+                    "worker_alive": False,
+                    "worker_last_seen_at": None,
+                    "worker_last_seen_age_s": None,
+                }
+            return {"status": "ok", **liveness}
+
         def do_HEAD(self) -> None:
             # #418: external HEAD health monitors must see 200 for
-            # /healthz; headers only, same Content-Length as GET.
+            # /healthz; headers only, and the advertised Content-Length
+            # must be the one GET answers with (#2856: HEAD used to
+            # advertise the pre-liveness body length).
             parsed = urlparse(self.path)
             if parsed.path == "/healthz":
-                self._send(200, {"status": "ok"}, head_only=True)
+                self._send(200, self._healthz_payload(), head_only=True)
             else:
                 self._send(404, {"status": "not_found"}, head_only=True)
 
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
             if parsed.path == "/healthz":
-                # #674: the unauthenticated probe used by Docker
-                # HEALTHCHECK/entrypoint/monitors must expose worker
-                # liveness so a dead worker is visible outside the
-                # secret-protected /api/status payload. A ledger read
-                # failure must not drop the health response.
-                try:
-                    liveness = store.worker_liveness()
-                except Exception:
-                    logger.exception("/healthz liveness read failed")
-                    liveness = {
-                        "worker_alive": False,
-                        "worker_last_seen_at": None,
-                        "worker_last_seen_age_s": None,
-                    }
-                self._send(200, {"status": "ok", **liveness})
+                self._send(200, self._healthz_payload())
             elif parsed.path == "/":
                 self._send_html(200, DASHBOARD_HTML)
             elif parsed.path in ("/api/status", "/api/history"):
@@ -876,7 +943,14 @@ def create_server(
                 # nesting — both must answer 400, not drop the socket.
                 self._send(400, {"status": "invalid_json"})
                 return
-            model = payload.get("model") if isinstance(payload, dict) else None
+            if not isinstance(payload, dict):
+                # A valid-JSON non-object body (e.g. a deep array the C
+                # decoder accepted under a raised recursion limit) is
+                # malformed input for this route, not an unknown model
+                # (#1289).
+                self._send(400, {"status": "invalid_json"})
+                return
+            model = payload.get("model")
             if settings is None:
                 self._send(503, {"status": "settings_unavailable"})
                 return
@@ -1037,6 +1111,8 @@ def main(argv=None) -> int:
     parser.parse_args([] if argv is None else argv)
     load_dotenv()
     configure_logging(log_to=log_file("server"))
+    # #788: reclaim temp files left by a crash mid-.env rewrite.
+    _sweep_env_tmp_orphans()
     secret = (os.environ.get("GITHUB_WEBHOOK_SECRET") or "").strip()
     if not secret:
         raise SystemExit("GITHUB_WEBHOOK_SECRET is required")
@@ -1044,6 +1120,10 @@ def main(argv=None) -> int:
     try:
         port = _env_port()
     except ValueError as exc:
+        # #1310: keep _env_port's accurate out-of-range message instead
+        # of overwriting every ValueError with the integer text.
+        if "must be in 1..65535" in str(exc):
+            raise SystemExit(str(exc)) from exc
         raise SystemExit("GITHUB_WEBHOOK_PORT must be an integer") from exc
     platform = os.environ.get("PASCAL_PLATFORM", "github").lower()
     if platform not in ("github", "gitlab"):

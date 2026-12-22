@@ -518,6 +518,42 @@ def test_server_bounds_active_handler_threads(monkeypatch):
         second_peer.close()
 
 
+def test_process_request_releases_slot_on_spawn_failure_785(monkeypatch):
+    """Regression #785: when thread.start() raises synchronously (e.g.
+    can't start new thread under load), process_request must release the
+    acquired request slot and forget the thread; otherwise 32 such
+    failures leak every slot and the webhook is silently wedged.
+    Mutation-verified: deleting the release() makes the slot check fail."""
+    monkeypatch.setattr(server_module, "_MAX_ACTIVE_REQUESTS", 1, raising=False)
+    server = server_module._DeliveryHTTPServer(
+        ("127.0.0.1", 0), server_module.BaseHTTPRequestHandler
+    )
+    first, first_peer = socket.socketpair()
+    real_start = threading.Thread.start
+
+    def boom(self):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading.Thread, "start", boom)
+    try:
+        try:
+            server.process_request(first, ("local", 1))
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("expected the spawn RuntimeError to propagate")
+        # The slot is back: it can be acquired again, and no stale
+        # thread stays tracked for drain_handlers.
+        assert server._request_slots.acquire(blocking=False)
+        server._request_slots.release()
+        assert server._handler_threads == set()
+    finally:
+        monkeypatch.setattr(threading.Thread, "start", real_start)
+        first_peer.close()
+        first.close()
+        server.server_close()
+
+
 def test_shutdown_drains_inflight_handler_bounded(monkeypatch):
     """Regression #1665: daemon_threads=True keeps stdlib block_on_close
     from tracking handlers, so server_close() returned while a handler
@@ -726,6 +762,62 @@ def test_status_surfaces_worker_liveness(tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_sweep_env_tmp_orphans_removes_only_aged_env_temps_788(tmp_path):
+    """Regression #788: a crash between mkstemp and replace in
+    _set_env_model leaves .env.<random>.tmp behind forever. The server
+    startup sweep removes aged env-writer temps while keeping fresh
+    (possibly in-flight) temps and unrelated files."""
+    import time
+
+    env_path = tmp_path / ".env"
+    env_path.write_text("REVIEW_MODEL=m\n")
+    aged = tmp_path / ".env.abc12345.tmp"
+    aged.write_text("old")
+    fresh = tmp_path / ".env.def67890.tmp"
+    fresh.write_text("fresh")
+    unrelated = tmp_path / ".env.backup.tmp"
+    unrelated.write_text("keep")
+    other = tmp_path / ".other.abc12345.tmp"
+    other.write_text("keep")
+
+    now = time.time()
+    for path, mtime in (
+        (aged, now - 7200),
+        (fresh, now),
+        (unrelated, now - 7200),
+        (other, now - 7200),
+    ):
+        os.utime(path, (mtime, mtime))
+
+    server_module._sweep_env_tmp_orphans(env_path, now=now)
+
+    assert not aged.exists()
+    assert fresh.exists() and unrelated.exists() and other.exists()
+    assert env_path.exists()
+
+
+def test_main_sweeps_env_tmp_orphans_on_startup_788(tmp_path, monkeypatch):
+    """Regression #788: main() must run the .env temp-orphan sweep
+    before serving (after logging is configured)."""
+    import pytest
+
+    monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", "test-secret-for-main")
+    monkeypatch.setenv("GITHUB_WEBHOOK_PORT", "65342")
+    monkeypatch.setenv("REVIEW_DELIVERY_DB", str(tmp_path / "delivery.sqlite3"))
+    calls = []
+    monkeypatch.setattr(
+        server_module, "_sweep_env_tmp_orphans", lambda *a, **k: calls.append(1)
+    )
+
+    def stop(**kwargs):
+        raise OSError(98, "Address already in use")
+
+    monkeypatch.setattr(server_module, "create_server", stop)
+    with pytest.raises(SystemExit):
+        server_module.main()
+    assert calls == [1]
 
 
 def test_set_env_model_strips_bom_and_rewrites_first_line(tmp_path, monkeypatch):
@@ -1940,11 +2032,20 @@ def test_head_healthz_returns_200_headers_without_body(tmp_path):
         assert resp.status == 200
         assert body == b""
         assert resp.getheader("Content-Type") == "application/json"
-        assert int(resp.getheader("Content-Length")) == len(b'{"status":"ok"}')
+        head_length = int(resp.getheader("Content-Length"))
         assert resp.getheader("X-Content-Type-Options") == "nosniff"
 
         get_resp, get_body = _get(server, "/healthz")
-        assert get_resp.status == 200 and json.loads(get_body) == {"status": "ok"}
+        assert get_resp.status == 200
+        # #674: the probe body carries worker liveness next to the ok.
+        assert json.loads(get_body) == {
+            "status": "ok",
+            "worker_alive": False,
+            "worker_last_seen_at": None,
+            "worker_last_seen_age_s": None,
+        }
+        # #2856: HEAD advertises the byte length GET answers with.
+        assert head_length == len(get_body)
 
         conn = _hc.HTTPConnection("127.0.0.1", server.server_port)
         conn.request("HEAD", "/no-such-path")
@@ -1954,3 +2055,28 @@ def test_head_healthz_returns_200_headers_without_body(tmp_path):
         assert other.status == 404 and other_body == b""
     finally:
         server.server_close()
+
+
+def test_main_out_of_range_port_keeps_accurate_message_1310(tmp_path, monkeypatch):
+    """Regression #1310: GITHUB_WEBHOOK_PORT=70000 exited with 'must be
+    an integer', discarding _env_port's 'must be in 1..65535, got 70000'.
+    Non-integers keep the integer message."""
+    import pytest
+
+    import delivery.server as server_module
+
+    monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", "test-secret-for-main")
+    monkeypatch.setenv("REVIEW_DELIVERY_DB", str(tmp_path / "delivery.sqlite3"))
+    monkeypatch.setattr(server_module, "load_dotenv", lambda: None)
+    monkeypatch.setattr(server_module, "configure_logging", lambda log_to=None: None)
+
+    monkeypatch.setenv("GITHUB_WEBHOOK_PORT", "70000")
+    with pytest.raises(SystemExit) as excinfo:
+        server_module.main()
+    message = str(excinfo.value)
+    assert "1..65535" in message and "70000" in message, message
+
+    monkeypatch.setenv("GITHUB_WEBHOOK_PORT", "not-a-port")
+    with pytest.raises(SystemExit) as excinfo:
+        server_module.main()
+    assert str(excinfo.value) == "GITHUB_WEBHOOK_PORT must be an integer"

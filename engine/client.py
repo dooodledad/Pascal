@@ -86,10 +86,13 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import random
 import time
 import uuid
+from datetime import timezone
 from decimal import Decimal, InvalidOperation, ROUND_DOWN
+from email.utils import parsedate_to_datetime
 
 from . import batch, cache, providers
 from .budget import ReviewBudget, SpendAttemptUnsettled, SpendBreachError
@@ -237,7 +240,13 @@ def _resolve_target(
             bounds = providers.direct_cost_bounds(
                 route.provider, route.base_url, route.model, messages
             )
-            rate = float((bounds.prompt_rate + bounds.completion_rate) / 2)
+            # #342: price the cap rate at the request's conservative
+            # prompt bound so the high-context tier multipliers apply to
+            # the blended-rate cap just like they do to maximum_charge.
+            prompt_rate, completion_rate = bounds.rates_for_prompt_tokens(
+                bounds.max_prompt_tokens
+            )
+            rate = float((prompt_rate + completion_rate) / 2)
             return route.model, route.provider, rate
         models = [m for m in route.models if not m.endswith(":batch")]
         if not models:
@@ -325,6 +334,81 @@ def _pin_slug(
         return ""
     only = (pin.get("provider") or {}).get("only") or []
     return only[0] if only else ""
+
+
+# #718: bounded provider Retry-After hint (seconds) honored by both
+# engine retry loops — long enough for a real rate-limit window,
+# bounded so a corrupt header cannot wedge a review.
+_MAX_RETRY_AFTER_S = 120.0
+
+
+def _retry_after_seconds(error, *, now: float | None = None) -> float | None:
+    """Parse a provider Retry-After/X-RateLimit-Reset hint (#718).
+
+    Supports delta-seconds and HTTP-date Retry-After from either the
+    exception's own headers or its response's headers (OpenAI SDK
+    errors carry ``response.headers``). Returns seconds clamped to
+    [0, _MAX_RETRY_AFTER_S], or None when absent/unparseable.
+    """
+    # Check BOTH the exception's own headers and its response's headers
+    # (#718 review): an error object can expose a non-None but empty/partial
+    # ``headers`` mapping while the hint lives on ``error.response.headers``.
+    candidates = []
+    own = getattr(error, "headers", None)
+    if own is not None:
+        candidates.append(own)
+    response = getattr(error, "response", None)
+    resp_headers = getattr(response, "headers", None)
+    if resp_headers is not None and resp_headers is not own:
+        candidates.append(resp_headers)
+    if not candidates:
+        return None
+
+    def header(name: str):
+        for headers in candidates:
+            try:
+                value = headers.get(name)
+            except Exception:  # noqa: BLE001 — malformed header mapping
+                continue
+            if value is None:
+                try:
+                    value = headers.get(name.lower())
+                except Exception:  # noqa: BLE001
+                    continue
+            if value is not None:
+                return value
+        return None
+
+    current = time.time() if now is None else now
+    retry_after = header("Retry-After")
+    if retry_after is not None and str(retry_after).strip():
+        delay = None
+        try:
+            parsed = float(str(retry_after).strip())
+            if math.isfinite(parsed):
+                delay = parsed
+        except ValueError:
+            try:
+                retry_at = parsedate_to_datetime(str(retry_after))
+                if retry_at.tzinfo is None:
+                    retry_at = retry_at.replace(tzinfo=timezone.utc)
+                delay = retry_at.timestamp() - current
+                if not math.isfinite(delay):
+                    delay = None
+            except (TypeError, ValueError, OverflowError):
+                delay = None
+        if delay is not None:
+            return min(max(delay, 0.0), _MAX_RETRY_AFTER_S)
+
+    reset = header("X-RateLimit-Reset")
+    if reset is not None and str(reset).strip():
+        try:
+            delay = float(str(reset).strip()) - current
+        except (TypeError, ValueError):
+            delay = None
+        if delay is not None and math.isfinite(delay):
+            return min(max(delay, 0.0), _MAX_RETRY_AFTER_S)
+    return None
 
 
 def _route_cache_identity(route, model: str, reasoning: str | None) -> str:
@@ -473,12 +557,21 @@ def _call_route(
                 )
                 if not retryable or retry == attempts - 1:
                     raise
-                time.sleep(min(2**retry, 30) + random.random())
+                delay = min(2**retry, 30) + random.random()
+                if exc.retry_after_s is not None:
+                    delay = max(delay, min(exc.retry_after_s, _MAX_RETRY_AFTER_S))
+                time.sleep(delay)
         raise RuntimeError("no route attempts")
 
     client = None
     try:
-        client = OpenAI(base_url=route.base_url, api_key=route.api_key or "missing-key")
+        # #344: disable the SDK's own retries (default 2) so they do not
+        # multiply the manual MAX_ATTEMPTS loop; mirrors the budgeted path.
+        client = OpenAI(
+            base_url=route.base_url,
+            api_key=route.api_key or "missing-key",
+            max_retries=0,
+        )
         is_direct_openai = (
             route.provider == "openai"
             and providers.is_direct_openai_base_url(route.base_url)
@@ -568,7 +661,11 @@ def _call_route(
                 last_err = e
                 if attempt == attempts - 1:
                     raise
-                time.sleep(min(2**attempt, 30) + random.random())
+                delay = min(2**attempt, 30) + random.random()
+                retry_after = _retry_after_seconds(e)
+                if retry_after is not None:
+                    delay = max(delay, retry_after)
+                time.sleep(delay)
         raise (
             last_err
             if last_err
@@ -1381,6 +1478,7 @@ def _call_budgeted_route(
             recoverable=recoverable,
             status_code=status,
             not_sent_proof=not_sent_proof,
+            retry_after_s=_retry_after_seconds(e),
         ) from None
     finally:
         try:
@@ -1775,6 +1873,12 @@ def _recover_budgeted_response(
             continue
         if not isinstance(details, dict):
             continue
+        # #687: an invalid/unattested settlement can never be reused;
+        # skip it before route matching so its (possibly stale) route or
+        # fingerprint cannot block reuse of an older valid matching answer.
+        content = details.get("response_content")
+        if details.get("attestation_valid") is not True or not isinstance(content, str):
+            continue
         requested_model = details.get("requested_model")
         requested_provider = details.get("requested_provider")
         base_url = details.get("base_url")
@@ -1849,13 +1953,6 @@ def _recover_budgeted_response(
             # same job budget: keep scanning for one that matches the
             # current request, and if none does return None so chat()
             # reserves and sends a fresh attempt (#2265).
-            continue
-        content = details.get("response_content")
-        if details.get("attestation_valid") is not True or not isinstance(content, str):
-            # Older settlements may predate the attestation/content
-            # fields; they cannot be reused, but must not turn a
-            # different (valid, attested) settlement into a hard
-            # failure — keep scanning / let a fresh attempt be reserved.
             continue
         return content
     return None
