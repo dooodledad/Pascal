@@ -2513,6 +2513,49 @@ def test_post_transfer_encoding_with_content_length_rejected_1510(tmp_path):
         server.server_close()
 
 
+def _raw_request_1511(port, data):
+    with socket.create_connection(("127.0.0.1", port)) as sock:
+        sock.sendall(data)
+        sock.shutdown(socket.SHUT_WR)
+        response = b""
+        while chunk := sock.recv(4096):
+            response += chunk
+    return response.partition(b"\r\n\r\n")
+
+
+def test_http11_requests_require_one_valid_host_header_1511(tmp_path):
+    """Regression #1511: HTTP/1.1 requests with missing, duplicate, empty
+    or invalid Host were accepted; RFC 7230 §5.4 requires 400."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+        port = server.server_port
+        bad_requests = [
+            b"GET /healthz HTTP/1.1\r\nConnection: close\r\n\r\n",
+            b"GET /healthz HTTP/1.1\r\nHost: a\r\nHost: b\r\nConnection: close\r\n\r\n",
+            b"GET /healthz HTTP/1.1\r\nHost:\r\nConnection: close\r\n\r\n",
+            b"GET /healthz HTTP/1.1\r\nHost: bad host_name\r\nConnection: close\r\n\r\n",
+            b"GET /healthz HTTP/1.1\r\nHost: a:99999\r\nConnection: close\r\n\r\n",
+            b"GET /healthz HTTP/1.1\r\nHost: a:0\r\nConnection: close\r\n\r\n",
+            b"GET /healthz HTTP/1.1\r\nHost: [....]\r\nConnection: close\r\n\r\n",
+            b"GET /healthz HTTP/1.1\r\nHost: [12345::1]\r\nConnection: close\r\n\r\n",
+            b"GET /healthz HTTP/1.1\r\nHost: [1:2:3:4:5:6:7:8:9]\r\nConnection: close\r\n\r\n",
+        ]
+        for raw in bad_requests:
+            head, _, body = _raw_request_1511(port, raw)
+            assert b" 400 " in head, (raw, head)
+            assert json.loads(body) == {"status": "invalid_host"}
+        for good in (
+            b"Host: 127.0.0.1\r\n",
+            b"Host: localhost:8080\r\n",
+            b"Host: [::1]\r\n",
+            b"Host: [::1]:8080\r\n",
+        ):
+            raw = b"GET /healthz HTTP/1.1\r\n" + good + b"Connection: close\r\n\r\n"
+            head, _, body = _raw_request_1511(port, raw)
+            assert b" 200 " in head, (good, head)
+    finally:
+        server.server_close()
 def test_dashboard_authorized_non_latin1_header_returns_false_1410(tmp_path):
     """Regression #1410: a header value whose latin-1 encode raises
     (direct handler call with a stub header mapping carrying a non-latin-1
