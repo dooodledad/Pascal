@@ -1999,39 +1999,6 @@ class DeliveryWorker:
                 prior = self.store.get_review_result(claim.job_id)
             except KeyError:
                 prior = None
-<<<<<<< HEAD
-            if prior is not None:
-                result = self._resume(claim, prior, current)
-            else:
-                # Fresh job: make the queued/running state visible on the
-                # PR immediately, before the (slow) model work starts.
-                # #2205: once per incarnation — retries of the same job
-                # replace an identical pending status, so only the first
-                # claim that actually posted it records the marker.
-                # #2448: a crash between claim and the status POST leaves
-                # the marker unset, so the next attempt posts pending
-                # instead of skipping forever on attempt > 1.
-                already_posted = False
-                try:
-                    already_posted = self.store.pending_status_posted(claim.job_id)
-                except Exception as exc:  # noqa: BLE001 — status is best-effort
-                    logger.debug(
-                        "pending status marker read skipped (%s)",
-                        type(exc).__name__,
-                    )
-                if not already_posted and self._post_review_status(
-                    claim, "pending", "Pascal review in progress"
-                ):
-                    try:
-                        self.store.record_pending_status_posted(claim.job_id)
-                    except Exception as exc:  # noqa: BLE001 — status is best-effort
-                        logger.debug(
-                            "pending status marker write skipped (%s)",
-                            type(exc).__name__,
-                        )
-                result = self._run_held(claim, current)
-            self._post_result_status(claim, result)
-=======
             # #1609: defer the terminal ledger finish until after the
             # commit status is queued/posted, so a crash after the finish
             # cannot leave the PR pending forever; the intent is durable
@@ -2045,12 +2012,28 @@ class DeliveryWorker:
                     # PR immediately, before the (slow) model work starts.
                     # #2205: once per incarnation — retries of the same job
                     # replace an identical pending status, so only the first
-                    # claim posts it; a new head or takeover is a new job and
-                    # posts its own pending.
-                    if claim.attempt <= 1:
-                        self._post_review_status(
-                            claim, "pending", "Pascal review in progress"
+                    # claim that actually posted it records the marker.
+                    # #2448: a crash between claim and the status POST leaves
+                    # the marker unset, so the next attempt posts pending
+                    # instead of skipping forever on attempt > 1.
+                    already_posted = False
+                    try:
+                        already_posted = self.store.pending_status_posted(claim.job_id)
+                    except Exception as exc:  # noqa: BLE001 — status is best-effort
+                        logger.debug(
+                            "pending status marker read skipped (%s)",
+                            type(exc).__name__,
                         )
+                    if not already_posted and self._post_review_status(
+                        claim, "pending", "Pascal review in progress"
+                    ):
+                        try:
+                            self.store.record_pending_status_posted(claim.job_id)
+                        except Exception as exc:  # noqa: BLE001 — status is best-effort
+                            logger.debug(
+                                "pending status marker write skipped (%s)",
+                                type(exc).__name__,
+                            )
                     result = self._run_held(claim, current)
                 deferred = self._finish_deferral
             finally:
@@ -2071,7 +2054,6 @@ class DeliveryWorker:
                             lost = True
             if lost:
                 return {"job_id": claim.job_id, "status": "lease_lost"}
->>>>>>> origin/main
             return result
         except SpendAttemptUnsettled as exc:
             attempts = self.store.spend_attempts(claim.job_id)
@@ -2908,10 +2890,7 @@ class DeliveryWorker:
             return False
         create_status = getattr(self.github, "create_status", None)
         if create_status is None:
-<<<<<<< HEAD
             return False
-=======
-            return
         queued = False
         if state != "pending":
             # #1609: persist the intent before the best-effort POST so a
@@ -2928,23 +2907,19 @@ class DeliveryWorker:
                 queued = True
             except Exception as exc:  # noqa: BLE001 — status remains best-effort
                 logger.debug("terminal status intent skipped (%s)", type(exc).__name__)
->>>>>>> origin/main
         try:
             create_status(
                 claim.repo, claim.head_sha, claim.installation_id, state, description
             )
         except Exception:  # noqa: BLE001 — status feedback is best-effort
             logger.debug("review status post skipped (%s)", state)
-<<<<<<< HEAD
             return False
-        return True
-=======
-            return
         if queued:
             try:
                 self.store.clear_terminal_status(claim.job_id)
             except Exception as exc:  # noqa: BLE001 — sweep will repost once
                 logger.debug("terminal status clear skipped (%s)", type(exc).__name__)
+        return True
 
     def _sweep_terminal_statuses(self) -> None:
         """Retry durable terminal status intents (#1609), best-effort."""
