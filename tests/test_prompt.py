@@ -1181,6 +1181,26 @@ def test_memory_payload_drops_negative_counts():
     assert _memory_payload([dict(good, positive=0, negative=0)])[0]["positive"] == 0
 
 
+def test_zero_cap_files_do_not_emit_over_budget_truncation_markers_296():
+    """Regression #296: with thousands of files, _compute_caps assigns 0
+    lines to many of them, but _truncate(patch, 0) still emitted one
+    marker line per zero-cap file — 3000 files shipped 3000 patch lines
+    against a 1500-line budget. Zero-cap entries must not ship (dropped),
+    so actual payload patch lines stay within MAX_TOTAL_LINES."""
+    files = [
+        {"path": f"f{i}.py", "patch": "@@ -1 +1,2 @@\n-a\n+b\n+c"} for i in range(3000)
+    ]
+    payload = _payload(build_messages("t", "b", files)[1]["content"])
+    patch_lines = sum(len(f["patch"].splitlines()) for f in payload["files"])
+    assert patch_lines <= MAX_TOTAL_LINES, patch_lines
+    assert all(f["patch"] for f in payload["files"])
+
+    # Control: a normal-sized set still carries every file.
+    small = _files([3] * 5)
+    kept = _payload(build_messages("t", "b", small)[1]["content"])
+    assert [f["path"] for f in kept["files"]] == [f"f{i}.py" for i in range(5)]
+
+
 def test_linked_and_memory_payload_drop_huge_digit_int_fields_300():
     """Regression #300: linked-issue numbers and memory counts were only
     range-checked with isinstance(int)/>0, so a >4300-digit int passed the
