@@ -25,6 +25,24 @@ def test_parse_linked_issue_numbers_keywords_and_lists():
     assert parse_linked_issue_numbers("Closes #1 and fixes #1 again") == [1]
 
 
+def test_parse_linked_issue_numbers_colon_and_amp_semicolon_separators_297():
+    """Regression #297: the tail regex allowed only [ \t], #N, ',' and
+    'and', so 'Closes: #12', 'Closes #12 & #13', 'Closes #12; #13' and
+    singular 'Reference #12' silently dropped linked issues."""
+    assert parse_linked_issue_numbers("Closes: #12") == [12]
+    assert parse_linked_issue_numbers("Closes: #12, #13") == [12, 13]
+    assert parse_linked_issue_numbers("Closes:#12") == [12]
+    assert parse_linked_issue_numbers("Closes #12 & #13") == [12, 13]
+    assert parse_linked_issue_numbers("Closes #12; #13") == [12, 13]
+    assert parse_linked_issue_numbers("Fixes #1, #2, and #3") == [1, 2, 3]
+    assert parse_linked_issue_numbers("Reference #12") == [12]
+    assert parse_linked_issue_numbers("Referenced #14, referenced #15") == [14, 15]
+    assert parse_linked_issue_numbers("Ref #16") == [16]
+    # Control: separators still stay on the keyword's line.
+    assert parse_linked_issue_numbers("Closes #12 &\n#13") == [12]
+    assert parse_linked_issue_numbers("Closes #12 android #13") == [12]
+
+
 def test_linked_issues_require_ascii_digits():
     assert parse_linked_issue_numbers("Closes #١٢٣") == []
     assert parse_linked_issue_numbers("Fixes #१२३") == []
