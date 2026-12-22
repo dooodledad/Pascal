@@ -203,9 +203,16 @@ def _claim_path(key: str) -> Path:
 
 
 def _read_claim(key: str) -> dict | None:
+    path = _claim_path(key)
+    # #1590: never block on a non-regular file (FIFO, device); the
+    # O_NONBLOCK open + fstat S_ISREG in cache.read_regular_text closes
+    # the check-then-open race of Path.is_file() + read_text().
+    text = cache.read_regular_text(path)
+    if text is None:
+        return None
     try:
-        data = json.loads(_claim_path(key).read_text())
-    except (OSError, ValueError, RecursionError):
+        data = json.loads(text)
+    except (ValueError, RecursionError):
         # #688: deeply nested JSON raises RecursionError (not ValueError);
         # treat it as an unreadable claim so call() stands down instead of
         # raising a raw RecursionError that escapes the BatchError contract.
@@ -801,9 +808,15 @@ def reconcile(base_url: str, api_key: str) -> list[str]:
         except OSError:
             continue
     for p in sorted(ledger.glob("*.json")):
+        # #1590: skip a non-regular entry (FIFO) without blocking;
+        # read_regular_text opens O_NONBLOCK and fstat-checks S_ISREG
+        # so a swap after the directory listing cannot wedge chat().
+        text = cache.read_regular_text(p)
+        if text is None:
+            continue
         try:
-            claim = json.loads(p.read_text())
-        except (OSError, ValueError, RecursionError):
+            claim = json.loads(text)
+        except (ValueError, RecursionError):
             # #688: one deeply nested claim file used to abort every
             # reconcile pass with RecursionError before later claims ran.
             continue

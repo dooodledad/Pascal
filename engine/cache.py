@@ -19,6 +19,7 @@ import hashlib
 import json
 import logging
 import os
+import stat
 import tempfile
 import time
 from pathlib import Path
@@ -321,15 +322,51 @@ def _is_cache_key(key: object) -> bool:
 is_cache_key = _is_cache_key
 
 
+def read_regular_text(path: Path) -> str | None:
+    """Read a regular file as UTF-8 without blocking on a FIFO (#1590).
+
+    The O_NONBLOCK open plus fstat S_ISREG closes the check-then-open
+    race of Path.is_file() + read_text(): a FIFO swapped in between the
+    two syscalls can no longer block forever. Returns None for missing,
+    non-regular, unreadable, or non-UTF-8 entries.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(os.fspath(path), flags)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            data = handle.read()
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
 def read(key: str) -> str | None:
     if not _is_cache_key(key):
         return None
     cache_file = cache_dir() / f"{key}.json"
-    try:
-        payload = json.loads(cache_file.read_text())
-    except OSError:
-        # Missing, directory, or unreadable entry is a cache miss (#180).
+    # #1590: a FIFO at the cache path would block open/read forever;
+    # read_regular_text opens O_NONBLOCK and verifies S_ISREG on the fd.
+    # Missing, directory, or unreadable entries are a cache miss (#180).
+    text = read_regular_text(cache_file)
+    if text is None:
         return None
+    try:
+        payload = json.loads(text)
     except (ValueError, UnicodeDecodeError, RecursionError):
         # #426: JSONDecodeError plus the int-digit-limit ValueError and
         # deeply-nested RecursionError are all corrupt-entry misses.
