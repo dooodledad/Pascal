@@ -8230,6 +8230,62 @@ def test_case_insensitive_lookups_and_commands_736(tmp_path):
     assert len(memory) == 1 and memory[0]["finding_key"] == "k"
 
 
+def test_claim_next_dead_lettered_out_param_only_after_commit_401(
+    tmp_path, monkeypatch
+):
+    """Regression #401: claim_next appended DeadLetters to the caller's
+    list inside the transaction, before commit. If the transaction rolled
+    back (commit failure here), the out-param still claimed the job was
+    dead-lettered while the DB kept it processing under a live lease.
+    Entries are now collected locally and extended only after commit."""
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    job = _enqueue(store, delivery_id="d1", digest="b" * 64)
+    first = store.claim_next(worker_id="w", now=1000.0, max_attempts=1)
+    assert first is not None and first.job_id == job.job_id
+
+    real_connect = DeliveryStore._connect
+
+    class FailingCommitConn:
+        def __init__(self, real):
+            self._real = real
+
+        def commit(self):
+            raise sqlite3.OperationalError("disk I/O error")
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+    monkeypatch.setattr(
+        DeliveryStore, "_connect", lambda self: FailingCommitConn(real_connect(self))
+    )
+    out: list = []
+    with pytest.raises(sqlite3.OperationalError):
+        # now is past the lease so the expired job is dead-lettered by
+        # this scan; the commit raising must undo the reported DeadLetter.
+        store.claim_next(worker_id="w", now=3000.0, max_attempts=1, dead_lettered=out)
+    monkeypatch.setattr(DeliveryStore, "_connect", real_connect)
+    # Rolled back: no phantom DeadLetter reported, job still processing.
+    assert out == []
+    conn = store._connect()
+    try:
+        state = conn.execute(
+            "SELECT state, attempt_count FROM review_jobs WHERE job_id = ?",
+            (job.job_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+    assert state[0] == "processing" and state[1] == 1
+
+    # The committed path still surfaces the dead-letter exactly once.
+    out2: list = []
+    assert (
+        store.claim_next(worker_id="w", now=4000.0, max_attempts=1, dead_lettered=out2)
+        is None
+    )
+    assert [dl.job_id for dl in out2] == [job.job_id]
+
+
 def test_parse_reconcile_head_key_rejects_non_ascii_digits(tmp_path):
     """Regression #2347: the parser's contract is None for a malformed
     id, but `str.isdigit()` accepted characters `int()` rejects ('²'
