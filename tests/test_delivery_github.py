@@ -2919,6 +2919,10 @@ def test_github_app_private_key_read_is_capped_1499(tmp_path):
     pem = ok.read_bytes()
     exact = tmp_path / "exact.pem"
     exact.write_bytes(pem + b"\n" * (cap - len(pem)))
+    # #1503 warns (never refuses) on a group/world-accessible key, but the
+    # fixture is a real credential: keep it 0600 so the boundary case
+    # exercises only the size cap.
+    exact.chmod(0o600)
     assert exact.stat().st_size == cap
     exact_app = GitHubApp(app_id="123", private_key_path=exact)
     assert exact_app._private_key == exact.read_bytes()
