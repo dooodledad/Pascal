@@ -99,7 +99,12 @@ def _to_float(value) -> float:
     try:
         return float(value)
     except OverflowError as exc:
-        raise ValueError(f"value must be finite: {value!r}") from exc
+        # #1489: bound the formatted value — repr(10**5000) itself raises
+        # the 4300-digit ValueError, masking this documented message.
+        raise ValueError(
+            f"value must be finite: "
+            f"{bounded_repr(value, limit=40, fallback='<unrepresentable value>')}"
+        ) from exc
 
 
 def _command_now(now, label: str = "now") -> float:
