@@ -220,6 +220,11 @@ def _clean_str_list(value: object, cap: int, *, strip: bool = True) -> tuple[str
 
 def parse_repo_config(text: str | None) -> RepoConfig:
     """Parse + validate review.toml text; any defect falls back to defaults."""
+    # #299: tomllib rejects a leading U+FEFF, which silently discarded
+    # the whole config for BOM-saved (e.g. Windows-editor) review.toml
+    # files. Strip the BOM before the emptiness/length checks.
+    if isinstance(text, str):
+        text = text.removeprefix("\ufeff")
     if not text or not text.strip():
         return RepoConfig()
     if len(text) > MAX_REPO_CONFIG_CHARS:

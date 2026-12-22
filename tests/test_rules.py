@@ -610,6 +610,20 @@ def test_parse_rule_file_frontmatter_delimiter_trailing_comment_447():
     assert plain.text == "----\nBody."
 
 
+def test_parse_repo_config_strips_leading_bom_299():
+    """Regression #299: tomllib rejects a leading U+FEFF, so a BOM-saved
+    review.toml was discarded entirely (min_confidence/max_comments/
+    skip_paths silently not applied). Strip the BOM before parsing."""
+    bom = "\ufeff"
+    cfg = parse_repo_config(bom + "min_confidence = 0.9\nmax_comments = 4\n")
+    assert cfg.min_confidence == 0.9
+    assert cfg.max_comments == 4
+    cfg2 = parse_repo_config(bom + 'skip_paths = ["docs/**"]\n')
+    assert cfg2.skip_paths == ("docs/**",)
+    # Without a BOM behavior is unchanged.
+    assert parse_repo_config("min_confidence = 0.9\n").min_confidence == 0.9
+
+
 def test_parse_repo_config_caps_labels_at_limit():
     """#749: _MAX_LABELS caps skip_labels and always_review_labels."""
     entries = ", ".join(f'"label-{i}"' for i in range(150))
