@@ -311,6 +311,16 @@ def _finite_json_float(text: str) -> float:
     return value
 
 
+def _reject_json_constant(token: str):
+    """Reject Python's non-standard NaN/Infinity/-Infinity constants (#1392).
+
+    json.loads accepts them by default; a legacy result_json carrying one
+    would round-trip out of recent_jobs as bare Infinity/NaN, which strict
+    JSON parsers (the dashboard's JSON.parse) reject. Raising ValueError
+    routes the row through the tolerant reader's corrupt sentinel."""
+    raise ValueError(f"non-standard JSON constant {token!r}")
+
+
 def _loads_result_json(raw):
     """Tolerant parse of persisted review_results.result_json (#1246).
 
@@ -325,7 +335,11 @@ def _loads_result_json(raw):
     _resume's #1076 guard, which terminal-blocks the corrupt row
     instead of burning every attempt re-reading it. Never raises."""
     try:
-        return json.loads(raw, parse_float=_finite_json_float)
+        return json.loads(
+            raw,
+            parse_float=_finite_json_float,
+            parse_constant=_reject_json_constant,
+        )
     except (TypeError, ValueError, RecursionError):
         return None
 
