@@ -4815,8 +4815,12 @@ class DeliveryStore:
             cursor = conn.execute(
                 "UPDATE pascal_commands SET claimed_at = ? "
                 "WHERE command_id = ? AND processed_at IS NULL "
-                "AND claim_token = ?",
-                (current, command_id, claim_token),
+                "AND claim_token = ? "
+                # #1404: an expired claim can never be renewed — otherwise
+                # a hung handler's renewal thread kept a command claimed
+                # forever, so pending_commands never re-offered it.
+                "AND claimed_at IS NOT NULL AND claimed_at > ?",
+                (current, command_id, claim_token, current - self._COMMAND_LEASE_S),
             )
             conn.commit()
             return cursor.rowcount > 0
@@ -4847,16 +4851,21 @@ class DeliveryStore:
             claim_token is not None and not isinstance(claim_token, str)
         ):
             return False
+        current = _command_now(now)
         with closing(self._connect()) as conn:
             cursor = conn.execute(
                 "UPDATE pascal_commands SET processed_at = ? "
                 "WHERE command_id = ? AND processed_at IS NULL "
-                "AND (? IS NULL OR claim_token = ?)",
+                "AND (? IS NULL OR claim_token = ?) "
+                # #1404: an expired claim cannot mark the command processed
+                # unless it was never claimed (legacy claimless callers).
+                "AND (claimed_at IS NULL OR claimed_at > ?)",
                 (
-                    _command_now(now),
+                    current,
                     command_id,
                     claim_token,
                     claim_token,
+                    current - self._COMMAND_LEASE_S,
                 ),
             )
             conn.commit()
