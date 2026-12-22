@@ -1117,6 +1117,23 @@ def test_run_check_command_malformed_command_is_clean_error():
     assert "invalid check command" in output
 
 
+def test_main_fix_apply_oserror_reported_cleanly(monkeypatch, tmp_path, capsys):
+    """Regression #1396: an OSError from apply_suggestions escaped as a
+    raw traceback after partial writes; the loop must report it cleanly
+    and exit nonzero (keeping apply_suggestions' own raise intact)."""
+    fixable = [_comment(path="src/a.py", line=1, title="fix me", suggestion="new")]
+    _fix_main_setup(monkeypatch, tmp_path, [fixable])
+
+    def boom(*args, **kwargs):
+        raise PermissionError(13, "Permission denied", "src/a.py")
+
+    monkeypatch.setattr(cli, "apply_suggestions", boom)
+    assert cli.main(["--fix"]) == 1
+    err = capsys.readouterr().err
+    assert "Error applying suggestions:" in err
+    assert "Permission denied" in err
+
+
 def test_run_check_command_empty_or_whitespace_is_clean_error_574(monkeypatch):
     """Regression #574: empty/whitespace check commands (reachable via
     --fix --check-command "   ") must return (2, "empty check command")
