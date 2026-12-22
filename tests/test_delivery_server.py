@@ -5,6 +5,9 @@ import json
 import os
 import socket
 import threading
+from urllib.parse import quote
+
+import pytest
 
 from delivery import server as server_module
 from delivery.server import create_server
@@ -1747,6 +1750,27 @@ def test_main_loads_dotenv_before_resolving_log_file(tmp_path, monkeypatch):
     with pytest.raises(SystemExit):
         server_module.main()
     assert seen["log_to"] == tmp_path / "envdb" / "logs" / "server.log"
+
+
+@pytest.mark.parametrize(
+    "raw_limit", ["1_0", "\u0661\u0662", "+5", " 20", "20 ", "20\n"]
+)
+def test_history_limit_rejects_non_strict_integer_spellings_1278(tmp_path, raw_limit):
+    """Regression #1278: /api/history?limit= accepts only strict ASCII
+    integer spellings (optional leading -); underscores, Unicode digits,
+    + signs and padding all return 400 invalid_limit."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+        response, body = _get(
+            server, f"/api/history?limit={quote(raw_limit, safe='')}", SECRET
+        )
+        assert response.status == 400, (raw_limit, body)
+        assert json.loads(body) == {"status": "invalid_limit"}
+        response, body = _get(server, "/api/history?limit=20", SECRET)
+        assert response.status == 200
+    finally:
+        server.server_close()
 
 
 def test_main_dashboard_settings_default_to_prompt_version(tmp_path, monkeypatch):

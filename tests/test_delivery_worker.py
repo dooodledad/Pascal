@@ -2234,7 +2234,7 @@ def test_command_drain_claim_error_skips_bad_row(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize(
     "raw,expected",
-    [(None, None), ("", None), ("0", None), ("-3", None), ("30", 30.0), (" 7.5 ", 7.5)],
+    [(None, None), ("", None), ("0", None), ("-3", None), ("30", 30.0), ("7.5", 7.5)],
 )
 def test_parse_retention_days_env(monkeypatch, raw, expected):
     if raw is None:
@@ -5797,6 +5797,56 @@ def _enqueue_mode(store, pass_mode):
     )
 
 
+@pytest.mark.parametrize(
+    "raw", ["1_0", "\u0669", "+7", " 7.5 ", "7.5\n", "0x10", "1,5", "inf", "nan"]
+)
+def test_parse_retention_days_env_rejects_non_strict_spellings_1278(monkeypatch, raw):
+    """Regression #1278: Python/Unicode numeric spellings and padding
+    must be refused with the clean SystemExit, not silently reinterpreted."""
+    monkeypatch.setenv("REVIEW_RETENTION_DAYS", raw)
+    with pytest.raises(SystemExit):
+        worker_module._parse_retention_days_env()
+
+
+@pytest.mark.parametrize("valid,expected", [("30", 30.0), ("0.5", 0.5), ("1e2", 100.0)])
+def test_parse_retention_days_env_accepts_strict_spellings_1278(
+    monkeypatch, valid, expected
+):
+    monkeypatch.setenv("REVIEW_RETENTION_DAYS", valid)
+    assert worker_module._parse_retention_days_env() == expected
+
+
+@pytest.mark.parametrize("bad_tokens", ["1_0", "\u0661\u0662", "+5", " 100 ", "100\n"])
+def test_main_strict_max_tokens_spellings_exit_1278(monkeypatch, tmp_path, bad_tokens):
+    """Regression #1278: REVIEW_MAX_COMPLETION_TOKENS rejects Python
+    numeric spellings/Unicode digits/padding at startup."""
+    _main_env(monkeypatch, tmp_path, REVIEW_MAX_COMPLETION_TOKENS=bad_tokens)
+    monkeypatch.setattr(
+        worker_module,
+        "run_worker_loop",
+        lambda *a, **k: pytest.fail("worker loop must not start"),
+    )
+    with pytest.raises(SystemExit, match="max_completion_tokens"):
+        worker_module.main()
+
+
+@pytest.mark.parametrize(
+    "bad_budget", ["1_0", "\u0661\u0662", "+5", " 5", "5 ", "5\n", "1,5"]
+)
+def test_validate_budget_rejects_non_strict_spellings_1278(bad_budget):
+    """Regression #1278: _validate_budget rejects underscore/Unicode/+/
+    padding spellings instead of Decimal() coercing them."""
+    with pytest.raises(ValueError, match="budget_usd"):
+        DeliveryWorker._validate_budget(bad_budget)
+
+
+def test_validate_budget_accepts_strict_spellings_1278():
+    from decimal import Decimal
+
+    assert DeliveryWorker._validate_budget("2.50") == Decimal("2.50")
+    assert DeliveryWorker._validate_budget("1") == Decimal("1")
+
+
 def test_worker_executes_claimed_pass_mode(tmp_path, monkeypatch):
     """Regression #48: enqueued pass_mode reaches review_pr via settings."""
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
@@ -6819,6 +6869,11 @@ def test_main_malformed_budget_exits_cleanly_not_traceback(
 def test_main_absurd_max_tokens_exits_cleanly(monkeypatch, tmp_path, bad_tokens):
     """Regression #977: astronomic completion-token cap must refuse."""
     _main_env(monkeypatch, tmp_path, REVIEW_MAX_COMPLETION_TOKENS=bad_tokens)
+    monkeypatch.setattr(
+        worker_module,
+        "run_worker_loop",
+        lambda *a, **k: pytest.fail("worker loop must not start"),
+    )
     with pytest.raises(SystemExit, match="max_completion_tokens"):
         worker_module.main()
 

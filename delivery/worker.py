@@ -26,6 +26,8 @@ from urllib.error import HTTPError
 
 from engine.gate import file_path_key, path_skipped
 from engine.config import (
+    is_strict_decimal,
+    is_strict_int,
     KNOWN_PASS_MODES,
     KNOWN_PROMPT_VERSIONS,
     Settings,
@@ -997,6 +999,10 @@ class DeliveryWorker:
         malformed REVIEW_MAX_REVIEW_COST_USD aborts via main()'s
         clean SystemExit instead of a boot traceback."""
         if isinstance(budget_usd, bool):
+            raise ValueError("budget_usd must be a finite positive amount")
+        if isinstance(budget_usd, str) and not is_strict_decimal(budget_usd):
+            # #1278: reject underscore/Unicode/"+"/padding spellings
+            # that Decimal() would otherwise silently coerce.
             raise ValueError("budget_usd must be a finite positive amount")
         try:
             budget = Decimal(str(budget_usd))
@@ -4663,8 +4669,12 @@ def _parse_retention_days_env() -> float | None:
     raw = os.environ.get("REVIEW_RETENTION_DAYS")
     if raw is None or not raw.strip():
         return None
+    if not is_strict_decimal(raw):
+        # #1278: strict ASCII decimal spelling only — float() accepts
+        # underscores, "+", padding and non-ASCII digits.
+        raise SystemExit(f"REVIEW_RETENTION_DAYS must be a number of days, got {raw!r}")
     try:
-        value = float(raw.strip())
+        value = float(raw)
     except ValueError as exc:
         raise SystemExit(
             f"REVIEW_RETENTION_DAYS must be a number of days, got {raw!r}"
@@ -4951,6 +4961,10 @@ def main(argv=None) -> int:
         # the clean SystemExit the sibling int() above already gets,
         # not a boot traceback.
         budget_usd = DeliveryWorker._validate_budget(budget)
+        if not is_strict_int(max_tokens):
+            # #1278: bare int() accepted "1_0", "+5", padding and
+            # non-ASCII digits; require strict ASCII decimal.
+            raise ValueError("max_completion_tokens must be a positive integer")
         max_tokens = int(max_tokens)
         if max_tokens <= 0 or max_tokens > _MAX_SANE_COMPLETION_TOKENS:
             raise ValueError("max_completion_tokens must be a positive integer")
