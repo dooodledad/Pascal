@@ -814,6 +814,20 @@ def apply_suggestions(
         file_cache[path] = loaded
         return loaded
 
+    def _adjusted_line(original: str, suggestion: str) -> str:
+        """Indent-preserving replacement, keeping a trailing CR (#572)."""
+        had_cr = original.endswith("\r")
+        core = original[:-1] if had_cr else original
+        replacement = suggestion
+        if replacement and replacement[0] not in " \t":
+            # Preserve the replaced line's indentation when the
+            # suggestion omits it (else broken syntax) — including
+            # whitespace-only originals, whose whole text is the
+            # indent (#695).
+            indent = core[: len(core) - len(core.lstrip(" \t"))]
+            replacement = indent + replacement
+        return replacement + ("\r" if had_cr else "")
+
     # Select in confidence order (candidates is already sorted by
     # -confidence): a candidate is selected iff its file loads and
     # its line is in range; inapplicable ones never spend the cap.
@@ -842,6 +856,14 @@ def apply_suggestions(
                 or snap_lines[comment.line - 1] != lines[comment.line - 1]
             ):
                 continue
+        original = lines[comment.line - 1]
+        if _adjusted_line(original, comment.suggestion) == original:
+            # #572: a suggestion identical to the line it would replace
+            # is a no-op. Counting it as applied told --fix it made
+            # progress and spent another billed re-review round on a
+            # byte-identical diff; skip it like any inapplicable
+            # candidate (and don't let it spend the cap).
+            continue
         selected_by_file.setdefault(comment.path, []).append(comment)
         selected_count += 1
 
@@ -853,17 +875,7 @@ def apply_suggestions(
         file_applied = []
         for comment in sorted(selected_by_file[path], key=lambda c: -c.line):
             original = lines[comment.line - 1]
-            had_cr = original.endswith("\r")
-            core = original[:-1] if had_cr else original
-            replacement = comment.suggestion
-            if replacement and replacement[0] not in " \t":
-                # Preserve the replaced line's indentation when the
-                # suggestion omits it (else broken syntax) — including
-                # whitespace-only originals, whose whole text is the
-                # indent (#695).
-                indent = core[: len(core) - len(core.lstrip(" \t"))]
-                replacement = indent + replacement
-            lines[comment.line - 1] = replacement + ("\r" if had_cr else "")
+            lines[comment.line - 1] = _adjusted_line(original, comment.suggestion)
             file_applied.append(
                 {"path": path, "line": comment.line, "title": comment.title}
             )
