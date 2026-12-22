@@ -2020,7 +2020,6 @@ def test_gitlab_webhook_whitespace_secret_rejected_and_padded_stripped_1363(tmp_
     )
 
 
-<<<<<<< HEAD
 def test_list_pull_files_keeps_octopus_combined_diff_hunks_1490():
     """Regression #1490: octopus (3+-parent) combined hunks begin with
     @@@@; the adapter only matched '@@ '/'@@@ ', erasing the patch."""
