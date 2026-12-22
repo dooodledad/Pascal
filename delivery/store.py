@@ -2884,13 +2884,20 @@ class DeliveryStore:
                         explicit_retry or allow_draft
                     ):
                         settled_rows = conn.execute(
-                            "SELECT attempt_id, details_json FROM spend_attempts "
+                            "SELECT attempt_id, actual_usd, details_json "
+                            "FROM spend_attempts "
                             "WHERE job_id = ? AND state = 'settled'",
                             (job_id,),
                         ).fetchall()
-                        for settled_id, settled_json in settled_rows:
+                        for settled_id, actual_usd, settled_json in settled_rows:
                             sdetails = _loads_spend_details(settled_json)
-                            if sdetails.get("attestation_valid") is True:
+                            # A verified answer is replayed only when asking
+                            # again would cost money: a $0 one may be why the
+                            # job blocked (an advert instead of JSON).
+                            if (
+                                sdetails.get("attestation_valid") is True
+                                and _finite_money_text(actual_usd) != 0
+                            ):
                                 continue
                             if sdetails.get("resurrection_superseded") is True:
                                 continue
