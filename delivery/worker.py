@@ -3564,6 +3564,10 @@ class DeliveryWorker:
             "number": claim.number,
             "head_sha": claim.head_sha,
             "prompt_version": executed_version,
+            # #445: the job column holds the enqueue sentinel ("single");
+            # record the pass mode actually executed so history/dashboard
+            # never misreport it.
+            "pass_mode": resolved_mode,
             "summary": summary,
             "comments": inline,
             "rejected_comments": rejected,

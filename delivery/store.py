@@ -6034,6 +6034,7 @@ class DeliveryStore:
             comments_count = 0
             verify_failed = False
             verify_skipped = False
+            recorded_pass_mode = None
             raw_result_json = _coerce_text(row[10])
             if raw_result_json:
                 result = _loads_result_json(raw_result_json)
@@ -6045,6 +6046,10 @@ class DeliveryStore:
                     verify_failed = bool(result.get("verify_failed"))
                     # #1775: sibling of #1677's verify_failed surfacing.
                     verify_skipped = bool(result.get("verify_skipped"))
+                    # #445: the worker records the executed pass mode in
+                    # the result; the job column may only hold the
+                    # enqueue sentinel ("single") on legacy/shared rows.
+                    recorded_pass_mode = result.get("pass_mode")
                 if isinstance(raw, list):
                     parsed = [c for c in raw if isinstance(c, dict)]
                     total = len(parsed)
@@ -6061,7 +6066,12 @@ class DeliveryStore:
                     "head_sha": _coerce_text(row[3]),
                     "state": _coerce_text(row[4]),
                     "prompt_version": _coerce_text(row[5]),
-                    "pass_mode": _coerce_text(row[6]),
+                    "pass_mode": (
+                        recorded_pass_mode
+                        if isinstance(recorded_pass_mode, str)
+                        and recorded_pass_mode in KNOWN_PASS_MODES
+                        else _coerce_text(row[6])
+                    ),
                     "attempt_count": _json_number(row[7]),
                     "created_at": _json_number(row[8]),
                     "updated_at": _json_number(row[9]),
