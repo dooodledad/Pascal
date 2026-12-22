@@ -937,6 +937,9 @@ def create_server(
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("X-Content-Type-Options", "nosniff")
+                # #535: authenticated dashboard/API JSON must never be
+                # cached (shared proxies or back/forward cache).
+                self.send_header("Cache-Control", "no-store")
                 for name, header_value in (extra_headers or {}).items():
                     self.send_header(name, header_value)
                 self.send_header("Content-Length", str(len(raw)))
@@ -1318,6 +1321,45 @@ def create_server(
                 )
                 status, value = 500, {"status": "handler_error"}
             self._send(status, value)
+
+        def send_error(self, code, message=None, explain=None):
+            """stdlib send_error override: its default HTML error pages
+            were the one response path without nosniff/frame-denial
+            headers (#387/#535). Mirrors stdlib's logging + body shape
+            with those headers added and escaped error text."""
+            import html as _html
+
+            try:
+                short, long = self.responses[code]
+            except KeyError:
+                short, long = "???", "???"
+            if message is None:
+                message = short
+            if explain is None:
+                explain = long
+            self.log_error("code %d, message %s", code, message)
+            content = (
+                "<!DOCTYPE HTML>\n"
+                "<html lang=en>\n"
+                f"<head><meta charset=utf-8><title>Error response</title></head>\n"
+                f"<body><h1>Error response</h1>\n"
+                f"<p>Error code: {code}</p>\n"
+                f"<p>Message: {_html.escape(str(message))}.</p>\n"
+                f"<p>Error code explanation: {code} - "
+                f"{_html.escape(str(explain))}.</p></body>\n"
+                "</html>\n"
+            ).encode("utf-8")
+            self.send_response(code, message)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
+            self.send_header("Content-Length", str(len(content)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if self.command != "HEAD" and code >= 200 and code not in (204, 205, 304):
+                self.wfile.write(content)
+            self.close_connection = True
 
         def log_request(self, code="-", size="-") -> None:
             # #753: keep the request line; the old log_message kept only
