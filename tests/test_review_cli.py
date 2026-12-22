@@ -1799,6 +1799,40 @@ def test_apply_suggestions_surfaces_non_enametoolong_oserror(tmp_path, monkeypat
     assert (tmp_path / "a.py").read_text() == "old line\n"
 
 
+def test_fetch_diff_rejects_empty_base_420():
+    """Regression #420: fetch_diff(base='') must not silently diff HEAD."""
+    with pytest.raises(ValueError, match="base must not be empty"):
+        cli.fetch_diff(base="")
+    with pytest.raises(ValueError, match="base must not be empty"):
+        cli.fetch_diff(base="   ")
+
+
+def test_main_rejects_empty_base_flag_420(monkeypatch, capsys):
+    calls = []
+
+    def fetch_diff(**kwargs):
+        calls.append(kwargs)
+        return ""
+
+    monkeypatch.setattr(cli, "fetch_diff", fetch_diff)
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["--base", ""])
+    assert excinfo.value.code == 2
+    assert "--base requires a non-empty ref" in capsys.readouterr().err
+    assert calls == []
+
+
+@pytest.mark.parametrize("command", ["", "   "])
+def test_main_rejects_blank_check_command_with_fix_420(monkeypatch, capsys, command):
+    captured = []
+    monkeypatch.setattr(cli, "_run_fix_loop", lambda args: captured.append(args) or 0)
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["--fix", "--check-command", command])
+    assert excinfo.value.code == 2
+    assert "--check-command must not be empty" in capsys.readouterr().err
+    assert captured == []
+
+
 @pytest.mark.parametrize(
     "override,expected", [(None, PROMPT_VERSION), ("", PROMPT_VERSION), ("v6", "v6")]
 )

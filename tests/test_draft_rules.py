@@ -350,6 +350,14 @@ def test_draft_rules_cli_out_dir_file_is_clean_error(tmp_path, capsys):
     assert "Traceback" not in err
 
 
+def test_draft_rules_rejects_empty_db_flag_420(capsys):
+    """Regression #420: --db '' must error, not silently use the default."""
+    with pytest.raises(SystemExit) as excinfo:
+        draft_rules.main(["--db", ""])
+    assert excinfo.value.code == 2
+    assert "--db must not be empty" in capsys.readouterr().err
+
+
 def test_worker_and_store_share_finding_title_parser_1263(tmp_path):
     """Regression #1263: worker._parsed_title and store.finding_clusters
     must agree on the multiline/invalid header table from the issue."""
