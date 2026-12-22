@@ -59,6 +59,31 @@ def _client(routes):
     return client
 
 
+def test_gitlab_api_json_closes_http_error_response_789():
+    """Regression #789: GitLabClient._api_json must close the HTTPError
+    response body before propagating it; code and headers stay valid."""
+    import email.message
+    import io
+
+    fp = io.BytesIO(b'{"message":"Not Found"}')
+    headers = email.message.Message()
+    headers["X-Probe"] = "1"
+
+    class RaisingOpener:
+        def open(self, request, timeout):
+            raise urllib.error.HTTPError(
+                request.full_url, 404, "Not Found", headers, fp
+            )
+
+    client = GitLabClient("tok")
+    client._opener = RaisingOpener()
+    with pytest.raises(urllib.error.HTTPError) as excinfo:
+        client._api_json("GET", "/projects/1/merge_requests/7")
+    assert excinfo.value.code == 404
+    assert excinfo.value.headers["X-Probe"] == "1"
+    assert fp.closed
+
+
 def test_gitlab_client_strips_token_before_storing_and_sending():
     """Regression #2233: __init__ validated token.strip() but stored
     the unstripped token, so a trailing newline (mounted secret/.env)
@@ -162,6 +187,29 @@ def test_paged_dicts_exactly_at_page_bound_succeeds():
                 raise AssertionError("expected page-bound ValueError")
         else:
             assert len(client.list_pull_files("g/p", 7, 1)) == 3000
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"size": 10, "encoding": "text", "content": "aGVsbG8K"},  # text encoding
+        {"encoding": "base64", "content": 123},  # non-str content
+        {"encoding": "base64", "content": "####"},  # bad base64
+        {"encoding": "base64", "content": base64.b64encode(b"a\x00b").decode()},
+        {"encoding": "base64", "content": base64.b64encode(b"\xff\xfe").decode()},
+        {"size": 10_000_000, "encoding": "base64", "content": "aGVsbG8K"},
+        ["not", "a", "dict"],
+        {"encoding": "base64", "content": base64.b64encode(b"x" * 70_000).decode()},
+    ],
+)
+def test_get_file_contents_skips_unusable_content_540(body):
+    """Regression #540: every unusable-content guard in GitLab
+    get_file_contents (declared oversize, wrong encoding, non-str
+    content, bad base64, decoded oversize, NUL, non-UTF-8, non-dict
+    result) must return None. Mutation-verified: deleting each guard
+    lets that shape decode or raise instead of returning None."""
+    client = _client([("/repository/files/", body)])
+    assert client.get_file_contents("g/p", "a.py", "a" * 40, 1) is None
 
 
 def test_get_pull_request_maps_merge_request():
@@ -656,8 +704,10 @@ def test_create_review_summary_only_and_request_changes_post_note():
     assert seen == [{"body": "summary only"}, {"body": "please fix"}]
 
 
-def test_create_review_discussion_failure_still_lands_marker_note():
-    """One bad discussion must not lose the review or duplicate on retry."""
+def test_create_review_discussion_failure_raises_after_marker_note_412():
+    """Regression #412: a failed discussion must not return success — the
+    marker note is still posted first so recovery can detect the partial
+    post, but the failure propagates to the worker."""
     import urllib.error as _urlerror
 
     seen = []
@@ -678,16 +728,48 @@ def test_create_review_discussion_failure_still_lands_marker_note():
             ("merge_requests/7", MR),
         ]
     )
-    review_id = client.create_review(
-        "g/p",
-        7,
-        1,
-        commit_id="a" * 40,
-        body="summary",
-        comments=[{"path": "src/a.py", "line": 3, "body": "x", "side": "RIGHT"}],
+    with pytest.raises(_urlerror.HTTPError):
+        client.create_review(
+            "g/p",
+            7,
+            1,
+            commit_id="a" * 40,
+            body="summary",
+            comments=[{"path": "src/a.py", "line": 3, "body": "x", "side": "RIGHT"}],
+        )
+    assert seen == ["note", "discussion"]  # marker first, failure propagated
+
+
+def test_create_review_approve_failure_propagates_412():
+    """Regression #412: a failed approve must not be swallowed as success."""
+    seen = []
+
+    def failing_approve(request):
+        seen.append("approve")
+        raise RuntimeError("approve refused")
+
+    def note(request):
+        seen.append("note")
+        return {"id": 56}
+
+    client = _client(
+        [
+            ("merge_requests/7/approve", failing_approve),
+            ("merge_requests/7/notes", note),
+            ("merge_requests/7", MR),
+        ]
     )
-    assert review_id == 55
-    assert seen == ["note", "discussion"]  # marker first, failure tolerated
+    with pytest.raises(RuntimeError, match="approve refused"):
+        client.create_review(
+            "g/p",
+            7,
+            1,
+            commit_id="a" * 40,
+            body="summary",
+            comments=[],
+            event="APPROVE",
+        )
+    assert seen == ["note", "approve"]
 
 
 def test_create_status_maps_failure_and_truncates():
@@ -888,6 +970,41 @@ def test_get_file_contents_rejects_alphabet_free_garbage_base64():
     assert client.get_file_contents("g/p", "b.py", "a" * 40, 1) == ""
 
 
+def test_gitlab_client_refuses_non_loopback_plaintext_http_1501():
+    """Regression #1501: a non-loopback http:// base_url sent the
+    instance-wide PRIVATE-TOKEN in plaintext with no warning."""
+    import pytest
+
+    with pytest.raises(ValueError, match="plaintext http"):
+        GitLabClient("tokSECRET", base_url="http://203.0.113.10/api/v4")
+    with pytest.raises(ValueError, match="plaintext http"):
+        GitLabClient("tokSECRET", base_url="http://gitlab.example/api/v4")
+
+
+def test_gitlab_client_allows_https_and_loopback_http_1501():
+    assert GitLabClient("tok", base_url="https://gitlab.example/api/v4")._base == (
+        "https://gitlab.example/api/v4"
+    )
+    for url in (
+        "http://localhost:8080/api/v4",
+        "http://localhost.:8080/api/v4",
+        "http://127.0.0.1:8080/api/v4",
+        "http://127.0.0.2:8080/api/v4",
+        "http://[::1]:8080/api/v4",
+        "http://[::ffff:127.0.0.1]:8080/api/v4",
+    ):
+        assert GitLabClient("tok", base_url=url)._base == url
+    # Non-loopback addresses in the same family still refuse, as do
+    # non-loopback IPv6 and a missing host.
+    for url in (
+        "http://127.0.0.1.evil.example/api/v4",
+        "http://[::2]/api/v4",
+        "http://[::ffff:203.0.113.10]/api/v4",
+    ):
+        with pytest.raises(ValueError, match="plaintext http"):
+            GitLabClient("tokSECRET", base_url=url)
+
+
 def test_create_status_rejects_non_string_description_and_target_url():
     """Regression #585 (GitLab twin): description/target_url validate
     pre-flight; nothing is posted for malformed values."""
@@ -1044,11 +1161,11 @@ def test_list_reviews_normalizes_nonstring_bodies():
     the worker's marker scan guards isinstance(body, str), so a
     wrong-typed body silently reads as "never posted"."""
     notes = [
-        {"id": 7, "body": 12345},
-        {"id": 8, "body": ["<!-- pascal:abc -->"]},
+        {"id": 7, "body": 12345, "author": {"username": "pascal-bot"}},
+        {"id": 8, "body": ["<!-- pascal:abc -->"], "author": {"username": 123}},
         {"id": 9},
-        {"id": 10, "body": "<!-- pascal:abc --> real"},
-        {"id": 11, "body": None},
+        {"id": 10, "body": "<!-- pascal:abc --> real", "author": None},
+        {"id": 11, "body": None, "author": {"username": "  "}},
         {"id": 12, "body": "sys", "system": True},
         {"id": "13", "body": "string id"},
         {"id": True, "body": "bool id"},
@@ -1056,11 +1173,16 @@ def test_list_reviews_normalizes_nonstring_bodies():
     client = _client([("merge_requests/7/notes", notes)])
     out = client.list_reviews("o/r", 7, 1)
     assert out == [
-        {"id": 7, "body": ""},
-        {"id": 8, "body": ""},
-        {"id": 9, "body": ""},
-        {"id": 10, "body": "<!-- pascal:abc --> real"},
-        {"id": 11, "body": ""},
+        {"id": 7, "body": "", "user": {"login": "pascal-bot"}, "state": "COMMENTED"},
+        {"id": 8, "body": "", "user": None, "state": "COMMENTED"},
+        {"id": 9, "body": "", "user": None, "state": "COMMENTED"},
+        {
+            "id": 10,
+            "body": "<!-- pascal:abc --> real",
+            "user": None,
+            "state": "COMMENTED",
+        },
+        {"id": 11, "body": "", "user": None, "state": "COMMENTED"},
     ]
     assert all(isinstance(r["body"], str) for r in out)
 
@@ -1255,6 +1377,22 @@ def test_gitlab_webhook_non_dict_body_is_invalid_payload_not_ignored(tmp_path):
     )
 
 
+def test_gitlab_create_methods_reject_nonpositive_response_ids_1362():
+    """Regression #1362: create_review/create_issue_comment accepted
+    id <= 0 note ids while the GitHub twins require > 0; a bogus id then
+    keyed later feedback/reaction matching."""
+    import pytest
+
+    client = _client([("merge_requests/7/notes", {"id": 0})])
+    with pytest.raises(ValueError, match="no valid id"):
+        client.create_review(
+            "g/p", 7, 1, commit_id="a" * 40, body="summary", comments=[]
+        )
+    client = _client([("merge_requests/7/notes", {"id": -5})])
+    with pytest.raises(ValueError, match="no valid id"):
+        client.create_issue_comment("g/p", 7, 1, "hello")
+
+
 def test_create_status_rejects_unhashable_state_with_value_error():
     """Regression #871: `state not in state_map` hashed the key,
     so a list/dict state raised TypeError: unhashable instead of
@@ -1301,6 +1439,50 @@ def test_create_status_rejects_unhashable_state_with_value_error():
         assert seen[-1]["state"] == mapped
 
 
+def test_create_review_rejects_non_list_comments_container_302():
+    """Regression #302: GitLab create_review had no container check on
+    `comments` (`if comments:`), so None posted a marker-only review
+    marked posted while non-iterables raised TypeError/AttributeError.
+    Reject with the named ValueError before fetching or posting."""
+    seen = []
+
+    def record(body):
+        def handler(request):
+            seen.append(request)
+            return body
+
+        return handler
+
+    client = _client(
+        [
+            ("merge_requests/7/changes", record({"changes": []})),
+            ("merge_requests/7/notes", record({"id": 77})),
+            ("merge_requests/7", record(MR)),
+        ]
+    )
+    for bad in (None, 123, {}, "abc", ({"path": "src/a.py", "line": 3, "body": "x"},)):
+        with pytest.raises(ValueError, match="comments must be a list"):
+            client.create_review(
+                "g/p",
+                7,
+                1,
+                commit_id="a" * 40,
+                body="summary <!-- marker -->",
+                comments=bad,
+            )
+    assert seen == []  # nothing fetched or posted
+    # An empty list remains a legitimate summary-only review.
+    client.create_review(
+        "g/p",
+        7,
+        1,
+        commit_id="a" * 40,
+        body="summary <!-- marker -->",
+        comments=[],
+    )
+    assert len(seen) == 1
+
+
 def test_create_review_rejects_non_dict_inline_comments():
     """Regression #1332 (GitLab twin): a non-dict inline comment
     escaped as a raw AttributeError inside the pre-post validation
@@ -1338,6 +1520,62 @@ def test_create_review_rejects_non_dict_inline_comments():
                 comments=bad_comments,
             )
     assert seen == []  # nothing posted: no marker note, no discussions
+
+
+def test_get_pull_request_draft_fallback_and_precedence_436():
+    """Regression #436: an old-shape MR payload with no `draft` key but
+    `work_in_progress: true` must normalize as draft.
+
+    Contract is OR semantics (updated by #1672, matching the webhook
+    twin): either truthy signal makes the MR a draft, so `draft: false`
+    with `work_in_progress: true` stays draft. This fail-safe choice
+    skips the MR rather than reviewing a WIP one; the expression quoted
+    in #436 (`mr.get("draft", mr.get("work_in_progress", False))`) had
+    default-only fallback and is no longer the production code.
+    """
+    mr = dict(MR)
+    mr.pop("draft", None)
+    mr["work_in_progress"] = True
+    client = _client([("/merge_requests/7", mr)])
+    assert client.get_pull_request("group/sub/proj", 7, 99)["draft"] is True
+
+    explicit = dict(MR)
+    explicit["draft"] = False
+    explicit["work_in_progress"] = True
+    client2 = _client([("/merge_requests/7", explicit)])
+    assert client2.get_pull_request("group/sub/proj", 7, 99)["draft"] is True
+
+    neither = dict(MR)
+    neither.pop("draft", None)
+    neither["work_in_progress"] = False
+    client3 = _client([("/merge_requests/7", neither)])
+    assert client3.get_pull_request("group/sub/proj", 7, 99)["draft"] is False
+
+
+@pytest.mark.parametrize("action", ["open", "update", "reopen"])
+@pytest.mark.parametrize("state", ["closed", "merged", "locked"])
+def test_gitlab_webhook_ignores_closed_merged_mrs_414(tmp_path, action, state):
+    """Regression #414: update events on closed/merged MRs must not queue."""
+    store = DeliveryStore(tmp_path / "s.sqlite3")
+    payload = _mr_payload(action=action)
+    payload["object_attributes"]["state"] = state
+    headers, body = _gitlab_request(payload)
+    assert handle_gitlab_webhook(headers, body, "secret", store) == (
+        202,
+        {"status": "ignored"},
+    )
+    assert store.claim_next(worker_id="w") is None
+
+
+def test_gitlab_webhook_queues_opened_mr_414(tmp_path):
+    store = DeliveryStore(tmp_path / "s.sqlite3")
+    payload = _mr_payload(action="update")
+    payload["object_attributes"]["state"] = "opened"
+    headers, body = _gitlab_request(payload)
+    assert handle_gitlab_webhook(headers, body, "secret", store) == (
+        202,
+        {"status": "queued"},
+    )
 
 
 def test_get_pull_request_draft_precedence_honors_work_in_progress():
@@ -1688,3 +1926,88 @@ def test_gitlab_webhook_accepts_subgroup_project_195(tmp_path):
     # The subgroup path is accepted by command validation too (the
     # scripts/draft_rules.py --repo surface).
     DeliveryStore._validate_command("group/sub/proj", 7)
+
+
+def test_gitlab_client_validates_base_url_at_construction_309():
+    """Regression #309: GitLabClient only did base_url.rstrip('/').
+    None/int raised AttributeError, and empty/scheme-less URLs
+    constructed fine then failed every call with 'unknown url type' —
+    poisoning every job after a healthy-looking boot. Reject non-http(s)
+    /host-less/whitespace URLs with a named ValueError up front."""
+    for bad in (
+        None,
+        123,
+        "",
+        "   ",
+        "gitlab.com/api/v4",
+        "ftp://gitlab.com/api/v4",
+        "https://",
+        "https://:8080/api/v4",
+        "https://gitlab.com/api/v4 x",
+        "https://[bad/api/v4",
+        "https://gitlab.com:notaport/api/v4",
+    ):
+        with pytest.raises(ValueError, match="base_url"):
+            GitLabClient("tok", base_url=bad)
+    # Valid URLs keep working; a trailing slash is still normalized.
+    client = GitLabClient("tok", base_url="https://gitlab.example/api/v4/")
+    seen = []
+
+    def record(request):
+        seen.append(request.full_url)
+        return {"id": 1}
+
+    client._opener = FakeOpener([("/user", record)])
+    assert client._api_json("GET", "/user") == {"id": 1}
+    assert seen == ["https://gitlab.example/api/v4/user"]
+
+
+def test_gitlab_mr_normalization_guards_wrong_typed_fields_310():
+    """Regression #310: _mr_to_pr passed a wrong-typed iid through as
+    number, non-str shas/ref through as-is, and coerced string draft
+    signals; get_issue passed a wrong-typed iid through too. Core
+    protocol fields must keep their declared types (or reject)."""
+    bad_mr = dict(MR)
+    bad_mr.update(
+        {
+            "iid": "7",
+            "draft": "false",
+            "target_branch": 999,
+            "diff_refs": {"head_sha": 12345, "base_sha": 678, "start_sha": "c" * 40},
+        }
+    )
+    client = _client([("/merge_requests/7", bad_mr)])
+    with pytest.raises(ValueError, match="invalid merge request record"):
+        client.get_pull_request("group/sub/proj", 7, 99)
+
+    coerced = dict(MR)
+    coerced.update(
+        {
+            "draft": "false",
+            "target_branch": 999,
+            "diff_refs": {
+                "head_sha": 12345,
+                "base_sha": 678,
+                "start_sha": "c" * 40,
+            },
+        }
+    )
+    client = _client([("/merge_requests/7", coerced)])
+    pr = client.get_pull_request("group/sub/proj", 7, 99)
+    assert pr["number"] == 7
+    assert pr["draft"] is False
+    assert pr["head"]["sha"] == ""
+    assert pr["base"] == {"sha": "", "ref": ""}
+
+    # Non-str sha fields fall back to a usable str when one exists.
+    fallback = dict(MR)
+    fallback.update({"sha": "d" * 40, "diff_refs": {"head_sha": 12345}})
+    client = _client([("/merge_requests/7", fallback)])
+    pr = client.get_pull_request("group/sub/proj", 7, 99)
+    assert pr["head"]["sha"] == "d" * 40
+    assert pr["base"]["sha"] == ""
+
+    bad_issue = {"iid": "3", "title": "Bug", "description": "d", "state": "opened"}
+    client = _client([("/issues/3", bad_issue)])
+    with pytest.raises(ValueError, match="invalid issue record"):
+        client.get_issue("g/p", 3, 1)
