@@ -2908,10 +2908,11 @@ def test_github_app_private_key_read_is_capped_1499(tmp_path):
     32MiB file and retaining it for process life; it is now capped at
     64 KiB with a named ValueError (exact cap still accepted)."""
     cap = github.MAX_PRIVATE_KEY_BYTES
-    ok = tmp_path / "ok.pem"
-    ok.write_bytes(b"k" * cap)
+    # A real PEM (#307 parses the key at construction); the accepted
+    # case must retain the parsed key, not a size-capped blob.
+    ok, _public_key = _key_file(tmp_path)
     app = GitHubApp(app_id="123", private_key_path=ok)
-    assert len(app._private_key) == cap
+    assert app._private_key == ok.read_bytes()
     huge = tmp_path / "huge.pem"
     huge.write_bytes(b"k" * (cap + 1))
     with pytest.raises(ValueError, match="exceeds"):

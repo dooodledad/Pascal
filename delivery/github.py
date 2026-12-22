@@ -194,16 +194,13 @@ class GitHubApp:
             raise ValueError("timeout_s must be positive")
         # expanduser (#583): the README suggests saving the key under
         # ~/.config/... — a leading ~/ must resolve, not crash startup.
-<<<<<<< HEAD
-        # #1499: bounded read; real PEM keys are a few KiB.
-        try:
-            with Path(private_key_path).expanduser().open("rb") as key_file:
-                key = key_file.read(MAX_PRIVATE_KEY_BYTES + 1)
-=======
         key_path = Path(private_key_path).expanduser()
+        # #1499: bounded read; real PEM keys are a few KiB, so cap the
+        # startup read at MAX_PRIVATE_KEY_BYTES (+1 to detect overflow)
+        # instead of buffering an arbitrarily large file for process life.
         try:
-            key = key_path.read_bytes()
->>>>>>> origin/main
+            with key_path.open("rb") as key_file:
+                key = key_file.read(MAX_PRIVATE_KEY_BYTES + 1)
         except OSError as exc:
             # #1500: a directory or unreadable key path is a config error;
             # map the OSError to the documented ValueError cleanly.
