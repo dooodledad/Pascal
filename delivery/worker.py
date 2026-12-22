@@ -4389,13 +4389,48 @@ class DeliveryWorker:
                 }
             if rate_limited:
                 rejected_at = time.time()
-                if self.store.rearm_review_post(
-                    claim.job_id,
-                    marker,
-                    claim.lease_token,
-                    now=rejected_at,
-                    retry_after_s=_retry_after_seconds(exc, rejected_at),
-                ):
+                retry_after_s = _retry_after_seconds(exc, rejected_at)
+                try:
+                    rearmed = self.store.rearm_review_post(
+                        claim.job_id,
+                        marker,
+                        claim.lease_token,
+                        now=rejected_at,
+                        retry_after_s=retry_after_s,
+                    )
+                except sqlite3.Error as store_exc:
+                    # The 429 is a definite non-post: a transient lock
+                    # during the rearm must not leave the result in
+                    # `posting` (#1564) where a later reclaim would
+                    # falsely block it as an uncertain POST. Revert
+                    # posting -> ready under the same lease token, and
+                    # persist the same Retry-After deferral the rearm
+                    # would have applied (Pascal #1564 review).
+                    logger.warning(
+                        "review POST 429 rearm failed transiently (%s); "
+                        "reverting posting state",
+                        type(store_exc).__name__,
+                    )
+                    try:
+                        reverted = self.store.revert_review_post(
+                            claim.job_id,
+                            marker,
+                            claim.lease_token,
+                            now=rejected_at,
+                            retry_after_s=retry_after_s,
+                        )
+                        if not reverted:
+                            logger.warning(
+                                "reverting review post state after 429 changed "
+                                "nothing (lease/marker/state mismatch)"
+                            )
+                    except Exception as revert_exc:  # noqa: BLE001
+                        logger.error(
+                            "reverting review post state after 429 failed (%s)",
+                            type(revert_exc).__name__,
+                        )
+                    return {"job_id": claim.job_id, "status": "retry_later"}
+                if rearmed:
                     logger.warning("GitHub rate-limited review POST; retry deferred")
                     return {"job_id": claim.job_id, "status": "retry_later"}
             logger.warning("GitHub review POST outcome uncertain (HTTP %s)", exc.code)

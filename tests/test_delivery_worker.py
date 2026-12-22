@@ -11393,6 +11393,141 @@ def test_reconcile_examined_cap_resumes_open_pr_listing_2178(tmp_path):
         )
 
 
+def test_429_rearm_transient_store_error_reverts_posting_not_false_block_1564(
+    tmp_path, monkeypatch
+):
+    """Regression #1564: a transient sqlite3 lock during the 429 rearm
+    escaped into retry_later with the result still `posting`, so a later
+    reclaim falsely blocked the definitively-unposted review. The worker
+    must revert posting -> ready and return retry_later."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    reverts = []
+
+    class FlakyRearmStore(DeliveryStore):
+        def rearm_review_post(self, *args, **kwargs):
+            raise sqlite3.OperationalError("database is locked")
+
+        def revert_review_post(self, job_id, marker, lease_token, **kwargs):
+            reverts.append((job_id, marker, lease_token))
+            return super().revert_review_post(job_id, marker, lease_token, **kwargs)
+
+    store = FlakyRearmStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+
+    class RateLimitedGitHub(FakeGitHub):
+        def create_review(
+            self,
+            repo,
+            number,
+            installation_id,
+            *,
+            commit_id,
+            body,
+            comments,
+            event="COMMENT",
+        ) -> int:
+            self.create_count += 1
+            headers = Message()
+            headers["Retry-After"] = "30"
+            raise HTTPError(
+                "https://api.github.com/reviews",
+                429,
+                "rate limited",
+                headers,
+                None,
+            )
+
+    github = RateLimitedGitHub()
+    monkeypatch.setattr(
+        "delivery.worker.review_pr", lambda *a, **k: _fake_review(store)(*a, **k)
+    )
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+        lease_seconds=10,
+    )
+    now = time.time()
+    result = worker.run_once(worker_id="first", now=now)
+    assert result == {"job_id": job.job_id, "status": "retry_later"}
+    assert len(reverts) == 1 and reverts[0][0] == job.job_id
+    assert store.get_review_result(job.job_id)["state"] == "ready"
+    # The Retry-After deferral is persisted on the revert path too (Pascal
+    # review): the job must not be reclaimed at now+11 (lease_seconds=10),
+    # only after the 30s rate-limit window.
+    with sqlite3.connect(store.path) as conn:
+        lease_until = conn.execute(
+            "SELECT lease_until FROM review_jobs WHERE job_id = ?", (job.job_id,)
+        ).fetchone()[0]
+    assert lease_until is not None and lease_until - now >= 29
+    assert worker.run_once(worker_id="too-soon", now=now + 11) is None
+    assert store.get_review_result(job.job_id)["state"] == "ready"
+    second = worker.run_once(worker_id="second", now=now + 31)
+    assert second is not None and second["status"] == "retry_later"
+    assert store.get_review_result(job.job_id)["state"] == "ready"
+
+
+def test_429_revert_false_is_logged_1564(tmp_path, monkeypatch, caplog):
+    """Regression #1564 (Pascal review): a False revert result (lease
+    mismatch) must be logged so the residual failure is observable."""
+    import logging
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    reverts = []
+
+    class FlakyRearmStore(DeliveryStore):
+        def rearm_review_post(self, *args, **kwargs):
+            raise sqlite3.OperationalError("database is locked")
+
+        def revert_review_post(self, *args, **kwargs):
+            reverts.append(args)
+            return False
+
+    store = FlakyRearmStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+
+    class RateLimitedGitHub(FakeGitHub):
+        def create_review(
+            self,
+            repo,
+            number,
+            installation_id,
+            *,
+            commit_id,
+            body,
+            comments,
+            event="COMMENT",
+        ) -> int:
+            headers = Message()
+            headers["Retry-After"] = "1"
+            raise HTTPError(
+                "https://api.github.com/reviews", 429, "rate limited", headers, None
+            )
+
+    monkeypatch.setattr(
+        "delivery.worker.review_pr", lambda *a, **k: _fake_review(store)(*a, **k)
+    )
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, RateLimitedGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+        lease_seconds=10,
+    )
+    caplog.set_level(logging.WARNING, logger="delivery.worker")
+    result = worker.run_once(worker_id="first", now=time.time())
+    assert result == {"job_id": job.job_id, "status": "retry_later"}
+    assert reverts
+    assert any("changed nothing" in rec.message for rec in caplog.records)
+
+
 def test_reconcile_examined_cap_does_not_skip_later_repos_2178(tmp_path):
     """Regression #2178: a repo filling the examined cap must not cause
     the sweep to skip the repos behind it every pass; resuming its
