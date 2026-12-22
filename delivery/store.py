@@ -5164,7 +5164,13 @@ class DeliveryStore:
         ``comment_feedback`` are deliberately untouched: jobs are
         the audit trail (``review_metrics``), ``posted`` results feed
         explain/feedback/previous-review tracking, and spend rows
-        back the shared caps. Returns the deleted row counts.
+        back the shared caps. One exception inside retained spend rows
+        (#481): ``details_json.response_content`` holds the raw model
+        response, needed only for same-job crash recovery/reuse, so for
+        settled/breach attempts of terminal jobs older than the window
+        the sweep rewrites ``details_json`` without it while keeping
+        every cost/attestation/fingerprint field. Returns the deleted
+        row counts.
         """
         self._ensure_writable()
         if isinstance(max_age_seconds, bool) or not isinstance(
@@ -5209,6 +5215,29 @@ class DeliveryStore:
                 "AND processed_at < ?",
                 (cutoff,),
             ).rowcount
+            # #481: scrub raw model responses from attempts that can no
+            # longer be reused (terminal job + past the window). The
+            # row itself, its costs, state and attestation fields stay
+            # for caps/audit.
+            rows = conn.execute(
+                "SELECT a.job_id, a.attempt_id, a.details_json "
+                "FROM spend_attempts a JOIN review_jobs j ON j.job_id = a.job_id "
+                "WHERE a.state IN ('settled', 'breach') "
+                "AND a.details_json LIKE '%\"response_content\"%' "
+                f"AND j.state IN ({placeholders}) "
+                "AND COALESCE(a.settled_at, j.updated_at) < ?",
+                (*_TERMINAL_JOB_STATES, cutoff),
+            ).fetchall()
+            for job_id, attempt_id, raw_details in rows:
+                details = _loads_spend_details(raw_details)
+                if "response_content" not in details:
+                    continue
+                details.pop("response_content")
+                conn.execute(
+                    "UPDATE spend_attempts SET details_json = ? "
+                    "WHERE job_id = ? AND attempt_id = ?",
+                    (_dumps_json(details), job_id, attempt_id),
+                )
             conn.commit()
         return {"webhook_deliveries": deliveries, "pascal_commands": commands}
 
