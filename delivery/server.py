@@ -1032,10 +1032,15 @@ def create_server(
             if not raw_length.isdecimal():
                 self._send_early(400, {"status": "invalid_content_length"})
                 return
-            if len(raw_length) > 10 or int(raw_length) > 65536:
+            # #1385: leading zeros are legal decimal padding — judge the
+            # significant digits, not the raw header width (a small value
+            # padded past 10 chars was 413'd). The digit bound still
+            # guards int()'s 4300-digit limit.
+            significant = raw_length.lstrip("0") or "0"
+            if len(significant) > 10 or int(significant) > 65536:
                 self._send_early(413, {"status": "body_too_large"})
                 return
-            length = int(raw_length)
+            length = int(significant)
             body = self._read_body(length)
             # Stalled sender (#453), body-deadline expiry (#1933), and
             # half-closed framing (#348) all answer the same structured
@@ -1134,10 +1139,12 @@ def create_server(
             if not raw_length.isdecimal():
                 self._send_early(400, {"status": "invalid_content_length"})
                 return
-            if len(raw_length) > 10:
+            # #1385: same leading-zero handling as the backup-model route.
+            significant = raw_length.lstrip("0") or "0"
+            if len(significant) > 10:
                 self._send_early(413, {"status": "body_too_large"})
                 return
-            length = int(raw_length)
+            length = int(significant)
             if length > MAX_BODY_BYTES:
                 self._send_early(413, {"status": "body_too_large"})
                 return
