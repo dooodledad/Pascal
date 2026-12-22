@@ -2562,6 +2562,35 @@ def test_installation_token_cache_expires_on_monotonic_clock_after_backward_step
     assert len(calls) == 2
 
 
+def test_make_jwt_normalizes_key_parse_failures_to_valueerror_1498(tmp_path):
+    """Regression #1498: a garbage/unsupported key surfaced raw
+    InvalidKeyError/TypeError/AttributeError from jwt.encode, escaping
+    the worker's ValueError blocked path; it is now a chained ValueError."""
+    bad = tmp_path / "garbage.pem"
+    bad.write_bytes(b"not a pem key")
+    app = GitHubApp(app_id="123", private_key_path=bad)
+    with pytest.raises(ValueError, match="not usable") as excinfo:
+        app._make_jwt()
+    assert excinfo.value.__cause__ is not None
+
+
+def test_make_jwt_does_not_masquerade_unrelated_exceptions_1498(tmp_path, monkeypatch):
+    """Regression #1498 review: only key-related failures become
+    ValueError; unrelated encode errors keep their retry semantics."""
+    import delivery.github as github_mod
+
+    key = tmp_path / "garbage.pem"
+    key.write_bytes(b"not a pem key")
+    app = github_mod.GitHubApp(app_id="123", private_key_path=key)
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("transient signer failure")
+
+    monkeypatch.setattr(github_mod.jwt, "encode", boom)
+    with pytest.raises(RuntimeError, match="transient signer failure"):
+        app._make_jwt()
+
+
 def test_search_code_validates_repo_qualifier_306(tmp_path, monkeypatch):
     """Regression #306: search_code interpolated `repo` into the GitHub
     search query without validation, so a malformed repo searched
