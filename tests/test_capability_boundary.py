@@ -706,6 +706,21 @@ _SYSTEM_PROMPT_ATTRS = (
 )
 
 
+def test_ci_caches_pip_dependencies_1326():
+    """Regression #1326: every setup-python step cold-installed
+    requirements-dev.txt with no pip cache, so each PR paid full
+    dependency resolution and a transient PyPI failure could fail the
+    merge gate. Both lint and test setup-python steps must enable
+    cache: pip keyed on requirements-dev.txt."""
+    ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    blocks = ci.split("actions/setup-python")[1:]
+    assert len(blocks) == 2
+    for block in blocks:
+        step = block.split("\n      - ", 1)[0]
+        assert "cache: pip" in step
+        assert "cache-dependency-path: requirements-dev.txt" in step
+
+
 def test_every_system_prompt_carries_untrusted_banner():
     """Every review-variant system prompt must tell the model PR
     input is untrusted data. This is the test that would have
