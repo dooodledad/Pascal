@@ -1944,6 +1944,41 @@ def test_pre_request_log_methods_do_not_crash_without_requestline(tmp_path, capl
         server.server_close()
 
 
+def test_main_startup_error_paths_exit_cleanly_naming_variable_438(
+    tmp_path, monkeypatch
+):
+    """Regression #438: missing secret, non-integer port and bad platform
+    must raise SystemExit with operator-facing messages, not tracebacks."""
+    import pytest
+
+    from delivery import server as server_mod
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("GITHUB_WEBHOOK_SECRET", raising=False)
+    monkeypatch.delenv("GITHUB_WEBHOOK_PORT", raising=False)
+    monkeypatch.delenv("PASCAL_PLATFORM", raising=False)
+
+    with pytest.raises(
+        SystemExit, match="GITHUB_WEBHOOK_SECRET is required"
+    ) as missing_secret:
+        server_mod.main([])
+    assert missing_secret.value.code not in (0, None)
+
+    monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", "s")
+    monkeypatch.setenv("GITHUB_WEBHOOK_PORT", "abc")
+    with pytest.raises(
+        SystemExit, match="GITHUB_WEBHOOK_PORT must be an integer"
+    ) as bad_port:
+        server_mod.main([])
+    assert bad_port.value.code not in (0, None)
+
+    monkeypatch.setenv("GITHUB_WEBHOOK_PORT", "9999")
+    monkeypatch.setenv("PASCAL_PLATFORM", "bitbucket")
+    with pytest.raises(SystemExit, match="PASCAL_PLATFORM must be") as bad_platform:
+        server_mod.main([])
+    assert bad_platform.value.code not in (0, None)
+
+
 def test_server_sanitizes_control_chars_in_logged_requestline(tmp_path, caplog):
     """Regression #1513: raw ESC/NUL/newlines in the HTTP request line
     must be sanitized before logging in log_request/log_error."""
