@@ -112,7 +112,7 @@ def test_dockerfile_runs_nonroot_with_deps_split():
     lines = [line.strip() for line in dockerfile.splitlines()]
     assert "USER pascal" in lines
     assert lines.index("USER pascal") < lines.index(
-        'ENTRYPOINT ["sh", "delivery/entrypoint.sh"]'
+        'ENTRYPOINT ["sh", "/app/delivery/entrypoint.sh"]'
     )
     assert "pytest" not in (REPO_ROOT / "requirements.txt").read_text()
     assert "pytest" in (REPO_ROOT / "requirements-dev.txt").read_text()
