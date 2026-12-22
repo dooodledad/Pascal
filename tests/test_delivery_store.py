@@ -4432,6 +4432,29 @@ def test_benchmark_experiment_cap_enforced_for_experiment_only_bindings_182(
     assert state["blocked"] is True
 
 
+def test_review_metrics_skips_exponent_huge_actual_usd_1390(tmp_path):
+    """Regression #1390: a settled actual_usd='1e10000000' passed the
+    finite/non-negative checks then overflowed the cost accumulation,
+    escaping raw from review_metrics. Skip over-magnitude rows."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    good = _enqueue(store, delivery_id="rm-1", number=31)
+    store.set_review_budget(good.job_id, "5")
+    store.reserve_attempt(good.job_id, "a-good", "1")
+    store.settle_attempt(good.job_id, "a-good", "0.20", details={})
+    poison = _enqueue(store, delivery_id="rm-2", number=32)
+    store.set_review_budget(poison.job_id, "5")
+    store.reserve_attempt(poison.job_id, "a-poison", "1")
+    store.settle_attempt(poison.job_id, "a-poison", "0.10", details={})
+    conn = sqlite3.connect(store.path)
+    conn.execute(
+        "UPDATE spend_attempts SET actual_usd = '1e10000000' WHERE attempt_id = 'a-poison'"
+    )
+    conn.commit()
+    conn.close()
+    metrics = store.review_metrics()
+    assert metrics["cost_usd_total"] == "0.20"
+
+
 def test_head_lookup_plain_index_serves_spawn_aware_lookups_2213(tmp_path):
     """Regression #2213: after #2101 the only tuple index was the partial
     idx_review_jobs_head (WHERE received_at IS NULL), so spawn-aware
