@@ -4725,6 +4725,11 @@ class DeliveryStore:
 
     # A claimed command whose worker dies becomes reclaimable after this
     # lease, mirroring the review-job lease in claim_next.
+    # Per-row reaction-count cap for feedback_memory aggregates (#1391):
+    # large enough for any real signal, small enough that SUM over any
+    # plausible row count cannot overflow SQLite int64.
+    _FEEDBACK_COUNT_CAP = 1_000_000_000
+
     _COMMAND_LEASE_S = 300.0
 
     def pending_commands(
@@ -5853,20 +5858,30 @@ class DeliveryStore:
         if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
             raise ValueError("limit must be a positive integer")
         with closing(self._connect()) as conn:
+            # #1391: two individually-valid int64 counts for one key
+            # overflow SUM(reaction_count) with OperationalError, wiping
+            # all feedback memory for the repo. Cap each row's
+            # contribution at _FEEDBACK_COUNT_CAP before aggregating so
+            # existing poison rows also stay bounded and the result is a
+            # plain int.
+            cap = self._FEEDBACK_COUNT_CAP
             rows = conn.execute(
                 "WITH rows AS ("
                 "SELECT finding_key, path, finding_title, "
-                "SUM(CASE WHEN sentiment = 'positive' THEN reaction_count ELSE 0 END) "
+                "SUM(CASE WHEN sentiment = 'positive' THEN rc ELSE 0 END) "
                 "OVER (PARTITION BY finding_key) AS positive, "
-                "SUM(CASE WHEN sentiment = 'negative' THEN reaction_count ELSE 0 END) "
+                "SUM(CASE WHEN sentiment = 'negative' THEN rc ELSE 0 END) "
                 "OVER (PARTITION BY finding_key) AS negative, "
                 "ROW_NUMBER() OVER ("
                 "PARTITION BY finding_key "
                 "ORDER BY updated_at DESC, comment_id DESC, sentiment"
                 ") AS rn "
+                "FROM ("
+                "SELECT finding_key, path, finding_title, sentiment, comment_id, "
+                "updated_at, MIN(MAX(reaction_count, -?), ?) AS rc "
                 "FROM comment_feedback "
                 "WHERE repo = ? AND finding_key != ''"
-                ") "
+                ")) "
                 "SELECT finding_key, path, finding_title, positive, negative "
                 "FROM rows "
                 "WHERE rn = 1 "
@@ -5879,7 +5894,7 @@ class DeliveryStore:
                 "ORDER BY ABS(positive - negative) DESC, "
                 "positive + negative DESC, finding_key "
                 "LIMIT ?",
-                (repo, min_total, limit),
+                (cap, cap, repo, min_total, limit),
             ).fetchall()
         keys = ("finding_key", "path", "finding_title", "positive", "negative")
         return [dict(zip(keys, row)) for row in rows]

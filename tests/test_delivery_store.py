@@ -4232,6 +4232,68 @@ def test_release_attempt_refuses_settled_attempt(tmp_path):
     assert store.release_attempt(job.job_id, "attempt-2", proof="never sent") is True
 
 
+def test_feedback_memory_caps_row_counts_so_sum_cannot_overflow_1391(tmp_path):
+    """Regression #1391: two legitimately stored 9e18 reaction counts for
+    one finding_key overflowed SUM(reaction_count) with OperationalError,
+    wiping the whole repo memory window. Per-row contributions are capped
+    so the aggregate stays a bounded int."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    big = 9_000_000_000_000_000_000
+    for comment_id in (9001, 9002):
+        store.record_feedback(
+            repo="owner/repo",
+            number=1,
+            comment_id=comment_id,
+            sentiment="positive",
+            reaction_count=big,
+            finding_key="k1",
+            finding_title="t1",
+            path="a.py",
+        )
+    memory = store.feedback_memory("owner/repo")
+    assert len(memory) == 1
+    entry = memory[0]
+    assert entry["finding_key"] == "k1"
+    assert entry["positive"] == 2 * store._FEEDBACK_COUNT_CAP
+    assert entry["negative"] == 0
+    assert isinstance(entry["positive"], int)
+
+
+def test_feedback_memory_clamps_negative_counts_both_sides_1391(tmp_path):
+    """Regression #1391 review: the per-row cap must bound both sides.
+    Current schemas CHECK reaction_count >= 0, but a legacy/corrupt table
+    without that constraint can hold -9e18 rows; two of them previously
+    overflowed SUM with OperationalError. Recreate the table without the
+    CHECK to simulate that, then assert feedback_memory returns [] instead
+    of raising. Mutation-verified: removing the MAX(..., -cap) lower clamp
+    reintroduces OperationalError."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    store.feedback_memory("owner/repo")  # ensure the ledger file exists
+    big = -9_000_000_000_000_000_000
+    conn = sqlite3.connect(store.path)
+    conn.execute("DROP TABLE comment_feedback")
+    conn.execute(
+        "CREATE TABLE comment_feedback ("
+        "repo TEXT NOT NULL, number INTEGER NOT NULL, "
+        "comment_id INTEGER NOT NULL, sentiment TEXT NOT NULL, "
+        "reaction_count INTEGER NOT NULL DEFAULT 0, updated_at REAL NOT NULL, "
+        "finding_key TEXT NOT NULL DEFAULT '', path TEXT NOT NULL DEFAULT '', "
+        "finding_title TEXT NOT NULL DEFAULT '', "
+        "PRIMARY KEY (repo, number, comment_id, sentiment))"
+    )
+    for comment_id in (9001, 9002):
+        conn.execute(
+            "INSERT INTO comment_feedback "
+            "(repo, number, comment_id, sentiment, reaction_count, updated_at, "
+            "finding_key, path, finding_title) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("owner/repo", 1, comment_id, "positive", big, 1.0, "k1", "a.py", "t1"),
+        )
+    conn.commit()
+    conn.close()
+    assert store.feedback_memory("owner/repo") == []
+    assert store.feedback_memory("owner/repo", min_total=1) == []
+
+
 def test_required_number_callers_reject_none_with_value_error_1381(tmp_path):
     """Regression #1381: _validate_command's optional parameters let
     None leak into required-number callers — record_command raised a raw
