@@ -767,14 +767,11 @@ tr:hover td{background:rgba(34,211,238,.05)}
 
 def _sanitize_log_text(value: object) -> str:
     """Replace control characters (except tab) so untrusted request lines
-    cannot inject ANSI escapes, NULs, or forged log lines."""
-    s = value if isinstance(value, str) else str(value)
-    return "".join(
-        "?"
-        if (ord(ch) < 0x20 and ch != "\t") or ord(ch) == 0x7F or 0x80 <= ord(ch) <= 0x9F
-        else ch
-        for ch in s
-    )
+    cannot inject ANSI escapes, NULs, or forged log lines (#486: shared
+    with the webhook/worker/provider log sites)."""
+    from engine.safe_repr import log_safe
+
+    return log_safe(value)
 
 
 def create_server(

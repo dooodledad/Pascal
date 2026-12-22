@@ -840,6 +840,31 @@ def test_comment_command_requires_trusted_author_association(tmp_path):
         assert len(store.pending_commands()) == 1
 
 
+def test_webhook_logs_sanitize_untrusted_headers_486(tmp_path, caplog):
+    """Regression #486: pre-signature rejection logs delivery_id/event
+    with %s; raw CRLF/ANSI in those headers must not inject control chars
+    (forged log lines or terminal escapes) into operator logs."""
+    import logging
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    headers = {
+        "X-GitHub-Event": "pull_request\r\n2027-01-01 FAKE INFO event",
+        "X-GitHub-Delivery": "abc\x1b[31mRED-ALERT\x1b[0m\r\nFAKE delivery",
+        "X-Hub-Signature-256": "sha256=bad",
+    }
+    with caplog.at_level(logging.WARNING, logger="delivery.webhook"):
+        code, _ = handle_webhook(headers, b"{}", SECRET, store)
+    assert code == 401
+    msgs = [
+        r.getMessage() for r in caplog.records if "invalid_signature" in r.getMessage()
+    ]
+    assert msgs
+    msg = msgs[-1]
+    for ch in ("\r", "\n", "\x1b"):
+        assert ch not in msg
+    assert "RED-ALERT" in msg and "FAKE" in msg
+
+
 def test_comment_event_ignores_missing_or_nondict_comment(tmp_path):
     """Regression #954: the `isinstance(comment, dict)` guard in
     _handle_comment_event is load-bearing — deleting it crashes

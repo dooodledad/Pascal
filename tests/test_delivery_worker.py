@@ -9539,6 +9539,40 @@ def test_changed_symbols_dedupes_caps_and_skips_malformed_entries():
     assert _changed_symbols([{"patch": "+no def here\n-removed\n+ x = 1"}]) == []
 
 
+def test_repo_context_skip_log_sanitizes_filename_486(tmp_path, caplog):
+    """Regression #486: a PR-controlled filename carrying CRLF/ANSI was
+    logged with raw %s on the context-skip path; the log line must be
+    control-character-free."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+
+    class FailingContextGitHub(FakeGitHub):
+        def get_file_contents(self, repo, path, ref, installation_id):
+            raise ValueError("boom")
+
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, FailingContextGitHub()),
+        _settings(repo_context=True),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    claim = store.claim_next(worker_id="w")
+    assert claim is not None
+    files = [{"filename": "evil.py\nFAKE-ALERT\x1b[31m", "patch": "x" * 20}]
+    with caplog.at_level(logging.DEBUG, logger="delivery.worker"):
+        worker._add_repo_context(claim, files)
+    msgs = [
+        r.getMessage()
+        for r in caplog.records
+        if "repo context skipped" in r.getMessage()
+    ]
+    assert msgs
+    msg = msgs[-1]
+    assert "\n" not in msg and "\r" not in msg and "\x1b" not in msg
+    assert "evil.py?FAKE-ALERT?[31m" in msg
+
+
 class ReconcilingGitHub(FakeGitHub):
     """FakeGitHub + open-PR listing for the #1772 reconciliation sweep."""
 

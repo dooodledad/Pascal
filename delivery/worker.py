@@ -34,6 +34,7 @@ from engine.config import (
     log_file,
 )
 from engine.prompt import EXPERTS_PROMPT_VERSION, PROMPT_VERSION, _utf8_len
+from engine.safe_repr import log_safe
 from engine.reviewer import UnparseableReviewError, review_pr
 from .finding_text import parse_finding_header, strip_finding_header
 from engine.linked_issues import fetch_linked_issues, parse_linked_issue_numbers
@@ -3871,7 +3872,7 @@ class DeliveryWorker:
                     claim.installation_id,
                 )
             except Exception:  # noqa: BLE001 — context is best-effort
-                logger.debug("repo context skipped for %s", name)
+                logger.debug("repo context skipped for %s", log_safe(name))
                 return None
             return text if isinstance(text, str) and text else None
 

@@ -60,7 +60,7 @@ except ImportError:  # #2633: fcntl is Unix-only; Windows must still import this
     fcntl = None  # type: ignore[assignment]
 
 from . import cache, providers
-from .safe_repr import bounded_repr
+from .safe_repr import bounded_repr, log_safe
 from .config import Settings
 
 logger = logging.getLogger(__name__)
@@ -389,7 +389,7 @@ def _clear(key: str) -> None:
         logger.warning(
             "batch claim clear failed for %s (%s) — claim kept; reconcile will retry",
             key,
-            e,
+            log_safe(e),
         )
 
 
@@ -693,7 +693,7 @@ def call(
                 "(%s) — recover via this id; do not resubmit",
                 batch_id,
                 custom_id,
-                e,
+                log_safe(e),
             )
             raise BatchError(
                 f"batch {batch_id} submitted for {custom_id} but "
@@ -715,7 +715,9 @@ def call(
                 f"batch {batch_id} response exceeds the size cap: {e}"
             ) from e
         except Exception as e:  # noqa: BLE001 — poll blips are transient
-            logger.warning("batch %s poll failed (%s) — retrying", batch_id, e)
+            logger.warning(
+                "batch %s poll failed (%s) — retrying", batch_id, log_safe(e)
+            )
             status, body = 0, None  # 0 is never a real status
         if status in (401, 403):
             # #170: an auth rejection is definitive — retrying this poll
@@ -880,7 +882,9 @@ def reconcile(base_url: str, api_key: str) -> list[str]:
         try:
             status, body = _http("GET", base_url, api_key, f"/batches/{batch_id}")
         except Exception as e:  # noqa: BLE001 — next pass retries
-            logger.warning("batch reconcile poll failed for %s (%s)", batch_id, e)
+            logger.warning(
+                "batch reconcile poll failed for %s (%s)", batch_id, log_safe(e)
+            )
             continue
         if status in (401, 403):
             # #170: auth rejection is definitive for this pass; leave the
@@ -897,7 +901,7 @@ def reconcile(base_url: str, api_key: str) -> list[str]:
             continue
         s = _status_of(status, body)
         if s in _FINAL_DEAD:
-            logger.warning("batch %s %s — claim cleared", batch_id, s)
+            logger.warning("batch %s %s — claim cleared", batch_id, log_safe(s))
             _clear(key)
             continue
         if s != "completed":
@@ -905,11 +909,11 @@ def reconcile(base_url: str, api_key: str) -> list[str]:
         try:
             content = _extract(body, batch_id, key)
         except BatchRequestError as e:
-            logger.warning("batch %s: %s — claim cleared", batch_id, e)
+            logger.warning("batch %s: %s — claim cleared", batch_id, log_safe(e))
             _clear(key)
             continue
         except BatchError as e:
-            logger.warning("batch %s: %s — claim kept", batch_id, e)
+            logger.warning("batch %s: %s — claim kept", batch_id, log_safe(e))
             continue
         # #2113: a skipped cache write means the answer was NOT filed —
         # keep the claim (and out of `filed`) so the next pass retries.
