@@ -768,6 +768,12 @@ def to_comment(d: dict) -> Comment | None:
             return None
     if not math.isfinite(confidence):
         return None
+    # #509: out-of-range confidence is rejected, not clamped. Clamping
+    # >1 up to 1.0 promoted a 0-10-scale model value (5/10 = a coin
+    # flip) to manufactured certainty that passed the strictest
+    # nit/style gates; [0, 1] is the only valid scale.
+    if not 0.0 <= confidence <= 1.0:
+        return None
     # Normalize case/padding before validation (#155): the model
     # emits "BLOCKER"/" Style " freely; case-sensitive membership
     # degraded BLOCKER to "minor" (wrong sort/cap priority) and let
@@ -865,7 +871,7 @@ def to_comment(d: dict) -> Comment | None:
         # expert-agreement treated as genuine agreement.
         title=title,
         body=body,
-        confidence=min(max(confidence, 0.0), 1.0),
+        confidence=confidence,
         reasoning=_text("reasoning").strip(),
         suggestion=suggestion,
     )
