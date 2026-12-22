@@ -889,9 +889,6 @@ def _apply_verification(
         for i, c in enumerate(comments)
     ]
     pr_for_verify = {"title": pr.get("title") or "", "files": pr.get("files") or []}
-    messages = build_verify_messages(
-        pr_for_verify, findings, exec_evidence=_exec_evidence(pr, settings)
-    )
 
     def fail(reason: str) -> list[Comment]:
         # Surfaced (#69): flag it for the caller's result record and log
@@ -902,6 +899,17 @@ def _apply_verification(
             "verification failed (%s); returning unverified findings", reason
         )
         return comments
+
+    # #1312: prompt construction is part of the documented fail-open
+    # verifier — an unserializable/deep Comment field (or exec evidence)
+    # must flag and return unverified findings, not crash the review
+    # with a raw TypeError/RecursionError from json.dumps.
+    try:
+        messages = build_verify_messages(
+            pr_for_verify, findings, exec_evidence=_exec_evidence(pr, settings)
+        )
+    except Exception:  # noqa: BLE001 — fail-open contract
+        return fail("verify prompt build failed")
 
     try:
         text = chat(messages, settings, VERIFY_PROMPT_VERSION, budget=budget)
