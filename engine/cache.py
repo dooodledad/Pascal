@@ -19,6 +19,7 @@ import hashlib
 import json
 import logging
 import os
+import stat
 import tempfile
 import time
 from pathlib import Path
@@ -37,6 +38,10 @@ _UNUSABLE_CACHE_DESTINATION = (
 
 _MAX_CACHE_FILES = 10_000_000
 _MAX_CACHE_AGE_DAYS = 36500
+# Aged cache temp files left by a crash between mkstemp and replace are
+# swept by prune (#788); fresh ones may belong to an in-flight writer.
+_TMP_ORPHAN_AGE_S = 3600.0
+_TMP_SUFFIX_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789_"
 
 
 def _env_positive_int(name: str, default: int, maximum: int | None = None) -> int:
@@ -104,6 +109,72 @@ def _is_cache_owned(path: Path) -> bool:
     return _is_cache_owned_name(path.name)
 
 
+def _is_cache_tmp_name(name: str) -> bool:
+    """True iff `name` is a temp file cache.write could have left behind.
+
+    cache.write uses mkstemp(prefix=f".{key}.", suffix=".tmp"), so only
+    that exact shape is owned: `.<40-hex-key>.<random>.tmp` (#788).
+    Unrelated *.tmp files in a shared REVIEW_CACHE_DIR are never touched.
+    """
+    if not (name.startswith(".") and name.endswith(".tmp")):
+        return False
+    stem, dot, suffix = name[1:-4].rpartition(".")
+    return (
+        dot == "."
+        and len(stem) == 40
+        and all(c in "0123456789abcdef" for c in stem)
+        and bool(suffix)
+        and all(c in _TMP_SUFFIX_CHARS for c in suffix)
+    )
+
+
+# A freshly written entry is never evicted by a prune running within this
+# window, regardless of which process owns the prune (#690). The old
+# per-process `keep` carve-out protected only the writing process's own
+# entry: another worker pruning concurrently could still delete a
+# just-written answer on a stale future-mtime ordering.
+_CACHE_WRITE_GRACE_S = 1.0
+
+# Snapshot of the stat fields used to decide whether an entry is still the
+# same file observed during the scan (re-checked immediately before unlink).
+_StatSnapshot = tuple[int, int, int, int]
+
+
+def _stat_snapshot(st: os.stat_result) -> _StatSnapshot:
+    return (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
+
+
+def _entry_unchanged(path: Path, snapshot: _StatSnapshot) -> bool:
+    """True iff `path` still matches the snapshot taken during the scan.
+
+    Re-stat via open+fstat immediately before unlink (#690) so a file
+    replaced with fresh content between scan and unlink is never deleted
+    on the stale snapshot.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+    return _stat_snapshot(st) == snapshot
+
+
+def _unlink_unchanged(path: Path, snapshot: _StatSnapshot) -> bool:
+    """Unlink `path` only if it is unchanged; True iff it was removed."""
+    if not _entry_unchanged(path, snapshot):
+        return False
+    try:
+        path.unlink()
+    except OSError:
+        return False
+    return True
+
+
 def _prune_cache_dir(
     directory: Path,
     max_files: int,
@@ -120,9 +191,16 @@ def _prune_cache_dir(
     repeat request re-billed silently. Age eviction still applies
     to it on later writes. Skipping keep does not consume an
     eviction slot (#1037): the required number of other oldest
-    survivors is removed, so the directory still ends at max_files."""
-    cutoff = (time.time() if now is None else now) - max_age_s
-    aged: list[tuple[float, Path]] = []
+    survivors is removed, so the directory still ends at max_files.
+
+    Entries younger than the shared grace window are also protected from
+    every process's prune (#690), and each candidate is re-stat'd right
+    before unlink so a file replaced since the scan is left alone."""
+    now_ref = time.time() if now is None else now
+    cutoff = now_ref - max_age_s
+    tmp_cutoff = now_ref - _TMP_ORPHAN_AGE_S
+    aged: list[tuple[float, Path, _StatSnapshot]] = []
+    tmp_orphans: list[Path] = []
     # os.scandir + filename-shape filter before any stat (#2258): the
     # old Path.glob("*.json") + is_file() + _is_cache_owned() path did
     # a stat() on every *.json (including non-Pascal files) and then
@@ -132,21 +210,33 @@ def _prune_cache_dir(
     try:
         with os.scandir(directory) as scanner:
             for entry in scanner:
+                if _is_cache_tmp_name(entry.name):
+                    # #788: unlink aged crash-window temp orphans; a
+                    # concurrent writer's fresh tmp is inside the grace.
+                    try:
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        if entry.stat(follow_symlinks=False).st_mtime < tmp_cutoff:
+                            tmp_orphans.append(Path(entry.path))
+                    except OSError:
+                        continue
+                    continue
                 if not _is_cache_owned_name(entry.name):
                     continue
                 try:
                     if not entry.is_file(follow_symlinks=True):
                         continue
-                    aged.append(
-                        (
-                            entry.stat(follow_symlinks=True).st_mtime,
-                            Path(entry.path),
-                        )
-                    )
+                    st = entry.stat(follow_symlinks=True)
+                    aged.append((st.st_mtime, Path(entry.path), _stat_snapshot(st)))
                 except OSError:
                     continue
     except OSError:
         return
+    for orphan in tmp_orphans:
+        try:
+            orphan.unlink()
+        except OSError:
+            pass
     aged.sort(key=lambda item: item[0])
     # Count capacity against the SURVIVORS of age eviction, and never
     # award the newest/oldest slot to the protected `keep` entry and
@@ -155,24 +245,24 @@ def _prune_cache_dir(
     # over rather than consuming a slot and leaving the directory
     # above max_files (the #611 guard protected keep but shorted the
     # eviction count by one).
-    survivors = [(mtime, entry) for mtime, entry in aged if mtime >= cutoff]
-    for mtime, entry in aged:
-        if mtime < cutoff:
-            try:
-                entry.unlink()
-            except OSError:
-                pass
+
+    def _young(mtime: float) -> bool:
+        # Symmetric window (#690): tolerate a writer whose clock is slightly
+        # ahead, but not far-future/restored mtimes.
+        return abs(now_ref - mtime) < _CACHE_WRITE_GRACE_S
+
+    survivors = [item for item in aged if item[0] >= cutoff]
+    for mtime, entry, snapshot in aged:
+        if mtime < cutoff and not _young(mtime):
+            _unlink_unchanged(entry, snapshot)
     excess = max(0, len(survivors) - max_files)
-    for mtime, entry in survivors:
+    for mtime, entry, snapshot in survivors:
         if excess <= 0:
             break
-        if entry == keep:
+        if entry == keep or _young(mtime):
             continue
-        try:
-            entry.unlink()
+        if _unlink_unchanged(entry, snapshot):
             excess -= 1
-        except OSError:
-            pass
 
 
 _MAX_CACHE_KEY_VISITS = 10_000
@@ -273,16 +363,60 @@ def _is_cache_key(key: object) -> bool:
     )
 
 
+# Public alias for callers that hold keys from untrusted storage (batch
+# claim files, #424/#1296): cache.write raises for a non-key, so sweepers
+# must be able to skip corrupt keys before filing under them.
+is_cache_key = _is_cache_key
+
+
+def read_regular_text(path: Path) -> str | None:
+    """Read a regular file as UTF-8 without blocking on a FIFO (#1590).
+
+    The O_NONBLOCK open plus fstat S_ISREG closes the check-then-open
+    race of Path.is_file() + read_text(): a FIFO swapped in between the
+    two syscalls can no longer block forever. Returns None for missing,
+    non-regular, unreadable, or non-UTF-8 entries.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(os.fspath(path), flags)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            data = handle.read()
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
 def read(key: str) -> str | None:
     if not _is_cache_key(key):
         return None
     cache_file = cache_dir() / f"{key}.json"
-    try:
-        payload = json.loads(cache_file.read_text())
-    except OSError:
-        # Missing, directory, or unreadable entry is a cache miss (#180).
+    # #1590: a FIFO at the cache path would block open/read forever;
+    # read_regular_text opens O_NONBLOCK and verifies S_ISREG on the fd.
+    # Missing, directory, or unreadable entries are a cache miss (#180).
+    text = read_regular_text(cache_file)
+    if text is None:
         return None
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    try:
+        payload = json.loads(text)
+    except (TypeError, ValueError, RecursionError):
+        # #426: JSONDecodeError plus the int-digit-limit ValueError and
+        # deeply-nested RecursionError are all corrupt-entry misses.
         return None
     if not isinstance(payload, dict):
         return None
