@@ -1531,9 +1531,21 @@ def direct_cost_bounds(
             # same as direct OpenAI and NIM.
             quantization="not-reported",
         )
-    if provider == "local" and (
-        base_url.startswith("http://localhost:")
-        or base_url.startswith("http://host.docker.internal:")
+    try:
+        parsed_local_url = urlsplit(base_url)
+        local_host = parsed_local_url.hostname
+    except ValueError:
+        parsed_local_url = None
+        local_host = None
+    if (
+        provider == "local"
+        and parsed_local_url is not None
+        and (
+            parsed_local_url.scheme == "http"
+            and parsed_local_url.username is None
+            and parsed_local_url.password is None
+            and local_host in {"localhost", "host.docker.internal", "127.0.0.1", "::1"}
+        )
     ):
         return ProviderCostBounds(
             prompt_rate=Decimal("0"),
