@@ -42,12 +42,24 @@ def _free_port() -> int:
     return port
 
 
+def _rsa_pem() -> bytes:
+    """A real key: GitHubApp parses it at construction (#307)."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    return rsa.generate_private_key(public_exponent=65537, key_size=2048).private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+
+
 @pytest.fixture()
 def _boot_env(tmp_path):
     """Scratch ledger + test webhook secret + a real (nonempty) GitHub App
     private key so the worker can start and loop on an empty queue."""
     key_file = tmp_path / "app.pem"
-    key_file.write_text("not-a-real-key-but-nonempty\n")
+    key_file.write_bytes(_rsa_pem())
     port = _free_port()
     env = dict(os.environ)
     env.update(

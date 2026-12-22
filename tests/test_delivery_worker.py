@@ -6863,6 +6863,18 @@ def test_signed_webhook_flows_through_queue_to_dry_run_result(tmp_path, monkeypa
 # ── main() startup validation (#546) ──────────────────────────────────
 
 
+def _rsa_pem() -> bytes:
+    """A real key: GitHubApp parses it at construction (#307)."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    return rsa.generate_private_key(public_exponent=65537, key_size=2048).private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+
+
 def _main_env(monkeypatch, tmp_path, **overrides):
     """Valid worker.main() env (github platform); overrides patch it.
 
@@ -6885,7 +6897,7 @@ def _main_env(monkeypatch, tmp_path, **overrides):
             monkeypatch.delenv(key, raising=False)
         else:
             monkeypatch.setenv(key, value)
-    (tmp_path / "key.pem").write_text("dummy-key-material")
+    (tmp_path / "key.pem").write_bytes(_rsa_pem())
     monkeypatch.setattr(worker_module, "load_dotenv", lambda: None)
     # #835: Settings.from_env() calls the REAL engine.config
     # load_dotenv() (cwd-relative .env) — without a chdir it
