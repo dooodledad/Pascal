@@ -4676,8 +4676,15 @@ class DeliveryStore:
                 "updated_at = ? WHERE job_id = ? AND state = 'posting'",
                 (current, job_id),
             )
+            # #513: a server-dictated 429 deferral is not a poison-job
+            # attempt. The claim that reached this POST incremented
+            # attempt_count; refund it so repeated respected rate-limit
+            # rejections never dead-letter the ready review at
+            # max_attempts (the cap is for poison jobs, #67).
             conn.execute(
-                "UPDATE review_jobs SET lease_until = ?, updated_at = ? "
+                "UPDATE review_jobs SET lease_until = ?, updated_at = ?, "
+                "attempt_count = CASE WHEN typeof(attempt_count) = 'integer' "
+                "AND attempt_count > 0 THEN attempt_count - 1 ELSE attempt_count END "
                 "WHERE job_id = ? AND state = 'processing' AND lease_token = ?",
                 (current + retry_after_s, current, job_id, lease_token),
             )

@@ -10479,6 +10479,62 @@ def test_main_bad_concurrency_exits_cleanly_before_creating_ledger(
     assert not db_path.exists()
 
 
+def test_repeated_429_rearms_do_not_exhaust_attempts_513(tmp_path, monkeypatch):
+    """Regression #513: five respected 429 deferrals used to consume all
+    five job attempts and dead-letter the ready review. A 429 rearm must
+    not burn an attempt; the sixth tick posts successfully."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+
+    class RateLimitedGitHub(FakeGitHub):
+        def create_review(
+            self,
+            repo,
+            number,
+            installation_id,
+            *,
+            commit_id,
+            body,
+            comments,
+            event="COMMENT",
+        ) -> int:
+            self.create_count += 1
+            if self.create_count <= 5:
+                headers = Message()
+                headers["Retry-After"] = "1"
+                raise HTTPError(
+                    "https://api.github.com/reviews",
+                    429,
+                    "rate limited",
+                    headers,
+                    None,
+                )
+            self.reviews.append({"id": 44, "body": body, "commit_id": commit_id})
+            return 44
+
+    github = RateLimitedGitHub()
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+        lease_seconds=10,
+    )
+    now = time.time()
+    for i in range(5):
+        result = worker.run_once(worker_id=f"w{i}", now=now)
+        assert result == {"job_id": job.job_id, "status": "retry_later"}, result
+        assert store.get_review_result(job.job_id)["state"] == "ready"
+        now += 10.0
+    result = worker.run_once(worker_id="w5", now=now)
+    assert result == {"job_id": job.job_id, "status": "posted", "review_id": 44}
+    assert github.create_count == 6
+    assert store.get_review_result(job.job_id)["state"] == "posted"
+
+
 def test_main_once_rejects_concurrency_above_one(monkeypatch, tmp_path):
     _main_env(monkeypatch, tmp_path)
     with pytest.raises(SystemExit, match="--once"):
