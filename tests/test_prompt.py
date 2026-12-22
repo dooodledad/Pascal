@@ -1334,6 +1334,48 @@ def test_payload_drops_overlong_paths_and_bounds_path_chars_1661():
     assert 0 < len(payload) < 1000
 
 
+def test_build_messages_normalizes_non_str_title_and_body():
+    """Regression #1394: typed junk title/body or huge ints reached the
+    billed prompt or crashed json.dumps; non-str values become ""."""
+    files = [{"path": "a.py", "patch": "@@ -1 +1 @@\n-x\n+y"}]
+    msgs = build_messages(123, ["x"], files)
+    payload = _payload(msgs[1]["content"])
+    assert payload["title"] == "" and payload["description"] == ""
+    assert build_messages(object(), 10**5000, files)[1]["content"]
+    payload = _payload(build_messages(True, {"a": 1}, files)[1]["content"])
+    assert payload["title"] == "" and payload["description"] == ""
+    # Valid strings still pass through.
+    payload = _payload(build_messages("T", "B", files)[1]["content"])
+    assert payload["title"] == "T" and payload["description"] == "B"
+
+
+def test_prompt_builders_delegate_normalization_1394():
+    """#1394 follow-up: the builders pinned by the issue (build_messages
+    at the original lines and build_messages_v16) both delegate to
+    _build_messages_with_system, so non-str title/body are normalized to
+    "" on every entry point rather than only one of them."""
+    files = [{"path": "a.py", "patch": "@@ -1 +1 @@\n-x\n+y"}]
+    for builder in (build_messages, build_messages_v15, build_messages_v16):
+        payload = _payload(builder(123, {"a": 1}, files)[1]["content"])
+        assert payload["title"] == "" and payload["description"] == ""
+        payload = _payload(builder("T", "B", files)[1]["content"])
+        assert payload["title"] == "T" and payload["description"] == "B"
+
+
+def test_verify_prompt_normalizes_non_str_title_and_body():
+    """The verify-pass builder shares the normalization (#1394)."""
+    from engine.verify import build_verify_messages
+
+    msgs = build_verify_messages(
+        {
+            "title": {"junk": 1},
+            "files": [{"path": "a.py", "patch": "@@ -1 +1 @@\n-x\n+y"}],
+        },
+        [],
+    )
+    assert '"title": ""' in msgs[1]["content"]
+
+
 def test_payload_path_budget_skips_patchless_entries_2502():
     """Regression #2502 finding: patchless entries must not consume the
     aggregate path budget and starve later patched files."""
