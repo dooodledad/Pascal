@@ -3385,6 +3385,22 @@ class DeliveryWorker:
             if not self._finish(claim, now=now, state="complete"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "skipped"}
+        # #1308/#2712 review: run AFTER the #1218 withheld-diff block
+        # above — a withheld patch is also empty, and must block naming
+        # the file rather than being silently classified as skipped.
+        # A PR whose remaining files carry no reviewable patch
+        # text (binary, pure rename, mode-only) has nothing to review;
+        # finish skipped before the model call instead of letting an
+        # empty diff take the "truly clean PR" live APPROVE path.
+        if not any(
+            isinstance(f, dict)
+            and isinstance(f.get("patch"), str)
+            and f["patch"].strip()
+            for f in files
+        ):
+            if not self._finish(claim, now=now, state="complete"):
+                return {"job_id": claim.job_id, "status": "lease_lost"}
+            return {"job_id": claim.job_id, "status": "skipped"}
         # #1815: the verifier prompt requires supplied source context
         # to CONFIRM a finding (and REFUTE when it is missing), so
         # verification needs repo context even when the review-side
