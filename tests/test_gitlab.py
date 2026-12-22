@@ -1196,6 +1196,37 @@ def test_compare_pull_files_refuses_too_large_diff():
         client.compare_pull_files("g/p", 7, 1, "b" * 40, "a" * 40)
 
 
+def test_gitlab_rejects_non_positive_note_ids_304():
+    """Regression #304: create_review/create_issue_comment accepted a
+    note id <= 0 (or bool/str/None), which the worker then passed to
+    store.mark_review_posted outside its try — ValueError killed the
+    run loop with the job stuck in posting. list_reviews must filter
+    the same non-positive ids out."""
+    for bad in (0, -3, True, "5", None):
+        client = _client([("merge_requests/7/notes", {"id": bad})])
+        with pytest.raises(ValueError, match="no valid id"):
+            client.create_review(
+                "g/p",
+                7,
+                1,
+                commit_id="a" * 40,
+                body="b",
+                comments=[],
+            )
+        client = _client([("merge_requests/7/notes", {"id": bad})])
+        with pytest.raises(ValueError, match="no valid id"):
+            client.create_issue_comment("g/p", 7, 1, "hello")
+    notes = [
+        {"id": 0, "body": "zero"},
+        {"id": -3, "body": "negative"},
+        {"id": 5, "body": "ok"},
+    ]
+    client = _client([("merge_requests/7/notes", notes)])
+    assert [(r["id"], r["body"]) for r in client.list_reviews("g/p", 7, 1)] == [
+        (5, "ok")
+    ]
+
+
 def test_list_reviews_normalizes_nonstring_bodies():
     """Regression #700: truthy non-string note bodies (12345, a list
     carrying the marker, a missing body) must not pass through
