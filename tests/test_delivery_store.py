@@ -4595,6 +4595,26 @@ def test_legacy_review_jobs_rebuild_opens_with_max_int64_number_2179(tmp_path):
     assert store is not None
 
 
+def test_record_terminal_status_failure_reports_drop_at_cap_1609(tmp_path):
+    """Regression #1609 (Pascal review): the method must return True when
+    it drops the intent at the retry cap, False while retrying."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    store.queue_terminal_status(
+        job_id="job-1",
+        repo="owner/repo",
+        head_sha="a" * 40,
+        installation_id=3,
+        state="success",
+        description="done",
+    )
+    assert store.record_terminal_status_failure("job-1", max_attempts=2) is False
+    assert store.pending_terminal_statuses()
+    assert store.record_terminal_status_failure("job-1", max_attempts=2) is True
+    assert store.pending_terminal_statuses() == []
+    # No row to drop -> False.
+    assert store.record_terminal_status_failure("job-1", max_attempts=2) is False
+
+
 def test_block_review_result_refuses_posted_and_dry_run(tmp_path):
     """#918: block_review_result's state allowlist refuses states
     other than ready/posting — a posted result (live GitHub review)

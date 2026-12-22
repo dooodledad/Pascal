@@ -156,6 +156,11 @@ def _takeover_delivery_id(follow: dict) -> str:
     return f"takeover:{hashlib.sha256(seed.encode('utf-8')).hexdigest()}"
 
 
+# #1609: how many times a terminal status intent may fail to post before
+# the outbox drops it (e.g. the installation lacks status permission).
+_MAX_TERMINAL_STATUS_ATTEMPTS = 5
+
+
 # Floor for the total lease-age cap in _renew_lease_loop: renewal never
 # extends a claim beyond max(4 * lease_seconds, this) total (#67 review).
 _MAX_TOTAL_LEASE_S = 3600.0
@@ -965,6 +970,9 @@ class DeliveryWorker:
         # clock (production), False when a caller injected a fixed `now`
         # (tests). In live mode _finish judges against a finish-time clock.
         self._finish_uses_live_clock = False
+        # #1609: when not None, terminal _finish calls are collected here
+        # so the tick can post the terminal status first (see _run_claimed).
+        self._finish_deferral: list[tuple[JobClaim, float, str]] | None = None
 
     @staticmethod
     def _validate_budget(budget_usd) -> Decimal:
@@ -1014,6 +1022,10 @@ class DeliveryWorker:
                 raise ValueError("now must be a finite epoch timestamp")
         self._record_heartbeat(worker_id, current)
         self._maybe_prune_retention(current)
+        # #1609: retry terminal commit statuses whose original best-effort
+        # POST was lost (crash or transient GitHub failure) so a terminal
+        # job never leaves the PR stuck at pending forever.
+        self._sweep_terminal_statuses()
         # #2101: a follow-up left by the previous tick means the
         # incarnation it lapped is gone (see _launch_after_leash). Marks
         # are cleared only once actually (re)queued: a tick that claims
@@ -1952,21 +1964,45 @@ class DeliveryWorker:
                 prior = self.store.get_review_result(claim.job_id)
             except KeyError:
                 prior = None
-            if prior is not None:
-                result = self._resume(claim, prior, current)
-            else:
-                # Fresh job: make the queued/running state visible on the
-                # PR immediately, before the (slow) model work starts.
-                # #2205: once per incarnation — retries of the same job
-                # replace an identical pending status, so only the first
-                # claim posts it; a new head or takeover is a new job and
-                # posts its own pending.
-                if claim.attempt <= 1:
-                    self._post_review_status(
-                        claim, "pending", "Pascal review in progress"
-                    )
-                result = self._run_held(claim, current)
-            self._post_result_status(claim, result)
+            # #1609: defer the terminal ledger finish until after the
+            # commit status is queued/posted, so a crash after the finish
+            # cannot leave the PR pending forever; the intent is durable
+            # even when the best-effort POST fails transiently.
+            self._finish_deferral = []
+            try:
+                if prior is not None:
+                    result = self._resume(claim, prior, current)
+                else:
+                    # Fresh job: make the queued/running state visible on the
+                    # PR immediately, before the (slow) model work starts.
+                    # #2205: once per incarnation — retries of the same job
+                    # replace an identical pending status, so only the first
+                    # claim posts it; a new head or takeover is a new job and
+                    # posts its own pending.
+                    if claim.attempt <= 1:
+                        self._post_review_status(
+                            claim, "pending", "Pascal review in progress"
+                        )
+                    result = self._run_held(claim, current)
+                deferred = self._finish_deferral
+            finally:
+                self._finish_deferral = None
+            lost = False
+            try:
+                self._post_result_status(claim, result)
+            finally:
+                # The deferred ledger finishes must run even if the
+                # best-effort status post raises (e.g. a malformed result
+                # dict): otherwise the job stays `processing` until the
+                # lease expires and is re-run (Pascal #1609 review).
+                if deferred:
+                    for deferred_claim, deferred_now, deferred_state in deferred:
+                        if not self._finish_now(
+                            deferred_claim, now=deferred_now, state=deferred_state
+                        ):
+                            lost = True
+            if lost:
+                return {"job_id": claim.job_id, "status": "lease_lost"}
             return result
         except SpendAttemptUnsettled as exc:
             attempts = self.store.spend_attempts(claim.job_id)
@@ -2712,6 +2748,15 @@ class DeliveryWorker:
                         "dropping the result of retired job %s", claim.job_id
                     )
                     return False
+        if self._finish_deferral is not None:
+            self._finish_deferral.append((claim, now, state))
+            return True
+        return self._finish_now(claim, now=now, state=state)
+
+    def _finish_now(
+        self, claim: JobClaim, *, now: float, state: str = "complete"
+    ) -> bool:
+        """Commit a checked finish now (the #1609 deferred tail of _finish)."""
         token = claim.lease_token
         if self._finish_uses_live_clock:
             # #187: a production tick judges the lease against the clock
@@ -2771,12 +2816,71 @@ class DeliveryWorker:
         create_status = getattr(self.github, "create_status", None)
         if create_status is None:
             return
+        queued = False
+        if state != "pending":
+            # #1609: persist the intent before the best-effort POST so a
+            # crash or transient failure can be retried by the sweep.
+            try:
+                self.store.queue_terminal_status(
+                    claim.job_id,
+                    claim.repo,
+                    claim.head_sha,
+                    claim.installation_id,
+                    state,
+                    description,
+                )
+                queued = True
+            except Exception as exc:  # noqa: BLE001 — status remains best-effort
+                logger.debug("terminal status intent skipped (%s)", type(exc).__name__)
         try:
             create_status(
                 claim.repo, claim.head_sha, claim.installation_id, state, description
             )
         except Exception:  # noqa: BLE001 — status feedback is best-effort
             logger.debug("review status post skipped (%s)", state)
+            return
+        if queued:
+            try:
+                self.store.clear_terminal_status(claim.job_id)
+            except Exception as exc:  # noqa: BLE001 — sweep will repost once
+                logger.debug("terminal status clear skipped (%s)", type(exc).__name__)
+
+    def _sweep_terminal_statuses(self) -> None:
+        """Retry durable terminal status intents (#1609), best-effort."""
+        if self.dry_run:
+            return
+        create_status = getattr(self.github, "create_status", None)
+        if create_status is None:
+            return
+        try:
+            pending = self.store.pending_terminal_statuses()
+        except Exception as exc:  # noqa: BLE001 — sweep must not block the tick
+            logger.warning("terminal status sweep skipped (%s)", exc)
+            return
+        for intent in pending:
+            try:
+                create_status(
+                    intent["repo"],
+                    intent["head_sha"],
+                    intent["installation_id"],
+                    intent["state"],
+                    intent["description"],
+                )
+            except Exception as exc:  # noqa: BLE001 — retry on a later tick
+                logger.debug("terminal status sweep post failed (%s)", exc)
+                try:
+                    self.store.record_terminal_status_failure(
+                        intent["job_id"], max_attempts=_MAX_TERMINAL_STATUS_ATTEMPTS
+                    )
+                except Exception as store_exc:  # noqa: BLE001
+                    logger.warning(
+                        "terminal status failure record skipped (%s)", store_exc
+                    )
+                continue
+            try:
+                self.store.clear_terminal_status(intent["job_id"])
+            except Exception as exc:  # noqa: BLE001 — at worst reposts later
+                logger.warning("terminal status clear skipped (%s)", exc)
 
     def _post_result_status(self, claim: JobClaim, result: dict) -> None:
         """Map a terminal job result to a commit status.
@@ -2820,16 +2924,38 @@ class DeliveryWorker:
         create_status = getattr(self.github, "create_status", None)
         if create_status is None:
             return
+        description = "Pascal review failed: attempts exhausted"
+        queued = False
+        try:
+            self.store.queue_terminal_status(
+                dead.job_id,
+                dead.repo,
+                dead.head_sha,
+                dead.installation_id,
+                "failure",
+                description,
+            )
+            queued = True
+        except Exception as exc:  # noqa: BLE001 — status remains best-effort
+            logger.debug("dead-letter status intent skipped (%s)", type(exc).__name__)
         try:
             create_status(
                 dead.repo,
                 dead.head_sha,
                 dead.installation_id,
                 "failure",
-                "Pascal review failed: attempts exhausted",
+                description,
             )
         except Exception:  # noqa: BLE001 — status feedback is best-effort
             logger.debug("dead-letter status post skipped (%s)", dead.job_id)
+            return
+        if queued:
+            try:
+                self.store.clear_terminal_status(dead.job_id)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(
+                    "dead-letter status clear skipped (%s)", type(exc).__name__
+                )
 
     def _resolved_prompt_version(self, claim: JobClaim) -> str:
         """The prompt version a claim executes (#2277).
