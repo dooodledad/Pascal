@@ -48,6 +48,9 @@ jobs:
         # Dummy key/env keep the worker loop alive on an empty queue.
         run: |
           openssl genpkey -algorithm RSA -out "$RUNNER_TEMP/gh-key.pem" -pkeyopt rsa_keygen_bits:2048 2>/dev/null
+          # Throwaway key: the image's unprivileged user must be able to read
+          # it, or the worker exits and the HEALTHCHECK below goes unhealthy.
+          chmod 0644 "$RUNNER_TEMP/gh-key.pem"
           cid=$(docker run -d --name pascal-smoke -p 8765:8765 \
             -v "$RUNNER_TEMP/gh-key.pem:/run/secrets/gh-key.pem:ro" \
             -e GITHUB_WEBHOOK_SECRET=smoke-secret \
@@ -66,6 +69,22 @@ jobs:
           done
           test "$(docker inspect -f '{{.Config.User}}' "$cid")" = "pascal"
           curl -fsS --max-time 5 --noproxy "127.0.0.1" http://127.0.0.1:8765/healthz
+          # The hand-rolled curl above can pass while the image HEALTHCHECK
+          # itself is broken (#505): assert Docker's own health status
+          # reaches "healthy" too. Interval 30s + start-period 5s + retries 3
+          # means up to ~2 min; poll bounded within the job's 15 min timeout.
+          for i in $(seq 1 60); do
+            status=$(docker inspect -f '{{.State.Health.Status}}' "$cid")
+            if [ "$status" = "healthy" ]; then
+              break
+            fi
+            if [ "$status" = "unhealthy" ]; then
+              echo "container HEALTHCHECK reported unhealthy" >&2
+              exit 1
+            fi
+            sleep 2
+          done
+          test "$(docker inspect -f '{{.State.Health.Status}}' "$cid")" = "healthy"
 
   test:
     runs-on: ubuntu-latest
