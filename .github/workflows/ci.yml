@@ -21,6 +21,11 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+          # #1326: reuse the pip wheel cache across runs instead of cold
+          # resolving dev deps on every PR (transient PyPI failures also
+          # fail the merge gate for unrelated reasons).
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
       - run: pip install -r requirements-dev.txt
       - name: Run ruff lint
         # Rule set lives in ruff.toml (repo root).
@@ -54,22 +59,35 @@ jobs:
             pascal-delivery:test)
           trap "docker logs $cid; docker rm -f $cid" EXIT
           for i in $(seq 1 30); do
-            if curl -fsS --noproxy "127.0.0.1" http://127.0.0.1:8765/healthz >/dev/null 2>&1; then
+            if curl -fsS --max-time 2 --noproxy "127.0.0.1" http://127.0.0.1:8765/healthz >/dev/null 2>&1; then
               break
             fi
             sleep 1
           done
           test "$(docker inspect -f '{{.Config.User}}' "$cid")" = "pascal"
-          curl -fsS --noproxy "127.0.0.1" http://127.0.0.1:8765/healthz
+          curl -fsS --max-time 5 --noproxy "127.0.0.1" http://127.0.0.1:8765/healthz
 
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # The full suite takes 8-20 minutes on hosted runners and grows with
+    # every regression test; 20 cancelled runs mid-suite, including on main.
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+          # #1326: reuse the pip wheel cache across runs instead of cold
+          # resolving dev deps on every PR (transient PyPI failures also
+          # fail the merge gate for unrelated reasons).
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      # test_index_html.py shells out to node for its copy-script
+      # probes and skips them if node is absent (#1559): pin node so
+      # those regressions run in CI by contract, not runner trivia.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
       - run: pip install -r requirements-dev.txt
       - name: Run tests
         # Pascal engine + delivery suite (offline: fakes/mocks only).
