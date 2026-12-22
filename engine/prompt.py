@@ -389,6 +389,7 @@ MAX_TOTAL_LINES = (
     1500  # ~10k tokens of diff; 30k-token prompts took 4min+ at reasoning=low
 )
 MAX_CONTEXT_LINES = 600
+MIN_CONTEXT_LINES = 15  # every file with context keeps at least this much source window
 MIN_FILE_LINES = 15  # every changed file keeps at least this much review surface
 # Character budgets (#151): line caps alone let one 200k-char line
 # (minified/generated) sail through a 1500-line budget. Per-line,
@@ -430,6 +431,21 @@ def _lf_lines(text: str) -> list[str]:
     if lines and lines[-1] == "":
         lines.pop()
     return [line[:-1] if line.endswith("\r") else line for line in lines]
+
+
+def _truncate_context(context: str, max_lines: int) -> str:
+    """Line-cap source_context on LF only, marker inside the cap (#1534).
+
+    Mirrors _truncate (cap-1 content lines + marker, N counts the
+    displaced line too) but splits on LF only so embedded non-LF
+    separators in a context line are preserved (#1551).
+    """
+    lines = context.split("\n")
+    if len(lines) <= max_lines:
+        return context
+    keep = max(max_lines - 1, 0)
+    marker = f"... [truncated {len(lines) - keep} more lines]"
+    return marker if keep == 0 else "\n".join(lines[:keep]) + "\n" + marker
 
 
 def _truncate(patch: str, max_lines: int = MAX_PATCH_LINES) -> str:
@@ -714,9 +730,7 @@ def _context_allocation_with_texts(
         if cap <= 0:
             texts.append("")
             continue
-        capped = _cap_line_chars(f["context"])
-        lines = capped.split("\n")
-        texts.append(capped if cap >= len(lines) else "\n".join(lines[:cap]))
+        texts.append(_truncate_context(_cap_line_chars(f["context"]), cap))
     counts = [_utf8_len(t) for t in texts]
     total = sum(counts)
     if total <= total_chars:
@@ -1203,13 +1217,55 @@ def _compute_caps(files: list[dict], total_lines: int = MAX_TOTAL_LINES) -> list
 def _compute_context_caps(
     files: list[dict], total_lines: int = MAX_CONTEXT_LINES
 ) -> list[int]:
+    """Per-file source-context line caps (total <= total_lines).
+
+    Over budget, reserve MIN_CONTEXT_LINES per file (scaled down when
+    the file count is high) so no context-bearing file is floored to 0
+    lines and silently omitted from the payload, then share the rest
+    proportionally and water-fill (#610 pattern, #1534 twin): a short
+    file's unused reservation flows to files still over cap instead of
+    being wasted. Caps sum to at most total_lines.
+    """
     counts = [len(f["context"].split("\n")) for f in files]
     total = sum(counts)
     if total <= total_lines:
         return counts
-    caps = [total_lines * n // total for n in counts]
+    floor = min(MIN_CONTEXT_LINES, total_lines // len(files))
+    caps = [floor] * len(files)
+    remaining = total_lines - floor * len(files)
+    caps = [cap + remaining * n // total for cap, n in zip(caps, counts)]
     for i in range(total_lines - sum(caps)):
         caps[i % len(caps)] += 1
+    # Water-fill: clamp each cap to its file's own line count, then
+    # redistribute freed lines to files still over cap (proportionally,
+    # iterated). Preserves the floor for the first pass.
+    caps = [min(cap, n) for cap, n in zip(caps, counts)]
+    while True:
+        freed = total_lines - sum(caps)
+        over = [i for i, n in enumerate(counts) if caps[i] < n]
+        if freed <= 0 or not over:
+            break
+        over_total = sum(counts[i] for i in over)
+        progressed = False
+        for i in over:
+            add = min(freed * counts[i] // over_total, counts[i] - caps[i])
+            if add:
+                caps[i] += add
+                progressed = True
+        if not progressed:
+            # Integer rounding left a remainder smaller than every
+            # proportional share: hand out the remaining lines one at a
+            # time (largest room first) until the freed budget is spent
+            # or every over-cap file reaches its own line count
+            # (#1534 Pascal review).
+            while freed > 0:
+                candidates = [i for i in over if caps[i] < counts[i]]
+                if not candidates:
+                    break
+                i = max(candidates, key=lambda i: counts[i] - caps[i])
+                caps[i] += 1
+                freed -= 1
+            break
     return caps
 
 
@@ -1666,7 +1722,12 @@ def build_payload_files(
                 # the total across files stays within
                 # MAX_TOTAL_CONTEXT_CHARS bytes, each file within its
                 # cap, cut on a code-point boundary.
-                entry["source_context"] = _utf8_prefix(ctx, char_cap)
+                # Byte cap second: _cap_patch_chars keeps whole lines
+                # where possible, reserves room for the truncation
+                # marker when cutting, and never adds payload lines —
+                # so a char-cut context is visibly partial instead of
+                # silently trimmed (#1534).
+                entry["source_context"] = _cap_patch_chars(ctx, char_cap)
         # #669: a zero-capped file has no patch to review — omit the
         # entry entirely (like patchless inputs) instead of shipping an
         # empty patch or a marker line beyond the line budget.

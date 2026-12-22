@@ -576,8 +576,12 @@ def test_repository_context_is_bounded_and_marked_as_untrusted_source():
     assert "external-library assumptions" in system
     context = _payload(user)["files"][0]["source_context"]
     assert "0| source 0" in context
-    assert "599| source 599" in context
+    # The truncation marker now counts inside MAX_CONTEXT_LINES (#1534),
+    # so the window is 599 content lines + marker = 600 lines.
+    assert "598| source 598" in context
+    assert "599| source 599" not in context
     assert "600| source 600" not in context
+    assert "... [truncated 201 more lines]" in context
     assert PROMPT_VERSION == "v16"
 
 
@@ -1265,6 +1269,80 @@ def test_build_payload_files_drops_malformed_entries():
             {},
         ]
     ) == [{"path": "a.py", "patch": "+x"}]
+
+
+def test_compute_context_caps_reserves_per_file_floor_and_water_fills_1534():
+    """Regression #1534: proportional-only context splitting floored
+    small files to 0 lines (silently omitted from the payload). Every
+    context-bearing file now keeps a floor and unused budget water-fills
+    files still over cap."""
+    from engine import prompt as p
+
+    caps = p._compute_context_caps(
+        [{"context": "\n".join(["x"] * 5000)}, {"context": "y"}]
+    )
+    assert caps == [p.MAX_CONTEXT_LINES - 1, 1]
+    assert sum(caps) <= p.MAX_CONTEXT_LINES
+
+    files = [{"context": "\n".join(f"l{j}" for j in range(2000))} for _ in range(4)] + [
+        {"context": "\n".join(f"s{j}" for j in range(12))} for _ in range(16)
+    ]
+    caps = p._compute_context_caps(files)
+    assert all(c >= 1 for c in caps)
+    assert sum(caps) <= p.MAX_CONTEXT_LINES
+    assert sum(caps) == p.MAX_CONTEXT_LINES
+
+
+def test_build_payload_files_marks_truncated_source_context_1534():
+    """Regression #1534: when a file's context window is cut (by line
+    or char budget), the payload signals it with the same truncation
+    marker _truncate uses so the model knows the window is partial."""
+    from engine import prompt as p
+
+    files = [
+        {
+            "path": "big.py",
+            "patch": "+x",
+            "context": "\n".join(f"b{j}" for j in range(1000)),
+        },
+        {
+            "path": "small.py",
+            "patch": "+y",
+            "context": "\n".join(f"s{j}" for j in range(3)),
+        },
+    ]
+    out = p.build_payload_files(files)
+    big = out[0]["source_context"]
+    small = out[1]["source_context"]
+    assert "truncated" in big and big.endswith(" more lines]")
+    assert small == "\n".join(f"s{j}" for j in range(3))
+    assert sum(len(f["source_context"].split("\n")) for f in out) <= p.MAX_CONTEXT_LINES
+
+    # Char-cut context still carries a marker within its byte cap.
+    long_lines = [
+        {
+            "path": "cjk.js",
+            "patch": "+x",
+            "context": "\n".join(["漢" * 500] * 200),
+        }
+    ]
+    ctx = p.build_payload_files(long_lines)[0]["source_context"]
+    assert len(ctx.encode("utf-8")) <= p.MAX_CONTEXT_CHARS
+    assert "truncated" in ctx
+
+
+def test_context_caps_waterfill_spends_rounding_remainder_1534():
+    """Regression #1534 (Pascal review): when the proportional share
+    rounds to zero, the water-fill fallback must still spend the freed
+    budget across the over-cap files (not stop after one line each)."""
+    from engine.prompt import MAX_CONTEXT_LINES, _compute_context_caps
+
+    counts = [1] + [1000] * 19
+    files = [{"context": "\n".join(["x"] * n)} for n in counts]
+    caps = _compute_context_caps(files)
+    assert sum(caps) == MAX_CONTEXT_LINES
+    assert all(0 <= cap <= n for cap, n in zip(caps, counts))
+    assert caps[0] == 1
 
 
 def test_build_payload_files_takes_files_none():
