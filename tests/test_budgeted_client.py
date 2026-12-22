@@ -7773,16 +7773,18 @@ def test_explicit_retry_of_blocked_job_asks_a_free_route_again(
 ):
     """A $0 route can answer with something unusable downstream (an advert
     instead of JSON). The worker blocks the job, and `@pascal review` must ask
-    again rather than replay that answer. A redelivery must not."""
+    again rather than replay that answer. A redelivery that revives a
+    dead-lettered job must still reuse it."""
     store, job, budget, sends, review = _local_completion_job(
         tmp_path, monkeypatch, ["stop"]
     )
     claim = store.claim_next(worker_id="worker-1")
     assert review() == "answer-1"
-    assert store.finish(claim.job_id, claim.lease_token, state="blocked")
+    state = "blocked" if explicit else "failed"
+    assert store.finish(claim.job_id, claim.lease_token, state=state)
 
     store.enqueue_review(
-        delivery_id="command:retry",
+        delivery_id="command:retry" if explicit else "redelivery",
         payload_sha256="d" * 64,
         repo="owner/repo",
         number=1,
@@ -7792,9 +7794,7 @@ def test_explicit_retry_of_blocked_job_asks_a_free_route_again(
         explicit_retry=explicit,
     )
 
-    if explicit:
-        assert review() == "answer-2"
-        assert len(sends) == 2
-    else:
-        assert budget.cached_response() == "answer-1"
-        assert len(sends) == 1
+    # Both deliveries requeue the job; only the explicit one asks again.
+    assert store.claim_next(worker_id="worker-2") is not None
+    assert review() == ("answer-2" if explicit else "answer-1")
+    assert len(sends) == (2 if explicit else 1)
