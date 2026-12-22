@@ -16,8 +16,6 @@ import time
 import traceback
 import uuid
 from pathlib import Path
-from concurrent.futures import TimeoutError as FuturesTimeoutError
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import replace
 from datetime import timezone
 from decimal import Decimal, InvalidOperation
@@ -3852,66 +3850,50 @@ class DeliveryWorker:
 
         deadline = time.monotonic() + _CONTEXT_FETCH_DEADLINE_S
         budget = _CONTEXT_MAX_TOTAL_CHARS
-        ex = ThreadPoolExecutor(
-            max_workers=min(_CONTEXT_FETCH_WORKERS, len(candidates))
-        )
-        submitted: list = []
-        try:
-            # #410: fetch in waves of _CONTEXT_FETCH_WORKERS and stop
-            # submitting once the accumulated context fills the char
-            # budget, instead of making every candidate call up front and
-            # discarding most results.
-            wave_size = max(1, _CONTEXT_FETCH_WORKERS)
-            for start in range(0, len(candidates), wave_size):
-                if budget <= 0 or time.monotonic() > deadline:
+        # #491: ThreadPoolExecutor threads are non-daemon and CPython joins
+        # them at interpreter shutdown, so an abandoned slow fetch kept a
+        # `--once` process alive long past the burst deadline. Daemon threads
+        # finish on their own client timeout without holding up exit.
+        #
+        # #410: fetch in waves of _CONTEXT_FETCH_WORKERS and stop starting
+        # them once the accumulated context fills the char budget, instead of
+        # making every candidate call up front and discarding most results.
+        wave_size = max(1, _CONTEXT_FETCH_WORKERS)
+        for start in range(0, len(candidates), wave_size):
+            if budget <= 0 or time.monotonic() > deadline:
+                break
+            wave = candidates[start : start + wave_size]
+            fetched: dict[int, str | None] = {}
+
+            def run(f: dict, into: dict[int, str | None]) -> None:
+                into[id(f)] = fetch(f)
+
+            threads = [
+                threading.Thread(
+                    target=run,
+                    args=(f, fetched),
+                    name="pascal-repo-context",
+                    daemon=True,
+                )
+                for f in wave
+            ]
+            for thread in threads:
+                thread.start()
+            # Past the deadline, leave stragglers running and use what
+            # arrived; that is the normal slow-endpoint exit (#384 review).
+            for thread in threads:
+                thread.join(max(0.0, deadline - time.monotonic()))
+            for f in wave:
+                if budget <= 0:
                     break
-                wave = candidates[start : start + wave_size]
-                futures = {ex.submit(fetch, f): f for f in wave}
-                submitted.extend(futures)
-                fetched: dict[int, str | None] = {}
-                try:
-                    # as_completed raises TimeoutError when the deadline
-                    # passes with futures outstanding; that is the normal
-                    # slow-endpoint exit, not an error (#384 review).
-                    remaining = max(0.0, deadline - time.monotonic())
-                    for fut in as_completed(futures, timeout=remaining):
-                        if time.monotonic() > deadline:
-                            break
-                        f = futures[fut]
-                        try:
-                            fetched[id(f)] = fut.result()
-                        except Exception:  # noqa: BLE001 — fetch already swallows; belt
-                            fetched[id(f)] = None
-                except FuturesTimeoutError:
-                    # concurrent.futures.TimeoutError is the builtin
-                    # TimeoutError only on Python >=3.11; naming the
-                    # futures class keeps the deadline catch correct on
-                    # older interpreters too (#384 review).
-                    pass
-                for f in wave:
-                    if budget <= 0:
-                        break
-                    if id(f) not in fetched:
-                        continue
-                    text = fetched[id(f)]
-                    if not text:
-                        continue
-                    # Never exceed the total budget: store only the remaining chars,
-                    # so the summed context across files stays under the documented cap.
-                    kept = text[:budget]
-                    f["context"] = kept
-                    budget -= len(kept)
-                if time.monotonic() > deadline:
-                    break
-        finally:
-            # Cancel what never started and do NOT wait for in-flight
-            # calls: shutdown(wait=True) would drain every queued
-            # fetch and defeat the deadline. In-flight threads finish
-            # on their own client timeout in the background; their
-            # results are simply unused.
-            for fut in submitted:
-                fut.cancel()
-            ex.shutdown(wait=False, cancel_futures=True)
+                text = fetched.get(id(f))
+                if not text:
+                    continue
+                # Never exceed the total budget: store only the remaining chars,
+                # so the summed context across files stays under the documented cap.
+                kept = text[:budget]
+                f["context"] = kept
+                budget -= len(kept)
 
     def _update_scope(
         self, claim: JobClaim, prior: dict | None = None

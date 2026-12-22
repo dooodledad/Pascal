@@ -10370,6 +10370,58 @@ def test_main_explicit_argv_once_flag_reaches_loop(monkeypatch, tmp_path):
     assert seen == {"once": True, "poll_seconds": 7.0}
 
 
+def test_repo_context_abandoned_fetches_use_daemon_threads_491(tmp_path, monkeypatch):
+    """Regression #491: the repo-context burst ran on ThreadPoolExecutor
+    non-daemon threads, which CPython joins at interpreter shutdown —
+    so a abandoned slow fetch made a `--once` process wait past the
+    burst deadline (and the entrypoint's shutdown grace). The burst now
+    uses daemon threads, so the process may exit while a fetch is still
+    in flight."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    entered = threading.Event()
+    release = threading.Event()
+
+    class HungContextGitHub(FakeGitHub):
+        def get_file_contents(self, repo, path, ref, installation_id):
+            entered.set()
+            release.wait(5.0)
+            return f"// {path}"
+
+    monkeypatch.setattr(worker_module, "_CONTEXT_FETCH_DEADLINE_S", 0.2)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, HungContextGitHub()),
+        _settings(repo_context=True),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    files = [
+        {"filename": f"src/f{i}.py", "patch": "p" * (i + 1) * 10} for i in range(6)
+    ]
+    claim = store.claim_next(worker_id="w")
+    assert claim is not None
+    start = time.monotonic()
+    try:
+        worker._add_repo_context(claim, files)
+        elapsed = time.monotonic() - start
+        assert entered.is_set()
+        assert elapsed < 1.5
+        assert not any(f.get("context") for f in files)
+        burst = [
+            t
+            for t in threading.enumerate()
+            if t.name == "pascal-repo-context" and t.is_alive()
+        ]
+        assert burst, "hung burst threads should still be in flight"
+        assert all(t.daemon for t in burst)
+    finally:
+        release.set()
+        for t in list(threading.enumerate()):
+            if t.name == "pascal-repo-context":
+                t.join(timeout=2.0)
+
+
 def test_main_concurrency_env_builds_worker_pool(monkeypatch, tmp_path):
     """REVIEW_WORKER_CONCURRENCY builds one independent worker per
     concurrent review, with the reconcile sweep on the primary only."""
