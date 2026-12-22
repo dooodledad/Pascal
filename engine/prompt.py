@@ -1697,6 +1697,7 @@ def build_messages(
         memory=memory,
         contracts=contracts,
         update_diff=update_diff,
+        followup_instruction=_FOLLOWUP_SCOPE_INSTRUCTION,
     )
 
 
@@ -1708,6 +1709,7 @@ def build_messages_v7(
     linked_issues: list | None = None,
     memory: list | None = None,
     contracts: list | None = None,
+    update_diff: list | None = None,
 ) -> list[dict]:
     """v7: same structure as build_messages but uses SYSTEM_V7 which requires evidence_quote."""
     return _build_messages_with_system(
@@ -1719,6 +1721,8 @@ def build_messages_v7(
         linked_issues=linked_issues,
         memory=memory,
         contracts=contracts,
+        update_diff=update_diff,
+        followup_instruction=_FOLLOWUP_SCOPE_INSTRUCTION,
     )
 
 
@@ -1730,6 +1734,7 @@ def build_messages_v8(
     linked_issues: list | None = None,
     memory: list | None = None,
     contracts: list | None = None,
+    update_diff: list | None = None,
 ) -> list[dict]:
     """v8: same structure as build_messages but uses SYSTEM_V8 which encourages evidence_quote but doesn't require it."""
     return _build_messages_with_system(
@@ -1741,6 +1746,8 @@ def build_messages_v8(
         linked_issues=linked_issues,
         memory=memory,
         contracts=contracts,
+        update_diff=update_diff,
+        followup_instruction=_FOLLOWUP_SCOPE_INSTRUCTION,
     )
 
 
@@ -1752,6 +1759,7 @@ def build_messages_v9(
     linked_issues: list | None = None,
     memory: list | None = None,
     contracts: list | None = None,
+    update_diff: list | None = None,
 ) -> list[dict]:
     """v9: v8 with the silence-permitting anchors removed (recall test); same payload, same parser."""
     return _build_messages_with_system(
@@ -1763,6 +1771,8 @@ def build_messages_v9(
         linked_issues=linked_issues,
         memory=memory,
         contracts=contracts,
+        update_diff=update_diff,
+        followup_instruction=_FOLLOWUP_SCOPE_INSTRUCTION,
     )
 
 
@@ -1774,6 +1784,7 @@ def build_messages_v11(
     linked_issues: list | None = None,
     memory: list | None = None,
     contracts: list | None = None,
+    update_diff: list | None = None,
 ) -> list[dict]:
     """v11: relaxed nit suppression, broader category coverage."""
     return _build_messages_with_system(
@@ -1785,6 +1796,8 @@ def build_messages_v11(
         linked_issues=linked_issues,
         memory=memory,
         contracts=contracts,
+        update_diff=update_diff,
+        followup_instruction=_FOLLOWUP_SCOPE_INSTRUCTION,
     )
 
 
@@ -1796,6 +1809,7 @@ def build_messages_v14(
     linked_issues: list | None = None,
     memory: list | None = None,
     contracts: list | None = None,
+    update_diff: list | None = None,
 ) -> list[dict]:
     """v14: detection-breadth — maximize emission volume; gate filters noise."""
     return _build_messages_with_system(
@@ -1807,6 +1821,8 @@ def build_messages_v14(
         linked_issues=linked_issues,
         memory=memory,
         contracts=contracts,
+        update_diff=update_diff,
+        followup_instruction=_FOLLOWUP_SCOPE_INSTRUCTION,
     )
 
 
@@ -2172,7 +2188,7 @@ def build_messages_checklist(
         memory=memory,
         contracts=contracts,
         update_diff=update_diff,
-        followup_instruction=_FOLLOWUP_SCOPE_INSTRUCTION if update_diff else "",
+        followup_instruction=_FOLLOWUP_SCOPE_INSTRUCTION,
     )
 
 
@@ -2341,7 +2357,7 @@ def build_messages_expert(
         memory=memory,
         contracts=contracts,
         update_diff=update_diff,
-        followup_instruction=_FOLLOWUP_SCOPE_INSTRUCTION if update_diff else "",
+        followup_instruction=_FOLLOWUP_SCOPE_INSTRUCTION,
     )
 
 
@@ -2353,6 +2369,7 @@ def build_messages_v12(
     linked_issues: list | None = None,
     memory: list | None = None,
     contracts: list | None = None,
+    update_diff: list | None = None,
 ) -> list[dict]:
     """v12: comprehensive coverage, lower confidence threshold, includes formatting/docs."""
     return _build_messages_with_system(
@@ -2364,4 +2381,6 @@ def build_messages_v12(
         linked_issues=linked_issues,
         memory=memory,
         contracts=contracts,
+        update_diff=update_diff,
+        followup_instruction=_FOLLOWUP_SCOPE_INSTRUCTION,
     )
