@@ -1858,15 +1858,75 @@ class DeliveryStore:
                         row[1] for row in conn.execute("PRAGMA table_info(review_jobs)")
                     ]
                     column_list = ", ".join(columns)
-                    # Legacy rows written before the state CHECK was
-                    # tightened can carry a token outside the new set;
-                    # projecting them to 'failed' keeps the copy from
-                    # rolling back and wedging init on every start.
+                    # #2220: project every constrained column to a valid
+                    # value, mirroring the #2126 rebuild — a stale
+                    # allow_draft/number/installation_id otherwise failed
+                    # review_jobs_spawn's CHECK and wedged every boot.
+                    # Renumber invalid numbers above valid ones first so
+                    # the 5-col head uniqueness cannot collide.
+                    if "number" in columns:
+                        bad_numbers = conn.execute(
+                            "SELECT rowid FROM review_jobs "
+                            "WHERE typeof(number) NOT IN ('integer','real') "
+                            "OR number <= 0 ORDER BY rowid"
+                        ).fetchall()
+                        if bad_numbers:
+                            max_row = conn.execute(
+                                "SELECT MAX(number) FROM review_jobs "
+                                "WHERE (typeof(number) = 'integer' "
+                                "AND number > 0 AND number <= ?) "
+                                "OR (typeof(number) = 'real' "
+                                "AND number > 0 AND number < 9e18)",
+                                (_SQLITE_INT64_MAX - 1,),
+                            ).fetchone()
+                            base = 0
+                            if max_row and max_row[0] is not None:
+                                try:
+                                    base = max(0, int(max_row[0]))
+                                except (OverflowError, TypeError, ValueError):
+                                    base = 0
+                            # Assign fresh numbers avoiding every existing
+                            # positive integer/real value so the legacy
+                            # 5-col UNIQUE cannot collide mid-update.
+                            used = {
+                                r[0]
+                                for r in conn.execute(
+                                    "SELECT number FROM review_jobs "
+                                    "WHERE typeof(number) IN ('integer','real') "
+                                    "AND number > 0"
+                                )
+                            }
+                            candidate = base
+                            for (rowid,) in bad_numbers:
+                                candidate += 1
+                                while (
+                                    candidate > _SQLITE_INT64_MAX or candidate in used
+                                ):
+                                    candidate = (
+                                        1
+                                        if candidate > _SQLITE_INT64_MAX
+                                        else candidate + 1
+                                    )
+                                used.add(candidate)
+                                conn.execute(
+                                    "UPDATE review_jobs SET number = ? WHERE rowid = ?",
+                                    (candidate, rowid),
+                                )
                     select_list = ", ".join(
                         "CASE WHEN state IN ('queued', 'processing', "
                         "'complete', 'blocked', 'failed') THEN state "
                         "ELSE 'failed' END AS state"
                         if column == "state"
+                        else "CASE WHEN allow_draft IN (0, 1) THEN allow_draft "
+                        "ELSE 0 END AS allow_draft"
+                        if column == "allow_draft"
+                        else "CASE WHEN typeof(installation_id) = 'integer' "
+                        "AND installation_id > 0 THEN installation_id "
+                        "ELSE 1 END AS installation_id"
+                        if column == "installation_id"
+                        else "CASE WHEN typeof(number) IN ('integer', 'real') "
+                        "AND number > 0 THEN number ELSE 1 END AS number"
+                        if column == "number"
                         else column
                         for column in columns
                     )
