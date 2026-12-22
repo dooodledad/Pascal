@@ -722,8 +722,20 @@ def fetch_repo_config(github, repo: str, ref: str | None, installation_id: int):
     return parse_repo_config(text if isinstance(text, str) and text else None)
 
 
+def _rule_scope_text(text: str) -> str | None:
+    """Return just the frontmatter block as a parseable rule stub, or
+    None when the text has no closed frontmatter (#1228)."""
+    stripped = text.removeprefix("\ufeff")
+    lines = stripped.split("\n")
+    if lines and lines[0].strip() == "---":
+        end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
+        if end is not None:
+            return "\n".join(lines[: end + 1]) + "\nx"
+    return None
+
+
 def fetch_repo_rules(
-    github, repo: str, ref: str | None, installation_id: int, config=None
+    github, repo: str, ref: str | None, installation_id: int, config=None, files=None
 ):
     """Fetch (config, rules, contracts) at a pinned ref; best-effort.
 
@@ -758,12 +770,26 @@ def fetch_repo_rules(
         nonlocal budget
         if budget <= 0 or not text:
             return
-        rule = parse_rule_file(
-            source, _utf8_prefix(text, budget), truncated=_utf8_len(text) > budget
-        )
+        # #1228: a path-scoped rule for an untouched folder neither gets
+        # cut inside its frontmatter nor consumes chars needed by a rule
+        # that matches the changed files. Decide applicability from the
+        # frontmatter alone so a huge non-matching body is never parsed.
+        if files is not None:
+            scope = _rule_scope_text(text)
+            if scope is not None:
+                probe = parse_rule_file(source, scope)
+                if probe.paths and not rules_for_files([probe], files):
+                    return
+        rule = parse_rule_file(source, text)
         if not rule.text:
             return
-        budget -= _utf8_len(rule.text)
+        kept = _utf8_prefix(rule.text, budget)
+        rule = replace(
+            rule,
+            text=kept,
+            truncated=rule.truncated or _utf8_len(kept) < _utf8_len(rule.text),
+        )
+        budget -= _utf8_len(kept)
         rules.append(rule)
 
     try:

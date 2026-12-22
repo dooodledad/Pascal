@@ -2976,9 +2976,6 @@ class DeliveryWorker:
             if not self._finish(claim, now=now, state="complete"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "skipped"}
-        repo_rules, repo_contracts = self._repo_rules_and_contracts(
-            claim, pull, repo_config
-        )
         self._poll_reaction_feedback(claim)
         try:
             files = self.github.list_pull_files(
@@ -3061,6 +3058,11 @@ class DeliveryWorker:
             if not self._finish(claim, now=now, state="complete"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "skipped"}
+        # #1228: fetch rules AFTER the changed files are known so the
+        # shared rule budget is spent only on rules applicable to them.
+        repo_rules, repo_contracts = self._repo_rules_and_contracts(
+            claim, pull, repo_config, files
+        )
         # #1218: adapters mark (never raise on) a counted file whose
         # patch the platform withheld. That state is permanent for
         # this head — block at once naming the file instead of
@@ -3340,7 +3342,9 @@ class DeliveryWorker:
             self.github, claim.repo, self._repo_base_sha(pull), claim.installation_id
         )
 
-    def _repo_rules_and_contracts(self, claim: JobClaim, pull: dict, config):
+    def _repo_rules_and_contracts(
+        self, claim: JobClaim, pull: dict, config, files=None
+    ):
         """Repo rules + contracts at the base SHA, config pre-fetched."""
         _config, rules, contracts = fetch_repo_rules(
             self.github,
@@ -3348,6 +3352,7 @@ class DeliveryWorker:
             self._repo_base_sha(pull),
             claim.installation_id,
             config=config,
+            files=files,
         )
         return rules, contracts
 

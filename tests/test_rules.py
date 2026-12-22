@@ -522,6 +522,34 @@ def test_fetch_repo_rules_marks_truncated_rule_text():
         Rule(source="s", text="t", truncated="yes")
 
 
+def test_rules_for_untouched_folders_do_not_use_up_the_rule_budget():
+    """Regression #1228: a long rule scoped to a folder the PR does not
+    touch must not consume the shared rule budget before matching rules
+    are considered."""
+    repo_files = {
+        ".pascal/rules/a-frontend.md": "---\npaths: [frontend/**]\n---\n"
+        + "Use design tokens. " * 500,
+        ".pascal/rules/b-backend.md": "---\npaths: [backend/**]\n"
+        "severity: blocker\n---\nEvery SQL query must use parameters.",
+    }
+
+    class Repo:
+        def get_file_contents(self, repo, path, ref, installation_id):
+            return repo_files.get(path)
+
+        def list_directory(self, repo, path, ref, installation_id):
+            return ["a-frontend.md", "b-backend.md"]
+
+    _, rules, _ = fetch_repo_rules(
+        Repo(), "owner/repo", "a" * 40, 1, files=[{"filename": "backend/db.py"}]
+    )
+    assert [r.text for r in rules] == ["Every SQL query must use parameters."]
+    # Without files the path-scoped rules are still fetched (unchanged
+    # behavior: the first long rule consumes the shared budget).
+    _, all_rules, _ = fetch_repo_rules(Repo(), "owner/repo", "a" * 40, 1)
+    assert all_rules[0].source.endswith("a-frontend.md")
+
+
 def test_parse_rule_file_capitalized_keys_scope_identically():
     """Regression #579: frontmatter keys dispatched by exact lowercase
     match, so Paths:/Severity: were ignored as unknown keys and the
