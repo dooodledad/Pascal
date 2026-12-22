@@ -7196,6 +7196,65 @@ def test_legacy_review_results_index_on_dropped_extra_column_does_not_wedge(tmp_
     assert store.begin_review_post(job.job_id, "marker-1") is True
 
 
+def test_renew_lease_rejection_leaves_lease_until_unchanged_431(tmp_path):
+    """Regression #431: renew_lease's UPDATE requires the matching
+    lease_token and a live (unexpired) lease. Dropping the token predicate
+    let a foreign token extend another worker's lease while all existing
+    tests still passed. This pins wrong-token rejection, expiry
+    rejection, unchanged lease_until on rejection, and success with the
+    matching live token."""
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    job = _enqueue(store, delivery_id="d431", digest="b" * 64)
+    claim = store.claim_next(worker_id="w1", now=100.0, lease_seconds=10.0)
+    assert claim is not None and claim.job_id == job.job_id
+    token = claim.lease_token
+
+    def lease_until():
+        conn = store._connect()
+        try:
+            row = conn.execute(
+                "SELECT lease_until FROM review_jobs WHERE job_id = ?",
+                (job.job_id,),
+            ).fetchone()
+        finally:
+            conn.close()
+        return row[0]
+
+    assert lease_until() == 110.0
+    # Wrong token at a live time: rejected, lease_until unchanged.
+    assert (
+        store.renew_lease(job.job_id, "WRONG-TOKEN", now=105.0, lease_seconds=10.0)
+        is False
+    )
+    assert lease_until() == 110.0
+
+    # Correct token while live: accepted and extends the lease.
+    assert store.renew_lease(job.job_id, token, now=105.0, lease_seconds=10.0) is True
+    assert lease_until() == 115.0
+
+    # At/after expiry both the right and a wrong token are rejected.
+    assert store.renew_lease(job.job_id, token, now=115.0, lease_seconds=10.0) is False
+    assert (
+        store.renew_lease(job.job_id, "WRONG-TOKEN", now=115.0, lease_seconds=10.0)
+        is False
+    )
+    assert lease_until() == 115.0
+
+    # The expired lease is reclaimable by another worker (which rotates
+    # the token), and the old token can no longer renew it.
+    reclaimed = store.claim_next(worker_id="w2", now=115.0, lease_seconds=10.0)
+    assert reclaimed is not None and reclaimed.job_id == job.job_id
+    assert reclaimed.lease_token != token
+    assert store.renew_lease(job.job_id, token, now=116.0, lease_seconds=10.0) is False
+    assert (
+        store.renew_lease(
+            job.job_id, reclaimed.lease_token, now=116.0, lease_seconds=10.0
+        )
+        is True
+    )
+
+
 def test_duplicate_pascal_commands_sources_dedupe_before_unique_index(tmp_path):
     """Regression #1638: on a legacy DB where source_kind exists but the
     unique source index was never created, accumulated duplicate
