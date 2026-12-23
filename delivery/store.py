@@ -4320,12 +4320,20 @@ class DeliveryStore:
                     "response identity must precede settlement"
                 )
             prior_details = _loads_spend_details(row[1])
-            combined_details = prior_details | _normalize_detail_keys(details)
-            if "generation_id" in prior_details:
-                if prior_details == combined_details:
-                    conn.commit()
-                    return False
-                raise SpendSettlementConflict("attempt response identity changed")
+            normalized_details = _normalize_detail_keys(details)
+            combined_details = prior_details | normalized_details
+            # #259: a recorded detail key is immutable — a second record
+            # call may add new keys but must never rewrite an existing one
+            # (in particular the reserved request_fingerprint, which would
+            # otherwise let the answer be reused under a fingerprint that
+            # was never reserved). Exact replays are idempotent regardless
+            # of whether generation_id is present yet.
+            for key, value in normalized_details.items():
+                if key in prior_details and prior_details[key] != value:
+                    raise SpendSettlementConflict("attempt response identity changed")
+            if prior_details == combined_details:
+                conn.commit()
+                return False
             details_json = _dumps_json(combined_details)
             conn.execute(
                 "UPDATE spend_attempts SET details_json = ? "
