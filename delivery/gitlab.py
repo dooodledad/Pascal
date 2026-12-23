@@ -29,6 +29,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import re
 import sqlite3
 import urllib.error
@@ -99,6 +100,16 @@ class GitLabClient:
         # #2233: validation stripped surrounding whitespace but the raw
         # token was stored, sending `PRIVATE-TOKEN: <tok>\n` in the
         # request headers (InvalidHeader / 401). Store the trimmed form.
+        if (
+            isinstance(timeout_s, bool)
+            or not isinstance(timeout_s, (int, float))
+            or not math.isfinite(timeout_s)
+            or timeout_s <= 0
+        ):
+            # #252: GitLabClient stored float(timeout_s) unchecked —
+            # NaN/inf/negative/zero and None/str (raw TypeError) all
+            # escaped the constructor; mirror GitHubApp's guard.
+            raise ValueError("timeout_s must be a finite positive number")
         trimmed = token.strip()
         # #1360: interior whitespace/control chars, non-latin-1 chars
         # (e.g. lone surrogates) and NULs poison every request with a
@@ -756,6 +767,17 @@ class GitLabClient:
                 # Deleted-line (LEFT) anchors reference the old version.
                 position["old_line" if side == "LEFT" else "new_line"] = line
                 positions.append({"body": comment["body"], "position": position})
+        else:
+            # #413: even a summary-only review or a clean-PR APPROVE must
+            # be pinned to the reviewed commit. GitLab's approve endpoint
+            # takes no commit, so checking the current head before posting
+            # anything is the only guard against approving a moved head.
+            diff_refs = self._get_mr(repo, number).get("diff_refs")
+            if (
+                not isinstance(diff_refs, dict)
+                or diff_refs.get("head_sha") != commit_id
+            ):
+                raise ValueError("GitLab merge request has no diff refs for positions")
         # Marker note FIRST (#23 review): recovery detects partial posts
         # via this note, so one failed discussion can never orphan the
         # already-posted ones without a marker or duplicate on retry.
