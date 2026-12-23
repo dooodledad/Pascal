@@ -126,13 +126,15 @@ jobs:
       - run: pip install -r requirements-dev.txt
       - name: Run tests
         # Pascal engine + delivery suite (offline: fakes/mocks only).
-<<<<<<< HEAD
+        # #1319: report coverage for engine + delivery (dashboard JS and
+        # entrypoint shell measure 0% by construction, so they are out
+        # of scope); report-only — no threshold gate yet.
         # Tee the output so the --durations table can be summarized below.
         # pipefail: the default `bash -e` shell would report tee's exit code,
         # so a failing suite would pass.
         run: |
           set -o pipefail
-          python -m pytest -q | tee pytest-output.txt
+          python -m pytest -q --cov=engine --cov=delivery --cov-report=term-missing | tee pytest-output.txt
       - name: Summarize slowest tests
         # #1318: record the slowest-test durations in the job summary on
         # every run so suite wall-clock regressions are visible in CI.
@@ -147,9 +149,3 @@ jobs:
             fi
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-=======
-        # #1319: report coverage for engine + delivery (dashboard JS and
-        # entrypoint shell measure 0% by construction, so they are out
-        # of scope); report-only — no threshold gate yet.
-        run: python -m pytest -q --cov=engine --cov=delivery --cov-report=term-missing
->>>>>>> origin/main
