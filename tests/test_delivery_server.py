@@ -328,19 +328,11 @@ def test_dashboard_backup_model_rejects_truncated_body(tmp_path):
         server.server_close()
 
 
-<<<<<<< HEAD
 def test_duplicate_singleton_headers_rejected_in_server_path_1411(tmp_path):
     """Regression #1411: duplicate X-Pascal-Secret authenticated first-wins
     over HTTP (200 with s3cr3t then wrong, 401 reversed), and a duplicate
     webhook signature/event was accepted first-wins (202 / 202 ignored)
     while direct calls were last-wins. All duplicates must be rejected."""
-=======
-def test_trailing_ows_headers_accepted_and_obs_fold_rejected_1412(tmp_path):
-    """Regression #1412: raw HTTP — trailing OWS on X-Pascal-Secret and
-    webhook signature/event headers must be tolerated (trimmed), while
-    an obs-folded secret is rejected (401) and an obs-folded webhook
-    event is a 400 invalid_header, not a silent 202 drop."""
->>>>>>> origin/main
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     server, _thread = _serve(store, SECRET, settings=_dashboard_settings())
     try:
@@ -355,7 +347,6 @@ def test_trailing_ows_headers_accepted_and_obs_fold_rejected_1412(tmp_path):
             head, _, body = data.partition(b"\r\n\r\n")
             return int(head.split(b" ", 2)[1]), json.loads(body)
 
-<<<<<<< HEAD
         # Duplicate dashboard secret: rejected in both orders.
         for first, second in ((SECRET, "wrong"), ("wrong", SECRET)):
             status, data = raw(
@@ -413,7 +404,29 @@ def test_trailing_ows_headers_accepted_and_obs_fold_rejected_1412(tmp_path):
         )
         status, data = raw(request)
         assert (status, data) == (400, {"status": "duplicate_header"})
-=======
+    finally:
+        server.server_close()
+
+
+def test_trailing_ows_headers_accepted_and_obs_fold_rejected_1412(tmp_path):
+    """Regression #1412: raw HTTP — trailing OWS on X-Pascal-Secret and
+    webhook signature/event headers must be tolerated (trimmed), while
+    an obs-folded secret is rejected (401) and an obs-folded webhook
+    event is a 400 invalid_header, not a silent 202 drop."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET, settings=_dashboard_settings())
+    try:
+
+        def raw(payload):
+            with socket.create_connection(("127.0.0.1", server.server_port)) as sock:
+                sock.sendall(payload)
+                sock.shutdown(socket.SHUT_WR)
+                data = b""
+                while chunk := sock.recv(4096):
+                    data += chunk
+            head, _, body = data.partition(b"\r\n\r\n")
+            return int(head.split(b" ", 2)[1]), json.loads(body)
+
         status, _ = raw(
             f"GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\n"
             f"X-Pascal-Secret: {SECRET} \r\nConnection: close\r\n\r\n".encode()
@@ -455,7 +468,6 @@ def test_trailing_ows_headers_accepted_and_obs_fold_rejected_1412(tmp_path):
         lines += [f"Content-Length: {len(body)}", "Connection: close", "", ""]
         status, data = raw("\r\n".join(lines).encode() + body)
         assert (status, data) == (400, {"status": "invalid_header"})
->>>>>>> origin/main
     finally:
         server.server_close()
 
@@ -3296,16 +3308,19 @@ def test_dashboard_authorized_non_latin1_header_returns_false_1410(tmp_path):
             "_clear_auth_failures": lambda: None,
             "_record_auth_failure": lambda: None,
         }
-        stub_headers = Message()
-        stub_headers["X-Pascal-Secret"] = "\u0100"
-        bad = types.SimpleNamespace(headers=stub_headers, **throttle)
+
+        def headers(*values):
+            message = Message()
+            for value in values:
+                message["X-Pascal-Secret"] = value
+            return message
+
+        bad = types.SimpleNamespace(headers=headers("\u0100"), **throttle)
         assert handler_cls._authorized(bad) is False
         # Control: the real secret still authenticates.
-        good_headers = Message()
-        good_headers["X-Pascal-Secret"] = SECRET
-        good = types.SimpleNamespace(headers=good_headers, **throttle)
+        good = types.SimpleNamespace(headers=headers(SECRET), **throttle)
         assert handler_cls._authorized(good) is True
-        missing = types.SimpleNamespace(headers=Message(), **throttle)
+        missing = types.SimpleNamespace(headers=headers(), **throttle)
         assert handler_cls._authorized(missing) is False
     finally:
         server.server_close()

@@ -1140,7 +1140,6 @@ def test_webhook_missing_delivery_id_rejected_and_not_queued_430(tmp_path):
     assert store.claim_next(worker_id="worker") is None
 
 
-<<<<<<< HEAD
 def _dup_headers(pairs):
     """A Mapping whose .items() yields duplicate header names (like an
     email.message.Message with repeated fields)."""
@@ -1186,7 +1185,8 @@ def test_direct_call_duplicate_singleton_headers_rejected_1411(tmp_path):
     )
     # A single occurrence still works.
     assert handle_webhook(headers, body, SECRET, store) == (202, {"status": "queued"})
-=======
+
+
 def test_trailing_ows_trimmed_and_obs_fold_rejected_on_singleton_headers_1412(tmp_path):
     """Regression #1412: legal trailing OWS on signature/event headers
     dropped otherwise-valid deliveries (401 / 202 ignored); an obs-folded
@@ -1211,7 +1211,6 @@ def test_trailing_ows_trimmed_and_obs_fold_rejected_on_singleton_headers_1412(tm
         400,
         {"status": "invalid_header"},
     )
->>>>>>> origin/main
 
 
 def test_webhook_invalid_payload_type_guards_430(tmp_path):

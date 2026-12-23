@@ -269,9 +269,6 @@ def _response(status: int, value: str) -> tuple[int, dict[str, str]]:
     return status, {"status": value}
 
 
-<<<<<<< HEAD
-_GITHUB_SINGLETON_HEADERS = frozenset(
-=======
 def clean_header_value(value: object) -> str | None:
     """Trim legal surrounding OWS from a presented header value (#1412).
 
@@ -289,7 +286,6 @@ def clean_header_value(value: object) -> str | None:
 
 
 _SINGLETON_HEADERS = frozenset(
->>>>>>> origin/main
     {"x-github-event", "x-github-delivery", "x-hub-signature-256"}
 )
 
@@ -339,7 +335,6 @@ def handle_webhook(
     if len(body) > MAX_BODY_BYTES:
         return _response(413, "body_too_large")
 
-<<<<<<< HEAD
     # #1411: singleton security/event headers must not be duplicated. The
     # server path used first-wins while direct-call mappings were last-wins,
     # so a front parser and the origin could disagree on the credential.
@@ -348,16 +343,11 @@ def handle_webhook(
     seen_singletons: set[str] = set()
     for key, value in headers.items():
         name = str(key).lower()
-        if name in _GITHUB_SINGLETON_HEADERS:
+        if name in _SINGLETON_HEADERS:
             if name in seen_singletons:
                 logger.warning("webhook rejected: duplicate %s header (#1411)", name)
                 return _response(400, "duplicate_header")
             seen_singletons.add(name)
-        normalized[name] = str(value)
-=======
-    normalized: dict[str, str] = {}
-    for key, value in headers.items():
-        name = str(key).lower()
         cleaned = clean_header_value(value)
         if cleaned is None:
             if name in _SINGLETON_HEADERS:
@@ -365,7 +355,6 @@ def handle_webhook(
                 return _response(400, "invalid_header")
             cleaned = ""
         normalized[name] = cleaned
->>>>>>> origin/main
     delivery_id = normalized.get("x-github-delivery", "") or "unknown"
     event = normalized.get("x-github-event", "unknown")
     signature = normalized.get("x-hub-signature-256", "")

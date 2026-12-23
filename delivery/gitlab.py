@@ -1004,7 +1004,6 @@ def handle_gitlab_webhook(headers, body: bytes, secret: str, store) -> tuple[int
         return 400, {"status": "invalid_body"}
     if len(body) > MAX_BODY_BYTES:
         return 413, {"status": "body_too_large"}
-<<<<<<< HEAD
     # #1411: duplicate singleton headers are rejected consistently with the
     # GitHub handler and the server path (no first-wins/last-wins split).
     normalized: dict[str, str] = {}
@@ -1016,11 +1015,6 @@ def handle_gitlab_webhook(headers, body: bytes, secret: str, store) -> tuple[int
                 logger.warning("gitlab webhook rejected: duplicate %s header", name)
                 return 400, {"status": "duplicate_header"}
             seen_singletons.add(name)
-        normalized[name] = str(value)
-=======
-    normalized: dict[str, str] = {}
-    for key, value in headers.items():
-        name = str(key).lower()
         cleaned = clean_header_value(value)
         if cleaned is None:
             if name in _GITLAB_SINGLETON_HEADERS:
@@ -1028,7 +1022,6 @@ def handle_gitlab_webhook(headers, body: bytes, secret: str, store) -> tuple[int
                 return 400, {"status": "invalid_header"}
             cleaned = ""
         normalized[name] = cleaned
->>>>>>> origin/main
     provided = normalized.get("x-gitlab-token", "")
     try:
         authorized = hmac.compare_digest(
