@@ -1065,6 +1065,83 @@ def test_pin_flip_misses_cached_entry(tmp_path, monkeypatch):
     assert seen["n"] == 2
 
 
+def test_batch_custom_id_is_pin_independent_across_pin_flip_1540(tmp_path, monkeypatch):
+    """Regression #1540: batch identity was keyed by the ephemeral
+    catalog pin, so a pin flip between submit and poll/reconcile made
+    the new call miss the open claim and submit a duplicate billed
+    batch. custom_id must stay the same; the pin stays in provider_only."""
+    monkeypatch.chdir(tmp_path)
+    _install_fake_openai(monkeypatch, {})
+    monkeypatch.setattr(client_mod.batch, "reconcile", lambda *a, **kw: [])
+    state = {"pin": "SlugA"}
+    seen = []
+
+    def fake_batch_call(**kw):
+        seen.append(kw)
+        if len(seen) == 1:
+            raise batch.BatchPendingError("claim kept")
+        return "batch-answer"
+
+    monkeypatch.setattr(client_mod.batch, "call", fake_batch_call)
+    monkeypatch.setattr(
+        client_mod.providers,
+        "provider_pin",
+        lambda *a, **kw: {
+            "provider": {"only": [state["pin"]], "allow_fallbacks": False}
+        },
+    )
+    msgs = [{"role": "user", "content": "hi"}]
+    routes = (_group_route(["m/x:batch"]),)
+    with pytest.raises(batch.BatchPendingError):
+        client_mod.chat(msgs, _settings(routes=routes), "v1")
+    state["pin"] = "SlugB"
+    assert client_mod.chat(msgs, _settings(routes=routes), "v1") == "batch-answer"
+    assert len(seen) == 2
+    assert seen[0]["custom_id"] == seen[1]["custom_id"]
+    assert seen[0]["provider_only"] == ["SlugA"]
+    assert seen[1]["provider_only"] == ["SlugB"]
+
+
+def test_batch_filed_answer_is_swept_after_pin_flip_1540(tmp_path, monkeypatch):
+    """Regression #1540 (Pascal review): a batch answer filed under pin A
+    keeps the pin-independent key, but the member sweep must not serve
+    it to a caller pinned to provider B. The sweep gates on the recorded
+    producing pin and falls through to the #983 cross-pin refusal
+    instead of serving another provider's answer or resubmitting."""
+    monkeypatch.chdir(tmp_path)
+    _install_fake_openai(monkeypatch, {})
+    monkeypatch.setattr(client_mod.batch, "reconcile", lambda *a, **kw: [])
+    state = {"pin": "SlugA"}
+    calls = []
+    base_url = str(_group_route(["m/x:batch"]).base_url)
+
+    def fake_batch_call(**kw):
+        calls.append(kw)
+        if len(calls) == 1:
+            cache.write(kw["custom_id"], "batch-answer")
+            client_mod.batch._record_cached_owner(kw["custom_id"], f"{base_url}|SlugA")
+            return "batch-answer"
+        raise client_mod.batch.BatchError("refusing cross-pin reuse")
+
+    monkeypatch.setattr(client_mod.batch, "call", fake_batch_call)
+    monkeypatch.setattr(
+        client_mod.providers,
+        "provider_pin",
+        lambda *a, **kw: {
+            "provider": {"only": [state["pin"]], "allow_fallbacks": False}
+        },
+    )
+    msgs = [{"role": "user", "content": "hi"}]
+    routes = (_group_route(["m/x:batch"]),)
+    assert client_mod.chat(msgs, _settings(routes=routes), "v1") == "batch-answer"
+    state["pin"] = "SlugB"
+    with pytest.raises(client_mod.batch.BatchError, match="cross-pin"):
+        client_mod.chat(msgs, _settings(routes=routes), "v1")
+    # The sweep did not return SlugA's cached answer to SlugB; the send
+    # path was reached (and refused) instead.
+    assert len(calls) == 2
+
+
 def test_group_serves_any_members_cached_answer_on_price_flip(tmp_path, monkeypatch):
     """Round-1 finding 1 (leg a): the cache is consulted across EVERY
     group member before ranking — a price flip reuses the already-paid
@@ -1276,6 +1353,7 @@ def test_batch_winner_goes_through_the_batch_api(tmp_path, monkeypatch):
     assert calls["model"] == "m/x:batch"
     assert calls["provider_only"] == ["Anthropic"]  # pin from ranking
     assert calls["wait_s"] == 1800.0  # default budget
+    # #1540: batch identity is pin-independent; the pin rides provider_only.
     assert calls["custom_id"] == cache.cache_key(
         "m/x:batch",
         "v1",
@@ -1284,7 +1362,7 @@ def test_batch_winner_goes_through_the_batch_api(tmp_path, monkeypatch):
         route=client_mod._route_cache_identity(
             _group_route(["m/x", "m/x:batch"]), "m/x:batch", None
         ),
-        pin="Anthropic",
+        pin="",
     )
     assert cache.read(calls["custom_id"]) == "batch-answer"  # filed + cached
 
@@ -1550,6 +1628,45 @@ def test_legacy_chat_refuses_content_filter_and_never_caches_it_1588(
     assert calls["n"] == 1
     key = cache.cache_key("m", "v1", None, msgs)
     assert cache.read(key) is None
+
+
+def test_sdk_decode_error_not_retried_1495(tmp_path, monkeypatch):
+    """Regression #1495: a lying Content-Encoding makes the SDK raise
+    APIConnectionError wrapping a decode error; legacy retried it 18x
+    (6 Pascal attempts x 3 SDK retries). It must send once: SDK retries
+    disabled and the decode failure classified non-retryable here."""
+    monkeypatch.chdir(tmp_path)
+    store = {"n": 0, "client_kwargs": []}
+    fake_openai = types.ModuleType("openai")
+
+    class DecodingError(Exception):
+        pass
+
+    DecodingError.__name__ = "DecodingError"
+    DecodingError.__module__ = "httpx2"
+
+    class _Completions:
+        def create(self, **kwargs):
+            store["n"] += 1
+            err = ConnectionError("Connection error.")
+            err.__cause__ = DecodingError("Attempted to decode gzipped body")
+            raise err
+
+    class _FakeClient:
+        def __init__(self, **kwargs):
+            store["client_kwargs"].append(kwargs)
+            self.chat = types.SimpleNamespace(completions=_Completions())
+
+        def close(self):
+            pass
+
+    fake_openai.OpenAI = _FakeClient
+    fake_openai.DefaultHttpxClient = lambda **kwargs: object()
+    monkeypatch.setitem(sys.modules, "openai", fake_openai)
+    with pytest.raises(Exception, match="decod"):
+        client_mod.chat([{"role": "user", "content": "hi"}], _settings(), "v1")
+    assert store["n"] == 1
+    assert store["client_kwargs"][0].get("max_retries") == 0
 
 
 def test_legacy_truncation_falls_through_each_route_once_1542(monkeypatch):
@@ -2183,3 +2300,31 @@ def test_legacy_openai_client_disables_sdk_internal_retries_344(tmp_path, monkey
         client_mod.chat([{"role": "user", "content": "hi"}], _settings(), "v1") == "[]"
     )
     assert captured.get("max_retries") == 0
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("encoding", ["gzip", "deflate", "identity"])
+def test_capped_response_is_decoded_exactly_once_1493(encoding, stream):
+    """iter_bytes() already undoes every encoding, so the rebuilt response
+    must carry the plain body whatever encoding the server chose."""
+    import gzip
+    import zlib
+
+    import httpx2
+
+    from engine.client import _cap_sdk_response_size
+
+    plain = b'{"ok": true}' * 50
+    encode = {"gzip": gzip.compress, "deflate": zlib.compress, "identity": bytes}
+    headers = {} if encoding == "identity" else {"content-encoding": encoding}
+
+    def handler(request):
+        return httpx2.Response(200, headers=headers, content=encode[encoding](plain))
+
+    with httpx2.Client(transport=httpx2.MockTransport(handler)) as http_client:
+        _cap_sdk_response_size(http_client)
+        request = http_client.build_request("GET", "https://example.test/")
+        response = http_client.send(request, stream=stream)
+        assert response.read() == plain
+        assert "content-encoding" not in response.headers
+        response.close()

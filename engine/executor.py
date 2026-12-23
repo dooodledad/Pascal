@@ -31,11 +31,14 @@ import contextlib
 import math
 import numbers
 import os
+import secrets
 import shlex
+import shutil
 import signal
 import subprocess
 import tempfile
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -202,7 +205,9 @@ def run_check(
         )
     try:
         argv = tuple(argv)
-    except TypeError:
+    except Exception:  # noqa: BLE001 — iterator may raise anything mid-iteration
+        # #1480: run_check never raises for ordinary failures; an iterator
+        # raising mid-materialization is refused like a non-iterable.
         return ExecutionResult(
             None, "", "", False, "argv must be an iterable of strings"
         )
@@ -290,8 +295,12 @@ def run_check(
     # background descendant holding the pipes would otherwise block the
     # readers forever and leak the descendant past the check.
     _kill_group(proc)
+    # #1647: one shared 5s deadline for both readers. Sequential 5s
+    # joins would let a single escapee hold the return for 10s; the
+    # readers drain in parallel, so both get the same budget.
+    join_deadline = time.monotonic() + 5.0
     for reader in readers:
-        reader.join(timeout=5)
+        reader.join(timeout=max(0.0, join_deadline - time.monotonic()))
     # A setsid descendant that escaped the kill can keep the pipes
     # open after the group is dead, leaving the readers blocked in
     # read() past this return (#1329). Close the parent-side ends
@@ -305,8 +314,9 @@ def run_check(
         for stream in (proc.stdout, proc.stderr):
             with contextlib.suppress(OSError, ValueError):
                 stream.close()
+        rejoin_deadline = time.monotonic() + 2.0
         for reader in readers:
-            reader.join(timeout=2)
+            reader.join(timeout=max(0.0, rejoin_deadline - time.monotonic()))
     else:
         # #1492: readers reached EOF; close the parent-side pipes so the
         # ordinary path does not leave two file objects for GC.
@@ -332,6 +342,72 @@ def run_check(
 
 def parse_check_command(command: str) -> list[str]:
     return shlex.split(command)
+
+
+def _remove_tree_iterative(root: Path) -> None:
+    """Best-effort rmtree for trees of any depth (#1435).
+
+    shutil.rmtree cannot clean a tree a check command builds from 1200+
+    nested mkdir/chdir steps: it either recurses or holds a descriptor per
+    level, or joins absolute paths past PATH_MAX. Instead, move every nested
+    directory up to the root and remove it there. That needs no recursion,
+    no long paths, and only a few open descriptors at any depth. Cleanup
+    errors never escape the context manager.
+    """
+    if (
+        not {os.open, os.rename, os.unlink, os.rmdir, os.chmod} <= os.supports_dir_fd
+        or os.scandir not in os.supports_fd
+    ):
+        shutil.rmtree(root, ignore_errors=True)  # Windows: no dir_fd support
+        return
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+    def _entries(fd: int) -> list[tuple[str, bool]]:
+        with os.scandir(fd) as it:
+            return [(e.name, e.is_dir(follow_symlinks=False)) for e in it]
+
+    try:
+        root_fd = os.open(root, dir_flags)
+    except OSError:
+        return
+    try:
+        moved = 0
+        # Unguessable, so a check cannot have taken the name already.
+        prefix = f".pascal-cleanup-{secrets.token_hex(8)}"
+        pending = []
+        for name, is_dir in _entries(root_fd):
+            if is_dir:
+                pending.append(name)
+            else:
+                with contextlib.suppress(OSError):
+                    os.unlink(name, dir_fd=root_fd)
+        while pending:
+            name = pending.pop()
+            with contextlib.suppress(OSError):
+                # A check may have dropped its own permissions; moving or
+                # emptying a directory needs them back.
+                os.chmod(name, 0o700, dir_fd=root_fd)
+                fd = os.open(name, dir_flags, dir_fd=root_fd)
+                try:
+                    for child, is_dir in _entries(fd):
+                        with contextlib.suppress(OSError):
+                            if not is_dir:
+                                os.unlink(child, dir_fd=fd)
+                                continue
+                            os.chmod(child, 0o700, dir_fd=fd)
+                            moved += 1
+                            target = f"{prefix}-{moved}"
+                            os.rename(child, target, src_dir_fd=fd, dst_dir_fd=root_fd)
+                            pending.append(target)
+                finally:
+                    os.close(fd)
+                os.rmdir(name, dir_fd=root_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(root_fd)
+    with contextlib.suppress(OSError):
+        os.rmdir(root)
 
 
 @contextlib.contextmanager
@@ -413,8 +489,8 @@ def ephemeral_workspace(files: dict[str, str]):
         seen_targets.add(relative)
         seen_targets_fold[folded] = relative
         validated.append((relative, content))
-    with tempfile.TemporaryDirectory(prefix="pascal-exec-") as tmp:
-        root = Path(tmp).resolve()
+    root = Path(tempfile.mkdtemp(prefix="pascal-exec-")).resolve()
+    try:
         for relative, content in validated:
             # Validation rejects POSIX-style absolute paths only; keep
             # the resolved-root confinement for Windows drive/UNC keys.
@@ -424,3 +500,7 @@ def ephemeral_workspace(files: dict[str, str]):
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content, encoding="utf-8")
         yield root
+    finally:
+        # #1435: iterative, never-raising cleanup — a check command can
+        # leave a tree too deep for shutil.rmtree.
+        _remove_tree_iterative(root)

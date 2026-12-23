@@ -106,6 +106,29 @@ def test_default_webhook_port_is_8765_everywhere(monkeypatch):
     assert _env_port() == 65535
 
 
+def test_env_port_rejects_non_strict_spellings_1274(monkeypatch):
+    """Regression #1274: GITHUB_WEBHOOK_PORT accepts strict ASCII decimal
+    spellings only; underscores, Unicode digits, "+" and padding are
+    refused with the existing clean ValueError."""
+    import pytest
+
+    from delivery.server import _env_port
+
+    for bad in (
+        "8_765",
+        "\u0668\u0667\u0666\u0665",
+        "+8765",
+        " 8765",
+        "8765\n",
+        "8765 ",
+    ):
+        monkeypatch.setenv("GITHUB_WEBHOOK_PORT", bad)
+        with pytest.raises(ValueError, match="GITHUB_WEBHOOK_PORT"):
+            _env_port()
+    monkeypatch.setenv("GITHUB_WEBHOOK_PORT", "8765")
+    assert _env_port() == 8765
+
+
 def test_dashboard_status_and_history_require_secret_and_serialize(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     job = store.enqueue_review(
@@ -509,11 +532,122 @@ def test_server_bounds_active_handler_threads(monkeypatch):
         assert started.wait(1)
         server.process_request(second, ("local", 2))
         second_peer.settimeout(1)
-        assert second_peer.recv(1) == b""
+        # #650: a shed connection gets a minimal 503 instead of a bare
+        # TCP reset with no response.
+        chunks = []
+        while True:
+            chunk = second_peer.recv(4096)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        raw = b"".join(chunks)
+        assert raw.startswith(b"HTTP/1.0 503 Service Unavailable\r\n")
+        assert raw.endswith(b'{"status": "overloaded"}')
+        assert b"Content-Length: 24\r\n" in raw
         assert state == {"active": 1, "maximum": 1}
 
         release.set()
         assert finished.wait(1)
+    finally:
+        release.set()
+        server.server_close()
+        first_peer.close()
+        second_peer.close()
+
+
+def test_shed_drains_unread_request_before_closing_650(monkeypatch):
+    """#650 review: the shed path wrote the 503 and closed without reading
+    the request the client had already sent, so a real sender got a RST
+    (ECONNRESET/EPIPE) racing the 503. The unread request bytes must be
+    drained from the receive queue before the close."""
+
+    class RecordingSocket:
+        def __init__(self, sock):
+            self._sock = sock
+            self.drained = b""
+            self.recv_calls = 0
+
+        def recv(self, n):
+            self.recv_calls += 1
+            data = self._sock.recv(n)
+            self.drained += data
+            return data
+
+        def __getattr__(self, name):
+            return getattr(self._sock, name)
+
+    monkeypatch.setattr(server_module, "_MAX_ACTIVE_REQUESTS", 1, raising=False)
+    release = threading.Event()
+    started = threading.Event()
+
+    class BlockingServer(server_module._DeliveryHTTPServer):
+        def finish_request(self, request, client_address):
+            started.set()
+            release.wait(2)
+
+    server = BlockingServer(("127.0.0.1", 0), server_module.BaseHTTPRequestHandler)
+    first, first_peer = socket.socketpair()
+    second, second_peer = socket.socketpair()
+    recording = RecordingSocket(second)
+    try:
+        server.process_request(first, ("local", 1))
+        assert started.wait(1)
+        # The shedding client has already transmitted its request.
+        request_bytes = (
+            b"POST /github/webhook HTTP/1.1\r\n"
+            b"Host: localhost\r\n"
+            b"Content-Length: 2\r\n\r\n{}"
+        )
+        second_peer.sendall(request_bytes)
+        server.process_request(recording, ("local", 2))
+        second_peer.settimeout(1)
+        raw = b""
+        while True:
+            chunk = second_peer.recv(4096)
+            if not chunk:
+                break
+            raw += chunk
+        assert raw.startswith(b"HTTP/1.0 503 Service Unavailable\r\n")
+        assert recording.drained == request_bytes
+    finally:
+        release.set()
+        server.server_close()
+        first_peer.close()
+        second_peer.close()
+
+
+def test_saturated_request_logs_the_shed_650(monkeypatch, caplog):
+    """Regression #650: when all request slots are busy the server used
+    to close the socket with no response and no log line. It must warn
+    about the shed and answer 503."""
+    import logging
+
+    monkeypatch.setattr(server_module, "_MAX_ACTIVE_REQUESTS", 1, raising=False)
+    release = threading.Event()
+    started = threading.Event()
+
+    class BlockingServer(server_module._DeliveryHTTPServer):
+        def finish_request(self, request, client_address):
+            started.set()
+            release.wait(2)
+
+    server = BlockingServer(("127.0.0.1", 0), server_module.BaseHTTPRequestHandler)
+    first, first_peer = socket.socketpair()
+    second, second_peer = socket.socketpair()
+    try:
+        with caplog.at_level(logging.WARNING, logger=server_module.__name__):
+            server.process_request(first, ("local", 1))
+            assert started.wait(1)
+            server.process_request(second, ("local", 2))
+        second_peer.settimeout(1)
+        raw = b""
+        while True:
+            chunk = second_peer.recv(4096)
+            if not chunk:
+                break
+            raw += chunk
+        assert raw.startswith(b"HTTP/1.0 503 Service Unavailable\r\n")
+        assert any("request shed" in rec.getMessage() for rec in caplog.records)
     finally:
         release.set()
         server.server_close()
@@ -684,6 +818,33 @@ def test_dashboard_load_has_sequence_guard(tmp_path):
         server.server_close()
 
 
+def test_dashboard_auto_refreshes_while_visible_1322(tmp_path):
+    """Regression #1322: the dashboard only fetched on manual Load, so
+    an operator watching an incident saw a stale queue. It must poll
+    periodically while the tab is visible (reusing the loadSeq guard)
+    and keep the manual Load button."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+        _response, body = _get(server, "/")
+        html = body.decode() if isinstance(body, (bytes, bytearray)) else str(body)
+        assert "setInterval(function () {" in html
+        assert "document.visibilityState === 'visible'" in html
+        assert "}, 20000);" in html
+        # Pascal review: the tick must skip while a load is still in
+        # flight, or a load slower than 20s is always superseded by the
+        # next tick and its response discarded.
+        assert "loadsInFlight === 0" in html
+        assert "loadsInFlight += 1;" in html
+        assert "loadsInFlight -= 1;" in html
+        assert (
+            "document.getElementById('reload').addEventListener('click', load);" in html
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_dashboard_api_handles_non_json_error_responses(tmp_path):
     """Regression #2241: api() called r.json() unconditionally, so a
     non-JSON proxy/server error (502 HTML, plain-text 404) surfaced a
@@ -699,6 +860,37 @@ def test_dashboard_api_handles_non_json_error_responses(tmp_path):
         assert "(data && data.status) || ('HTTP ' + r.status)" in html
         assert "if (r.ok) throw e" in html
         assert "r.json()" not in html
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_dashboard_api_storage_and_fetch_sync_throws_530(tmp_path):
+    """Regression #530: where sessionStorage throws SecurityError, the
+    dashboard script must not abort (Load/Save handlers stay live) and
+    api() must not throw synchronously — storage writes go through the
+    best-effort writeSecret() memory fallback and fetch() construction
+    is wrapped so a sync throw surfaces through the .catch handlers."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+        _response, body = _get(server, "/")
+        html = body.decode() if isinstance(body, (bytes, bytearray)) else str(body)
+        assert "function writeSecret(value)" in html
+        assert "if (storedSecret !== null) return storedSecret;" in html
+        assert "catch (e) {}" in html
+        # api() itself must never touch sessionStorage directly.
+        api_body = html.split("function api(path, options) {", 1)[1].split("\n  }", 1)[
+            0
+        ]
+        assert api_body.strip()
+        assert "sessionStorage" not in api_body
+        assert "writeSecret(secretInput.value)" in api_body
+        assert "new Promise(function (resolve)" in api_body
+        # Load/Save handlers are registered after the storage restore, so
+        # the restore throws above would otherwise strand them.
+        assert "getElementById('reload').addEventListener('click', load)" in html
+        assert "getElementById('save-backup').addEventListener('click'" in html
     finally:
         server.shutdown()
         server.server_close()
@@ -1456,6 +1648,22 @@ def test_dashboard_maps_settings_unavailable_to_human_message_465(tmp_path):
     assert "Model routes unavailable — configure a provider key first." in html
 
 
+def test_dashboard_discloses_truncated_history_comments_468(tmp_path):
+    """Regression #468: /api/history caps comments at 10 while the summary
+    shows the full comments_count; the UI must disclose the truncation."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+        _response, body = _get(server, "/")
+        html = body.decode() if isinstance(body, (bytes, bytearray)) else str(body)
+    finally:
+        server.server_close()
+    # The browser renders the notice, so check the script the page carries.
+    assert "job.comments_count > job.comments.length" in html
+    assert "Showing first ' + job.comments.length" in html
+    assert "' of ' + job.comments_count + ' comments.'" in html
+
+
 def test_backup_model_malformed_json_depth_and_bigint_return_400_272(tmp_path):
     """Regression #272: deeply nested JSON and >4300-digit ints raise
     RecursionError/ValueError out of json.loads and escaped the route,
@@ -1611,6 +1819,51 @@ def test_slow_drip_headers_are_closed_at_total_deadline(tmp_path, monkeypatch):
         server.server_close()
 
 
+def test_get_routing_rejects_lenient_wire_paths_1413(tmp_path):
+    """Regression #1413: GET routing via urlparse accepted `;params`,
+    `#fragment` and stdlib-collapsed `//` paths for the same endpoint. Non-canonical wire paths
+    must 404; canonical ones (with a query string) still work."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+
+        def raw_get(target, path="/api/status"):
+            lines = [
+                f"GET {target} HTTP/1.1",
+                "Host: 127.0.0.1",
+                f"X-Pascal-Secret: {SECRET}",
+                "Connection: close",
+                "",
+                "",
+            ]
+            with socket.create_connection(("127.0.0.1", server.server_port)) as sock:
+                sock.sendall("\r\n".join(lines).encode())
+                response = b""
+                while chunk := sock.recv(4096):
+                    response += chunk
+            head, _, body = response.partition(b"\r\n\r\n")
+            return head.split(b" ", 2)[1], body
+
+        for target in (
+            "/api/status;.js",
+            "/api/status#frag",
+            "//api/status",
+            "/healthz;foo",
+        ):
+            status, _body = raw_get(target)
+            assert status == b"404", (target, status)
+        status, body = raw_get("/api/status")
+        assert status == b"200" and b"routes" in body
+        status, body = raw_get("/api/history?limit=1")
+        assert status == b"200" and b"jobs" in body
+        absolute = f"http://127.0.0.1:{server.server_port}/api/status"
+        assert raw_get(absolute)[0] == b"200"  # valid, proxy-emitted (#1512)
+        status, _body = raw_get("/healthz?probe=1")
+        assert status == b"200"
+    finally:
+        server.server_close()
+
+
 def test_slow_drip_bodies_are_closed_at_total_deadline(tmp_path, monkeypatch):
     """Regression #1933: the per-recv socket timeout is reset by every
     body byte, so a slow-drip POST body held one of the 32 slots (and
@@ -1690,6 +1943,128 @@ def test_slow_drip_bodies_are_closed_at_total_deadline(tmp_path, monkeypatch):
         drip("/api/backup-model", [("X-Pascal-Secret", SECRET)], 65536)
         assert env_path.read_text() == "REVIEW_MODEL=model-a\n"
         assert store.claim_next(worker_id="w") is None
+    finally:
+        server.server_close()
+
+
+def _raw_post_734(server, lines, body=b""):
+    request = ("\r\n".join(lines) + "\r\n\r\n").encode() + body
+    with socket.create_connection(("127.0.0.1", server.server_port)) as sock:
+        sock.sendall(request)
+        sock.shutdown(socket.SHUT_WR)
+        response = b""
+        while chunk := sock.recv(4096):
+            response += chunk
+    head, _, payload = response.partition(b"\r\n\r\n")
+    return head, json.loads(payload)
+
+
+def test_content_length_tolerates_trailing_ows_734(tmp_path):
+    """Regression #734: trailing optional whitespace on Content-Length
+    is legal (RFC 9110 OWS around field value) and must be stripped
+    before isdecimal(), on both the backup and webhook routes."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    env_path = tmp_path / ".env"
+    env_path.write_text("REVIEW_MODEL=model-a\n")
+    server, _thread = _serve(
+        store, SECRET, settings=_dashboard_settings(), env_path=env_path
+    )
+    try:
+        body = json.dumps({"model": "model-b"}).encode()
+        head, payload = _raw_post_734(
+            server,
+            [
+                "POST /api/backup-model HTTP/1.1",
+                "Host: 127.0.0.1",
+                f"X-Pascal-Secret: {SECRET}",
+                "Content-Type: application/json",
+                f"Content-Length: {len(body)} \t ",
+                "Connection: close",
+            ],
+            body,
+        )
+        assert b" 200 " in head, head
+        assert payload == {"status": "ok", "model": "model-b", "restart_required": True}
+        assert env_path.read_text() == "REVIEW_MODEL=model-b\n"
+
+        headers, webhook_body = _request()
+        lines = [
+            "POST /github/webhook HTTP/1.1",
+            "Host: 127.0.0.1",
+            f"Content-Length: {len(webhook_body)}   ",
+            "Connection: close",
+        ] + [f"{k}: {v}" for k, v in headers.items()]
+        head, payload = _raw_post_734(server, lines, webhook_body)
+        assert b" 202 " in head, head
+        assert payload == {"status": "queued"}
+    finally:
+        server.server_close()
+
+
+def test_duplicate_content_length_headers_rejected_734(tmp_path):
+    """Regression #734: duplicate Content-Length headers were silently
+    first-wins (smuggling-adjacent). Any duplicate must be rejected as
+    ambiguous framing with the connection closed, on both routes, even
+    when the two values agree."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    env_path = tmp_path / ".env"
+    env_path.write_text("REVIEW_MODEL=model-a\n")
+    server, _thread = _serve(
+        store, SECRET, settings=_dashboard_settings(), env_path=env_path
+    )
+    try:
+        body = json.dumps({"model": "model-b"}).encode()
+        for lengths in (
+            [len(body), len(body)],
+            [len(body), len(body) + 5],
+        ):
+            lines = (
+                [
+                    "POST /api/backup-model HTTP/1.1",
+                    "Host: 127.0.0.1",
+                    f"X-Pascal-Secret: {SECRET}",
+                    "Content-Type: application/json",
+                ]
+                + [f"Content-Length: {n}" for n in lengths]
+                + ["Connection: close"]
+            )
+            head, payload = _raw_post_734(server, lines, body)
+            assert b" 400 " in head, head
+            assert payload == {"status": "ambiguous_framing"}
+            assert env_path.read_text() == "REVIEW_MODEL=model-a\n"
+
+        headers, webhook_body = _request()
+        for lengths in (
+            [len(webhook_body), len(webhook_body)],
+            [len(webhook_body), len(webhook_body) + 5],
+        ):
+            lines = (
+                [
+                    "POST /github/webhook HTTP/1.1",
+                    "Host: 127.0.0.1",
+                ]
+                + [f"Content-Length: {n}" for n in lengths]
+                + ["Connection: close"]
+                + [f"{k}: {v}" for k, v in headers.items()]
+            )
+            head, payload = _raw_post_734(server, lines, webhook_body)
+            assert b" 400 " in head, head
+            assert payload == {"status": "ambiguous_framing"}
+        # #734 review: the single-header comma-list form (`Content-Length:
+        # N, N`) is the same duplicate-value ambiguity per RFC 7230 §3.3.2
+        # and must take the ambiguous_framing close path, not just fail
+        # isdecimal() on a keep-alive connection.
+        n = len(webhook_body)
+        lines = [
+            "POST /github/webhook HTTP/1.1",
+            "Host: 127.0.0.1",
+            f"Content-Length: {n}, {n}",
+            "Connection: keep-alive",
+        ] + [f"{k}: {v}" for k, v in headers.items()]
+        head, payload = _raw_post_734(server, lines, webhook_body)
+        assert b" 400 " in head, head
+        assert payload == {"status": "ambiguous_framing"}
+        assert store.recent_jobs(limit=5) == []
     finally:
         server.server_close()
 
@@ -2750,6 +3125,50 @@ def test_dashboard_authorized_non_latin1_header_returns_false_1410(tmp_path):
         server.server_close()
 
 
+def test_send_handlers_swallow_write_timeout_error_1383(tmp_path):
+    """Regression #1383: _send/_send_html caught only ConnectionError,
+    so a socket-write TimeoutError (OSError sibling, not a
+    ConnectionError subclass) on a stalled peer escaped raw."""
+    from types import SimpleNamespace
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+        handler_cls = server.RequestHandlerClass
+        for method, args in (
+            ("_send", (200, {"status": "ok"})),
+            ("_send_html", (200, "<html></html>")),
+        ):
+            # Instance-level stubs only (Pascal review): never mutate the
+            # shared RequestHandlerClass here.
+            handler = object.__new__(handler_cls)
+
+            def raise_timeout(*_a, **_k):
+                raise TimeoutError("write timed out")
+
+            handler.send_response = raise_timeout
+            handler.send_header = lambda *a, **k: None
+            handler.end_headers = lambda *a, **k: None
+            handler.wfile = SimpleNamespace(write=raise_timeout)
+            getattr(handler, method)(*args)  # must not raise
+
+            # A non-peer OSError is a server bug and must propagate
+            # instead of being swallowed (#1383 Pascal review).
+            handler2 = object.__new__(handler_cls)
+
+            def raise_badfd(*_a, **_k):
+                raise OSError("bad file descriptor")
+
+            handler2.send_response = lambda *a, **k: None
+            handler2.send_header = lambda *a, **k: None
+            handler2.end_headers = lambda *a, **k: None
+            handler2.wfile = SimpleNamespace(write=raise_badfd)
+            with pytest.raises(OSError, match="bad file descriptor"):
+                getattr(handler2, method)(*args)
+    finally:
+        server.server_close()
+
+
 def test_dashboard_status_filters_unsavable_models_1646(tmp_path):
     """Regression #1646: the dashboard picker was built from every
     routes[].models entry, including models the token writer can never
@@ -2909,6 +3328,24 @@ def test_main_out_of_range_port_keeps_accurate_message_1310(tmp_path, monkeypatc
     with pytest.raises(SystemExit) as excinfo:
         server_module.main()
     assert str(excinfo.value) == "GITHUB_WEBHOOK_PORT must be an integer"
+
+
+def test_main_corrupt_ledger_exits_cleanly_not_sqlite_traceback(tmp_path, monkeypatch):
+    """Regression #1514: a corrupt delivery DB must map to server
+    main()'s clean SystemExit naming the store."""
+    import pytest
+
+    import delivery.server as server_module
+
+    db = tmp_path / "delivery.sqlite3"
+    db.write_bytes(b"not a sqlite database" * 20)
+    monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", "test-secret-for-main")
+    monkeypatch.setenv("GITHUB_WEBHOOK_PORT", "65342")
+    monkeypatch.setenv("REVIEW_DELIVERY_DB", str(db))
+    monkeypatch.setattr(server_module, "load_dotenv", lambda: None)
+    monkeypatch.setattr(server_module, "configure_logging", lambda log_to=None: None)
+    with pytest.raises(SystemExit, match="delivery store"):
+        server_module.main()
 
 
 def test_webhook_port_rejects_loose_int_spellings_probe_cannot_use_1448(monkeypatch):
