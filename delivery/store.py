@@ -1425,6 +1425,8 @@ class DeliveryStore:
         # SystemExit mirroring their config handling.
         try:
             self._initialize(path, read_only=read_only)
+        except WALHeaderInvalidError:
+            raise  # already named and explained (#1516)
         except sqlite3.Error as exc:
             raise StoreOpenError(
                 f"cannot open delivery store {Path(path).expanduser()}: {exc}"
@@ -1461,19 +1463,15 @@ class DeliveryStore:
             with closing(self._connect()) as conn:
                 conn.execute("PRAGMA schema_version").fetchone()
             return
-<<<<<<< HEAD
         # #1516: an invalid -wal header is silently discarded by SQLite —
         # surface it before opening (which may reset the sidecar) and
         # before creating the ledger directory (a rejected open must not
         # leave filesystem side effects).
         _validate_wal_header(self.path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-=======
         # #484: the ledger holds private diff quotes and journalled
         # model responses; create its directory private and keep the
         # database (and WAL/SHM side files) 0600 like the response cache.
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
->>>>>>> origin/main
         # Migration: legacy narrower CHECK constraints (#1637).
         # CREATE TABLE IF NOT EXISTS no-ops on legacy DBs, so an old
         # review_results CHECK lacking 'posting'/'blocked' wedged

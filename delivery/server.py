@@ -1685,15 +1685,9 @@ def main(argv=None) -> int:
         store = DeliveryStore(
             os.environ.get("REVIEW_DELIVERY_DB", "data/delivery.sqlite3")
         )
-<<<<<<< HEAD
-    except WALHeaderInvalidError as exc:
-        # #1516: fail before listening; a bad WAL header means SQLite
-        # would silently discard committed jobs.
-=======
-    except (ValueError, TypeError, OSError) as exc:
-        # #1514: corrupt/unopenable ledger -> clean SystemExit, matching
-        # the config guards above.
->>>>>>> origin/main
+    except (WALHeaderInvalidError, ValueError, TypeError, OSError) as exc:
+        # #1514/#1516: a corrupt or unopenable ledger, or a WAL that SQLite would
+        # silently discard, is a clean one-line exit at startup.
         raise SystemExit(str(exc)) from exc
     # Dashboard model display (#76) is best-effort: a keyless/misconfigured
     # environment must not stop webhook intake.

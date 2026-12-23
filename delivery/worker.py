@@ -5544,15 +5544,9 @@ def main(argv=None) -> int:
         store = DeliveryStore(
             os.environ.get("REVIEW_DELIVERY_DB", "data/delivery.sqlite3")
         )
-<<<<<<< HEAD
-    except WALHeaderInvalidError as exc:
-        # #1516: an invalid WAL would silently discard uncheckpointed
-        # committed jobs; fail cleanly at startup instead.
-=======
-    except (ValueError, TypeError, OSError) as exc:
-        # #1514: corrupt/unopenable ledger -> clean one-line exit, not a
-        # raw sqlite3 traceback under a supervisor.
->>>>>>> origin/main
+    except (WALHeaderInvalidError, ValueError, TypeError, OSError) as exc:
+        # #1514/#1516: a corrupt or unopenable ledger, or a WAL that SQLite would
+        # silently discard, is a clean one-line exit at startup.
         raise SystemExit(str(exc)) from exc
     review_body = os.environ.get(
         "REVIEW_REVIEW_BODY", "Pascal approves this change 🐶\n\n"

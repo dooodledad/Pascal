@@ -6944,7 +6944,6 @@ def test_worker_prepends_summary_to_posted_review_body(tmp_path, monkeypatch):
     assert "<!-- pascal:" in body  # idempotency marker preserved
 
 
-<<<<<<< HEAD
 def test_main_bad_wal_header_exits_cleanly_1516(monkeypatch, tmp_path):
     """Regression #1516: an invalid WAL header fails construction; worker
     main must convert it into a clean SystemExit naming the WAL."""
@@ -6958,7 +6957,8 @@ def test_main_bad_wal_header_exits_cleanly_1516(monkeypatch, tmp_path):
     monkeypatch.setattr(worker_module, "DeliveryStore", bad_wal)
     with pytest.raises(SystemExit, match="WAL header"):
         worker_module.main()
-=======
+
+
 def test_worker_fetches_cross_repo_linked_issue_from_qualified_repo_366(
     tmp_path, monkeypatch
 ):
@@ -7003,7 +7003,6 @@ def test_worker_fetches_cross_repo_linked_issue_from_qualified_repo_366(
     linked = captured["pr"]["linked_issues"]
     assert len(linked) == 2
     assert linked[0]["number"] == 42 and linked[0]["repo"] == "other-org/other-repo"
->>>>>>> origin/main
 
 
 @pytest.mark.parametrize(
