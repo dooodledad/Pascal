@@ -1130,7 +1130,8 @@ MAX_CONTRACT_SOURCE_CHARS = 500
 # Per-entry serialized framing charge (keys, quotes, separators, nested
 # indentation) and a hard entry-count cap (#507): charging only `text`
 # let uncharged 500-char sources and thousands of tiny entries blow the
-# stated total budget many times over.
+# stated total budget many times over. The budget counts the bytes of the
+# content, not of the JSON: escaping quotes and newlines adds to that.
 _CONTRACT_ENTRY_OVERHEAD = 24 + len(', "truncated": true')
 MAX_CONTRACT_ENTRIES = 100
 
