@@ -493,6 +493,37 @@ def test_draft_rules_cli_preserves_existing_hand_edited_draft_unless_force_208(
     assert "wrote 1 draft rule(s)" in capsys.readouterr().err
 
 
+def test_draft_rules_outputs_are_private_536(tmp_path, monkeypatch, capsys):
+    """Regression #536: draft files (PR-derived finding titles/paths)
+    were written 0644 in a 0755 dir even after ledger hardening. The
+    output dir must be 0700 and every draft 0600, independent of umask."""
+    import os
+    import stat
+
+    db_path = _seed(tmp_path)
+    out_dir = tmp_path / "drafts"
+    old_umask = os.umask(0o022)
+    try:
+        rc = draft_rules.main(
+            [
+                "--db",
+                str(db_path),
+                "--repo",
+                "owner/repo",
+                "--out-dir",
+                str(out_dir),
+            ]
+        )
+    finally:
+        os.umask(old_umask)
+    assert rc == 0
+    files = sorted(out_dir.glob("*.md"))
+    assert len(files) == 1
+    assert stat.S_IMODE(out_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE(files[0].stat().st_mode) == 0o600
+    capsys.readouterr()
+
+
 def test_draft_rules_refuses_same_run_slug_collision_and_uses_long_digest_1430(
     tmp_path, capsys, monkeypatch
 ):

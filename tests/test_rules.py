@@ -271,6 +271,38 @@ def test_parse_rule_file_reads_block_list_paths():
     assert rule.severity == "blocker"
 
 
+def test_parse_rule_file_strips_comments_and_supports_multiline_flow_lists_230():
+    """Regression #230: trailing YAML comments broke inline lists and
+    severity scalars, and a flow list spanning lines emitted "[" as a
+    path glob (silently unscoping the rule)."""
+    rule = parse_rule_file(
+        "r.md",
+        "---\npaths: [a.py] # only a\nseverity: major # urgent\n---\nBody.\n",
+    )
+    assert rule.paths == ("a.py",)
+    assert rule.severity == "major"
+
+    multiline = parse_rule_file(
+        "r.md",
+        '---\npaths: [ # start\n  a.py,\n  "b # c.py",\n  d#e.py\n] # end\n'
+        "severity: minor # note\n---\nBody.\n",
+    )
+    assert multiline.paths == ("a.py", "b # c.py", "d#e.py")
+    assert multiline.severity == "minor"
+
+    # Unterminated flow list is rejected, not turned into a "[" glob.
+    unterminated = parse_rule_file(
+        "r.md", "---\npaths: [\n  a.py,\n  b.py\n---\nBody.\n"
+    )
+    assert unterminated.paths == ()
+
+    # Block-list items also drop trailing comments.
+    block = parse_rule_file(
+        "r.md", "---\npaths:\n  - a.py # comment\n  - b.py\n---\nBody.\n"
+    )
+    assert block.paths == ("a.py", "b.py")
+
+
 def test_parse_rule_file_drops_invalid_severity_and_unterminated_frontmatter():
     bad = parse_rule_file("r.md", "---\nseverity: CRITICAL\n---\nBody.\n")
     assert bad.severity is None
@@ -421,6 +453,22 @@ class FakeRulesGitHub:
         self.refs.append(ref)
         assert path == ".pascal/rules"
         return self.listing
+
+
+def test_duplicate_paths_frontmatter_key_last_wins_consistently_508():
+    """Regression #508: a repeated paths: key merged in block form but
+    overwrote in inline form. Both syntaxes must agree: the last key
+    replaces the earlier scope."""
+    from engine.rules import parse_rule_file
+
+    cases = [
+        ("---\npaths:\n  - a.py\npaths:\n  - b.py\n---\nbody", ("b.py",)),
+        ("---\npaths: [a.py]\npaths:\n  - b.py\n---\nbody", ("b.py",)),
+        ("---\npaths: [a.py]\npaths: [b.py]\n---\nbody", ("b.py",)),
+        ("---\npaths:\n  - a.py\npaths: [b.py]\n---\nbody", ("b.py",)),
+    ]
+    for text, expected in cases:
+        assert parse_rule_file("r.md", text).paths == expected, text
 
 
 def test_fetch_repo_rules_reads_config_rules_and_auto_detected_files():
@@ -608,6 +656,20 @@ def test_parse_rule_file_frontmatter_delimiter_trailing_comment_447():
     plain = parse_rule_file("r.md", "----\nBody.\n")
     assert plain.paths == ()
     assert plain.text == "----\nBody."
+
+
+def test_parse_repo_config_strips_leading_bom_299():
+    """Regression #299: tomllib rejects a leading U+FEFF, so a BOM-saved
+    review.toml was discarded entirely (min_confidence/max_comments/
+    skip_paths silently not applied). Strip the BOM before parsing."""
+    bom = "\ufeff"
+    cfg = parse_repo_config(bom + "min_confidence = 0.9\nmax_comments = 4\n")
+    assert cfg.min_confidence == 0.9
+    assert cfg.max_comments == 4
+    cfg2 = parse_repo_config(bom + 'skip_paths = ["docs/**"]\n')
+    assert cfg2.skip_paths == ("docs/**",)
+    # Without a BOM behavior is unchanged.
+    assert parse_repo_config("min_confidence = 0.9\n").min_confidence == 0.9
 
 
 def test_parse_repo_config_caps_labels_at_limit():
