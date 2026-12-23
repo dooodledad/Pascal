@@ -14,8 +14,9 @@ from delivery.github import GitHubApp
 
 
 class _Response:
-    def __init__(self, body):
+    def __init__(self, body, headers=None):
         self.body = body if isinstance(body, bytes) else json.dumps(body).encode()
+        self.headers = headers or {}
         self._offset = 0
 
     def __enter__(self):
@@ -236,6 +237,24 @@ def test_api_json_refuses_oversized_response(tmp_path, monkeypatch):
     monkeypatch.setattr(app, "installation_token", lambda _installation_id: "tok")
     with pytest.raises(ValueError, match="exceeds"):
         app._api_json("GET", "/repos/o/r/pulls/1", 3)
+
+
+def test_api_json_decodes_gzipped_response_1495(tmp_path, monkeypatch):
+    """Regression #1495: GitHub _api_json must decode Content-Encoding:
+    gzip rather than failing json.loads with raw UnicodeDecodeError."""
+    import gzip
+
+    path, _ = _key_file(tmp_path)
+    payload = json.dumps({"ok": True}).encode()
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            return _Response(gzip.compress(payload), {"Content-Encoding": "gzip"})
+
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    app._opener = FakeOpener()
+    monkeypatch.setattr(app, "installation_token", lambda _installation_id: "tok")
+    assert app._api_json("GET", "/repos/o/r/pulls/1", 3) == {"ok": True}
 
 
 def test_adapter_json_recursion_is_value_error_821(tmp_path, monkeypatch):
@@ -1747,6 +1766,37 @@ def test_github_compare_pull_files_maps_and_validates(tmp_path, monkeypatch):
         except ValueError:
             raised = True
         assert raised, bad
+
+
+def test_github_compare_pull_files_refuses_non_forward_compare_745(
+    tmp_path, monkeypatch
+):
+    """Regression #745: a force-push backwards makes compare(prev, head)
+    return status=behind and the reverse diff. compare_pull_files must
+    refuse non-forward comparisons instead of handing the reverse diff
+    to the follow-up summary."""
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    diff = {"filename": "src/a.py", "patch": "@@ -1 +1 @@\n-x\n+y"}
+    non_forward = [
+        {"status": "behind", "merge_base_commit": {"sha": "a" * 40}, "files": [diff]},
+        {"status": "diverged", "merge_base_commit": {"sha": "c" * 40}, "files": [diff]},
+        {"status": "identical", "files": []},
+        {"status": "ahead", "merge_base_commit": {"sha": "c" * 40}, "files": [diff]},
+    ]
+    for payload in non_forward:
+        monkeypatch.setattr(app, "_api_json", lambda *a, _p=payload, **k: _p)
+        with pytest.raises(ValueError, match="not forward|merge base"):
+            app.compare_pull_files("owner/repo", 17, 3, "b" * 40, "a" * 40)
+    forward = {
+        "status": "ahead",
+        "merge_base_commit": {"sha": "b" * 40},
+        "files": [diff],
+    }
+    monkeypatch.setattr(app, "_api_json", lambda *a, **k: forward)
+    assert app.compare_pull_files("owner/repo", 17, 3, "b" * 40, "a" * 40) == [
+        {"filename": "src/a.py", "patch": "@@ -1 +1 @@\n-x\n+y"}
+    ]
 
 
 def test_list_reviews_normalizes_nonstring_bodies(tmp_path):

@@ -52,6 +52,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 
 try:
@@ -160,6 +161,10 @@ def _http(
                 raw = providers.read_bounded(
                     resp, cap=_MAX_BODY_BYTES, timeout_s=_TIMEOUT_S
                 )
+            except providers.ContentEncodingError:
+                # #1495: an undecodable encoding is deterministic too —
+                # let the caller fail fast instead of mislabelling it.
+                raise
             except ValueError as e:
                 # #1497: a >cap success body is deterministic, not a blip.
                 raise _BodyTooLarge(str(e)) from e
@@ -215,12 +220,63 @@ def _claim_path(key: str) -> Path:
     return batch_dir() / f"{key}.json"
 
 
+<<<<<<< HEAD
 # A claim file holding valid JSON that is not an object (#172), as opposed
 # to a missing or unreadable one (None).
 _CORRUPT_CLAIM = object()
 
 
 def _read_claim(key: str) -> dict | object | None:
+=======
+def _owner_path(key: str) -> Path:
+    return batch_dir() / "owners" / f"{key}.owner"
+
+
+def _record_cached_owner(key: str, owner: str) -> None:
+    """Remember which (base_url, pin) produced a cached batch answer (#1540).
+
+    The batch key is pin-independent so a pin flip cannot double-bill,
+    but the cached answer still belongs to the provider that ran it. The
+    claim is cleared once the answer is filed, so this sidecar keeps the
+    ownership check available to later sweeps."""
+    path = _owner_path(key)
+    # Unique per writer: a reconcile sweep and a call() may record the same
+    # key at once.
+    tmp = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            tmp.write_text(owner, encoding="utf-8")
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+    except OSError as e:
+        logger.warning("batch owner record failed for %s (%s)", key, e)
+
+
+def _read_cached_owner(key: str) -> str | None:
+    try:
+        return _owner_path(key).read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+
+def cached_owner_allows(key: str, base_url: str, provider_only) -> bool:
+    """True when the cached batch answer at `key` may serve this caller (#1540).
+
+    A pin flip keeps the pin-independent key, so without this gate the
+    member sweep would hand a caller pinned to provider B an answer that
+    provider A produced (bypassing the #983 cross-pin refusal). Entries
+    with no owner record are treated as unpinned-only."""
+    recorded = _read_cached_owner(key)
+    expected = _owner_identity(base_url, provider_only)
+    if recorded is None:
+        return expected.endswith("|")
+    return recorded == expected
+
+
+def _read_claim(key: str) -> dict | None:
+>>>>>>> origin/main
     path = _claim_path(key)
     # #1590: never block on a non-regular file (FIFO, device); the
     # O_NONBLOCK open + fstat S_ISREG in cache.read_regular_text closes
@@ -564,6 +620,30 @@ def _extract(body, batch_id: str, custom_id: str) -> str:
     raise BatchError(f"completed batch {batch_label} has no result for {custom_label}")
 
 
+def _owned_cached(custom_id: str, owner: str) -> str | None:
+    """Cached answer for `custom_id`, refusing one owned by another pin (#1540)."""
+    cached = cache.read(custom_id)
+    if cached is None:
+        return None
+    recorded = _read_cached_owner(custom_id)
+    if recorded is not None:
+        if recorded != owner:
+            raise BatchError(
+                f"batch answer for {custom_id} belongs to {_describe(recorded)}, "
+                f"not {_describe(owner)} — refusing cross-pin reuse; delete "
+                f"{_owner_path(custom_id)} and {_claim_path(custom_id)} to reset "
+                "if intended"
+            )
+        return cached
+    if owner.endswith("|"):
+        return cached
+    raise BatchError(
+        f"batch answer for {custom_id} has no recorded provider owner, not "
+        f"{_describe(owner)} — refusing cross-pin reuse; delete "
+        f"{_claim_path(custom_id)} to reset if intended"
+    )
+
+
 def call(
     base_url: str,
     api_key: str,
@@ -602,7 +682,7 @@ def call(
         if any(not isinstance(p, str) for p in provider_only):
             raise TypeError("provider_only elements must be strings")
     owner = _owner_identity(base_url, provider_only)
-    cached = cache.read(custom_id)
+    cached = _owned_cached(custom_id, owner)
     if cached is not None:
         return cached
     claim = _read_claim(custom_id)
@@ -664,7 +744,7 @@ def call(
         except (TypeError, ValueError, RecursionError) as e:
             raise BatchError(f"invalid batch request payload: {e}") from e
         if not _create_claim(custom_id, owner):
-            cached = cache.read(custom_id)
+            cached = _owned_cached(custom_id, owner)
             if cached is not None:
                 return cached
             raise BatchError(
@@ -672,7 +752,7 @@ def call(
             )
         # Another caller may have finished and filed this request after our
         # initial cache read but before we acquired the now-cleared claim.
-        cached = cache.read(custom_id)
+        cached = _owned_cached(custom_id, owner)
         if cached is not None:
             _clear(custom_id)
             return cached
@@ -756,6 +836,11 @@ def call(
             raise BatchError(
                 f"batch {batch_id} response exceeds the size cap: {e}"
             ) from e
+        except providers.ContentEncodingError as e:
+            # #1495: the same undecodable body will not change on re-poll.
+            raise BatchError(
+                f"batch {batch_id} response could not be decoded: {e}"
+            ) from e
         except Exception as e:  # noqa: BLE001 — poll blips are transient
             logger.warning(
                 "batch %s poll failed (%s) — retrying", batch_id, log_safe(e)
@@ -801,6 +886,7 @@ def call(
                 )
                 return content
             if written:
+                _record_cached_owner(custom_id, owner)
                 _clear(custom_id, batch_id)
             else:
                 logger.warning(
@@ -980,6 +1066,8 @@ def reconcile(base_url: str, api_key: str) -> list[str]:
                 key,
             )
             continue
+        if isinstance(owner, str):
+            _record_cached_owner(key, owner)
         _clear(key, batch_id)
         filed.append(key)
         logger.info(
