@@ -1512,6 +1512,36 @@ def test_gitlab_webhook_rejects_reserved_delivery_prefixes_2234(tmp_path):
     assert store.claim_next(worker_id="w") is None
 
 
+def test_direct_call_duplicate_gitlab_singleton_headers_rejected_1411(tmp_path):
+    """Regression #1411: duplicate X-Gitlab-Token accepted (last-wins) in
+    direct calls while the server path was first-wins; duplicates must be
+    a uniform 400 invalid_header."""
+    from email.message import Message
+
+    store = DeliveryStore(tmp_path / "s.sqlite3")
+    headers, body = _gitlab_request(_mr_payload())
+    msg = Message()
+    for key, value in headers.items():
+        msg[key] = value
+    msg["X-Gitlab-Token"] = "wrong"
+    assert handle_gitlab_webhook(msg, body, "secret", store) == (
+        400,
+        {"status": "duplicate_header"},
+    )
+    msg = Message()
+    for key, value in headers.items():
+        msg[key] = value
+    msg["X-Gitlab-Event-UUID"] = "evt-2"
+    assert handle_gitlab_webhook(msg, body, "secret", store) == (
+        400,
+        {"status": "duplicate_header"},
+    )
+    assert handle_gitlab_webhook(headers, body, "secret", store) == (
+        202,
+        {"status": "queued"},
+    )
+
+
 def test_gitlab_webhook_unsupported_kind_no_uuid_is_ignored(tmp_path):
     """Regression #806: GitLab checked X-Gitlab-Event-UUID before the
     object_kind ignore, so an unsupported event without the UUID

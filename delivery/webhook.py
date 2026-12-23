@@ -335,9 +335,19 @@ def handle_webhook(
     if len(body) > MAX_BODY_BYTES:
         return _response(413, "body_too_large")
 
+    # #1411: singleton security/event headers must not be duplicated. The
+    # server path used first-wins while direct-call mappings were last-wins,
+    # so a front parser and the origin could disagree on the credential.
+    # Reject any duplicate occurrence consistently as a 400.
     normalized: dict[str, str] = {}
+    seen_singletons: set[str] = set()
     for key, value in headers.items():
         name = str(key).lower()
+        if name in _SINGLETON_HEADERS:
+            if name in seen_singletons:
+                logger.warning("webhook rejected: duplicate %s header (#1411)", name)
+                return _response(400, "duplicate_header")
+            seen_singletons.add(name)
         cleaned = clean_header_value(value)
         if cleaned is None:
             if name in _SINGLETON_HEADERS:

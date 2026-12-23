@@ -1303,6 +1303,10 @@ def create_server(
                     extra_headers={"Retry-After": str(retry_after)},
                 )
                 return
+            if len(self.headers.get_all("X-Pascal-Secret") or []) > 1:
+                # #1411: malformed, like a duplicate webhook header.
+                self._send_early(400, {"status": "duplicate_header"})
+                return
             self._send_early(401, {"status": "unauthorized"})
 
         def _authorized(self) -> bool:
@@ -1310,10 +1314,15 @@ def create_server(
             # so a wrong guess at line rate is throttled.
             if self._auth_remaining() > 0:
                 return False
-            raw = self.headers.get("X-Pascal-Secret", "")
+            # #1411: a duplicated credential header is ambiguous between
+            # front parsers (first-wins vs last-wins); reject rather than
+            # authenticate on whichever occurrence email.message.get picks.
+            values = self.headers.get_all("X-Pascal-Secret") or []
+            if len(values) > 1:
+                return False
             # #1412: legal trailing OWS is trimmed (stdlib strips only
             # leading OWS); an obs-folded/line-broken value is rejected.
-            provided = clean_header_value(raw)
+            provided = clean_header_value(values[0] if values else "")
             if provided is None:
                 # Malformed, not a guess: it can never match, so it must not
                 # use up a real client's attempts.
@@ -1565,6 +1574,26 @@ def create_server(
                 return
             if self._reject_ambiguous_framing():
                 return
+            # Checked before Content-Length: a request whose headers disagree is
+            # malformed whatever its body length says.
+            singleton_names = (
+                "X-GitHub-Event",
+                "X-GitHub-Delivery",
+                "X-Hub-Signature-256",
+                "X-Gitlab-Token",
+                "X-Gitlab-Event-UUID",
+                "X-Gitlab-Event",
+            )
+            headers: dict[str, str] = {}
+            for name in singleton_names:
+                # #1411: duplicate singleton security/event headers are a
+                # parser differential; reject the request outright (400)
+                # instead of silently taking the first occurrence.
+                values = self.headers.get_all(name) or []
+                if len(values) > 1:
+                    self._send_early(400, {"status": "duplicate_header"})
+                    return
+                headers[name] = values[0] if values else ""
             raw_length = self.headers.get("Content-Length")
             if raw_length is None:
                 self._send_early(411, {"status": "content_length_required"})
@@ -1590,17 +1619,6 @@ def create_server(
             if body is None or len(body) != length:
                 self._send(400, {"status": "truncated_body"})
                 return
-            headers = {
-                name: self.headers.get(name, "")
-                for name in (
-                    "X-GitHub-Event",
-                    "X-GitHub-Delivery",
-                    "X-Hub-Signature-256",
-                    "X-Gitlab-Token",
-                    "X-Gitlab-Event-UUID",
-                    "X-Gitlab-Event",
-                )
-            }
             try:
                 if platform == "gitlab":
                     from .gitlab import handle_gitlab_webhook

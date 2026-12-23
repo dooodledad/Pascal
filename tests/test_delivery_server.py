@@ -328,6 +328,86 @@ def test_dashboard_backup_model_rejects_truncated_body(tmp_path):
         server.server_close()
 
 
+def test_duplicate_singleton_headers_rejected_in_server_path_1411(tmp_path):
+    """Regression #1411: duplicate X-Pascal-Secret authenticated first-wins
+    over HTTP (200 with s3cr3t then wrong, 401 reversed), and a duplicate
+    webhook signature/event was accepted first-wins (202 / 202 ignored)
+    while direct calls were last-wins. All duplicates must be rejected."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET, settings=_dashboard_settings())
+    try:
+
+        def raw(payload):
+            with socket.create_connection(("127.0.0.1", server.server_port)) as sock:
+                sock.sendall(payload)
+                sock.shutdown(socket.SHUT_WR)
+                data = b""
+                while chunk := sock.recv(4096):
+                    data += chunk
+            head, _, body = data.partition(b"\r\n\r\n")
+            return int(head.split(b" ", 2)[1]), json.loads(body)
+
+        # Duplicate dashboard secret: rejected in both orders.
+        for first, second in ((SECRET, "wrong"), ("wrong", SECRET)):
+            status, data = raw(
+                f"GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                f"X-Pascal-Secret: {first}\r\nX-Pascal-Secret: {second}\r\n"
+                f"Connection: close\r\n\r\n".encode()
+            )
+            assert (status, data) == (400, {"status": "duplicate_header"})
+
+        # A locked-out peer still gets the lockout answer, not the 400.
+        def status_with(*secrets):
+            sent = "".join(f"X-Pascal-Secret: {value}\r\n" for value in secrets)
+            return raw(
+                f"GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\n{sent}"
+                f"Connection: close\r\n\r\n".encode()
+            )[0]
+
+        assert 429 in [status_with("wrong") for _ in range(20)]
+        assert status_with(SECRET, "wrong") == 429
+
+        def webhook_request(headers, body, extra=()):
+            lines = ["POST /github/webhook HTTP/1.1", "Host: 127.0.0.1"]
+            for key, value in headers.items():
+                lines.append(f"{key}: {value}")
+            lines.extend(extra)
+            lines += [f"Content-Length: {len(body)}", "Connection: close", "", ""]
+            return "\r\n".join(lines).encode() + body
+
+        headers, body = _request()
+        for first, second in (
+            (headers["X-Hub-Signature-256"], "sha256=" + "0" * 64),
+            ("sha256=" + "0" * 64, headers["X-Hub-Signature-256"]),
+        ):
+            request = webhook_request(
+                {
+                    "X-GitHub-Event": headers["X-GitHub-Event"],
+                    "X-GitHub-Delivery": "dup-sig-1411",
+                    "X-Hub-Signature-256": first,
+                },
+                body,
+                extra=[f"X-Hub-Signature-256: {second}"],
+            )
+            status, data = raw(request)
+            assert (status, data) == (400, {"status": "duplicate_header"})
+
+        # Duplicate event header: 400, not a silently ignored 202.
+        request = webhook_request(
+            {
+                "X-GitHub-Event": "ping",
+                "X-GitHub-Delivery": "dup-event-1411",
+                "X-Hub-Signature-256": headers["X-Hub-Signature-256"],
+            },
+            body,
+            extra=[f"X-GitHub-Event: {headers['X-GitHub-Event']}"],
+        )
+        status, data = raw(request)
+        assert (status, data) == (400, {"status": "duplicate_header"})
+    finally:
+        server.server_close()
+
+
 def test_trailing_ows_headers_accepted_and_obs_fold_rejected_1412(tmp_path):
     """Regression #1412: raw HTTP — trailing OWS on X-Pascal-Secret and
     webhook signature/event headers must be tolerated (trimmed), while
@@ -3216,6 +3296,7 @@ def test_dashboard_authorized_non_latin1_header_returns_false_1410(tmp_path):
     char) must yield False, not raise UnicodeEncodeError and drop the
     connection instead of answering 401."""
     import types
+    from email.message import Message
 
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     server = create_server(store=store, secret=SECRET, port=0)
@@ -3227,12 +3308,19 @@ def test_dashboard_authorized_non_latin1_header_returns_false_1410(tmp_path):
             "_clear_auth_failures": lambda: None,
             "_record_auth_failure": lambda: None,
         }
-        bad = types.SimpleNamespace(headers={"X-Pascal-Secret": "\u0100"}, **throttle)
+
+        def headers(*values):
+            message = Message()
+            for value in values:
+                message["X-Pascal-Secret"] = value
+            return message
+
+        bad = types.SimpleNamespace(headers=headers("\u0100"), **throttle)
         assert handler_cls._authorized(bad) is False
         # Control: the real secret still authenticates.
-        good = types.SimpleNamespace(headers={"X-Pascal-Secret": SECRET}, **throttle)
+        good = types.SimpleNamespace(headers=headers(SECRET), **throttle)
         assert handler_cls._authorized(good) is True
-        missing = types.SimpleNamespace(headers={}, **throttle)
+        missing = types.SimpleNamespace(headers=headers(), **throttle)
         assert handler_cls._authorized(missing) is False
     finally:
         server.server_close()
