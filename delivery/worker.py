@@ -1552,19 +1552,26 @@ class DeliveryWorker:
         if self.retention_days is None:
             return
         mono = time.monotonic() if monotonic_now is None else monotonic_now
-        if self._next_retention_at is None:
-            # #476: a fresh process (`worker --once` from cron) takes over the
-            # schedule from the last sweep saved in the store.
-            try:
-                last = self.store.retention_last_swept()
-            except Exception as exc:  # noqa: BLE001 — sweep must not block the drain
-                logger.warning("ledger retention throttle check failed: %s", exc)
-                last = None
-            # A time ahead of the clock (a clock step, a corrupt row) would hold
-            # the sweep back until the clock catches up.
-            if last is not None and last <= now:
-                self._next_retention_at = mono + _RETENTION_INTERVAL_S - (now - last)
-        if self._next_retention_at is not None and mono < self._next_retention_at:
+        # #476: the hourly throttle is store-backed so a fresh process
+        # (`worker --once` from cron) takes over the schedule from the last
+        # saved sweep. It is re-read on every check, not only when this
+        # process has no deadline yet: a long-lived worker must also honour a
+        # sweep another process recorded since, and the later of the two
+        # deadlines wins — a stale local deadline would otherwise sweep early.
+        try:
+            last = self.store.retention_last_swept()
+        except Exception as exc:  # noqa: BLE001 — sweep must not block the drain
+            logger.warning("ledger retention throttle check failed: %s", exc)
+            last = None
+        deadline = self._next_retention_at
+        # A time ahead of the clock (a clock step, a corrupt row) would hold
+        # the sweep back until the clock catches up, so it is ignored.
+        if last is not None and last <= now:
+            from_store = mono + _RETENTION_INTERVAL_S - (now - last)
+            if deadline is None or from_store > deadline:
+                deadline = from_store
+        self._next_retention_at = deadline
+        if deadline is not None and mono < deadline:
             return
         try:
             pruned = self.store.prune_retention(
