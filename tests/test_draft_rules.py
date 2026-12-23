@@ -424,6 +424,76 @@ def test_drafted_rule_applies_to_the_file_it_was_drafted_from(path):
     assert rules_for_files([rule], [{"path": path}]) == [rule]
 
 
+def test_draft_rule_text_cannot_be_broken_out_of_frontmatter_1299():
+    """Regression #1299: a crafted finding title or severity containing
+    newlines / frontmatter delimiters must not add a second paths: line
+    that rewrites the drafted rule's scope, and repo/path stay on one
+    line in the body."""
+    cluster = {
+        "repo": "owner/repo\n---\npaths: [**/*.py]",
+        "path": "src/a.py",
+        "title": "t\n---\npaths: [**/*.py]",
+        "severity": "major\npaths: [**/*.py]",
+        "occurrences": 3,
+        "reviews": 3,
+        "last_line": 1,
+    }
+    text = draft_rule_text(cluster)
+    rule = parse_rule_file("draft.md", text)
+    assert rule.paths == ("src/a.py",)
+    assert rule.severity == "major"
+    # Frontmatter is exactly the generated delimiters: the injected
+    # path list never became a second frontmatter key.
+    frontmatter = text.split("---\n")[1]
+    assert frontmatter.count("paths:") == 1
+    assert "paths: [" not in frontmatter
+    assert frontmatter.count("severity:") == 1
+    # Body fields are collapsed to one line each.
+    body = text.split("---\n", 2)[2]
+    assert "\n---\n" not in body
+    assert "**t --- paths: [**/*.py]**" in body
+    assert "owner/repo --- paths: [**/*.py] reviews" in body
+
+
+def test_draft_rule_text_collapses_newlines_in_body_path_and_repo_1299():
+    """A newline in repo/path cannot break the generated body layout."""
+    text = draft_rule_text(
+        {
+            "repo": "owner/\nrepo",
+            "path": "src/a.py\n---\npaths: [**]",
+            "title": "t",
+            "severity": "minor",
+            "occurrences": 3,
+            "reviews": 3,
+            "last_line": 1,
+        }
+    )
+    rule = parse_rule_file("draft.md", text)
+    assert rule._matches_normcased("src/a.py --- paths: [**]")
+    body = text.split("---\n", 2)[2]
+    assert "owner/ repo reviews" in body
+    assert "`src/a.py --- paths: [**]:1`" in body
+
+
+def test_draft_rule_text_rejects_unknown_severity_1299():
+    """An unrecognised severity is dropped from frontmatter instead of
+    being interpolated verbatim."""
+    text = draft_rule_text(
+        {
+            "repo": "owner/repo",
+            "path": "a.py",
+            "title": "t",
+            "severity": "critical\npaths: [**]",
+            "occurrences": 3,
+            "reviews": 3,
+            "last_line": 1,
+        }
+    )
+    rule = parse_rule_file("draft.md", text)
+    assert rule.severity is None
+    assert rule.paths == ("a.py",)
+
+
 def test_reads_the_ledger_named_in_dotenv(tmp_path, monkeypatch, capsys):
     """scripts.draft_rules must read .env like the worker does (#1232)."""
     from scripts import draft_rules as draft_mod
@@ -554,6 +624,39 @@ def test_draft_rules_refuses_same_run_slug_collision_and_uses_long_digest_1430(
     assert rc == 1
     assert "collision" in capsys.readouterr().err
     assert len(list(out_dir.glob("*.md"))) == 1
+
+
+def test_draft_rules_refuses_symlink_escape_from_out_dir_316(
+    tmp_path, capsys, monkeypatch
+):
+    """Regression #316: a pre-planted symlink in the output dir made
+    target.write_text follow it and overwrite a file outside --out-dir.
+    Resolve the target against the resolved out-dir and skip+warn when
+    containment fails."""
+    db_path = _seed(tmp_path)
+    out_dir = tmp_path / "drafts"
+    out_dir.mkdir()
+    victim_dir = tmp_path / "victim"
+    victim_dir.mkdir()
+    victim = victim_dir / "important.md"
+    victim.write_text("ORIGINAL")
+    monkeypatch.setattr(draft_rules, "_slug", lambda cluster: "evil.md")
+    (out_dir / "evil.md").symlink_to(victim)
+    rc = draft_rules.main(
+        [
+            "--db",
+            str(db_path),
+            "--repo",
+            "owner/repo",
+            "--out-dir",
+            str(out_dir),
+        ]
+    )
+    assert rc == 0
+    assert victim.read_text() == "ORIGINAL"
+    err = capsys.readouterr().err
+    assert "skipp" in err.lower() or "symlink" in err.lower()
+    assert "evil.md" in err
 
 
 def test_finding_clusters_tolerates_corrupt_created_at_1387(tmp_path):

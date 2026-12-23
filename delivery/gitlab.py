@@ -35,6 +35,7 @@ import sqlite3
 import urllib.error
 import urllib.request
 import ipaddress
+from collections.abc import Callable
 from datetime import datetime, timezone
 from urllib.parse import quote, urlencode, urlsplit
 
@@ -296,7 +297,7 @@ class GitLabClient:
         repo: str,
         installation_id: int,
         *,
-        on_page=None,
+        on_page: Callable[[], None] | None = None,
     ) -> list[dict]:
         """Fetch every opened MR (#1772 reconciliation), protocol-shaped.
 
@@ -1148,6 +1149,9 @@ def handle_gitlab_webhook(headers, body: bytes, secret: str, store) -> tuple[int
             installation_id=project_id,
             prompt_version=PROMPT_VERSION,
             pass_mode="single",
+            # #1304: reopen/open requeues a result-less blocked job for the
+            # same head (mirrors the GitHub ready_for_review/reopened path).
+            requeue_blocked=_GITLAB_ACTIONS.get(action) in ("opened", "reopened"),
         )
     except DeliveryConflict:
         return 409, {"status": "delivery_conflict"}

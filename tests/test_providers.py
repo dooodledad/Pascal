@@ -2435,6 +2435,49 @@ def test_local_free_bound_rejects_nonlocal_url_authorities(base_url):
         )
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1:11434/v1",
+        "http://[::1]:8080/v1",
+        "http://[::ffff:10.0.0.5]:8080/v1",
+        "http://ollama:11434/v1",
+        "http://192.168.1.20:8000/v1",
+        "http://10.0.0.5:8080/v1",
+        "http://localhost:8080/v1",
+        "http://host.docker.internal:8080/v1",
+    ],
+)
+def test_local_route_on_this_machine_or_network_is_free_1230(url):
+    """Regression #1230: local routes are decided by parsed host
+    (loopback/private IP or dot-less service name), not by two string
+    prefixes."""
+    bounds = providers.direct_cost_bounds(
+        "local", url, "m", [{"role": "user", "content": "hi"}]
+    )
+    assert bounds.maximum_charge(100) == 0
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://api.example.com/v1",
+        "http://example.com/v1",
+        "http://localhost:8080@evil.example/v1",
+        "http://8.8.8.8/v1",
+        "http://[::ffff:8.8.8.8]/v1",
+        "https://127.0.0.1:8443/v1",
+        "http://user:pass@127.0.0.1:8080/v1",
+        "not a url",
+    ],
+)
+def test_local_route_to_a_public_host_is_still_unpriceable_1230(url):
+    with pytest.raises(providers.UnpriceableRoute):
+        providers.direct_cost_bounds(
+            "local", url, "m", [{"role": "user", "content": "hi"}]
+        )
+
+
 def test_local_free_bound_requires_the_local_provider_conjunct_829():
     """Regression #829: the $0 local-free bound is for the ``local``
     provider only. A different provider pointed at a localhost / docker-host
@@ -2469,6 +2512,66 @@ def test_serialized_prompt_bound_refuses_deeply_nested_messages():
         providers.direct_cost_bounds(
             "openai", "https://api.openai.com/v1", "gpt-6-luna", messages
         )
+
+
+def test_fetch_endpoints_rejects_traversal_and_quotes_segments_333(monkeypatch):
+    """Regression #333: fetch_endpoints interpolated the model id into
+    the URL unquoted, so crafted ids escaped the /models/<model>/endpoints
+    path (traversal, query/fragment injection) or emitted whitespace and
+    control characters. Traversal/invalid ids must never reach the
+    transport, and reserved chars in valid ids must be percent-encoded
+    per segment while keeping author/model slashes and the :variant."""
+    seen = []
+
+    class _Resp:
+        def __init__(self):
+            self._sent = False
+
+        def read(self, n=-1):
+            if self._sent:
+                return b""
+            self._sent = True
+            return b'{"data": {"endpoints": []}}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def fake_open(req, timeout=None):
+        seen.append(req.full_url)
+        return _Resp()
+
+    _patch_catalog_open(monkeypatch, fake_open)
+    for bad in (
+        "../../generation?id=gen-secret",
+        "a/../b",
+        "..",
+        "a b",
+        "m\nBad: 1",
+        "m?x=1",
+        "m#frag",
+        "m\x00x",
+        "",
+        "a//b",
+        ".",
+        "a/./b",
+    ):
+        assert (
+            providers.fetch_endpoints("https://openrouter.ai/api/v1", bad, "k") == []
+        ), bad
+    assert seen == []
+
+    providers.fetch_endpoints("https://openrouter.ai/api/v1", "author/m:free", "k")
+    assert seen[-1] == "https://openrouter.ai/api/v1/models/author/m:free/endpoints"
+
+    # Reserved chars inside a segment are percent-encoded; slashes and the
+    # :variant suffix stay structural.
+    providers.fetch_endpoints("https://openrouter.ai/api/v1", "author/m%2f:free", "k")
+    assert seen[-1] == (
+        "https://openrouter.ai/api/v1/models/author/m%252f:free/endpoints"
+    )
 
 
 def test_delayed_catalog_miss_does_not_overwrite_fresh_entry(monkeypatch):
@@ -3365,6 +3468,44 @@ def test_is_openrouter_rejects_non_official_url_components_1408(base_url, expect
     assert providers.is_openrouter(base_url) is expected
 
 
+def test_unpriced_healthy_row_disqualifies_whole_slug_1401(monkeypatch):
+    """Regression #1401: legacy grouping dropped unpriced healthy rows
+    per-row, so the cap passed on a pin whose serveable set included the
+    unpriced row. The whole slug must now be unpriceable: a mixed
+    catalog skips it in favour of a fully priced slug, and a catalog
+    with only unpriceable rows refuses instead of going unpinned."""
+    foo_priced = _ep("Foo", "0.00000029", "0.00000029")
+    foo_unpriced = _ep("Foo", "0", "0") | {"pricing": {}}
+    bar = _ep("Bar", "0.00000025", "0.00000025")
+
+    # Mixed: Foo is unpriceable as a whole; Bar is selected.
+    assert providers.cheapest_provider_slug([foo_priced, foo_unpriced, bar]) == "Bar"
+    # Only Foo: no priced candidate.
+    assert providers.cheapest_provider_slug([foo_priced, foo_unpriced]) is None
+
+    # Invalid discount on one healthy row is also unpriceable.
+    foo_discount = _ep("Foo", "10", "10") | {
+        "pricing": {"prompt": "10", "completion": "10", "discount": "garbage"}
+    }
+    assert providers.cheapest_provider_slug([foo_priced, foo_discount]) is None
+
+    # provider_pin refuses instead of returning None (unpinned send).
+    monkeypatch.setattr(
+        providers, "fetch_endpoints", lambda *a: [foo_priced, foo_unpriced]
+    )
+    providers._catalog_cache.clear()
+    with pytest.raises(providers.UnpriceableRoute, match="pricing"):
+        providers.provider_pin("https://openrouter.ai/api/v1", "m/x", "k", max_rate=0.3)
+    # With a fully priced alternative, provider_pin pins Bar.
+    monkeypatch.setattr(
+        providers, "fetch_endpoints", lambda *a: [foo_priced, foo_unpriced, bar]
+    )
+    providers._catalog_cache.clear()
+    assert providers.provider_pin(
+        "https://openrouter.ai/api/v1", "m/x", "k", max_rate=0.3
+    ) == {"provider": {"only": ["Bar"], "allow_fallbacks": False}}
+
+
 def test_inline_spend_facts_accepts_decimal_cost_and_dict_usage_283():
     """Regression #283: inline spend facts dropped Decimal usage.cost and
     read token fields via getattr only (missing dict-shaped usage), which
@@ -3453,6 +3594,13 @@ def test_check_provider_sequence_rejects_non_iterable_and_mapping_2497(bad):
             "k",
             allowed_providers=bad,
         )
+
+
+def test_fetch_endpoints_lone_surrogate_model_id_degrades_333():
+    """quote() cannot encode a lone surrogate; it must not raise."""
+    assert (
+        providers.fetch_endpoints("https://openrouter.ai/api/v1", "a/\ud800", "k") == []
+    )
 
 
 def test_decode_content_encoding_refuses_a_second_gzip_member_1495():

@@ -78,6 +78,7 @@ API costs one timeout window, not one per candidate.
 from __future__ import annotations
 
 import http.client
+import ipaddress
 import json
 import logging
 import math
@@ -798,6 +799,32 @@ def is_openrouter(base_url: str) -> bool:
         return False
 
 
+def _endpoint_model_path(model: str) -> str | None:
+    """Safe path form of a model id for the endpoints catalog URL (#333).
+
+    Model ids are ``author/name[:variant]``, so slashes are structural and
+    preserved. Traversal segments (``..``/``.``/empty), whitespace, control
+    chars, query/fragment delimiters and backslashes are refused outright;
+    every remaining segment is percent-encoded so reserved characters can
+    never escape the segment.
+    """
+    if not isinstance(model, str) or not model:
+        return None
+    for ch in model:
+        code = ord(ch)
+        if ch.isspace() or code < 0x20 or code == 0x7F:
+            return None
+    if "?" in model or "#" in model or "\\" in model:
+        return None
+    segments = model.split("/")
+    if any(seg in ("", ".", "..") for seg in segments):
+        return None
+    try:
+        return "/".join(quote(seg, safe=":") for seg in segments)
+    except UnicodeEncodeError:
+        return None  # a lone surrogate has no UTF-8 form to encode
+
+
 def fetch_endpoints(base_url: str, model: str, api_key: str) -> list[dict]:
     """Every OpenRouter provider serving ``model``, or [] if unknown.
 
@@ -819,7 +846,14 @@ def fetch_endpoints(base_url: str, model: str, api_key: str) -> list[dict]:
     # the try block instead of degrading to unpinned.
     if not isinstance(base_url, str):
         return []
-    url = f"{base_url.rstrip('/')}/models/{model}/endpoints"
+    model_path = _endpoint_model_path(model)
+    if model_path is None:
+        logger.warning(
+            "provider catalog fetch refused for invalid model id %r — routing unpinned",
+            model,
+        )
+        return []
+    url = f"{base_url.rstrip('/')}/models/{model_path}/endpoints"
     try:
         req = urllib.request.Request(
             url, headers={"Authorization": f"Bearer {api_key}"}
@@ -1138,6 +1172,11 @@ def _endpoint_candidates(
             return []
     candidates = []
     fitting_slugs: set[str] = set()
+    # #1401: the legacy path must agree with provider_cost_bounds on the
+    # serveable set of a pin — a slug with ANY healthy unpriced/invalid
+    # row is unpriceable as a whole (the cap must not pass on the priced
+    # row while the pin may serve the unpriced one).
+    unpriceable_lower: set[str] = set()
     for e in endpoints or []:
         if not isinstance(e, dict):
             continue
@@ -1148,10 +1187,13 @@ def _endpoint_candidates(
             continue
         rate = blended_rate(e.get("pricing") or {})
         if rate is None:
+            unpriceable_lower.add(slug.lower())
             continue
         candidates.append((rate, _endpoint_latency(e), _endpoint_throughput(e), slug))
         if est_prompt_tokens is None or _capacity_fits(e, est_prompt_tokens):
             fitting_slugs.add(slug.casefold())
+    if unpriceable_lower:
+        candidates = [c for c in candidates if c[3].lower() not in unpriceable_lower]
     if est_prompt_tokens is not None:
         # #1570: worst-rate pricing must see every priced healthy row of
         # the slug, then drop only slugs with no capacity-fitting row —
@@ -1319,6 +1361,26 @@ def select_target(
     return best.model, best.provider, best.rate
 
 
+def _has_unpriceable_healthy_endpoint(endpoints, allowed_providers=()) -> bool:
+    """Whether any healthy allowlisted endpoint has missing/invalid pricing
+    (#1401)."""
+    _check_provider_sequence(allowed_providers, "allowed_providers")
+    approved = {
+        str(p).strip().lower() for p in allowed_providers if str(p or "").strip()
+    }
+    for e in endpoints or []:
+        if not isinstance(e, dict) or not _endpoint_status_healthy(e):
+            continue
+        slug = _provider_slug(e)
+        if not slug:
+            continue
+        if approved and slug.lower() not in approved:
+            continue
+        if blended_rate(e.get("pricing") or {}) is None:
+            return True
+    return False
+
+
 def provider_pin(
     base_url: str,
     model: str,
@@ -1345,6 +1407,14 @@ def provider_pin(
         endpoints, est_prompt_tokens, allowed_providers, max_rate
     )
     if not slug:
+        # #1401: a healthy row that cannot be priced makes the catalog
+        # unpriceable (mirrors provider_cost_bounds); refuse instead of
+        # returning None ("run unpinned") on an unknown price. That holds
+        # when no row is priced too: "unpinned" would hide the same risk.
+        if _has_unpriceable_healthy_endpoint(endpoints, allowed_providers):
+            raise UnpriceableRoute(
+                "catalog has a healthy provider endpoint with no valid pricing"
+            )
         # #1399: an explicit non-empty allowlist binds the legacy pin.
         # A readable catalog (endpoints present) whose providers are all
         # disallowed must refuse rather than return None — None means
@@ -1587,6 +1657,39 @@ def openai_cost_bounds(
     )
 
 
+def _is_local_endpoint(base_url: str) -> bool:
+    """True for plain HTTP to this machine, a private address, or a
+    dot-less service name (#1230).
+
+    Parses the URL instead of comparing string prefixes: a crafted
+    ``http://localhost:8080@evil.example/v1`` has host ``evil.example``
+    and is rejected (the old prefix check let it through, #178).
+    """
+    if not isinstance(base_url, str):
+        return False
+    try:
+        parts = urlsplit(base_url)
+        host = parts.hostname or ""
+    except ValueError:
+        return False
+    if (
+        parts.scheme != "http"
+        or parts.username is not None
+        or parts.password is not None
+        or not host
+    ):
+        return False
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        # "localhost" and Docker service names have no dot.
+        return host == "host.docker.internal" or "." not in host
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+        # ::ffff:8.8.8.8 reaches 8.8.8.8, so judge the IPv4 address.
+        address = address.ipv4_mapped
+    return address.is_loopback or address.is_private
+
+
 def direct_cost_bounds(
     provider: str, base_url: str, model: str, messages: list[dict]
 ) -> ProviderCostBounds:
@@ -1633,22 +1736,7 @@ def direct_cost_bounds(
             # same as direct OpenAI and NIM.
             quantization="not-reported",
         )
-    try:
-        parsed_local_url = urlsplit(base_url)
-        local_host = parsed_local_url.hostname
-    except ValueError:
-        parsed_local_url = None
-        local_host = None
-    if (
-        provider == "local"
-        and parsed_local_url is not None
-        and (
-            parsed_local_url.scheme == "http"
-            and parsed_local_url.username is None
-            and parsed_local_url.password is None
-            and local_host in {"localhost", "host.docker.internal", "127.0.0.1", "::1"}
-        )
-    ):
+    if provider == "local" and _is_local_endpoint(base_url):
         return ProviderCostBounds(
             prompt_rate=Decimal("0"),
             completion_rate=Decimal("0"),

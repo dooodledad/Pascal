@@ -37,7 +37,7 @@ from engine.prompt import EXPERTS_PROMPT_VERSION, PROMPT_VERSION, _utf8_len
 from engine.safe_repr import log_safe
 from engine.reviewer import UnparseableReviewError, review_pr
 from .finding_text import parse_finding_header, strip_finding_header
-from engine.linked_issues import fetch_linked_issues, parse_linked_issue_numbers
+from engine.linked_issues import fetch_linked_issues, parse_linked_issue_refs
 from engine.rules import (
     effective_settings,
     fetch_repo_config,
@@ -68,6 +68,7 @@ from .store import (
     JobClaim,
     SpendError,
     SpendSettlementConflict,
+    StoreCorruptionError,
     UNPARSEABLE_OUTPUT_REASON,
 )
 
@@ -239,7 +240,15 @@ class _StalePullRequest(ValueError):
     blocked jobs on a transient API failure instead of preserving
     retry_later. Subclassing ValueError keeps existing handlers that
     catch the guard's old type working.
+
+    ``suppress_failure_status`` is True when the PR is simply closed or
+    draft right now (#1304): that is not a review failure, so the worker
+    must not mark the commit failed.
     """
+
+    def __init__(self, message: str, *, suppress_failure_status: bool = False):
+        super().__init__(message)
+        self.suppress_failure_status = suppress_failure_status
 
 
 def _validate_stored_limit(stored_limit) -> Decimal:
@@ -280,6 +289,9 @@ _CROSS_REPO_FETCH_DEADLINE_S = 15.0
 # are cheap indexed scans, but there is no reason to take the write
 # lock more than hourly.
 _RETENTION_INTERVAL_S = 3600.0
+# First retry delay after a failed retention sweep; doubles per failure,
+# capped at the normal interval (#488).
+_RETENTION_RETRY_BASE_S = 300.0
 # Missed-webhook reconciliation sweep cadence (#1772): slow like the
 # retention sweep — minutes, not a poll interval — so a sick API
 # degrades to webhook-only behavior instead of a hot loop.
@@ -1016,7 +1028,8 @@ class DeliveryWorker:
         # fails closed (normal review runs) rather than trusting a marker.
         slug = _configured_app_slug() if app_slug is None else _valid_app_slug(app_slug)
         self.bot_login = f"{slug}[bot]" if slug else None
-        self._last_retention_at: float | None = None
+        self._next_retention_at: float | None = None
+        self._retention_failures = 0
         # Takeovers a tick left undelivered for a later one (#2101/#2329).
         # A list (not a single slot) so one failed enqueue cannot strand
         # another head's mark.
@@ -1048,6 +1061,10 @@ class DeliveryWorker:
         # so a timed-out join cannot let an in-flight renewal overwrite it
         # (#2228).
         self._lease_write_lock = threading.Lock()
+        # #1304: leases whose job was blocked because the PR is closed/draft;
+        # they must not post a failure commit status. Keyed by lease token,
+        # so an entry can never affect a later claim of the same job.
+        self._silent_block_leases: set[str] = set()
         # #673: count of observable review-pipeline progress steps. The lease-renewal thread only refreshes the worker
         # heartbeat when this count changes, so a main/review thread
         # wedged in a slow-drip call cannot keep liveness fresh merely
@@ -1093,6 +1110,7 @@ class DeliveryWorker:
         reclaim: bool = True,
         ready_now: frozenset[str] = frozenset(),
         once: bool = False,
+        monotonic_now: float | None = None,
     ) -> dict | None:
         """One tick: heartbeat, maintenance, claim, run, finish (#103).
 
@@ -1114,7 +1132,7 @@ class DeliveryWorker:
                 raise ValueError("now must be a finite epoch timestamp")
         self._record_heartbeat(worker_id, current)
         self._mark_progress()
-        self._maybe_prune_retention(current)
+        self._maybe_prune_retention(current, monotonic_now)
         # #1609: retry terminal commit statuses whose original best-effort
         # POST was lost (crash or transient GitHub failure) so a terminal
         # job never leaves the PR stuck at pending forever.
@@ -1516,29 +1534,43 @@ class DeliveryWorker:
         except Exception as exc:  # noqa: BLE001 — heartbeat must not block the drain
             logger.warning("worker heartbeat write failed: %s", exc)
 
-    def _maybe_prune_retention(self, now: float) -> None:
+    def _maybe_prune_retention(
+        self, now: float, monotonic_now: float | None = None
+    ) -> None:
         """Hourly retention sweep when retention_days is configured (#455).
 
         Best-effort like the rest of the drain: a sweep failure is
-        logged, never allowed to stop command/job processing, and
-        the timestamp only advances on success so the next pass
-        retries. Disabled entirely when retention_days is None.
+        logged, never allowed to stop command/job processing. Scheduling
+        uses a ``time.monotonic()`` deadline (#488), so a wall-clock NTP
+        step cannot suppress the sweep for days or trigger it early; the
+        row-age cutoff itself stays wall-based (rows carry wall stamps).
+        The deadline advances on failure too, with exponential backoff
+        capped at the normal interval, so a persistently locked DB does
+        not tax every poll with a busy-timeout wait. Disabled entirely
+        when retention_days is None.
         """
         if self.retention_days is None:
             return
-        if (
-            self._last_retention_at is not None
-            and now - self._last_retention_at < _RETENTION_INTERVAL_S
-        ):
+        mono = time.monotonic() if monotonic_now is None else monotonic_now
+        if self._next_retention_at is not None and mono < self._next_retention_at:
             return
         try:
             pruned = self.store.prune_retention(
                 max_age_seconds=self.retention_days * 86400.0, now=now
             )
         except Exception as exc:  # noqa: BLE001 — sweep must not block the drain
+            self._retention_failures += 1
+            # The interval is the real cap; the one on the exponent only keeps
+            # 2**n from overflowing a float after a thousand failures.
+            delay = min(
+                _RETENTION_INTERVAL_S,
+                _RETENTION_RETRY_BASE_S * (2 ** min(self._retention_failures - 1, 10)),
+            )
+            self._next_retention_at = mono + delay
             logger.warning("ledger retention sweep failed: %s", exc)
             return
-        self._last_retention_at = now
+        self._retention_failures = 0
+        self._next_retention_at = mono + _RETENTION_INTERVAL_S
         if (
             pruned["webhook_deliveries"]
             or pruned["pascal_commands"]
@@ -2220,12 +2252,9 @@ class DeliveryWorker:
                     # PR immediately, before the (slow) model work starts.
                     # #2205: once per incarnation — retries of the same job
                     # replace an identical pending status, so only the first
-                    # claim posts it; a new head or takeover is a new job and
-                    # posts its own pending.
-                    if claim.attempt <= 1:
-                        self._post_review_status(
-                            claim, "pending", "Pascal review in progress"
-                        )
+                    # claim that actually posted it does so; a new head or
+                    # takeover is a new job and posts its own pending.
+                    self._post_pending_once(claim)
                     result = self._run_held(claim, current)
                 deferred = self._finish_deferral
             finally:
@@ -3157,7 +3186,17 @@ class DeliveryWorker:
             or not isinstance(head, dict)
             or head.get("sha") != claim.head_sha
         ):
-            raise _StalePullRequest("pull request is no longer the queued open head")
+            # #1304: closed or still-draft PRs are not review failures;
+            # suppress the failure commit status for those states (an
+            # open PR whose head moved still reports a stale-head block).
+            head_moved = not isinstance(head, dict) or head.get("sha") != claim.head_sha
+            closed_or_draft = isinstance(pull, dict) and (
+                pull.get("state") != "open" or (not draft_ok and not head_moved)
+            )
+            raise _StalePullRequest(
+                "pull request is no longer the queued open head",
+                suppress_failure_status=closed_or_draft,
+            )
         return pull
 
     def _post_review_status(
@@ -3171,10 +3210,10 @@ class DeliveryWorker:
         #1820): no pending/terminal status is published, so a dry-run
         review never reveals that Pascal ran."""
         if self.dry_run:
-            return
+            return False
         create_status = getattr(self.github, "create_status", None)
         if create_status is None:
-            return
+            return False
         queued = False
         if state != "pending":
             # #1609: persist the intent before the best-effort POST so a
@@ -3197,12 +3236,32 @@ class DeliveryWorker:
             )
         except Exception:  # noqa: BLE001 — status feedback is best-effort
             logger.debug("review status post skipped (%s)", state)
-            return
+            return False
         if queued:
             try:
                 self.store.clear_terminal_status(claim.job_id)
             except Exception as exc:  # noqa: BLE001 — sweep will repost once
                 logger.debug("terminal status clear skipped (%s)", type(exc).__name__)
+        return True
+
+    def _post_pending_once(self, claim: JobClaim) -> None:
+        """Publish "in progress" once per job, whichever attempt gets there.
+
+        #2448: a crash between the claim and the POST leaves the marker
+        unset, so the next attempt posts it. A crash later, during model
+        work, needs no repost: GitHub already shows the pending status.
+        """
+        try:
+            if self.store.pending_status_posted(claim.job_id):
+                return
+        except Exception as exc:  # noqa: BLE001 — status is best-effort
+            logger.debug("pending status marker read skipped (%s)", type(exc).__name__)
+        if not self._post_review_status(claim, "pending", "Pascal review in progress"):
+            return
+        try:
+            self.store.record_pending_status_posted(claim.job_id)
+        except Exception as exc:  # noqa: BLE001 — status is best-effort
+            logger.debug("pending status marker write skipped (%s)", type(exc).__name__)
 
     def _sweep_terminal_statuses(self) -> None:
         """Retry durable terminal status intents (#1609), best-effort."""
@@ -3250,7 +3309,12 @@ class DeliveryWorker:
         (retry_later, post_uncertain) leave the pending status standing.
         """
         status = result.get("status")
+        silent = claim.lease_token in self._silent_block_leases
+        self._silent_block_leases.discard(claim.lease_token)
         if status == "blocked":
+            if silent:
+                # #1304: a closed/draft PR is not a review failure.
+                return
             reason = result.get("reason")
             detail = f": {reason}" if isinstance(reason, str) and reason else ""
             self._post_review_status(claim, "failure", f"Pascal review blocked{detail}")
@@ -3381,9 +3445,11 @@ class DeliveryWorker:
             }
         try:
             pull = self._current_pr(claim)
-        except _StalePullRequest:
+        except _StalePullRequest as exc:
             if not self._finish(claim, now=now, state="blocked"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
+            if exc.suppress_failure_status:
+                self._silent_block_leases.add(claim.lease_token)
             return {
                 "job_id": claim.job_id,
                 "status": "blocked",
@@ -3455,6 +3521,7 @@ class DeliveryWorker:
                             },
                             state="blocked",
                             reason=reason,
+                            lease_token=claim.lease_token,
                         )
                     except (SpendSettlementConflict, KeyError) as save_conflict:
                         try:
@@ -3520,6 +3587,7 @@ class DeliveryWorker:
                                     "outcome": "blocked",
                                 },
                                 state="blocked",
+                                lease_token=claim.lease_token,
                             )
                         except SpendSettlementConflict:
                             logger.debug(
@@ -3657,6 +3725,7 @@ class DeliveryWorker:
                         },
                         state="blocked",
                         reason=reason,
+                        lease_token=claim.lease_token,
                     )
                 except (SpendSettlementConflict, KeyError) as save_conflict:
                     # A reclaim after lease loss (or a concurrent writer)
@@ -3802,6 +3871,7 @@ class DeliveryWorker:
                 claim.budget_limit if resolved_mode in ("per_file", "experts") else None
             ),
             pass_mode=resolved_mode,
+            lease_token=claim.lease_token,
         )
         # The queued prompt version governs the review, except that the
         # code constant stamped by default enqueues is a sentinel for
@@ -3877,6 +3947,7 @@ class DeliveryWorker:
                     },
                     state="blocked",
                     reason=reason,
+                    lease_token=claim.lease_token,
                 )
             except (SpendSettlementConflict, KeyError) as conflict:
                 logger.warning(
@@ -3960,7 +4031,13 @@ class DeliveryWorker:
             if update_summary:
                 result["update_summary"] = update_summary
         try:
-            self.store.save_review_result(claim.job_id, marker, result, state=state)
+            self.store.save_review_result(
+                claim.job_id,
+                marker,
+                result,
+                state=state,
+                lease_token=claim.lease_token,
+            )
         except SpendSettlementConflict:
             # #184: the head-stable clean-PR marker is shared across
             # pass modes for the same head, but review_results.marker is
@@ -3975,7 +4052,11 @@ class DeliveryWorker:
                 # Non-posting outcomes never carry the shared LGTM marker
                 # in the ledger; record this job's own terminal row.
                 self.store.save_review_result(
-                    claim.job_id, own_marker, result, state=state
+                    claim.job_id,
+                    own_marker,
+                    result,
+                    state=state,
+                    lease_token=claim.lease_token,
                 )
             else:
                 shared_id = self._shared_lgtm_review_id(claim, marker)
@@ -4078,9 +4159,18 @@ class DeliveryWorker:
             return []
         search_code = getattr(self.github, "search_code", None)
         if search_code is None:
+            # #456: a configured linked_repos search that the adapter cannot
+            # run must not fail silently.
+            logger.warning(
+                "cross-repo search unavailable: configured linked_repos %s "
+                "ignored because %s has no search_code support",
+                ", ".join(config.linked_repos),
+                type(self.github).__name__,
+            )
             return []
         entries: list[dict] = []
         budget = 4000
+        warned: set[str] = set()
         deadline = time.monotonic() + _CROSS_REPO_FETCH_DEADLINE_S
         for symbol in _changed_symbols(files):
             if len(symbol) > _MAX_CHANGED_SYMBOL_LEN:
@@ -4090,10 +4180,27 @@ class DeliveryWorker:
                     return entries
                 try:
                     hits = search_code(linked_repo, symbol, claim.installation_id)
-                except Exception:  # noqa: BLE001 — cross-repo context is best-effort
-                    logger.debug(
-                        "cross-repo search skipped for %s %s", linked_repo, symbol
-                    )
+                except Exception as exc:  # noqa: BLE001 — best-effort
+                    # #456: GitHub's search/code cannot run under a minted
+                    # installation token, so a configured linked_repos
+                    # search silently returned nothing. Warn once per repo
+                    # per job (not per symbol) so operators see the dead
+                    # capability instead of only debug spam.
+                    if linked_repo not in warned:
+                        warned.add(linked_repo)
+                        logger.warning(
+                            "cross-repo search unavailable for %s: %s: %s",
+                            linked_repo,
+                            type(exc).__name__,
+                            exc,
+                        )
+                    else:
+                        logger.debug(
+                            "cross-repo search skipped for %s %s: %s",
+                            linked_repo,
+                            symbol,
+                            type(exc).__name__,
+                        )
                     continue
                 if not isinstance(hits, list):
                     continue
@@ -4135,12 +4242,12 @@ class DeliveryWorker:
         """
         title = pull.get("title") if isinstance(pull.get("title"), str) else ""
         body = pull.get("body") if isinstance(pull.get("body"), str) else ""
-        numbers = parse_linked_issue_numbers(f"{title}\n{body}")
-        if not numbers:
+        refs = parse_linked_issue_refs(f"{title}\n{body}")
+        if not refs:
             return []
         try:
             return fetch_linked_issues(
-                self.github, claim.repo, numbers, claim.installation_id
+                self.github, claim.repo, refs, claim.installation_id
             )
         except Exception:  # noqa: BLE001 — linked context is best-effort
             logger.debug(
@@ -4845,7 +4952,7 @@ class DeliveryWorker:
             }
         try:
             pull = self._current_pr(claim)
-        except _StalePullRequest:
+        except _StalePullRequest as exc:
             # A PR that is no longer the queued open head (closed, merged,
             # drafted, or the head moved) can never accept this POST: it is
             # a permanent condition, not a transient API failure. Retrying
@@ -4857,6 +4964,8 @@ class DeliveryWorker:
             )
             if not self._finish(claim, now=now, state="blocked"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
+            if exc.suppress_failure_status:
+                self._silent_block_leases.add(claim.lease_token)
             return {
                 "job_id": claim.job_id,
                 "status": "blocked",
@@ -4976,7 +5085,9 @@ class DeliveryWorker:
                     "status": "blocked",
                     "reason": "review marker is ambiguous on GitHub",
                 }
-            self.store.mark_review_posted(claim.job_id, marker, review_id)
+            self.store.mark_review_posted(
+                claim.job_id, marker, review_id, lease_token=claim.lease_token
+            )
             if not self._finish(claim, now=now, state="complete"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "posted", "review_id": review_id}
@@ -5060,7 +5171,9 @@ class DeliveryWorker:
                 "reason": "PR head changed before review submission",
             }
         body = self._review_body(result, event).rstrip("\n") + "\n\n" + marker
-        if not self.store.begin_review_post(claim.job_id, marker):
+        if not self.store.begin_review_post(
+            claim.job_id, marker, lease_token=claim.lease_token
+        ):
             return {"job_id": claim.job_id, "status": "post_claim_unavailable"}
         try:
             review_id = self.github.create_review(
@@ -5179,7 +5292,9 @@ class DeliveryWorker:
             logger.warning("GitHub review POST outcome uncertain (%s)", _describe(exc))
             return {"job_id": claim.job_id, "status": "post_uncertain"}
         try:
-            self.store.mark_review_posted(claim.job_id, marker, review_id)
+            self.store.mark_review_posted(
+                claim.job_id, marker, review_id, lease_token=claim.lease_token
+            )
         except (SpendSettlementConflict, KeyError) as exc:
             # #490: another worker may have blocked the result while
             # this POST was in flight; the review exists on GitHub, but
@@ -5543,9 +5658,9 @@ def main(argv=None) -> int:
         store = DeliveryStore(
             os.environ.get("REVIEW_DELIVERY_DB", "data/delivery.sqlite3")
         )
-    except (ValueError, TypeError, OSError) as exc:
-        # #1514: corrupt/unopenable ledger -> clean one-line exit, not a
-        # raw sqlite3 traceback under a supervisor.
+    except (StoreCorruptionError, ValueError, TypeError, OSError) as exc:
+        # #1514/#1515: a corrupt or unopenable ledger is a clean one-line exit
+        # at startup, not a raw sqlite3 traceback later.
         raise SystemExit(str(exc)) from exc
     review_body = os.environ.get(
         "REVIEW_REVIEW_BODY", "Pascal approves this change 🐶\n\n"

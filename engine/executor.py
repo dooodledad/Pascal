@@ -27,11 +27,13 @@ being run against anything outside the workspace.
 
 from __future__ import annotations
 
+import codecs
 import contextlib
 import math
 import numbers
 import os
 import secrets
+import select
 import shlex
 import shutil
 import signal
@@ -39,6 +41,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -116,20 +119,57 @@ def _scrubbed_env(workspace: Path) -> dict[str, str]:
     }
 
 
-def _drain_stream(stream, sink: dict, key: str) -> None:
+def _drain_stream(
+    stream, sink: dict, key: str, stop: threading.Event | None = None
+) -> None:
     """Stream a pipe into sink[key], keeping only the bounded tail.
 
     Capture is incremental (never buffers the child's whole output),
     so a chatty command cannot OOM the worker before the timeout.
+
+    Reads go through ``select`` on the raw fd with a short timeout and a
+    stop event (#1469): a buffered ``stream.close()`` from another thread
+    blocks on the buffer lock held by a reader stuck in ``read()`` when
+    an escaped descendant silently holds the pipe, making ``run_check``
+    unbounded. Polling lets the stop event end the reader promptly
+    instead, so the parent can close its ends without blocking.
     """
     chunks: list[str] = []
     total = 0
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    eof = False
     try:
-        for chunk in iter(lambda: stream.read(4096), ""):
+        fd = stream.fileno()
+    except (OSError, ValueError):
+        sink[key] = ""
+        return
+    try:
+        while stop is None or not stop.is_set():
+            try:
+                ready, _, _ = select.select([fd], [], [], 0.1)
+            except (OSError, ValueError):
+                break
+            if not ready:
+                continue
+            try:
+                raw = os.read(fd, 4096)
+            except (OSError, ValueError):
+                break
+            if not raw:
+                eof = True
+                break
+            chunk = decoder.decode(raw)
+            if not chunk:
+                continue
             chunks.append(chunk)
             total += len(chunk)
             while total > MAX_OUTPUT_CHARS * 2 and len(chunks) > 1:
                 total -= len(chunks.pop(0))
+        # Only a real EOF makes a split character invalid. When the readers
+        # are stopped early, drop the partial bytes instead of reporting a
+        # replacement character the child never wrote.
+        if eof:
+            chunks.append(decoder.decode(b"", final=True))
     except (OSError, ValueError):
         pass
     sink[key] = "".join(chunks)[-MAX_OUTPUT_CHARS:]
@@ -265,32 +305,54 @@ def run_check(
         return ExecutionResult(None, "", "", False, str(exc))
     assert proc.stdout is not None and proc.stderr is not None
     sink: dict[str, str] = {}
+    stop_readers = threading.Event()
     readers = [
         threading.Thread(
-            target=_drain_stream, args=(proc.stdout, sink, "out"), daemon=True
+            target=_drain_stream,
+            args=(proc.stdout, sink, "out", stop_readers),
+            daemon=True,
         ),
         threading.Thread(
-            target=_drain_stream, args=(proc.stderr, sink, "err"), daemon=True
+            target=_drain_stream,
+            args=(proc.stderr, sink, "err", stop_readers),
+            daemon=True,
         ),
     ]
-    for reader in readers:
-        reader.start()
     timed_out = False
+    # #786: a second reader.start() failure, KeyboardInterrupt during wait()
+    # or any other non-timeout error used to skip the kill entirely and
+    # orphan the child in its own session with no timeout left to bound it.
     try:
-        returncode = proc.wait(timeout=timeout_s)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        _kill_group(proc)
-        # #566: never wait unbounded here. A refused or ineffective
-        # SIGKILL leaves a live child, and a bare wait() would block
-        # this worker thread forever (the scripts/review.py twin
-        # already bounds the same wait). On expiry the check is still
-        # reported as timed out — the reader joins below stop waiting
-        # shortly after on their own bounds.
+        for reader in readers:
+            reader.start()
         try:
-            returncode = proc.wait(timeout=KILL_WAIT_TIMEOUT_S)
+            returncode = proc.wait(timeout=timeout_s)
         except subprocess.TimeoutExpired:
-            returncode = None
+            timed_out = True
+            _kill_group(proc)
+            # #566: never wait unbounded here. A refused or ineffective
+            # SIGKILL leaves a live child, and a bare wait() would block
+            # this worker thread forever (the scripts/review.py twin
+            # already bounds the same wait). On expiry the check is still
+            # reported as timed out — the reader joins below stop waiting
+            # shortly after on their own bounds.
+            try:
+                returncode = proc.wait(timeout=KILL_WAIT_TIMEOUT_S)
+            except subprocess.TimeoutExpired:
+                returncode = None
+    except BaseException:
+        _kill_group(proc)
+        # A second Ctrl-C while reaping must not skip the cleanup below. The
+        # first exception is raised again after it, so the caller still stops.
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError, KeyboardInterrupt):
+            proc.wait(timeout=KILL_WAIT_TIMEOUT_S)
+        for reader in readers:
+            if reader.ident is not None:
+                reader.join(timeout=2)
+        for stream in (proc.stdout, proc.stderr):
+            with contextlib.suppress(OSError, ValueError):
+                stream.close()
+        raise
     # Kill the group on BOTH paths: a child that exits while leaving a
     # background descendant holding the pipes would otherwise block the
     # readers forever and leak the descendant past the check.
@@ -311,12 +373,16 @@ def run_check(
     # silently dropping the escapee's output.
     capture_incomplete = any(reader.is_alive() for reader in readers)
     if capture_incomplete:
-        for stream in (proc.stdout, proc.stderr):
-            with contextlib.suppress(OSError, ValueError):
-                stream.close()
+        # #1469: stop the poll-based readers first (bounded by the 0.1s
+        # select timeout), then closing the parent ends cannot block on
+        # a reader stuck in read() behind the buffer lock.
+        stop_readers.set()
         rejoin_deadline = time.monotonic() + 2.0
         for reader in readers:
             reader.join(timeout=max(0.0, rejoin_deadline - time.monotonic()))
+        for stream in (proc.stdout, proc.stderr):
+            with contextlib.suppress(OSError, ValueError):
+                stream.close()
     else:
         # #1492: readers reached EOF; close the parent-side pipes so the
         # ordinary path does not leave two file objects for GC.
@@ -458,6 +524,14 @@ def ephemeral_workspace(files: dict[str, str]):
             raise ValueError(
                 f"workspace content for {_describe(relative)} is not UTF-8 encodable"
             ) from None
+        # #1438: APFS resolves the NFC and NFD spellings of a name to one
+        # file, so writing both silently lost one file's content.
+        relative = unicodedata.normalize("NFC", relative)
+        if relative in seen_targets:
+            raise ValueError(
+                f"workspace path {_describe(relative)} is given twice "
+                "(Unicode-equivalent spellings)"
+            )
         if relative in seen_dirs:
             raise ValueError(
                 f"workspace path {_describe(relative)} collides with file {_describe(seen_dirs[relative])}"
