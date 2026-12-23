@@ -114,6 +114,15 @@ class Rule:
     # string ops instead of one 100-glob alternation regex (#943).
     _required_prefix: str = field(default="", init=False, repr=False, compare=False)
     _required_suffix: str = field(default="", init=False, repr=False, compare=False)
+    # #1470: per-glob match buckets for mixed-scope rules. A rule
+    # mixing `*.ext` and `dir/**` globs has no common prefix/suffix, so
+    # the old rule-level bucketing left it unbucketed and ran one big
+    # alternation regex per (rule x file). Each bucket groups only the
+    # globs sharing a leading/trailing literal run (kind "first"/"last")
+    # or no affix at all ("any"), with that group's own required prefix/
+    # suffix and combined matcher. Tuple entries:
+    # (kind, anchor_char, required_prefix, required_suffix, matcher).
+    _buckets: tuple = field(default=(), init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         # Boundary validation (#1328): Rule is the type every consumer
@@ -183,19 +192,49 @@ class Rule:
             object.__setattr__(
                 self, "_required_suffix", _common_suffix([s for _, s in runs])
             )
+            groups: dict[tuple[str, str], list[tuple[str, str, str]]] = {}
+            for g, (prefix, suffix) in zip(expanded, runs):
+                if prefix:
+                    key = ("first", prefix[0])
+                elif suffix:
+                    key = ("last", suffix[-1])
+                else:
+                    key = ("any", "")
+                groups.setdefault(key, []).append((g, prefix, suffix))
+            buckets = []
+            for (kind, char), members in groups.items():
+                bucket_regex = (
+                    "(?:"
+                    + "|".join(
+                        fnmatch.translate(g).removesuffix("\\Z") for g, _, _ in members
+                    )
+                    + ")\\Z"
+                )
+                buckets.append(
+                    (
+                        kind,
+                        char,
+                        _common_prefix([p for _, p, _ in members]),
+                        _common_suffix([s for _, _, s in members]),
+                        re.compile(bucket_regex),
+                    )
+                )
+            object.__setattr__(self, "_buckets", tuple(buckets))
 
     def _matches_normcased(self, normcased_path: str) -> bool:
-        # Sound pre-filter (#943): every glob's literal run must be a
-        # prefix/suffix of any string it matches, so a path missing
-        # the common run cannot match. Survivors go through the exact
-        # combined regex (false positives allowed, false negatives not).
-        if self._required_prefix and not normcased_path.startswith(
-            self._required_prefix
-        ):
-            return False
-        if self._required_suffix and not normcased_path.endswith(self._required_suffix):
-            return False
-        return self._matcher.match(normcased_path) is not None
+        # Sound pre-filter per bucket (#943/#1470): every glob's literal
+        # run must be a prefix/suffix of any string it matches, so a
+        # path missing the bucket's common run cannot match that bucket.
+        # Survivors go through that bucket's exact regex (false
+        # positives allowed, false negatives not).
+        for _kind, _char, prefix, suffix, matcher in self._buckets:
+            if prefix and not normcased_path.startswith(prefix):
+                continue
+            if suffix and not normcased_path.endswith(suffix):
+                continue
+            if matcher.match(normcased_path) is not None:
+                return True
+        return False
 
     def as_payload(self) -> dict:
         entry = {"source": self.source, "text": self.text}
@@ -782,22 +821,34 @@ def rules_for_files(rules: list[Rule], files: list[dict]) -> list[Rule]:
         files = []
     paths = [p for p in (file_path_key(f) for f in files) if p is not None]
     normcased = list(dict.fromkeys(os.path.normcase(p) for p in paths))
-    # Partition scoped rules by a character every match must have:
-    # the required prefix's first char, else the required suffix's
-    # last char, else unbucketed (some glob can match anywhere).
-    # A file then only tests its two buckets plus the unbucketed
-    # rules, instead of every scoped rule (#943).
+    # Partition scoped rules per glob bucket (#943/#1470): a rule is
+    # indexed under every anchor char any of its bucketed globs
+    # requires, plus the always-tested list if one of its globs has no
+    # literal affix. A file then only tests the rules in its first-char
+    # and last-char buckets plus the always-tested rules, instead of
+    # every scoped rule (and mixed-scope globs no longer defeat the
+    # fast path).
     by_first: dict[str, list[Rule]] = {}
     by_last: dict[str, list[Rule]] = {}
     unbucketed: list[Rule] = []
     for rule in rules:
         if not rule.paths:
             continue
-        if rule._required_prefix:
-            by_first.setdefault(rule._required_prefix[0], []).append(rule)
-        elif rule._required_suffix:
-            by_last.setdefault(rule._required_suffix[-1], []).append(rule)
-        else:
+        first_seen: set[str] = set()
+        last_seen: set[str] = set()
+        has_any = False
+        for kind, char, _prefix, _suffix, _matcher in rule._buckets:
+            if kind == "first":
+                if char not in first_seen:
+                    first_seen.add(char)
+                    by_first.setdefault(char, []).append(rule)
+            elif kind == "last":
+                if char not in last_seen:
+                    last_seen.add(char)
+                    by_last.setdefault(char, []).append(rule)
+            else:
+                has_any = True
+        if has_any:
             unbucketed.append(rule)
     pending: set[int] = {id(r) for r in unbucketed}
     for bucket in (*by_first.values(), *by_last.values()):
