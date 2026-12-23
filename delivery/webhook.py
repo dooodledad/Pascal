@@ -540,6 +540,19 @@ def _actor_login(value: object) -> str | None:
     return value if _ACTOR_LOGIN_RE.fullmatch(value) else None
 
 
+def _stored_argument(argument: str | None) -> str | None:
+    """Fit a command argument into the store's 50-character column.
+
+    The command is still queued (#782), but a plain cut turned an over-long
+    index into a different one (#1445): sixty zeros and a 2 became finding
+    #0. The ellipsis keeps the cut from reading as a number, so the worker
+    answers with its usage reply.
+    """
+    if not argument:
+        return None
+    return argument if len(argument) <= 50 else argument[:49] + "\u2026"
+
+
 def _handle_comment_event(
     event: str,
     delivery_id: str,
@@ -657,7 +670,7 @@ def _handle_comment_event(
             number=number,
             installation_id=installation_id,
             command=verb,
-            argument=argument[:50] if argument else None,
+            argument=_stored_argument(argument),
             actor=_actor_login(actor),
             # #1446: an id beyond SQLite int64 is stored as NULL.
             source_comment_id=(

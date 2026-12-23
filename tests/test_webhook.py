@@ -354,7 +354,7 @@ def test_long_pascal_argument_is_truncated_and_queued_782(tmp_path):
     """Regression #782: a long @pascal explain argument must be truncated
     to the store's 50-char cap and queued (202), not passed through to
     record_command where the cap raises and the webhook 400s, silently
-    losing the command. Mutation-verified: deleting the [:50] slice makes
+    losing the command. Mutation-verified: not cutting it makes
     handle_webhook return 400 invalid_payload with nothing pending."""
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     long_arg = "x" * 70
@@ -370,7 +370,7 @@ def test_long_pascal_argument_is_truncated_and_queued_782(tmp_path):
     pending = store.pending_commands()
     assert len(pending) == 1
     assert pending[0]["command"] == "explain"
-    assert pending[0]["argument"] == "x" * 50
+    assert pending[0]["argument"] == "x" * 49 + "\u2026"
     assert len(pending[0]["argument"]) == 50
 
 
@@ -681,6 +681,46 @@ def test_repeated_base_branch_edits_queue_distinct_incarnations_1226(tmp_path):
     assert all(r[1] == "queued" for r in rows)
     claims = [store.claim_next(worker_id="w") for _ in range(5)]
     assert sum(1 for c in claims if c is not None) == 4
+
+
+def test_overlong_command_argument_never_becomes_another_number_1445(tmp_path):
+    """Regression #1445: an over-long argument was truncated to 50 chars
+    before validation, mutating the requested finding number (e.g. a
+    61-char token for #2 became #0). The cut must not read as a number,
+    while a 50-char argument still queues intact."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+
+    def post(argument, comment_id):
+        payload = _comment_payload(body=f"@pascal explain {argument}", number=17)
+        payload["comment"]["id"] = comment_id
+        headers, raw = _request(
+            payload, delivery=f"arg-{comment_id}", event="issue_comment"
+        )
+        return handle_webhook(headers, raw, SECRET, store)
+
+    assert post("0" * 60 + "2", 901) == (202, {"status": "command_queued"})
+    ok_arg = "0" * 49 + "2"
+    assert post(ok_arg, 903) == (202, {"status": "command_queued"})
+    pending = store.pending_commands()
+    assert [cmd["argument"] for cmd in pending] == ["0" * 49 + "\u2026", ok_arg]
+    assert not pending[0]["argument"].isdecimal()
+
+
+def test_empty_command_argument_still_normalized_to_none_1445(tmp_path):
+    """Regression #1445 (Pascal review): dropping the slice must not drop
+    the empty-argument -> None normalization; a bare `@pascal explain`
+    still stores a NULL argument, not ""."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    payload = _comment_payload(body="@pascal explain", number=17)
+    payload["comment"]["id"] = 950
+    headers, raw = _request(payload, delivery="arg-empty", event="issue_comment")
+    assert handle_webhook(headers, raw, SECRET, store) == (
+        202,
+        {"status": "command_queued"},
+    )
+    pending = store.pending_commands()
+    assert len(pending) == 1
+    assert pending[0]["argument"] is None
 
 
 def test_webhook_ignore_paths_without_delivery_id_are_ignored_847(tmp_path):
