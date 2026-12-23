@@ -33,6 +33,7 @@ from __future__ import annotations
 from scripts._cli import quiet_broken_pipe
 
 import argparse
+import codecs
 import contextlib
 import errno
 import io
@@ -1052,6 +1053,10 @@ def _drain_tail(stream, keep: int = _CHECK_TAIL_CHARS, publish=None) -> str:
     and runs in an ephemeral workspace; the check here must run in
     the user's tree with their env — so the bounded drain is
     duplicated rather than the execution contract changed.
+
+    ``publish`` gets the whole bounded tail after each read, not the new
+    chunk: the caller keeps the latest value, so a reader abandoned at the
+    join deadline still leaves everything it had captured.
     """
     tail = ""
     # Prefer the underlying binary stream's read1: it returns whatever
@@ -1065,11 +1070,13 @@ def _drain_tail(stream, keep: int = _CHECK_TAIL_CHARS, publish=None) -> str:
         if binary is None:
             yield from iter(lambda: stream.readline(4096), "")
             return
+        # A character may be split across two reads.
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         while True:
             data = binary.read1(4096)
+            yield decoder.decode(data, final=not data)
             if not data:
                 return
-            yield data.decode("utf-8", errors="replace")
 
     try:
         for chunk in _chunks():
