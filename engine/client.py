@@ -112,6 +112,13 @@ def _safe_close(client, label: str) -> None:
 
 
 MAX_ATTEMPTS = 6
+# Hard cap on one SDK (httpx) completion response body (#1493). httpx
+# transparently decompresses Content-Encoding: gzip, so a compressed
+# response could expand far beyond its wire size before any JSON parse.
+# Mirror the urllib surfaces' byte caps (16 MiB is generous for a
+# completion with a 1500-char summary and findings) and enforce it on
+# DECODED bytes.
+MAX_SDK_RESPONSE_BYTES = 16 * 1024 * 1024
 
 
 class _DeterministicRefusal(RuntimeError):
@@ -124,6 +131,10 @@ class _DeterministicRefusal(RuntimeError):
 
 class _TruncatedCompletion(_DeterministicRefusal):
     """Deterministic finish_reason=length refusal (#995, #1542)."""
+
+
+class _ResponseTooLarge(_DeterministicRefusal):
+    """SDK response body exceeded the decoded-byte cap (#1493)."""
 
 
 class _EmptyCompletion(_DeterministicRefusal):
@@ -666,7 +677,7 @@ def _call_route(
         # full prompt body to the redirect target.
         # #344: disable the SDK's own retries (default 2) so they do not
         # multiply the manual MAX_ATTEMPTS loop.
-        http_client = DefaultHttpxClient(follow_redirects=False)
+        http_client = _cap_sdk_response_size(DefaultHttpxClient(follow_redirects=False))
         client = OpenAI(
             base_url=route.base_url,
             api_key=route.api_key or "missing-key",
@@ -1134,6 +1145,102 @@ def _inline_spend_details(
     return actual_cost, details
 
 
+def _cap_sdk_response_size(http_client, cap: int | None = None):
+    """Cap decoded response bytes on an httpx-style sync client (#1493).
+
+    Wraps ``send`` so the body is decoded under a byte ceiling (gzip
+    expansion is bounded). Non-streaming sends are returned buffered;
+    ``stream=True`` sends keep the caller's streaming contract and enforce
+    the same ceiling lazily as the caller consumes the stream instead of
+    silently buffering the whole body. Clients without a ``send`` method
+    (test stubs) pass through unchanged.
+    """
+    if cap is None:
+        cap = MAX_SDK_RESPONSE_BYTES
+    original_send = getattr(http_client, "send", None)
+    if not callable(original_send):
+        return http_client
+    try:
+        import httpx2
+    except ImportError:  # pragma: no cover - openai always ships httpx2
+        return http_client
+
+    class _CappedByteStream(httpx2.SyncByteStream):
+        def __init__(self, response):
+            self._response = response
+            self._total = 0
+
+        def __iter__(self):
+            try:
+                for chunk in self._response.iter_bytes():
+                    self._total += len(chunk)
+                    if self._total > cap:
+                        raise _ResponseTooLarge(
+                            f"SDK API response exceeds {cap} byte cap"
+                        )
+                    yield chunk
+            except BaseException:
+                self._response.close()
+                raise
+
+        def close(self):
+            self._response.close()
+
+    # The bytes yielded by iter_bytes() are already decoded; strip
+    # encoding/framing headers so the new Response does not try to decode
+    # them a second time.
+    skip_headers = {
+        "content-encoding",
+        "content-length",
+        "transfer-encoding",
+    }
+
+    def _cleaned_headers(response):
+        return [
+            (name, value)
+            for name, value in response.headers.multi_items()
+            if name.lower() not in skip_headers
+        ]
+
+    def bounded_send(request, *, stream=False, **kwargs):
+        response = original_send(request, stream=True, **kwargs)
+        try:
+            if stream:
+                return httpx2.Response(
+                    status_code=response.status_code,
+                    headers=_cleaned_headers(response),
+                    stream=_CappedByteStream(response),
+                    request=request,
+                    extensions=response.extensions,
+                    history=list(response.history),
+                )
+            chunks: list[bytes] = []
+            total = 0
+            for chunk in response.iter_bytes():
+                total += len(chunk)
+                if total > cap:
+                    raise _ResponseTooLarge(f"SDK API response exceeds {cap} byte cap")
+                chunks.append(chunk)
+        except BaseException:
+            response.close()
+            raise
+        response.close()
+        return httpx2.Response(
+            status_code=response.status_code,
+            headers=_cleaned_headers(response),
+            content=b"".join(chunks),
+            request=request,
+            extensions=response.extensions,
+            history=list(response.history),
+        )
+
+    try:
+        http_client.send = bounded_send
+    except (AttributeError, TypeError):  # pragma: no cover - slotted client
+        pass
+    return http_client
+
+
 def _usage_token_count(usage: object, key: str) -> int | None:
     value = usage.get(key) if isinstance(usage, dict) else getattr(usage, key, None)
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
@@ -1257,7 +1364,7 @@ def _call_budgeted_route(
 
     from openai import DefaultHttpxClient, OpenAI
 
-    http_client = DefaultHttpxClient(follow_redirects=False)
+    http_client = _cap_sdk_response_size(DefaultHttpxClient(follow_redirects=False))
     client = OpenAI(
         base_url=route.base_url,
         api_key=route.api_key or "missing-key",

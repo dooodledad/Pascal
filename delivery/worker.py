@@ -22,7 +22,7 @@ from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
 from urllib.error import HTTPError
 
-from engine.gate import file_path_key, path_skipped
+from engine.gate import file_path_key, moved_anchor, path_skipped
 from engine.config import (
     is_strict_decimal,
     is_strict_int,
@@ -37,7 +37,7 @@ from engine.prompt import EXPERTS_PROMPT_VERSION, PROMPT_VERSION, _utf8_len
 from engine.safe_repr import log_safe
 from engine.reviewer import UnparseableReviewError, review_pr
 from .finding_text import parse_finding_header, strip_finding_header
-from engine.linked_issues import fetch_linked_issues, parse_linked_issue_numbers
+from engine.linked_issues import fetch_linked_issues, parse_linked_issue_refs
 from engine.rules import (
     effective_settings,
     fetch_repo_config,
@@ -861,9 +861,13 @@ def _marker_safe(text: str) -> str:
     return text.replace("<!-- pascal:", "<! -- pascal:")
 
 
-# ATX (`#`) headings, and the `===`/`---` underline that turns the line
-# above it into a setext heading.
-_MD_HEADING_RE = re.compile(r"(?m)(^|(?<=\r))([ \t]{0,3})(#|(?:=+|-+)[ \t\r]*$)")
+# ATX (`#`) headings.
+_MD_HEADING_RE = re.compile(r"(?m)(^|(?<=\r))([ \t]{0,3})#")
+# The `===`/`---` underline that turns the line above it into a setext
+# heading. After a blank line `---` is only a horizontal rule.
+_MD_UNDERLINE_RE = re.compile(
+    r"(\S[ \t]*(?:\r\n|\r|\n)[ \t]{0,3})(?=(?:=+|-+)[ \t]*(?:[\r\n]|\Z))"
+)
 
 
 def _prose_safe(text: str) -> str:
@@ -876,7 +880,8 @@ def _prose_safe(text: str) -> str:
     run, or the first character of a setext underline, renders it as
     literal text instead of a sibling section.
     """
-    return _MD_HEADING_RE.sub(r"\2\\\3", _marker_safe(text))
+    text = _MD_HEADING_RE.sub(r"\2\\#", _marker_safe(text))
+    return _MD_UNDERLINE_RE.sub(r"\1\\", text)
 
 
 def _stored_comments_valid(comments: object) -> bool:
@@ -1557,7 +1562,11 @@ class DeliveryWorker:
             logger.warning("ledger retention sweep failed: %s", exc)
             return
         self._last_retention_at = now
-        if pruned["webhook_deliveries"] or pruned["pascal_commands"]:
+        if (
+            pruned["webhook_deliveries"]
+            or pruned["pascal_commands"]
+            or pruned.get("worker_heartbeats")
+        ):
             logger.info("ledger retention pruned %s", pruned)
 
     def _maybe_reconcile(self, now: float, *, worker_id: str | None = None) -> None:
@@ -2402,7 +2411,7 @@ class DeliveryWorker:
                 attempt = 1
             step = max(0, min(attempt, len(_RETRY_DELAYS_S)) - 1)
             delay = min(_RETRY_DELAYS_S[step], self.lease_seconds)
-            self.store.renew_lease(
+            self.store.shorten_lease(
                 claim.job_id,
                 claim.lease_token,
                 now=max(now, time.time()),
@@ -2559,7 +2568,7 @@ class DeliveryWorker:
         # silently dropped the moved head. Same-head replay still hits
         # the duplicate short-circuit.
         replay_delivery = f"command:{command['command_id']}:{head['sha']}"
-        self.store.enqueue_review(
+        queued = self.store.enqueue_review(
             delivery_id=replay_delivery,
             payload_sha256=hashlib.sha256(
                 f"{command['command_id']}:{head['sha']}".encode("utf-8")
@@ -2573,6 +2582,26 @@ class DeliveryWorker:
             allow_draft=is_draft,
             explicit_retry=True,
         )
+        # #1225: silently deduping a command is confusing — tell the
+        # commenter Pascal already has a review for this commit (a
+        # retried command's duplicate_delivery skips a second reply).
+        if (
+            not queued.created
+            and not queued.resurrected
+            and not queued.duplicate_delivery
+            and not self.dry_run
+        ):
+            actor = (
+                command.get("actor") if isinstance(command.get("actor"), str) else ""
+            )
+            prefix = f"@{actor} " if actor else ""
+            self.github.create_issue_comment(
+                command["repo"],
+                command["number"],
+                command["installation_id"],
+                f"{prefix}Pascal already has a review job for commit "
+                f"`{head['sha'][:7]}`. Push a new commit to run it again.",
+            )
 
     def _handle_explain(self, command: dict) -> None:
         comments = self.store.latest_review_comments(command["repo"], command["number"])
@@ -2641,18 +2670,21 @@ class DeliveryWorker:
 
     def _poll_pr_feedback(self, claim: JobClaim, list_comments, number: int) -> None:
         try:
-            stored = self.store.latest_review_comments(claim.repo, number)
+            # #1306: match reactions against the last several non-empty
+            # posted reviews — a later clean APPROVE (no comments) must
+            # not shadow the PR's earlier findings.
+            stored = self.store.polled_review_comments(claim.repo, number)
             if not stored:
                 return
         except Exception:  # noqa: BLE001 — feedback polling is best-effort
             logger.debug("reaction feedback poll skipped for %s#%s", claim.repo, number)
             return
-        # #369: anchor the adapter's `since` filter at the stored
+        # #369: anchor the adapter's `since` filter at the oldest polled
         # review result so we fetch comments updated since that review
         # instead of paging through the PR's entire history.
         since: str | None = None
         try:
-            posted_at = self.store.latest_review_posted_at(claim.repo, number)
+            posted_at = self.store.polled_reviews_posted_at(claim.repo, number)
             if (
                 isinstance(posted_at, (int, float))
                 and not isinstance(posted_at, bool)
@@ -3901,7 +3933,9 @@ class DeliveryWorker:
             else ""
         )
         inline, rejected = build_inline_comments(findings, files)
-        addressed = self._addressed_findings(claim, inline, prior_snapshot)
+        addressed = self._addressed_findings(
+            claim, inline, prior_snapshot, update_files
+        )
         attestation = self._attestation(claim)
         # Clean PRs use a head-stable LGTM tag as the store marker; it doubles
         # as the atomic idempotency key (queue dedups by head) so a clean PR
@@ -4124,12 +4158,12 @@ class DeliveryWorker:
         """
         title = pull.get("title") if isinstance(pull.get("title"), str) else ""
         body = pull.get("body") if isinstance(pull.get("body"), str) else ""
-        numbers = parse_linked_issue_numbers(f"{title}\n{body}")
-        if not numbers:
+        refs = parse_linked_issue_refs(f"{title}\n{body}")
+        if not refs:
             return []
         try:
             return fetch_linked_issues(
-                self.github, claim.repo, numbers, claim.installation_id
+                self.github, claim.repo, refs, claim.installation_id
             )
         except Exception:  # noqa: BLE001 — linked context is best-effort
             logger.debug(
@@ -4293,22 +4327,51 @@ class DeliveryWorker:
         return prev_sha, clean
 
     def _addressed_findings(
-        self, claim: JobClaim, inline: list[dict], prior: dict | None = None
+        self,
+        claim: JobClaim,
+        inline: list[dict],
+        prior: dict | None = None,
+        update_files: list[dict] | None = None,
     ) -> list[dict]:
-        """Prior-head findings no longer present in this review (#21).
+        """Prior-head findings that were edited and are not raised again (#21).
+
+        A finding the model merely stopped repeating is not "addressed":
+        only one whose code changed since the last review can be listed,
+        and it is matched at the line it has moved to (#1208). Without
+        the update diff nothing is listed.
 
         Best-effort annotation: any store failure degrades to no
         addressed section rather than blocking the review itself.
         #1610: `prior` is the snapshot fetched once in _review so the
         scope and addressed sections share one prior review.
         """
-        if not prior:
+        if not prior or not update_files:
             return []
         prior_comments = prior["result"].get("comments")
         if not isinstance(prior_comments, list):
             return []
+        patches: dict[str, str] = {}
+        for file in update_files:
+            if not isinstance(file, dict):
+                continue
+            name = file_path_key(file)
+            patch = file.get("patch")
+            if name and isinstance(patch, str):
+                patches[name] = patch
+        edited = []
+        for comment in prior_comments:
+            if not isinstance(comment, dict):
+                continue
+            path, line = comment.get("path"), comment.get("line")
+            if not isinstance(path, str):
+                continue
+            if not isinstance(line, int) or isinstance(line, bool):
+                continue
+            moved = moved_anchor(patches.get(path), line)
+            if moved is not None:
+                edited.append({**comment, "line": moved})
         try:
-            return find_addressed(prior_comments, inline, claim.head_sha)
+            return find_addressed(edited, inline, claim.head_sha)
         except Exception as exc:  # noqa: BLE001 — best-effort annotation
             logger.warning("addressed-findings lookup skipped (%s)", type(exc).__name__)
             return []
@@ -5499,7 +5562,14 @@ def main(argv=None) -> int:
     dry_run = _parse_dry_run_env()
     retention_days = _parse_retention_days_env()
     reconcile_interval_s = _parse_reconcile_interval_env()
-    store = DeliveryStore(os.environ.get("REVIEW_DELIVERY_DB", "data/delivery.sqlite3"))
+    try:
+        store = DeliveryStore(
+            os.environ.get("REVIEW_DELIVERY_DB", "data/delivery.sqlite3")
+        )
+    except (ValueError, TypeError, OSError) as exc:
+        # #1514: corrupt/unopenable ledger -> clean one-line exit, not a
+        # raw sqlite3 traceback under a supervisor.
+        raise SystemExit(str(exc)) from exc
     review_body = os.environ.get(
         "REVIEW_REVIEW_BODY", "Pascal approves this change 🐶\n\n"
     )
