@@ -13555,7 +13555,6 @@ def test_explain_reply_sanitises_actor_login_1443(tmp_path, monkeypatch):
     assert sum(body.startswith("@good-user Finding #") for body in bodies) == 1
 
 
-<<<<<<< HEAD
 def test_prose_safe_neutralises_setext_underlines_1508():
     """`---`/`===` under a line makes that line a heading too (#1508)."""
     prose = worker_module._prose_safe
@@ -13564,7 +13563,8 @@ def test_prose_safe_neutralises_setext_underlines_1508():
     assert prose("Proof\r\n---\r\nx") == "Proof\r\n\\---\r\nx"
     for plain in ("- item", "a - b", "--- a/file.py", "x == y", "| --- | --- |"):
         assert prose(plain) == plain
-=======
+
+
 class _SlowListGitHub(ReconcilingGitHub):
     """Fake listing that burns wall time per repo, like a sick API."""
 
@@ -13722,4 +13722,3 @@ def test_reconcile_pass_deadline_checked_within_paginated_listing_1782(
     # Heartbeat refreshed during the single repo's pages, not just once.
     assert len(beats) >= 3
     assert all(worker_id == "w-paged" for worker_id, _ in beats)
->>>>>>> origin/main
