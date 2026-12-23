@@ -399,6 +399,19 @@ def _review_files_batch(
     # patches), skip the billed call instead of sending an empty payload.
     if not build_payload_files(files):
         return []
+    extra = {}
+    if prompt_version in ("v15", "v16") and isinstance(pr.get("update_diff"), list):
+        # #830: forward the follow-up diff in per_file mode too, scoped
+        # to this batch's files so each batch gets only its own changes
+        # (no N-way duplication of the whole update_diff).
+        batch_paths = {file_path_key(f) for f in files or [] if isinstance(f, dict)}
+        scoped = [
+            f
+            for f in pr["update_diff"]
+            if isinstance(f, dict) and file_path_key(f) in batch_paths
+        ]
+        if scoped:
+            extra["update_diff"] = scoped
     messages = build(
         pr.get("title", ""),
         pr.get("body") or "",
@@ -407,6 +420,7 @@ def _review_files_batch(
         linked_issues=pr.get("linked_issues"),
         memory=pr.get("feedback_memory"),
         contracts=pr.get("contracts"),
+        **extra,
     )
     kwargs = {"budget": budget} if budget is not None else {}
     text = chat(messages, settings, prompt_version, **kwargs)
