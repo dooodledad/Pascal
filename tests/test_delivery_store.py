@@ -9215,8 +9215,8 @@ def test_legacy_narrow_checks_open_with_pending_rescue_and_marker_dedupe_2201(
     assert len({r[1] for r in rows}) == 2, rows
     assert any(r[2] == "blocked" for r in rows), rows
     assert reopened2 is not None
-=======
-=======
+
+
 def test_huge_int_float_message_avoids_digit_limit_1489(tmp_path):
     """Regression #1489: _to_float's OverflowError handler repr'd the
     offending int, so 10**5000 raised the 4300-digit ValueError instead
@@ -9231,7 +9231,6 @@ def test_huge_int_float_message_avoids_digit_limit_1489(tmp_path):
     assert len(msg) < 200
 
 
->>>>>>> origin/main
 def test_mark_review_posted_rejects_review_id_beyond_int64(tmp_path):
     """Regression #1402: review_id > INT64_MAX escaped as raw
     OverflowError from the SQLite bind after a successful POST; it must
@@ -9409,4 +9408,3 @@ def test_release_attempt_caps_proof_and_preserves_fingerprint_265(tmp_path):
     )
     with pytest.raises(SpendSettlementConflict):
         store.release_attempt(job.job_id, "attempt-1", proof="different proof")
->>>>>>> origin/main
