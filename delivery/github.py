@@ -57,6 +57,15 @@ _MAX_PAGES = 30
 # Max bytes of one file's contents fetched for review source context; the
 # prompt truncates context lines anyway, this bounds the GitHub fetch.
 MAX_CONTENT_BYTES = 65536
+# Git-LFS pointer stubs start with this invariant header; the blob is a
+# pointer, not the file's content (#459). Both adapters treat it as unusable.
+LFS_POINTER_HEADER = "version https://git-lfs.github.com/spec/v1"
+
+
+def _is_lfs_pointer(text: str) -> bool:
+    return text.startswith(LFS_POINTER_HEADER)
+
+
 # Hard cap on one API response body (#144). Sizes are driven by
 # PR/MR-controlled data — list_pull_files paginates 100 files/page
 # (each with a patch), notes/discussions carry history, file contents
@@ -968,6 +977,21 @@ class GitHubApp:
         )
         if not isinstance(result, dict) or not isinstance(result.get("files"), list):
             raise ValueError("GitHub returned an invalid compare record")
+        # #745: compare(prev, head) can run backwards after a force-push
+        # rewind — status=behind/diverged/identical returns the reverse
+        # diff, which the follow-up summary would present as new work.
+        # Only a forward comparison (head ahead of prev, merge base at
+        # prev) is a valid "changes since last review" increment.
+        status = result.get("status")
+        if status is not None and status != "ahead":
+            raise ValueError(f"GitHub compare is not forward (status={status!r})")
+        merge_base = result.get("merge_base_commit")
+        if isinstance(merge_base, dict):
+            base_sha = merge_base.get("sha")
+            if isinstance(base_sha, str) and base_sha and base_sha != prev_head_sha:
+                raise ValueError(
+                    "GitHub compare is not forward (merge base is not the prior head)"
+                )
         # #725: GitHub's compare endpoint silently caps `files` at 300
         # with no truncation flag; `total_files` is the only signal.
         # Returning the partial list would make _update_scope treat it
@@ -1109,9 +1133,13 @@ class GitHubApp:
         if len(raw) > MAX_CONTENT_BYTES or b"\x00" in raw:
             return None
         try:
-            return raw.decode("utf-8")
+            text = raw.decode("utf-8")
         except UnicodeDecodeError:
             return None
+        # #459: a Git-LFS pointer stub is not the file's content.
+        if _is_lfs_pointer(text):
+            return None
+        return text
 
     def list_directory(
         self, repo: str, path: str, ref: str, installation_id: int

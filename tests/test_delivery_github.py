@@ -1749,6 +1749,37 @@ def test_github_compare_pull_files_maps_and_validates(tmp_path, monkeypatch):
         assert raised, bad
 
 
+def test_github_compare_pull_files_refuses_non_forward_compare_745(
+    tmp_path, monkeypatch
+):
+    """Regression #745: a force-push backwards makes compare(prev, head)
+    return status=behind and the reverse diff. compare_pull_files must
+    refuse non-forward comparisons instead of handing the reverse diff
+    to the follow-up summary."""
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    diff = {"filename": "src/a.py", "patch": "@@ -1 +1 @@\n-x\n+y"}
+    non_forward = [
+        {"status": "behind", "merge_base_commit": {"sha": "a" * 40}, "files": [diff]},
+        {"status": "diverged", "merge_base_commit": {"sha": "c" * 40}, "files": [diff]},
+        {"status": "identical", "files": []},
+        {"status": "ahead", "merge_base_commit": {"sha": "c" * 40}, "files": [diff]},
+    ]
+    for payload in non_forward:
+        monkeypatch.setattr(app, "_api_json", lambda *a, _p=payload, **k: _p)
+        with pytest.raises(ValueError, match="not forward|merge base"):
+            app.compare_pull_files("owner/repo", 17, 3, "b" * 40, "a" * 40)
+    forward = {
+        "status": "ahead",
+        "merge_base_commit": {"sha": "b" * 40},
+        "files": [diff],
+    }
+    monkeypatch.setattr(app, "_api_json", lambda *a, **k: forward)
+    assert app.compare_pull_files("owner/repo", 17, 3, "b" * 40, "a" * 40) == [
+        {"filename": "src/a.py", "patch": "@@ -1 +1 @@\n-x\n+y"}
+    ]
+
+
 def test_list_reviews_normalizes_nonstring_bodies(tmp_path):
     """Regression #700: GitHub list_reviews must normalize body to
     str (else "") like the GitLab adapter — raw pass-through breaks
@@ -2465,6 +2496,34 @@ def test_list_open_pull_requests_exactly_at_page_bound_succeeds(tmp_path, monkey
                 app.list_open_pull_requests("owner/repo", 3)
         else:
             assert len(app.list_open_pull_requests("owner/repo", 3)) == 3000
+
+
+def test_get_file_contents_rejects_git_lfs_pointer_459(tmp_path, monkeypatch):
+    """Regression #459: a Git-LFS pointer stub is not file content."""
+    import base64 as _b64
+
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    pointer = b"version https://git-lfs.github.com/spec/v1\noid sha256:abc\nsize 1234\n"
+    responses = iter(
+        [
+            {
+                "type": "file",
+                "encoding": "base64",
+                "content": _b64.b64encode(pointer).decode(),
+                "size": len(pointer),
+            },
+            {
+                "type": "file",
+                "encoding": "base64",
+                "content": _b64.b64encode(b"real content\n").decode(),
+                "size": 13,
+            },
+        ]
+    )
+    monkeypatch.setattr(app, "_api_json", lambda *a, **k: next(responses))
+    assert app.get_file_contents("o/r", "a.py", "a" * 40, 3) is None
+    assert app.get_file_contents("o/r", "b.py", "a" * 40, 3) == "real content\n"
 
 
 @pytest.mark.parametrize(

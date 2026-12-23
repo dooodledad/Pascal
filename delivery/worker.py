@@ -3573,6 +3573,8 @@ class DeliveryWorker:
             if not self._finish(claim, now=now, state="complete"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "skipped"}
+        # #1543: skipped PRs returned above, so they never pay for this
+        # fetch.
         # #1228: fetch rules AFTER the changed files are known so the
         # shared rule budget is spent only on rules applicable to them.
         repo_rules, repo_contracts = self._repo_rules_and_contracts(
