@@ -12,8 +12,9 @@ from delivery.store import DeliveryStore
 
 
 class _Response:
-    def __init__(self, body):
+    def __init__(self, body, headers=None):
         self.body = body if isinstance(body, bytes) else json.dumps(body).encode()
+        self.headers = headers or {}
         self._offset = 0
 
     def __enter__(self):
@@ -84,6 +85,22 @@ def test_gitlab_api_json_closes_http_error_response_789():
     assert fp.closed
 
 
+def test_api_json_decodes_gzipped_response_1495():
+    """Regression #1495: GitLab _api_json shares GitHub's bounded reader
+    and must decode gzipped JSON bodies."""
+    import gzip
+
+    payload = json.dumps({"ok": True}).encode()
+
+    class Opener:
+        def open(self, request, timeout):
+            return _Response(gzip.compress(payload), {"Content-Encoding": "gzip"})
+
+    client = GitLabClient("tok")
+    client._opener = Opener()
+    assert client._api_json("GET", "/user") == {"ok": True}
+
+
 def test_gitlab_client_strips_token_before_storing_and_sending():
     """Regression #2233: __init__ validated token.strip() but stored
     the unstripped token, so a trailing newline (mounted secret/.env)
@@ -108,6 +125,27 @@ MR = {
     "target_branch": "main",
     "diff_refs": {"base_sha": "b" * 40, "head_sha": "a" * 40, "start_sha": "c" * 40},
 }
+
+
+def test_gitlab_client_validates_timeout_252():
+    """Regression #252: GitLabClient stored float(timeout_s) unvalidated,
+    accepting NaN/inf/negative/zero and raising raw TypeError/ValueError
+    for None/str instead of the constructor's named error."""
+    for bad in (
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        -5,
+        0,
+        True,
+        False,
+        None,
+        "10",
+    ):
+        with pytest.raises(ValueError, match="timeout_s"):
+            GitLabClient("tok", timeout_s=bad)
+    ok = GitLabClient("tok", timeout_s=2)
+    assert ok._timeout_s == 2.0
 
 
 def test_api_json_refuses_oversized_response():
@@ -596,6 +634,7 @@ def test_create_review_approve_uses_post():
         [
             ("merge_requests/7/approve", note),
             ("merge_requests/7/notes", note),
+            ("merge_requests/7", MR),
         ]
     )
     review_id = client.create_review(
@@ -695,7 +734,7 @@ def test_create_review_summary_only_and_request_changes_post_note():
         seen.append(json.loads(request.data))
         return {"id": 11}
 
-    client = _client([("merge_requests/7/notes", note)])
+    client = _client([("merge_requests/7/notes", note), ("merge_requests/7", MR)])
     assert (
         client.create_review(
             "g/p",
@@ -721,6 +760,45 @@ def test_create_review_summary_only_and_request_changes_post_note():
         == 11
     )
     assert seen == [{"body": "summary only"}, {"body": "please fix"}]
+
+
+def test_get_file_contents_rejects_symlink_and_lfs_pointer_459():
+    """Regression #459: GitLab symlink mode (120000) and Git-LFS pointer
+    stubs are not file contents."""
+    import base64 as _b64
+
+    pointer = b"version https://git-lfs.github.com/spec/v1\noid sha256:abc\nsize 1234\n"
+    bodies = {
+        "link.py": {
+            "encoding": "base64",
+            "content": _b64.b64encode(b"../../secret.txt").decode(),
+            "size": 15,
+            "mode": "120000",
+        },
+        "lfs.bin": {
+            "encoding": "base64",
+            "content": _b64.b64encode(pointer).decode(),
+            "size": len(pointer),
+            "mode": "100644",
+        },
+        "real.py": {
+            "encoding": "base64",
+            "content": _b64.b64encode(b"real content\n").decode(),
+            "size": 13,
+            "mode": "100644",
+        },
+    }
+
+    def by_path(request):
+        for name, body in bodies.items():
+            if name in request.full_url:
+                return body
+        return None
+
+    client = _client([("repository/files", by_path)])
+    assert client.get_file_contents("g/p", "link.py", "a" * 40, 1) is None
+    assert client.get_file_contents("g/p", "lfs.bin", "a" * 40, 1) is None
+    assert client.get_file_contents("g/p", "real.py", "a" * 40, 1) == "real content\n"
 
 
 def test_create_review_discussion_failure_raises_after_marker_note_412():
@@ -842,7 +920,9 @@ def _mr_payload(action="open", draft=False):
             "action": action,
             "draft": draft,
             "work_in_progress": draft,
-            "diff_refs": {"head_sha": "a" * 40, "base_sha": "b" * 40},
+            # Real GitLab MR webhooks have no diff_refs; the head commit
+            # arrives as last_commit.id (#1217).
+            "last_commit": {"id": "a" * 40},
         },
     }
 
@@ -918,9 +998,7 @@ def test_gitlab_webhook_non_scalar_action_is_ignored_not_500(tmp_path):
     ) == (202, {"status": "ignored"})
 
     dict_payload = _mr_payload(action={"action": "open"})
-    dict_payload["object_attributes"].update(
-        diff_refs={"head_sha": "c" * 40, "base_sha": "b" * 40}
-    )
+    dict_payload["object_attributes"].update(last_commit={"id": "c" * 40})
     assert handle_gitlab_webhook(
         headers, json.dumps(dict_payload).encode(), "secret", store
     ) == (202, {"status": "ignored"})
@@ -977,7 +1055,7 @@ def test_gitlab_webhook_update_same_head_dedups_new_head_enqueues(tmp_path):
     assert send(_mr_payload(action="update"), "e2") == (202, {"status": "duplicate"})
     # Push: new head SHA -> queued.
     pushed = _mr_payload(action="update")
-    pushed["object_attributes"]["diff_refs"] = {"head_sha": "e" * 40}
+    pushed["object_attributes"]["last_commit"] = {"id": "e" * 40}
     assert send(pushed, "e3") == (202, {"status": "queued"})
     claim = store.claim_next(worker_id="w")
     assert claim.head_sha == "a" * 40
@@ -1082,6 +1160,33 @@ def test_gitlab_client_allows_https_and_loopback_http_1501():
             GitLabClient("tokSECRET", base_url=url)
 
 
+def test_gitlab_client_init_rejects_bad_token_and_base_url_1360():
+    """Regression #1360: GitLabClient.__init__ accepted poison tokens
+    (controls/NUL/non-latin-1) and non-str/query/fragment base_urls,
+    deferring the failure to every request instead of startup."""
+    with pytest.raises(ValueError):
+        GitLabClient("tok\r\nInjected: 1")
+    with pytest.raises(ValueError):
+        GitLabClient("tok\x00")
+    with pytest.raises(ValueError):
+        GitLabClient("\ud800tok")
+    with pytest.raises(ValueError):
+        GitLabClient("tok", base_url=None)
+    with pytest.raises(ValueError):
+        GitLabClient("tok", base_url=123)
+    with pytest.raises(ValueError):
+        GitLabClient("tok", base_url="https://gitlab.example/api/v4?x=1")
+    with pytest.raises(ValueError):
+        GitLabClient("tok", base_url="https://gitlab.example/api/v4#frag")
+    with pytest.raises(ValueError):
+        GitLabClient("tok", base_url="ftp://x/api")
+    # Surrounding whitespace is still trimmed and accepted (#2233).
+    assert GitLabClient("  glpat-abc\n")._token == "glpat-abc"
+    assert GitLabClient("tok", base_url="https://gitlab.example/api/v4/")._base == (
+        "https://gitlab.example/api/v4"
+    )
+
+
 def test_create_status_rejects_non_string_description_and_target_url():
     """Regression #585 (GitLab twin): description/target_url validate
     pre-flight; nothing is posted for malformed values."""
@@ -1149,6 +1254,31 @@ def test_compare_pull_files_maps_diffs_between_refs():
         assert raised, bad
 
 
+def test_compare_pull_files_refuses_non_forward_compare_745():
+    """Regression #745: GitLab compare with diffs but no commits between
+    the prior head and the current head is a backward/rewind compare
+    whose diffs are reversed; refuse it like other incomplete compares."""
+    diff = {
+        "new_path": "src/a.py",
+        "old_path": "src/a.py",
+        "diff": "--- a/src/a.py\n+++ b/src/a.py\n@@ -1 +1 @@\n+x\n",
+    }
+    backward = _client([("/repository/compare", {"commits": [], "diffs": [diff]})])
+    with pytest.raises(ValueError, match="not forward"):
+        backward.compare_pull_files("g/p", 7, 1, "b" * 40, "a" * 40)
+    forward = _client(
+        [
+            (
+                "/repository/compare",
+                {"commits": [{"id": "a" * 40}], "diffs": [diff]},
+            )
+        ]
+    )
+    assert forward.compare_pull_files("g/p", 7, 1, "b" * 40, "a" * 40) == [
+        {"filename": "src/a.py", "patch": "@@ -1 +1 @@\n+x\n"}
+    ]
+
+
 def test_compare_pull_files_refuses_incomplete_timeout_result():
     """Regression #804: GitLab flags timed-out compares with
     compare_timeout; the diffs array may then be incomplete (files
@@ -1206,6 +1336,74 @@ def test_compare_pull_files_refuses_incomplete_timeout_result():
         assert files == [{"filename": "src/a.py", "patch": "@@ -1 +1 @@\n+x\n"}], flag
 
 
+@pytest.mark.parametrize("event", ["APPROVE", "COMMENT"])
+def test_create_review_empty_comments_refuses_moved_head_413(event):
+    """Regression #413: clean-PR summaries/approvals must also be pinned
+    to commit_id before posting the marker note or approving."""
+    import pytest
+
+    seen = []
+
+    def note(request):
+        seen.append("note")
+        return {"id": 77}
+
+    def approve(request):
+        seen.append("approve")
+        return {}
+
+    moved = {
+        **MR,
+        "diff_refs": {
+            "base_sha": "b" * 40,
+            "head_sha": "9" * 40,
+            "start_sha": "c" * 40,
+        },
+    }
+    client = _client(
+        [
+            ("merge_requests/7/approve", approve),
+            ("merge_requests/7/notes", note),
+            ("merge_requests/7", moved),
+        ]
+    )
+    with pytest.raises(ValueError, match="no diff refs"):
+        client.create_review(
+            "g/p",
+            7,
+            1,
+            commit_id="a" * 40,
+            body="summary <!-- marker -->",
+            comments=[],
+            event=event,
+        )
+    assert seen == []
+
+
+def test_create_review_empty_comments_refuses_missing_diff_refs_413():
+    import pytest
+
+    seen = []
+
+    def note(request):
+        seen.append("note")
+        return {"id": 77}
+
+    no_refs = {**MR, "diff_refs": None}
+    client = _client([("merge_requests/7/notes", note), ("merge_requests/7", no_refs)])
+    with pytest.raises(ValueError, match="no diff refs"):
+        client.create_review(
+            "g/p",
+            7,
+            1,
+            commit_id="a" * 40,
+            body="summary <!-- marker -->",
+            comments=[],
+            event="APPROVE",
+        )
+    assert seen == []
+
+
 def test_compare_pull_files_refuses_too_large_diff():
     """#967/#1218: compare keeps failing closed on a withheld diff —
     the worker degrades to full-PR scope on the raise, while a
@@ -1238,7 +1436,9 @@ def test_gitlab_rejects_non_positive_note_ids_304():
     run loop with the job stuck in posting. list_reviews must filter
     the same non-positive ids out."""
     for bad in (0, -3, True, "5", None):
-        client = _client([("merge_requests/7/notes", {"id": bad})])
+        client = _client(
+            [("merge_requests/7/notes", {"id": bad}), ("merge_requests/7", MR)]
+        )
         with pytest.raises(ValueError, match="no valid id"):
             client.create_review(
                 "g/p",
@@ -1491,7 +1691,8 @@ def test_gitlab_create_methods_reject_nonpositive_response_ids_1362():
     keyed later feedback/reaction matching."""
     import pytest
 
-    client = _client([("merge_requests/7/notes", {"id": 0})])
+    # #413: a summary-only review reads the MR head before posting.
+    client = _client([("merge_requests/7/notes", {"id": 0}), ("merge_requests/7", MR)])
     with pytest.raises(ValueError, match="no valid id"):
         client.create_review(
             "g/p", 7, 1, commit_id="a" * 40, body="summary", comments=[]
@@ -1588,7 +1789,7 @@ def test_create_review_rejects_non_list_comments_container_302():
         body="summary <!-- marker -->",
         comments=[],
     )
-    assert len(seen) == 1
+    assert len(seen) == 2  # #413: head check, then the marker note
 
 
 def test_create_review_rejects_non_dict_inline_comments():
@@ -1672,6 +1873,40 @@ def test_gitlab_webhook_ignores_closed_merged_mrs_414(tmp_path, action, state):
         202,
         {"status": "ignored"},
     )
+    assert store.claim_next(worker_id="w") is None
+
+
+def test_gitlab_webhook_real_payload_last_commit_without_diff_refs_1217(tmp_path):
+    """Regression #1217: GitLab MR webhooks never include diff_refs;
+    the head SHA is object_attributes.last_commit.id. A payload without
+    diff_refs must queue, not 400 invalid_payload."""
+    store = DeliveryStore(tmp_path / "s.sqlite3")
+    payload = _mr_payload()
+    assert "diff_refs" not in payload["object_attributes"]
+    headers, body = _gitlab_request(payload)
+    assert handle_gitlab_webhook(headers, body, "secret", store) == (
+        202,
+        {"status": "queued"},
+    )
+    claim = store.claim_next(worker_id="w")
+    assert claim is not None and claim.head_sha == "a" * 40
+
+
+def test_gitlab_webhook_last_commit_missing_or_non_dict_is_invalid_payload_1217(
+    tmp_path,
+):
+    store = DeliveryStore(tmp_path / "s.sqlite3")
+    for bad in (None, "a" * 40, {"id": 123}, {"id": ""}):
+        payload = _mr_payload()
+        if bad is None:
+            payload["object_attributes"].pop("last_commit", None)
+        else:
+            payload["object_attributes"]["last_commit"] = bad
+        headers, body = _gitlab_request(payload)
+        assert handle_gitlab_webhook(headers, body, "secret", store) == (
+            400,
+            {"status": "invalid_payload"},
+        )
     assert store.claim_next(worker_id="w") is None
 
 
@@ -2015,6 +2250,34 @@ def test_gitlab_webhook_whitespace_secret_rejected_and_padded_stripped_1363(tmp_
         handle_gitlab_webhook(headers, body, "   ", store)
     headers, body = _gitlab_request(_mr_payload(), token="tok124")
     assert handle_gitlab_webhook(headers, body, " tok124\n", store) == (
+        202,
+        {"status": "queued"},
+    )
+
+
+def test_gitlab_webhook_enforces_allowed_installations_1351(tmp_path, monkeypatch):
+    """Regression #1351: PASCAL_ALLOWED_INSTALLATIONS was enforced only
+    on the GitHub path; the GitLab handler queued any project id. It
+    must reject non-allowlisted and unparsable (deny-all) values with
+    403 installation_not_allowed before enqueue."""
+    from delivery.webhook import ALLOWED_INSTALLATIONS_ENV
+
+    store = DeliveryStore(tmp_path / "s.sqlite3")
+    headers, body = _gitlab_request(_mr_payload())  # project id 42
+    monkeypatch.setenv(ALLOWED_INSTALLATIONS_ENV, "999")
+    assert handle_gitlab_webhook(headers, body, "secret", store) == (
+        403,
+        {"status": "installation_not_allowed"},
+    )
+    assert store.claim_next(worker_id="w") is None
+    monkeypatch.setenv(ALLOWED_INSTALLATIONS_ENV, "not-an-id")
+    assert handle_gitlab_webhook(headers, body, "secret", store) == (
+        403,
+        {"status": "installation_not_allowed"},
+    )
+    assert store.claim_next(worker_id="w") is None
+    monkeypatch.setenv(ALLOWED_INSTALLATIONS_ENV, "42")
+    assert handle_gitlab_webhook(headers, body, "secret", store) == (
         202,
         {"status": "queued"},
     )

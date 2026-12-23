@@ -79,6 +79,37 @@ def test_redeliver_listing_http_error_and_deep_json_return_zero_1276():
     assert redeliver_failed(FakeApp(None, listing_body=b"[" * 5000 + b"]" * 5000)) == 0
 
 
+def test_redeliver_bounded_read_has_total_deadline_1313(monkeypatch):
+    """Regression #1313: the listing read was capped but had no total
+    deadline (socket timeout is per-recv only), so a slow-drip body
+    could hold the cron forever. _read_bounded must receive timeout_s."""
+    seen = {}
+    real = redeliver_module._read_bounded
+
+    def spy(response, *, cap=None, timeout_s=None):
+        seen["cap"] = cap
+        seen["timeout_s"] = timeout_s
+        return real(response, cap=cap, timeout_s=timeout_s)
+
+    monkeypatch.setattr(redeliver_module, "_read_bounded", spy)
+    app = FakeApp([{"id": 1, "guid": "a", "status": "failed"}])
+    assert redeliver_failed(app) == 1
+    assert seen["timeout_s"] is not None and seen["timeout_s"] > 0
+    assert seen["cap"] == redeliver_module._MAX_LISTING_BYTES
+
+
+def test_redeliver_deep_or_huge_json_is_clean_listing_error_1313():
+    """Regression #1313: deeply nested or huge-int JSON must surface as
+    the module's clean ListingError, not a raw parse exception."""
+    import pytest
+
+    deep = b"[" * 5000 + b"]" * 5000
+    huge_int = b'{"id": ' + b"9" * 5000 + b"}"
+    for body in (deep, huge_int):
+        with pytest.raises(redeliver_module.ListingError, match="invalid JSON"):
+            redeliver_failed(FakeApp(None, listing_body=body), strict_listing=True)
+
+
 def test_redeliver_failed_post_continues_remaining_1276():
     """Regression #1276: one failed POST must not skip later deliveries;
     only successful resends are counted."""
@@ -209,6 +240,111 @@ def _rsa_pem() -> bytes:
         serialization.PrivateFormat.PKCS8,
         serialization.NoEncryption(),
     )
+
+
+def test_redeliver_skips_permanent_4xx_and_old_deliveries_1305():
+    """Regression #1305: deliveries rejected with 4xx (401/403/400/409)
+    were resent on every cron run, and entries older than GitHub's
+    3-day window too. Only transport (0) and 5xx within 3 days resend."""
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc)
+    recent = (now - timedelta(hours=1)).isoformat()
+    old = (now - timedelta(days=5)).isoformat()
+    app = FakeApp(
+        [
+            {
+                "id": 1,
+                "guid": "g401",
+                "status": "failed",
+                "status_code": 401,
+                "delivered_at": recent,
+            },
+            {
+                "id": 2,
+                "guid": "g403",
+                "status": "failed",
+                "status_code": 403,
+                "delivered_at": recent,
+            },
+            {
+                "id": 3,
+                "guid": "g400",
+                "status": "failed",
+                "status_code": 400,
+                "delivered_at": recent,
+            },
+            {
+                "id": 4,
+                "guid": "g409",
+                "status": "failed",
+                "status_code": 409,
+                "delivered_at": recent,
+            },
+            {
+                "id": 5,
+                "guid": "g500",
+                "status": "failed",
+                "status_code": 500,
+                "delivered_at": recent,
+            },
+            {
+                "id": 6,
+                "guid": "g0",
+                "status": "failed",
+                "status_code": 0,
+                "delivered_at": recent,
+            },
+            {
+                "id": 7,
+                "guid": "gold",
+                "status": "failed",
+                "status_code": 503,
+                "delivered_at": old,
+            },
+            {
+                "id": 8,
+                "guid": "gok",
+                "status": "OK",
+                "status_code": 200,
+                "delivered_at": recent,
+            },
+        ]
+    )
+    assert redeliver_failed(app) == 2
+    assert app.posted == ["6", "5"]
+
+
+def test_redeliver_partial_rows_age_applies_but_missing_code_resends_2713():
+    """Regression #2713: the age window applies regardless of status_code
+    (GitHub cannot redeliver past 3 days); a recent row with missing or
+    unparseable status_code keeps the historical resend behavior instead of
+    being dropped, matching the corrected docstring."""
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc)
+    recent = (now - timedelta(hours=1)).isoformat()
+    old = (now - timedelta(days=5)).isoformat()
+    app = FakeApp(
+        [
+            {
+                "id": 1,
+                "guid": "g-nocode-recent",
+                "status": "failed",
+                "delivered_at": recent,
+            },
+            {"id": 2, "guid": "g-nocode-old", "status": "failed", "delivered_at": old},
+            {
+                "id": 3,
+                "guid": "g-strcode-recent",
+                "status": "failed",
+                "status_code": "junk",
+                "delivered_at": recent,
+            },
+        ]
+    )
+    assert redeliver_failed(app) == 2
+    assert app.posted == ["3", "1"]
 
 
 def test_main_returns_0_when_all_resends_succeed_2461(monkeypatch, capsys, tmp_path):

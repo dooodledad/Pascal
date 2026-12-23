@@ -85,13 +85,14 @@ import re
 import threading
 import time
 import urllib.error
+import zlib
 import urllib.request
 from collections.abc import Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, Overflow, ROUND_CEILING
 from typing import NamedTuple
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 
 from .safe_repr import log_safe
 
@@ -183,14 +184,25 @@ def _fetch_endpoints_cached(base_url: str, model: str, api_key: str) -> list[dic
                 flight = _ENDPOINT_FLIGHTS.setdefault(key, my_flight)
             if flight is not my_flight:
                 flight.wait()
-                continue
+                # #444: only non-empty catalogs are cached, so a follower
+                # waking to no fresh entry shares the leader's empty
+                # result instead of refetching in a serial cascade. The
+                # leader fills the cache before it releases the flight, so
+                # a non-empty result is always visible here.
+                fresh = _bounded_cache_get(_catalog_cache, key)
+                if fresh is not None and time.monotonic() - fresh[0] < CATALOG_TTL_S:
+                    return fresh[1]
+                return []
             endpoints = fetch_endpoints(base_url, model, api_key)
-            _bounded_cache_put(
-                _catalog_cache,
-                key,
-                (time.monotonic(), endpoints),
-                _MAX_CATALOG_CACHE_ENTRIES,
-            )
+            if endpoints:
+                # #444: a transient failure degrades to [] — never pin an
+                # empty catalog in the TTL cache; a later call refetches.
+                _bounded_cache_put(
+                    _catalog_cache,
+                    key,
+                    (time.monotonic(), endpoints),
+                    _MAX_CATALOG_CACHE_ENTRIES,
+                )
             return endpoints
         finally:
             with _CATALOG_CACHE_LOCK:
@@ -201,7 +213,13 @@ def _fetch_endpoints_cached(base_url: str, model: str, api_key: str) -> list[dic
 
 def _bounded_cache_put(cache: dict, key, value, max_entries: int) -> None:
     with _CATALOG_CACHE_LOCK:
-        if len(cache) >= max_entries and key not in cache:
+        if key in cache:
+            # #1421: dict assignment to an existing key keeps its old
+            # insertion position, so a just-refreshed entry still looked
+            # "oldest" and got evicted while stale ones survived. Move it
+            # to the end (most-recently-refreshed) on update.
+            del cache[key]
+        elif len(cache) >= max_entries:
             # Evict ONE oldest entry (#1047): clearing the whole cache on
             # the 65th distinct key discarded every warm entry and forced
             # a refetch per key on the next pass. Updates to existing keys
@@ -232,6 +250,29 @@ _NEGATIVE_SLUG_TTL_S = 45.0
 _SLUG_FLIGHTS: dict[tuple[str, str, str], threading.Event] = {}
 
 
+def _validated_model_path(model: str) -> str | None:
+    """Safe path form of a model id for catalog URLs (#365).
+
+    Model ids are ``author/name[:variant]``, so slashes are structural and
+    preserved. Traversal segments (``..``/``.``/empty), whitespace, control
+    chars, query/fragment delimiters and backslashes are refused outright;
+    remaining characters are percent-encoded per segment so reserved
+    characters cannot escape the segment.
+    """
+    if not isinstance(model, str) or not model:
+        return None
+    for ch in model:
+        code = ord(ch)
+        if ch.isspace() or code < 0x20 or code == 0x7F:
+            return None
+    if "?" in model or "#" in model or "\\" in model:
+        return None
+    segments = model.split("/")
+    if any(seg in ("", ".", "..") for seg in segments):
+        return None
+    return "/".join(quote(seg, safe=":") for seg in segments)
+
+
 def canonical_model_slug(base_url: str, model: str, api_key: str) -> str | None:
     """The model's canonical (dated) slug, or None if unresolvable.
 
@@ -242,6 +283,9 @@ def canonical_model_slug(base_url: str, model: str, api_key: str) -> str | None:
     if not is_openrouter(base_url):
         return None
     if not isinstance(model, str) or not model.strip():
+        return None
+    model_path = _validated_model_path(model)
+    if model_path is None:
         return None
     # The api_key is part of the key (#2202, mirroring #1652's catalog
     # cache): a failed lookup caches None for the negative window, so a
@@ -272,7 +316,7 @@ def canonical_model_slug(base_url: str, model: str, api_key: str) -> str | None:
             slug: str | None = None
             try:
                 request = urllib.request.Request(
-                    f"{base_url.rstrip('/')}/model/{model}",
+                    f"{base_url.rstrip('/')}/model/{model_path}",
                     headers={
                         "Authorization": f"Bearer {api_key}",
                         "Accept": "application/json",
@@ -353,6 +397,60 @@ def _validate_deadline(value, name: str) -> float:
     return result
 
 
+class ContentEncodingError(ValueError):
+    """The response body could not be decoded per its Content-Encoding (#1495).
+
+    A ValueError so existing oversize/malformed-body degrade paths still
+    catch it, but named so callers can tell a deterministic encoding
+    failure from a transient transport blip.
+    """
+
+
+def decode_content_encoding(
+    raw: bytes, content_encoding: str | None, *, cap: int, label: str = "provider"
+) -> bytes:
+    """Decode ``raw`` according to its Content-Encoding header (#1495).
+
+    urllib does not decode compressed transfer payloads and our request
+    headers advertise ``Accept-Encoding: identity``, yet servers (and
+    proxies) still send gzip: callers then parsed compressed bytes as
+    UTF-8 and died with raw UnicodeDecodeError. Decode gzip/x-gzip
+    explicitly with a decompressed-size cap (gzip-bomb bounded), accept
+    ``identity``, and reject any other encoding with a typed
+    ContentEncodingError instead of silently accepting or crashing raw.
+    """
+    encodings = [
+        part.strip().lower()
+        for part in (content_encoding or "").split(",")
+        if part.strip()
+    ]
+    encodings = [enc for enc in encodings if enc != "identity"]
+    out = raw
+    for enc in reversed(encodings):
+        if enc not in ("gzip", "x-gzip"):
+            raise ContentEncodingError(f"unsupported Content-Encoding: {enc}")
+        if not out:
+            out = b""
+            continue
+        decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        try:
+            decoded = decoder.decompress(out, cap + 1)
+        except zlib.error as exc:
+            raise ContentEncodingError(f"invalid gzip body: {exc}") from exc
+        if len(decoded) > cap:
+            raise ValueError(
+                f"{label} response exceeds {cap} byte cap after {enc} decode"
+            )
+        if not decoder.eof:
+            raise ContentEncodingError(f"truncated {enc} body")
+        if decoder.unused_data:
+            # A second gzip member (or junk): refuse it rather than return
+            # only the first part of the body.
+            raise ContentEncodingError(f"trailing data after {enc} body")
+        out = decoded
+    return out
+
+
 def read_bounded(
     response, *, cap: int = MAX_FETCH_BYTES, timeout_s: float | None = None
 ) -> bytes:
@@ -414,7 +512,11 @@ def read_bounded(
             raise TimeoutError(
                 f"provider response exceeded {timeout_s}s total read deadline"
             )
-    return b"".join(chunks)
+    headers = getattr(response, "headers", None)
+    encoding = headers.get("Content-Encoding") if headers is not None else None
+    return decode_content_encoding(
+        b"".join(chunks), encoding, cap=cap, label="provider"
+    )
 
 
 # Upper bound on the parallel endpoints burst for a route group's cold
@@ -696,6 +798,32 @@ def is_openrouter(base_url: str) -> bool:
         return False
 
 
+def _endpoint_model_path(model: str) -> str | None:
+    """Safe path form of a model id for the endpoints catalog URL (#333).
+
+    Model ids are ``author/name[:variant]``, so slashes are structural and
+    preserved. Traversal segments (``..``/``.``/empty), whitespace, control
+    chars, query/fragment delimiters and backslashes are refused outright;
+    every remaining segment is percent-encoded so reserved characters can
+    never escape the segment.
+    """
+    if not isinstance(model, str) or not model:
+        return None
+    for ch in model:
+        code = ord(ch)
+        if ch.isspace() or code < 0x20 or code == 0x7F:
+            return None
+    if "?" in model or "#" in model or "\\" in model:
+        return None
+    segments = model.split("/")
+    if any(seg in ("", ".", "..") for seg in segments):
+        return None
+    try:
+        return "/".join(quote(seg, safe=":") for seg in segments)
+    except UnicodeEncodeError:
+        return None  # a lone surrogate has no UTF-8 form to encode
+
+
 def fetch_endpoints(base_url: str, model: str, api_key: str) -> list[dict]:
     """Every OpenRouter provider serving ``model``, or [] if unknown.
 
@@ -717,7 +845,14 @@ def fetch_endpoints(base_url: str, model: str, api_key: str) -> list[dict]:
     # the try block instead of degrading to unpinned.
     if not isinstance(base_url, str):
         return []
-    url = f"{base_url.rstrip('/')}/models/{model}/endpoints"
+    model_path = _endpoint_model_path(model)
+    if model_path is None:
+        logger.warning(
+            "provider catalog fetch refused for invalid model id %r — routing unpinned",
+            model,
+        )
+        return []
+    url = f"{base_url.rstrip('/')}/models/{model_path}/endpoints"
     try:
         req = urllib.request.Request(
             url, headers={"Authorization": f"Bearer {api_key}"}
@@ -1036,6 +1171,11 @@ def _endpoint_candidates(
             return []
     candidates = []
     fitting_slugs: set[str] = set()
+    # #1401: the legacy path must agree with provider_cost_bounds on the
+    # serveable set of a pin — a slug with ANY healthy unpriced/invalid
+    # row is unpriceable as a whole (the cap must not pass on the priced
+    # row while the pin may serve the unpriced one).
+    unpriceable_lower: set[str] = set()
     for e in endpoints or []:
         if not isinstance(e, dict):
             continue
@@ -1046,10 +1186,13 @@ def _endpoint_candidates(
             continue
         rate = blended_rate(e.get("pricing") or {})
         if rate is None:
+            unpriceable_lower.add(slug.lower())
             continue
         candidates.append((rate, _endpoint_latency(e), _endpoint_throughput(e), slug))
         if est_prompt_tokens is None or _capacity_fits(e, est_prompt_tokens):
             fitting_slugs.add(slug.casefold())
+    if unpriceable_lower:
+        candidates = [c for c in candidates if c[3].lower() not in unpriceable_lower]
     if est_prompt_tokens is not None:
         # #1570: worst-rate pricing must see every priced healthy row of
         # the slug, then drop only slugs with no capacity-fitting row —
@@ -1135,9 +1278,9 @@ def cheapest_provider_slug(
 def _catalogs(base_url: str, models: list[str], api_key: str) -> dict[str, list[dict]]:
     """Endpoints per model, one fetch per cold (base_url, model, api_key).
 
-    Shares ``_catalog_cache`` with the single-model pin path; empty
-    results are cached too, so a model that is not on OpenRouter does
-    not re-fetch on every call.
+    Shares ``_catalog_cache`` with the single-model pin path; only
+    non-empty results are cached (#444), so a transient failure is
+    not pinned for the whole TTL.
     """
     now = time.monotonic()
     catalogs, cold = {}, []
@@ -1217,6 +1360,26 @@ def select_target(
     return best.model, best.provider, best.rate
 
 
+def _has_unpriceable_healthy_endpoint(endpoints, allowed_providers=()) -> bool:
+    """Whether any healthy allowlisted endpoint has missing/invalid pricing
+    (#1401)."""
+    _check_provider_sequence(allowed_providers, "allowed_providers")
+    approved = {
+        str(p).strip().lower() for p in allowed_providers if str(p or "").strip()
+    }
+    for e in endpoints or []:
+        if not isinstance(e, dict) or not _endpoint_status_healthy(e):
+            continue
+        slug = _provider_slug(e)
+        if not slug:
+            continue
+        if approved and slug.lower() not in approved:
+            continue
+        if blended_rate(e.get("pricing") or {}) is None:
+            return True
+    return False
+
+
 def provider_pin(
     base_url: str,
     model: str,
@@ -1243,6 +1406,14 @@ def provider_pin(
         endpoints, est_prompt_tokens, allowed_providers, max_rate
     )
     if not slug:
+        # #1401: a healthy row that cannot be priced makes the catalog
+        # unpriceable (mirrors provider_cost_bounds); refuse instead of
+        # returning None ("run unpinned") on an unknown price. That holds
+        # when no row is priced too: "unpinned" would hide the same risk.
+        if _has_unpriceable_healthy_endpoint(endpoints, allowed_providers):
+            raise UnpriceableRoute(
+                "catalog has a healthy provider endpoint with no valid pricing"
+            )
         # #1399: an explicit non-empty allowlist binds the legacy pin.
         # A readable catalog (endpoints present) whose providers are all
         # disallowed must refuse rather than return None — None means
