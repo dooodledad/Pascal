@@ -8345,6 +8345,47 @@ def test_partial_head_index_survives_reinit_and_convergence(tmp_path):
     assert sql and "WHERE received_at IS NULL" in sql[0]
 
 
+def test_recent_jobs_uses_created_at_index_without_temp_sort_518(tmp_path, monkeypatch):
+    """Regression #518: recent_jobs orders the never-pruned review_jobs
+    by (created_at DESC, job_id DESC) with LIMIT; the schema only had the
+    claim index, so every dashboard load full-scanned and temp-sorted.
+    The index must let SQLite satisfy the ORDER BY without a temp B-tree."""
+    import sqlite3
+
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    older = _enqueue(store)
+    newer = _enqueue(store, delivery_id="delivery-2", number=18)
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "UPDATE review_jobs SET created_at = 100 WHERE job_id = ?", (older.job_id,)
+        )
+        conn.execute(
+            "UPDATE review_jobs SET created_at = 200 WHERE job_id = ?", (newer.job_id,)
+        )
+    # Capture the statement recent_jobs really runs, so the plan below
+    # cannot drift from it.
+    statements = []
+    connect = store._connect
+
+    def tracing_connect():
+        conn = connect()
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(store, "_connect", tracing_connect)
+    jobs = store.recent_jobs(limit=5)
+    assert [job["job_id"] for job in jobs] == [newer.job_id, older.job_id]
+    [query] = [s for s in statements if "FROM review_jobs j" in s]
+    with sqlite3.connect(path) as conn:
+        indexes = {row[1] for row in conn.execute("PRAGMA index_list(review_jobs)")}
+        assert "idx_review_jobs_recent" in indexes
+        plan = conn.execute("EXPLAIN QUERY PLAN " + query).fetchall()
+    details = " ".join(str(row[-1]) for row in plan)
+    assert "idx_review_jobs_recent" in details
+    assert "TEMP B-TREE FOR ORDER BY" not in details
+
+
 def test_settled_valid_block_never_ages_into_a_resurrection(tmp_path):
     """#2101 (Pascal review): a settled attempt with a VALID attestation
     means the review was sent and billed; an aged block carrying it must
@@ -8463,6 +8504,42 @@ def test_claim_next_survives_corrupt_repo_column(tmp_path):
     assert isinstance(claim.job_id, str)
 
 
+def test_feedback_memory_uses_repo_finding_key_index_522(tmp_path):
+    """Regression #522: feedback_memory GROUP BY finding_key scanned all
+    of the repo's comment_feedback rows and temp-sorted because there
+    was no finding_key index. Drop the redundant GROUP BY temp B-tree."""
+    import sqlite3
+
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    store.record_feedback(
+        repo="owner/repo",
+        number=1,
+        comment_id=10,
+        sentiment="positive",
+        reaction_count=1,
+        finding_key="k1",
+        path="a.py",
+        finding_title="t",
+        now=1.0,
+    )
+    with sqlite3.connect(path) as conn:
+        indexes = {
+            row[1] for row in conn.execute("PRAGMA index_list(comment_feedback)")
+        }
+        assert "idx_comment_feedback_repo_finding" in indexes
+        plan = conn.execute(
+            "EXPLAIN QUERY PLAN SELECT finding_key, MAX(path) "
+            "FROM comment_feedback WHERE repo = ? AND finding_key != '' "
+            "GROUP BY finding_key",
+            ("owner/repo",),
+        ).fetchall()
+    details = " ".join(str(row[-1]) for row in plan)
+    assert "idx_comment_feedback_repo_finding" in details
+    assert "TEMP B-TREE FOR GROUP BY" not in details
+    assert store.feedback_memory("owner/repo", min_total=1)
+
+
 def test_save_review_result_idempotency_includes_reason(tmp_path):
     """#1803 review: repeating the SAME blocked save (same reason) stays
     idempotent; a differing or missing reason is a conflict."""
@@ -8556,6 +8633,78 @@ def test_save_posted_review_result_rejects_int64_overflow(tmp_path):
         )
         is True
     )
+
+
+def test_review_metrics_reads_jobs_and_costs_from_one_snapshot_399(
+    tmp_path, monkeypatch
+):
+    """Regression #399: review_metrics ran its jobs SELECT and costs SELECT
+    as two autocommit statements, so a concurrent enqueue for a new repo
+    committing between them produced per-repo costs that don't sum to
+    cost_usd_total. Both SELECTs (and the dashboard readers) now run in
+    one read transaction so WAL serves a single snapshot."""
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    seed = _enqueue(store, delivery_id="seed-delivery", number=1)
+    store.set_review_budget(seed.job_id, "10.00")
+    assert store.reserve_attempt(seed.job_id, "att", "1.00") is True
+    store.settle_attempt(seed.job_id, "att", "1.00", details={})
+
+    writer = DeliveryStore(path)
+    fired = {"n": 0}
+
+    def concurrent_enqueue():
+        fired["n"] += 1
+        job = writer.enqueue_review(
+            delivery_id="new-delivery",
+            payload_sha256="e" * 64,
+            repo="new/repo",
+            number=2,
+            head_sha="e" * 40,
+            installation_id=3,
+            prompt_version=PROMPT_VERSION,
+        )
+        writer.set_review_budget(job.job_id, "10.00")
+        writer.reserve_attempt(job.job_id, "att", "2.50")
+        writer.settle_attempt(job.job_id, "att", "2.50", details={})
+
+    class InterleavingConn:
+        def __init__(self, real):
+            self._real = real
+            self._done = False
+
+        def execute(self, sql, params=()):
+            cur = self._real.execute(sql, params)
+            if not self._done and "LEFT JOIN review_results" in sql:
+                self._done = True
+                concurrent_enqueue()
+            return cur
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+    real_connect = DeliveryStore._connect
+
+    def connect_with_interleave(self):
+        return InterleavingConn(real_connect(self))
+
+    monkeypatch.setattr(DeliveryStore, "_connect", connect_with_interleave)
+    metrics = store.review_metrics()
+    monkeypatch.setattr(DeliveryStore, "_connect", real_connect)
+
+    assert fired["n"] == 1  # the concurrent enqueue really happened mid-read
+    total = Decimal(metrics["cost_usd_total"])
+    per_repo = sum(Decimal(r["cost_usd"]) for r in metrics["repos"])
+    # The two snapshots agree: both the old state (total 1.00, new/repo
+    # absent) or both the new state (total 3.50, new/repo present).
+    assert per_repo == total
+    assert metrics["total_jobs"] == sum(r["jobs"] for r in metrics["repos"])
+    if total == Decimal("1.00"):
+        assert all(r["repo"] != "new/repo" for r in metrics["repos"])
+        assert all(d["jobs"] > 0 for d in metrics["daily"])
+    else:
+        assert total == Decimal("3.50")
+        assert any(r["repo"] == "new/repo" for r in metrics["repos"])
 
 
 def test_enqueue_normalizes_repo_and_head_sha_case_736(tmp_path):
