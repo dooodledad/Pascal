@@ -7115,6 +7115,58 @@ def test_worker_never_glues_idempotency_marker_to_body(
     assert "\n\n\n<!-- pascal:" not in body  # normalised, not stacked
 
 
+def test_worker_posts_pending_after_attempt1_crash_before_status_2448(
+    tmp_path, monkeypatch
+):
+    """Regression #2448: the #2205 attempt<=1 guard skipped the pending
+    status forever when attempt 1 claimed the job and crashed before
+    posting it. The marker is only recorded on an actual successful
+    pending POST, so attempt 2 publishes it."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    start = time.time()
+    first = store.claim_next(worker_id="first", now=start, lease_seconds=10.0)
+    assert first is not None and first.attempt == 1
+    # Simulated crash before any status POST: lease expires, no finish.
+    github = StatusGitHub()
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+    )
+    result = worker.run_once(worker_id="second", now=start + 20.0)
+    assert result is not None and result["status"] == "posted"
+    pending = ("owner/repo", "a" * 40, 3, "pending", "Pascal review in progress")
+    assert github.statuses.count(pending) == 1
+    # The marker must actually be recorded after the successful POST
+    # (Pascal review): otherwise a further retry would post pending again.
+    assert store.pending_status_posted(first.job_id) is True
+
+    # And a job whose marker is already set stays quiet (third-claim half
+    # of the #2205 guarantee) even on a brand-new claim.
+    store2 = DeliveryStore(tmp_path / "delivery2.sqlite3")
+    job2 = _job(store2)
+    job2_id = job2.job_id if hasattr(job2, "job_id") else job2["id"]
+    store2.record_pending_status_posted(job2_id)
+    github2 = StatusGitHub()
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store2))
+    worker2 = DeliveryWorker(
+        store2,
+        cast(GitHubApp, github2),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+    )
+    result2 = worker2.run_once(worker_id="third", now=time.time())
+    assert result2 is not None and result2["status"] == "posted"
+    assert github2.statuses.count(pending) == 0
+
+
 def test_worker_stores_summary_in_dry_run_result(tmp_path, monkeypatch):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     job = _job(store)
