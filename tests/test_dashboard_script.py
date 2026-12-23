@@ -5,6 +5,7 @@ user sees as text, and that untrusted strings never reach an HTML sink.
 """
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -14,7 +15,11 @@ import pytest
 from delivery.server import DASHBOARD_HTML
 
 NODE = shutil.which("node")
-pytestmark = pytest.mark.skipif(NODE is None, reason="node is not installed")
+# CI installs node, so there a missing node fails these tests instead of
+# hiding them. Elsewhere they are skipped (#1167).
+pytestmark = pytest.mark.skipif(
+    NODE is None and not os.environ.get("CI"), reason="node is not installed"
+)
 
 HARNESS = r"""
 const {ids, script, scenario} = JSON.parse(require('fs').readFileSync(0, 'utf8'));
@@ -117,6 +122,7 @@ def _run(responses, *, storage=None, actions=(), storage_blocked=False):
         "actions": list(actions),
         "storageBlocked": storage_blocked,
     }
+    assert NODE, "node is not installed"
     done = subprocess.run(
         [NODE, "-e", HARNESS],
         capture_output=True,
