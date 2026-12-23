@@ -231,6 +231,7 @@ def test_legacy_retry_honors_retry_after_718(tmp_path, monkeypatch):
 
     class RateLimited(RuntimeError):
         def __init__(self):
+            self.status_code = 429
             self.response = types.SimpleNamespace(headers={"Retry-After": "60"})
 
     calls = {"n": 0}
@@ -420,6 +421,7 @@ def test_legacy_permanent_provider_error_not_retried_176(monkeypatch, status):
 
     fake_openai = types.ModuleType("openai")
     fake_openai.OpenAI = _FakeClient
+    fake_openai.DefaultHttpxClient = lambda **kwargs: object()
     monkeypatch.setitem(sys.modules, "openai", fake_openai)
     routes = (
         Route(
@@ -458,6 +460,7 @@ def test_legacy_transient_provider_error_is_retried_176(monkeypatch, status):
 
     fake_openai = types.ModuleType("openai")
     fake_openai.OpenAI = _FakeClient
+    fake_openai.DefaultHttpxClient = lambda **kwargs: object()
     monkeypatch.setitem(sys.modules, "openai", fake_openai)
     with pytest.raises(_PermanentProviderError, match="try later"):
         client_mod.chat([{"role": "user", "content": "hi"}], _settings(), "v1")
@@ -483,6 +486,7 @@ def test_legacy_timeout_error_is_retried_176(monkeypatch):
 
     fake_openai = types.ModuleType("openai")
     fake_openai.OpenAI = _FakeClient
+    fake_openai.DefaultHttpxClient = lambda **kwargs: object()
     monkeypatch.setitem(sys.modules, "openai", fake_openai)
     with pytest.raises(TimeoutError):
         client_mod.chat([{"role": "user", "content": "hi"}], _settings(), "v1")
@@ -941,6 +945,7 @@ def test_legacy_empty_choices_response_is_not_retried_332(monkeypatch):
             pass
 
     fake_openai.OpenAI = _FakeClient
+    fake_openai.DefaultHttpxClient = lambda **kwargs: object()
     monkeypatch.setitem(sys.modules, "openai", fake_openai)
     monkeypatch.setattr(client_mod.time, "sleep", lambda *a, **k: None)
     monkeypatch.setattr(client_mod, "MAX_ATTEMPTS", 4)
