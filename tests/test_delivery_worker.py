@@ -2271,6 +2271,129 @@ def test_retention_sweep_runs_hourly_when_configured(tmp_path):
     assert len(calls) == 2
 
 
+def test_retention_throttle_persists_across_worker_instances(tmp_path):
+    """Regression #476: the hourly throttle lived in process memory, so
+    a fresh worker (--once cron invocation) swept on every run. The last
+    sweep time must persist in the store and gate new instances."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    conn = sqlite3.connect(store.path)
+    conn.execute("UPDATE review_jobs SET state = 'complete'")
+    conn.commit()
+    conn.close()
+    calls = []
+    counting = _counting_store(store, calls)
+    t0 = time.time()
+
+    first = DeliveryWorker(
+        counting,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        retention_days=30,
+    )
+    first.run_once(worker_id="test", now=t0)
+    assert len(calls) == 1
+    assert store.retention_last_swept() == t0
+
+    # Fresh instance simulates a new --once process inside the interval.
+    second = DeliveryWorker(
+        counting,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        retention_days=30,
+    )
+    second.run_once(worker_id="test", now=t0 + 60)
+    assert len(calls) == 1
+
+    # Another fresh instance after the interval sweeps again.
+    third = DeliveryWorker(
+        counting,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        retention_days=30,
+    )
+    third.run_once(worker_id="test", now=t0 + 3601)
+    assert len(calls) == 2
+
+
+def test_retention_ignores_a_stored_sweep_time_in_the_future(tmp_path):
+    """A clock step or a corrupt row must not hold the sweep back until the
+    clock catches up."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    calls = []
+    t0 = time.time()
+    store.record_retention_sweep(t0 + 30 * 86400)
+    worker = DeliveryWorker(
+        _counting_store(store, calls),
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        retention_days=30,
+    )
+    worker.run_once(worker_id="test", now=t0)
+    assert len(calls) == 1
+    # This process's own sweep still throttles the next one.
+    worker.run_once(worker_id="test", now=t0 + 60)
+    assert len(calls) == 1
+
+
+def test_retention_due_sweep_waits_after_one_by_another_process_476(tmp_path):
+    """A long-lived worker must notice a sweep that a `--once` run did."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    calls = []
+    t0 = time.time()
+    worker = DeliveryWorker(
+        _counting_store(store, calls),
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        retention_days=30,
+    )
+    worker.run_once(worker_id="test", now=t0, monotonic_now=0.0)
+    store.record_retention_sweep(t0 + 1800)
+    # Its own deadline is due, but the other sweep was only 1800s ago.
+    worker.run_once(worker_id="test", now=t0 + 3600, monotonic_now=3600.0)
+    assert len(calls) == 1
+    worker.run_once(worker_id="test", now=t0 + 5400, monotonic_now=5400.0)
+    assert len(calls) == 2
+
+
+def test_retention_failed_sweep_does_not_advance_persisted_timestamp(
+    tmp_path, monkeypatch
+):
+    """#476 review guard: a failed prune must leave the stored timestamp
+    untouched so the next process retries instead of waiting an hour."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    conn = sqlite3.connect(store.path)
+    conn.execute("UPDATE review_jobs SET state = 'complete'")
+    conn.commit()
+    conn.close()
+
+    def boom(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(store, "prune_retention", boom)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        retention_days=30,
+    )
+    worker.run_once(worker_id="test", now=1_700_000_000.0)
+    assert store.retention_last_swept() is None
+
+
 def test_retention_sweep_disabled_by_default(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     _job(store)

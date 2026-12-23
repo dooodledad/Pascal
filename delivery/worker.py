@@ -1073,6 +1073,7 @@ class DeliveryWorker:
         self.bot_login = f"{slug}[bot]" if slug else None
         self._next_retention_at: float | None = None
         self._retention_failures = 0
+        self._saved_sweep_at: float | None = None
         # Takeovers a tick left undelivered for a later one (#2101/#2329).
         # A list (not a single slot) so one failed enqueue cannot strand
         # another head's mark.
@@ -1595,6 +1596,20 @@ class DeliveryWorker:
         if self.retention_days is None:
             return
         mono = time.monotonic() if monotonic_now is None else monotonic_now
+        if self._next_retention_at is None or mono >= self._next_retention_at:
+            # #476: before any sweep, look for a newer one by another process
+            # (`worker --once` from cron) and wait an interval from that one.
+            # Polls before the deadline never sweep, so they need no read.
+            try:
+                last = self.store.retention_last_swept()
+            except Exception as exc:  # noqa: BLE001 — sweep must not block the drain
+                logger.warning("ledger retention throttle check failed: %s", exc)
+                last = None
+            # Ignore a time ahead of the clock (a clock step, a corrupt row): it
+            # would hold the sweep back until the clock catches up. Ignore this
+            # process's own sweep too: the monotonic clock times that (#488).
+            if last is not None and last <= now and last != self._saved_sweep_at:
+                self._next_retention_at = mono + _RETENTION_INTERVAL_S - (now - last)
         if self._next_retention_at is not None and mono < self._next_retention_at:
             return
         try:
@@ -1614,6 +1629,11 @@ class DeliveryWorker:
             return
         self._retention_failures = 0
         self._next_retention_at = mono + _RETENTION_INTERVAL_S
+        try:
+            self.store.record_retention_sweep(now)
+            self._saved_sweep_at = now
+        except Exception as exc:  # noqa: BLE001 — sweep must not block the drain
+            logger.warning("ledger retention sweep timestamp write failed: %s", exc)
         if (
             pruned["webhook_deliveries"]
             or pruned["pascal_commands"]
