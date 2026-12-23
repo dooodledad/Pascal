@@ -891,6 +891,10 @@ def _begin_write(
             attempt += 1
 
 
+class StoreOpenError(ValueError):
+    """The delivery ledger could not be opened or initialised (#1514)."""
+
+
 def _set_wal_mode(conn: sqlite3.Connection, *, timeout_s: float = 10.0) -> None:
     deadline = time.monotonic() + timeout_s
     while True:
@@ -1329,6 +1333,20 @@ class DeliveryStore:
     def __init__(
         self, path: str | Path = "data/delivery.sqlite3", *, read_only: bool = False
     ):
+        # #1514: corrupt/unopenable ledgers raise a named ValueError at
+        # construction rather than leaking raw sqlite3 errors into the
+        # worker/server startup traceback; both mains map it to a clean
+        # SystemExit mirroring their config handling.
+        try:
+            self._initialize(path, read_only=read_only)
+        except sqlite3.Error as exc:
+            raise StoreOpenError(
+                f"cannot open delivery store {Path(path).expanduser()}: {exc}"
+            ) from exc
+
+    def _initialize(
+        self, path: str | Path = "data/delivery.sqlite3", *, read_only: bool = False
+    ):
         # #552: a blank path must be rejected before Path() normalizes it
         # ("" -> "." which dies as a raw sqlite OperationalError, "   "
         # silently creates a space-named ledger in the cwd).
@@ -1352,6 +1370,10 @@ class DeliveryStore:
         if read_only:
             if not self.path.is_file():
                 raise FileNotFoundError(f"read-only store does not exist: {self.path}")
+            # #1514: probe readability now instead of deferring the raw
+            # DatabaseError to the first query on a corrupt file.
+            with closing(self._connect()) as conn:
+                conn.execute("PRAGMA schema_version").fetchone()
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         # Migration: legacy narrower CHECK constraints (#1637).
