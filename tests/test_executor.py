@@ -266,6 +266,41 @@ def test_run_check_forces_readers_off_pipes_held_by_escaped_descendant(tmp_path)
                 pass
 
 
+def test_run_check_close_is_bounded_by_escapee_1469(tmp_path):
+    """Regression #1469: a silently-held pipe made stream.close() block
+    in the reader's buffer lock for the escaped descendant's lifetime,
+    so run_check was unbounded despite the join ladder. A long-lived
+    (60s) escapee must not hold run_check past its ladder."""
+    import subprocess
+    import time
+
+    marker = tmp_path / "escapee.pid"
+    script = (
+        "import subprocess, sys\n"
+        f"subprocess.Popen([sys.executable, '-c', "
+        f"\"import os, time; open({str(marker)!r}, 'w').write(str(os.getpid())); time.sleep(60)\"], "
+        "start_new_session=True)\n"
+        "print('child-done', flush=True)\n"
+    )
+    started = time.time()
+    result = run_check([sys.executable, "-c", script], workspace=tmp_path, timeout_s=20)
+    elapsed = time.time() - started
+    try:
+        assert result.returncode == 0
+        assert result.capture_incomplete is True
+        assert marker.exists()
+        # 5s first join + ~0.1s stop poll + close/re-join; nowhere near
+        # the 60s escapee (pre-fix this blocked the full 60s).
+        assert elapsed < 15, f"run_check took {elapsed:.1f}s (unbounded close)"
+    finally:
+        if marker.exists():
+            try:
+                pid = int(marker.read_text().strip())
+                subprocess.run(["kill", "-9", str(pid)], capture_output=True)
+            except (OSError, ValueError):
+                pass
+
+
 def test_run_check_stdin_is_devnull(tmp_path):
     """A stdin-reading check gets EOF immediately, not the worker's stdin."""
     result = run_check(
@@ -300,25 +335,29 @@ def test_drain_stream_evicts_chunks_in_flight_779():
     [-MAX_OUTPUT_CHARS:] slice alone would hide an unbounded buffer.
     Mutation-verified: deleting the while-eviction loop raises the
     tracemalloc peak from a few KB to ~20 MB."""
+    import os
+    import threading
     import tracemalloc
 
     from engine import executor as executor_mod
 
-    class _Chatty:
-        def __init__(self, count):
-            self.count = count
-            self.i = 0
+    # The reader polls a real descriptor, so feed it through a pipe.
+    read_fd, write_fd = os.pipe()
+    chunk = b"abcdefgh" * 512
 
-        def read(self, n):
-            if self.i >= self.count:
-                return ""
-            self.i += 1
-            return "abcdefgh" * 512  # 4096 chars per read, ~20 MB total
+    def _feed():
+        with open(write_fd, "wb", buffering=0) as pipe:
+            for _ in range(5120):  # ~20 MB total
+                pipe.write(chunk)
 
+    feeder = threading.Thread(target=_feed, daemon=True)
     sink: dict = {}
     tracemalloc.start()
     try:
-        executor_mod._drain_stream(_Chatty(5120), sink, "out")
+        with open(read_fd, "rb", buffering=0) as stream:
+            feeder.start()
+            executor_mod._drain_stream(stream, sink, "out")
+            feeder.join(timeout=10)
         _current, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
