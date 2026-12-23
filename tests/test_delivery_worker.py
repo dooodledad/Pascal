@@ -2306,6 +2306,28 @@ def test_retention_throttle_persists_across_worker_instances(tmp_path):
     assert len(calls) == 2
 
 
+def test_retention_ignores_a_stored_sweep_time_in_the_future(tmp_path):
+    """A clock step or a corrupt row must not hold the sweep back until the
+    clock catches up."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    calls = []
+    t0 = time.time()
+    store.record_retention_sweep(t0 + 30 * 86400)
+    worker = DeliveryWorker(
+        _counting_store(store, calls),
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        retention_days=30,
+    )
+    worker.run_once(worker_id="test", now=t0)
+    assert len(calls) == 1
+    # This process's own sweep still throttles the next one.
+    worker.run_once(worker_id="test", now=t0 + 60)
+    assert len(calls) == 1
+
+
 def test_retention_failed_sweep_does_not_advance_persisted_timestamp(
     tmp_path, monkeypatch
 ):
