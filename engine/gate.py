@@ -63,7 +63,11 @@ def _combined_skip_matcher(globs: tuple[str, ...]) -> re.Pattern[str]:
     normcased at compile time and the path at match time so fnmatch's
     OS-case folding is preserved (same approach as Rule._matcher, #749).
     """
-    normcased = [os.path.normcase(g) for g in globs]
+    # Zero-directory variant for globstar (#651): `**/*.py` means "any depth
+    # including the repo root", but fnmatch requires the `/`, so also match
+    # the pattern with `**/` collapsed.
+    expanded = list(globs) + [g.replace("**/", "") for g in globs if "**/" in g]
+    normcased = [os.path.normcase(g) for g in expanded]
     combined = (
         "(?:"
         + "|".join(fnmatch.translate(g).removesuffix("\\Z") for g in normcased)

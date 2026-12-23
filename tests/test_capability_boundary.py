@@ -344,14 +344,15 @@ _PINNED_SUBPROCESS_REFS: dict[str, dict[str, int]] = {
     # Popen: 2 references — the run_check call plus the
     # `proc: subprocess.Popen` type annotation on _kill_group (#726).
     "engine/executor.py": {"Popen": 2},
-    # run: exactly 2 references — the runner=subprocess.run defaults in
-    # fetch_diff and _repo_root (the #693 git rev-parse --show-toplevel
-    # probe). Real run CALLS stay pinned by this count: any added third
-    # reference fails.
+    # run: exactly 3 references — the runner=subprocess.run defaults in
+    # fetch_diff, _repo_root (the #693 git rev-parse --show-toplevel
+    # probe) and untracked_files (#559's git ls-files probe, fixed argv,
+    # timeout + DEVNULL stdin). Real run CALLS stay pinned by this count:
+    # any added fourth reference fails.
     # Popen: 3 references — the streaming git diff call (#225), the
     # _run_check_command call, plus the `proc: subprocess.Popen` type
     # annotation on _kill_group.
-    "scripts/review.py": {"run": 2, "Popen": 3},
+    "scripts/review.py": {"run": 3, "Popen": 3},
 }
 
 
@@ -687,6 +688,32 @@ def test_model_capability_fields_are_inert():
     assert not hasattr(comment, "create_pr") and not hasattr(comment, "dispatch")
 
 
+def test_contributor_pr_template_and_codeowners_cover_boundary_1323():
+    """Regression #1323: the CONTRIBUTING protocol lived only in prose
+    and nothing routed capability-boundary PRs to extra scrutiny. The
+    PR template must carry the tests/lint/review and capability-boundary
+    checkboxes, and CODEOWNERS must name the boundary surfaces."""
+    github = ROOT / ".github"
+    template = (github / "PULL_REQUEST_TEMPLATE.md").read_text(encoding="utf-8")
+    assert "unset PYTHONPATH" in template
+    assert "ruff check ." in template
+    assert "/review" in template
+    assert "Capability boundary" in template
+    assert "untrusted-data" in template
+    assert ".pascal/review.toml" in template
+    assert template.count("- [ ]") >= 6
+    codeowners = (github / "CODEOWNERS").read_text(encoding="utf-8")
+    for path in (
+        "/engine/prompt.py",
+        "/engine/executor.py",
+        "/engine/config.py",
+        "/delivery/github.py",
+        "/delivery/gitlab.py",
+    ):
+        assert path in codeowners
+        assert "@dooodledad" in codeowners
+
+
 def test_model_capability_fields_do_not_vary_output():
     """The same finding with and without capability fields produces
     the identical Comment — there is no dispatch branch to abuse."""
@@ -750,6 +777,20 @@ def test_every_system_prompt_carries_untrusted_banner():
         if BANNER not in text.lower():
             missing.append(f"EXPERT_SYSTEMS[{category!r}]")
     assert not missing, f"system prompts missing the {BANNER!r} banner: {missing}"
+
+
+def test_dockerfile_clears_apt_archive_cache_1325():
+    """Regression #1325: the Dockerfile deleted /var/lib/apt/lists/*
+    but left downloaded .deb archives in /var/cache/apt/archives, so
+    they shipped in the image layer. The apt layer must clear both."""
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    assert "/var/cache/apt/archives" in dockerfile
+    apt_run = (
+        dockerfile.split("RUN apt-get update", 1)[1]
+        .split("\nRUN ", 1)[0]
+        .split("\n\n", 1)[0]
+    )
+    assert "rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*" in apt_run
 
 
 def test_verify_prompt_carries_untrusted_banner():

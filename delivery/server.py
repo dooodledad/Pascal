@@ -267,6 +267,21 @@ def _env_port() -> int:
     return port
 
 
+def effective_webhook_host(default: str = "127.0.0.1") -> str:
+    """The bind host the server will listen on, including .env (#526).
+
+    Reads .env through the same loader as main() so the entrypoint can
+    apply its container default (0.0.0.0) only when neither the process
+    environment nor .env sets GITHUB_WEBHOOK_HOST: an explicit loopback
+    host in .env (a co-located reverse proxy) must not be overridden by
+    the entrypoint's export, because the loader's real-env precedence
+    would then pin 0.0.0.0 for the whole run.
+    """
+    load_dotenv()
+    host = (os.environ.get("GITHUB_WEBHOOK_HOST") or "").strip()
+    return host or default
+
+
 def effective_webhook_port() -> int:
     """The port the server will listen on, including .env (#415).
 
@@ -596,6 +611,8 @@ tr:hover td{background:rgba(34,211,238,.05)}
 
 .backup{display:flex;flex-wrap:wrap;align-items:end;gap:10px;margin:16px 0 0}
 #backup-result{font-size:14px;color:var(--muted);padding-bottom:10px}
+.empty{color:var(--muted);margin:0}
+.btn:disabled{opacity:.5;cursor:not-allowed}
 
 .job{background:var(--panel);border:1px solid var(--line);border-left:3px solid var(--line2);border-radius:10px;margin:0 0 10px}
 .job.is-queued{border-left-color:var(--accent)}
@@ -638,7 +655,7 @@ tr:hover td{background:rgba(34,211,238,.05)}
   <div id="routes"></div>
   <p class="backup"><label>Backup model
   <select id="backup-model"></select></label>
-  <button id="save-backup" class="btn" type="button">Save backup model</button>
+  <button id="save-backup" class="btn" type="button" disabled>Save backup model</button>
   <span id="backup-result"></span></p>
 </section>
 <section>
@@ -686,6 +703,11 @@ tr:hover td{background:rgba(34,211,238,.05)}
         });
       });
   }
+  function emptyNote(text) {
+    var note = el('p', text);
+    note.className = 'empty';
+    return note;
+  }
   function renderTable(rows, columns) {
     var table = el('table');
     var head = el('tr');
@@ -708,7 +730,11 @@ tr:hover td{background:rgba(34,211,238,.05)}
       if (seq !== loadSeq) return null;
       var counts = document.getElementById('counts');
       counts.textContent = '';
-      Object.keys(status.jobs).sort().forEach(function (state) {
+      var jobStates = Object.keys(status.jobs).sort();
+      if (jobStates.length === 0) {
+        counts.appendChild(emptyNote('No jobs yet'));
+      }
+      jobStates.forEach(function (state) {
         var pill = el('span', state + ': ' + status.jobs[state]);
         pill.className = 'count is-' + state;
         counts.appendChild(pill);
@@ -726,21 +752,32 @@ tr:hover td{background:rgba(34,211,238,.05)}
       workerPanel.className = 'worker ' + (status.worker_alive ? 'is-alive' : 'is-dead');
       var routes = document.getElementById('routes');
       routes.textContent = '';
-      routes.appendChild(renderTable(status.routes, ['provider', 'base_url', 'models']));
+      if (status.routes.length === 0) {
+        routes.appendChild(emptyNote(
+          'No model route configured — set a provider API key.'));
+      } else {
+        routes.appendChild(renderTable(status.routes, ['provider', 'base_url', 'models']));
+      }
       var select = document.getElementById('backup-model');
       select.textContent = '';
+      var hasModels = false;
       status.routes.forEach(function (route) {
         route.models.forEach(function (model) {
           var option = el('option', model);
           option.value = model;
           select.appendChild(option);
+          hasModels = true;
         });
       });
+      document.getElementById('save-backup').disabled = !hasModels;
       return api('/api/history?limit=20');
     }).then(function (data) {
       if (!data || seq !== loadSeq) return;
       var history = document.getElementById('history');
       history.textContent = '';
+      if (data.jobs.length === 0) {
+        history.appendChild(emptyNote('No jobs yet'));
+      }
       data.jobs.forEach(function (job) {
         var details = el('details');
         details.className = 'job is-' + job.state;
@@ -776,6 +813,11 @@ tr:hover td{background:rgba(34,211,238,.05)}
     var seq = ++saveSeq;
     var button = document.getElementById('save-backup');
     var model = document.getElementById('backup-model').value;
+    if (!model) {
+      document.getElementById('backup-result').textContent =
+        'Model routes unavailable — configure a provider key first.';
+      return;
+    }
     button.disabled = true;
     var finished = false;
     var fallback = setTimeout(function () {
@@ -806,7 +848,10 @@ tr:hover td{background:rgba(34,211,238,.05)}
         finish();
         return;
       }
-      document.getElementById('backup-result').textContent = 'Failed: ' + err.message;
+      var message = err.message === 'settings_unavailable'
+        ? 'Model routes unavailable — configure a provider key first.'
+        : 'Failed: ' + err.message;
+      document.getElementById('backup-result').textContent = message;
       finish();
     });
   });
@@ -816,6 +861,15 @@ tr:hover td{background:rgba(34,211,238,.05)}
 </body>
 </html>
 """
+
+
+def _access_log_level(code: object) -> int:
+    """Severity for an HTTP access-log line: 4xx/5xx are WARNING (#752)."""
+    try:
+        status = int(code)
+    except (TypeError, ValueError):
+        return logging.INFO
+    return logging.WARNING if status >= 400 else logging.INFO
 
 
 def _sanitize_log_text(value: object) -> str:
@@ -1434,7 +1488,10 @@ def create_server(
             # #753: keep the request line; the old log_message kept only
             # args[1] (the status), making every entry identical.
             # Request bodies, signatures, and credentials are never logged.
-            logger.info(
+            # #752: 4xx/5xx (401 auth failures, 404 path probes) log at
+            # WARNING so they separate from routine intake by level.
+            logger.log(
+                _access_log_level(code),
                 "webhook %s %s",
                 _sanitize_log_text(getattr(self, "requestline", "-")),
                 code,
@@ -1443,12 +1500,13 @@ def create_server(
         def log_error(self, format, *args) -> None:
             # send_error routes here with (code, message) args; log the
             # formatted message with its real status instead of letting
-            # reason text land in a status slot (#753).
+            # reason text land in a status slot (#753). This is always an
+            # error path, so log at WARNING (#752).
             try:
                 text = format % args
             except Exception:
                 text = format
-            logger.info(
+            logger.warning(
                 "webhook %s %s",
                 _sanitize_log_text(getattr(self, "requestline", "-")),
                 _sanitize_log_text(text),
