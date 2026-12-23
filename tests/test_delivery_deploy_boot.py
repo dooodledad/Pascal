@@ -181,6 +181,30 @@ def test_dockerfile_app_root_dir_is_pascal_writable_419():
     )
 
 
+def test_dockerfile_pin_comment_and_ci_cover_shipped_python_version():
+    """Regression #741: the Dockerfile pin comment still named 3.12-slim
+    after dependabot bumped FROM to a newer tag, and CI only exercised 3.12
+    while the image shipped another interpreter. The comment must name the
+    FROM tag's version and CI must have a job running lint + tests on it."""
+    import re
+
+    dockerfile = (REPO_ROOT / "Dockerfile").read_text()
+    m = re.search(r"^FROM python:([0-9.]+)-slim@sha256:", dockerfile, re.M)
+    assert m, "Dockerfile FROM python:<version>-slim@sha256: not found"
+    shipped = m.group(1)
+    assert f"verified Python {shipped}." in dockerfile
+    ci = (REPO_ROOT / ".github/workflows/ci.yml").read_text()
+    jobs = re.split(r"\n  (?=[a-z][a-z0-9-]*:\n)", ci)
+    wanted = (
+        f'python-version: "{shipped}"',
+        "python -m pytest -q",
+        "ruff check .",
+    )
+    assert any(all(text in job for text in wanted) for job in jobs), (
+        f"no CI job runs lint + tests on shipped Python {shipped}"
+    )
+
+
 def test_runtime_requirements_are_exact_pinned_203():
     """Regression #203: runtime deps were range-pinned (>=/,<), so a
     Docker rebuild could resolve a brand-new upstream release with no
@@ -200,6 +224,33 @@ def test_runtime_requirements_are_exact_pinned_203():
             operator in name + version
             for operator in ("<", ">", "~", "!", "*", ",", " ")
         ), f"runtime dep not exact-pinned: {line!r}"
+
+
+def test_dev_requirements_are_exact_pinned():
+    """Regression #766: requirements-dev.txt floated pytest (>=) and httpx2
+    (>=,<3) while ruff was exact-pinned, so every CI run resolved fresh and
+    could break main with no repo change. Pytest, ruff and httpx2 must be
+    exact-pinned with `==`; dependabot-pip proposes bumps."""
+    import re
+
+    lines = [
+        line.strip()
+        for line in (REPO_ROOT / "requirements-dev.txt").read_text().splitlines()
+        if line.strip() and not line.strip().startswith(("#", "-"))
+    ]
+    pins: dict[str, str] = {}
+    for line in lines:
+        m = re.match(r"^([A-Za-z0-9_.-]+)(.*)$", line)
+        assert m, f"unparsable requirements line: {line!r}"
+        name = m.group(1).lower()
+        assert name not in pins, f"{name} is listed twice"
+        pins[name] = m.group(2).strip()
+    for name in ("pytest", "ruff", "httpx2"):
+        assert name in pins, name
+        assert re.fullmatch(r"==[0-9][A-Za-z0-9.+-]*", pins[name]), (
+            name,
+            pins[name],
+        )
 
 
 def _dockerignore_ignored(path: str, patterns: list[str]) -> bool:
@@ -260,12 +311,12 @@ def test_dockerignore_excludes_nested_secrets_and_sqlite_sidecars():
     for path in ignored:
         assert _dockerignore_ignored(path, patterns), path
     # Source files that ship must stay in-context.
-<<<<<<< ours
     for path in (
         "engine/config.py",
         "delivery/server.py",
         "scripts/review.py",
         "index.html",
+        "delivery/dashboard.html",
     ):
         assert not _dockerignore_ignored(path, patterns), path
 
@@ -291,11 +342,38 @@ def test_dockerignore_excludes_nested_pycache_and_egg_info():
     for path in ignored:
         assert _dockerignore_ignored(path, patterns), path
     for path in ("engine/config.py", "delivery/server.py", "scripts/review.py"):
-=======
-    for path in ("engine/config.py", "delivery/server.py", "scripts/review.py", "index.html",
-                 "delivery/dashboard.html"):
->>>>>>> theirs
         assert not _dockerignore_ignored(path, patterns), path
+
+
+def test_docker_deploy_supports_0600_host_private_key_416():
+    """Regression #416: the documented docker run bind-mounts a chmod 600
+    host key, which the image's default uid 10001 cannot read. The README
+    recipe must run as the host uid (--user) with a host-owned data dir,
+    and the CI smoke must use a 0600 runner-owned key so the mismatch is
+    caught."""
+    readme = (REPO_ROOT / "README.md").read_text()
+    docker_block = readme.split("### 6. Deploy with Docker", 1)[1].split(
+        "## GitHub App Setup", 1
+    )[0]
+    assert '--user "$(id -u):$(id -g)"' in docker_block
+    assert 'mkdir -p "$HOME/.config/pascal/data"' in docker_block
+    assert '-v "$HOME/.config/pascal/data:/app/data"' in docker_block
+    assert (
+        '-v "$HOME/.config/pascal/private-key.pem:/app/private-key.pem:ro"'
+        in docker_block
+    )
+    assert "chmod 600" in docker_block
+    assert "chmod 644" in docker_block  # explicitly warned against
+    assert "pascal-data:/app/data" not in docker_block
+    ci = (REPO_ROOT / ".github/workflows/ci.yml").read_text()
+    docker_job = ci.split("  docker:", 1)[1].split("  test:", 1)[0]
+    assert 'chmod 600 "$RUNNER_TEMP/gh-key.pem"' in docker_job
+    assert '--user "$(id -u):$(id -g)"' in docker_job
+    assert '-v "$RUNNER_TEMP/pascal-data:/app/data"' in docker_job
+    assert 'mkdir -p "$RUNNER_TEMP/pascal-data"' in docker_job
+    # The default user is read from the image that this job builds.
+    assert "docker build -t pascal-delivery:test ." in docker_job
+    assert "'{{.Config.User}}' pascal-delivery:test)" in docker_job
 
 
 def test_both_loopback_curls_bypass_proxy():

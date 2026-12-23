@@ -2,17 +2,18 @@
 
 from __future__ import annotations
 
-import base64
 import copy
 import http.client
 import json
 import logging
+import math
 import re
 import stat
 import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote, urlencode
@@ -29,6 +30,14 @@ from engine.providers import (  # noqa: F401
     decode_content_encoding,
 )
 
+from .adapter_common import (
+    SHA_RE,
+    decode_file_content,
+    plain_names,
+    validate_content_path,
+    validate_number,
+    validate_ref,
+)
 from .platform import PageBoundExceeded
 
 GITHUB_API = "https://api.github.com"
@@ -57,9 +66,6 @@ def _cached_token_valid(cached, now: float, monotonic_now: float) -> bool:
 
 _JWT_TTL_S = 540
 _MAX_PAGES = 30
-# Max bytes of one file's contents fetched for review source context; the
-# prompt truncates context lines anyway, this bounds the GitHub fetch.
-MAX_CONTENT_BYTES = 65536
 # Git-LFS pointer stubs start with this invariant header; the blob is a
 # pointer, not the file's content (#459). Both adapters treat it as unusable.
 LFS_POINTER_HEADER = "version https://git-lfs.github.com/spec/v1"
@@ -80,9 +86,27 @@ def _is_lfs_pointer(text: str) -> bool:
 # response. The token fetch uses the same cap (its body is a few
 # hundred bytes; the cap is a transport bound, not a size estimate).
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+# #1414: a GitHub search qualifier that sets the search scope (`repo:`,
+# `-user:`, quoted forms) is dropped from caller-supplied search terms, so
+# the validated repo: qualifier appended by search_code is the only one.
+# Narrowing qualifiers (`path:`, `language:`) and plain code containing a
+# colon are kept. Not anchored to the token start, so `(repo:evil/x)` and
+# `repo:evil/x,` cannot slip through (Pascal review).
+_SEARCH_QUALIFIER_RE = re.compile(
+    r"""(?<![A-Za-z0-9_])(?:repo|user|org|enterprise|is)["']?:""", re.IGNORECASE
+)
 # #1499: real RSA/EC private-key PEMs are ~1-3 KiB; cap the startup read
 # so an accidentally huge/wrong file is refused cleanly, never buffered.
 MAX_PRIVATE_KEY_BYTES = 64 * 1024
+
+# Installation-token permission sets (#198). The base token covers the
+# review path only; commit statuses and linked-issue reads need their
+# own permission and a GitHub App without that permission 422s the
+# whole mint, so those operations ask for a scoped token and fall back
+# to the base token on 422.
+_BASE_TOKEN_PERMISSIONS = {"contents": "read", "pull_requests": "write"}
+_STATUS_TOKEN_PERMISSIONS = {**_BASE_TOKEN_PERMISSIONS, "statuses": "write"}
+_ISSUE_TOKEN_PERMISSIONS = {**_BASE_TOKEN_PERMISSIONS, "issues": "read"}
 
 
 def _read_bounded(
@@ -204,8 +228,15 @@ class GitHubApp:
             or int(app_id) <= 0
         ):
             raise ValueError("GitHub App ID must be a positive decimal string")
-        if not isinstance(timeout_s, (int, float)) or timeout_s <= 0:
-            raise ValueError("timeout_s must be positive")
+        if (
+            isinstance(timeout_s, bool)
+            or not isinstance(timeout_s, (int, float))
+            or not math.isfinite(timeout_s)
+            or timeout_s <= 0
+        ):
+            # #252: NaN slipped past <= 0, inf meant no timeout, and bool
+            # is an int — reject all three with the constructor error.
+            raise ValueError("timeout_s must be a finite positive number")
         # expanduser (#583): the README suggests saving the key under
         # ~/.config/... — a leading ~/ must resolve, not crash startup.
         key_path = Path(private_key_path).expanduser()
@@ -264,6 +295,13 @@ class GitHubApp:
         self._timeout_s = float(timeout_s)
         self._opener = urllib.request.build_opener(_NoRedirectHandler())
         self._tokens: dict[int, tuple[str, float]] = {}
+        # Per-operation scoped tokens (#198), keyed by
+        # (installation_id, scope name) with their own per-key locks.
+        self._scoped_tokens: dict[tuple[int, str], tuple[str, float]] = {}
+        self._scoped_locks: dict[tuple[int, str], threading.Lock] = {}
+        # Callers holding or waiting for each scoped lock; only idle locks
+        # may be evicted.
+        self._scoped_lock_refs: dict[tuple[int, str], int] = {}
         self._lock = threading.Lock()
         # Per-installation fetch locks (#59): refreshing one
         # installation's token must never stall another's API calls
@@ -348,6 +386,9 @@ class GitHubApp:
                 # recheck so a token that has entered its final skew window
                 # during the wait is not handed out.
                 now = time.time()
+                # The monotonic clock too: after a backward wall step during the
+                # wait it is the only one that shows the expiry (#492).
+                monotonic_now = time.monotonic()
                 waited = False
                 with self._lock:
                     cached = self._tokens.get(installation_id)
@@ -389,17 +430,16 @@ class GitHubApp:
                 else:
                     self._token_lock_refs.pop(installation_id, None)
 
-    def _fetch_installation_token(self, installation_id: int, now: float) -> str:
+    def _mint_installation_token(
+        self, installation_id: int, permissions: dict[str, str]
+    ) -> tuple[str, float]:
+        """Mint one installation token with the given permissions.
+
+        The caller decides how to cache the returned (token, expiry).
+        """
         request = urllib.request.Request(
             f"{GITHUB_API}/app/installations/{installation_id}/access_tokens",
-            data=json.dumps(
-                {
-                    "permissions": {
-                        "contents": "read",
-                        "pull_requests": "write",
-                    }
-                }
-            ).encode("utf-8"),
+            data=json.dumps({"permissions": dict(permissions)}).encode("utf-8"),
             method="POST",
             headers={
                 "Accept": "application/vnd.github+json",
@@ -437,6 +477,12 @@ class GitHubApp:
             expiry = expiry_dt.timestamp()
         except (ValueError, OverflowError) as exc:
             raise ValueError("GitHub returned an invalid token expiry") from exc
+        return token, expiry
+
+    def _fetch_installation_token(self, installation_id: int, now: float) -> str:
+        token, expiry = self._mint_installation_token(
+            installation_id, _BASE_TOKEN_PERMISSIONS
+        )
         # #797: refresh the clock after the HTTP fetch so a slow fetch
         # cannot cache a token that is already inside the skew window.
         now = time.time()
@@ -477,6 +523,103 @@ class GitHubApp:
                     self._tokens[installation_id] = (token, expiry, monotonic_deadline)
         return token
 
+    def _evict_idle_scoped_lock_locked(self) -> None:
+        """Drop the oldest idle scoped-token lock and its token (#198).
+
+        Caller holds ``self._lock``. Same rule as
+        ``_evict_idle_token_lock_locked``: a lock with holders or waiters
+        stays, even if the registry then briefly exceeds the cap.
+        """
+        for candidate in list(self._scoped_locks):
+            if self._scoped_lock_refs.get(candidate, 0) == 0:
+                del self._scoped_locks[candidate]
+                self._scoped_tokens.pop(candidate, None)
+                return
+
+    def _scoped_installation_token(
+        self, installation_id: int, scope: str, permissions: dict[str, str]
+    ) -> str:
+        """Token with extra operation permissions, cached per scope (#198).
+
+        A GitHub App that was not granted the extra permission rejects
+        the whole mint with 422 ("permissions are too large"); fall back
+        to the base token (so the operation degrades exactly as before
+        instead of failing every call) and cache that fallback until the
+        base token expires.
+        """
+        if (
+            isinstance(installation_id, bool)
+            or not isinstance(installation_id, int)
+            or installation_id <= 0
+        ):
+            raise ValueError("installation_id must be a positive integer")
+        key = (installation_id, scope)
+        with self._lock:
+            cached = self._scoped_tokens.get(key)
+            if _cached_token_valid(cached, time.time(), time.monotonic()):
+                return cached[0]
+            scope_lock = self._scoped_locks.get(key)
+            if scope_lock is None:
+                if len(self._scoped_locks) >= _MAX_TOKEN_LOCKS:
+                    self._evict_idle_scoped_lock_locked()
+                scope_lock = threading.Lock()
+                self._scoped_locks[key] = scope_lock
+            self._scoped_lock_refs[key] = self._scoped_lock_refs.get(key, 0) + 1
+        try:
+            with scope_lock:
+                with self._lock:
+                    cached = self._scoped_tokens.get(key)
+                    if _cached_token_valid(cached, time.time(), time.monotonic()):
+                        return cached[0]
+                try:
+                    token, expiry = self._mint_installation_token(
+                        installation_id, permissions
+                    )
+                except urllib.error.HTTPError as exc:
+                    if exc.code != 422:
+                        raise
+                    # Not granted: use the base token. installation_token caches it
+                    # unless it is already about to expire, and then this must
+                    # not cache it either.
+                    token = self.installation_token(installation_id)
+                    with self._lock:
+                        core = self._tokens.get(installation_id)
+                    entry = core if core is not None and core[0] == token else None
+                else:
+                    # Wall clock first, then monotonic, both after the fetch, as the
+                    # base token does (#797).
+                    fetched_at = time.time()
+                    entry = (token, expiry, time.monotonic() + (expiry - fetched_at))
+                with self._lock:
+                    if _cached_token_valid(entry, time.time(), time.monotonic()):
+                        existing = self._scoped_tokens.get(key)
+                        if existing is None or entry[1] > existing[1]:
+                            self._scoped_tokens[key] = entry
+                return token
+        finally:
+            with self._lock:
+                remaining = self._scoped_lock_refs.get(key, 0) - 1
+                if remaining > 0:
+                    self._scoped_lock_refs[key] = remaining
+                else:
+                    self._scoped_lock_refs.pop(key, None)
+
+    def _request_token(self, method: str, path: str, installation_id: int) -> str:
+        """Pick the least-privileged token for this API operation (#198)."""
+        if method == "POST" and re.fullmatch(
+            r"/repos/[^/]+/[^/]+/statuses/[0-9a-fA-F]{40,64}", path
+        ):
+            return self._scoped_installation_token(
+                installation_id, "statuses", _STATUS_TOKEN_PERMISSIONS
+            )
+        if method == "GET" and re.fullmatch(
+            r"/repos/[^/]+/[^/]+/issues/[1-9][0-9]*", path
+        ):
+            return self._scoped_installation_token(
+                installation_id, "issues", _ISSUE_TOKEN_PERMISSIONS
+            )
+        return self.installation_token(installation_id)
+
     @staticmethod
     def _repo_path(repo: str) -> str:
         parts = repo.split("/") if isinstance(repo, str) else []
@@ -507,11 +650,6 @@ class GitHubApp:
             # normalize like a missing one so "" always means unusable.
             "patch": patch if isinstance(patch, str) and patch.strip() else "",
         }
-
-    @staticmethod
-    def _validate_pr_number(number: int) -> None:
-        if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
-            raise ValueError("PR number must be a positive integer")
 
     def _app_api_json(self, path: str):
         """GET an app-level endpoint with the app JWT, not an installation token.
@@ -687,7 +825,7 @@ class GitHubApp:
         payload: dict | None = None,
         accept: str = "application/vnd.github+json",
     ):
-        token = self.installation_token(installation_id)
+        token = self._request_token(method, path, installation_id)
         body = json.dumps(payload).encode("utf-8") if payload is not None else None
         request = urllib.request.Request(
             f"{GITHUB_API}{path}",
@@ -738,7 +876,7 @@ class GitHubApp:
         """The full unified PR diff via the diff media type (#1840):
         GitHub serves patches the files API withheld past its
         per-response diff-size limit here."""
-        self._validate_pr_number(number)
+        validate_number(number)
         return self._api_text(
             "GET",
             f"{self._repo_path(repo)}/pulls/{number}",
@@ -838,7 +976,7 @@ class GitHubApp:
 
     def get_pull_request(self, repo: str, number: int, installation_id: int) -> dict:
         """Fetch current PR metadata, including the current head SHA."""
-        self._validate_pr_number(number)
+        validate_number(number)
         result = self._api_json(
             "GET", f"{self._repo_path(repo)}/pulls/{number}", installation_id
         )
@@ -851,7 +989,7 @@ class GitHubApp:
         repo: str,
         installation_id: int,
         *,
-        on_page=None,
+        on_page: Callable[[], None] | None = None,
     ) -> list[dict]:
         """Fetch every open PR (#1772 reconciliation).
 
@@ -910,7 +1048,7 @@ class GitHubApp:
         confirms "exactly at the bound"; a partial probe page means
         >3000 files and raises instead of overshooting (#1806, #2039).
         """
-        self._validate_pr_number(number)
+        validate_number(number)
         base = f"{self._repo_path(repo)}/pulls/{number}/files"
 
         def fetch(page: int) -> list[dict]:
@@ -1011,12 +1149,9 @@ class GitHubApp:
         Uses the compare endpoint; both SHAs are validated hex refs so
         a stored or crafted value cannot wander the URL path.
         """
-        self._validate_pr_number(number)
+        validate_number(number)
         for sha in (prev_head_sha, head_sha):
-            if not isinstance(sha, str) or not re.fullmatch(
-                r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", sha
-            ):
-                raise ValueError("compare ref must be a 40- or 64-character hex SHA")
+            validate_ref(sha, "compare")
         result = self._api_json(
             "GET",
             f"{self._repo_path(repo)}/compare/{prev_head_sha}...{head_sha}",
@@ -1132,17 +1267,8 @@ class GitHubApp:
         Other transport errors propagate; the caller treats context as
         best-effort.
         """
-        if (
-            not isinstance(path, str)
-            or not path
-            or path.startswith("/")
-            or any(part in (".", "..") for part in path.split("/"))
-        ):
-            raise ValueError("contents path must be repository-relative")
-        if not isinstance(ref, str) or not re.fullmatch(
-            r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", ref
-        ):
-            raise ValueError("contents ref must be a 40- or 64-character hex SHA")
+        validate_content_path(path)
+        validate_ref(ref)
         try:
             result = self._api_json(
                 "GET",
@@ -1157,34 +1283,9 @@ class GitHubApp:
             raise
         if not isinstance(result, dict) or result.get("type") != "file":
             return None
-        size = result.get("size")
-        if (
-            isinstance(size, int)
-            and not isinstance(size, bool)
-            and size > MAX_CONTENT_BYTES
-        ):
-            return None
-        if result.get("encoding") != "base64":
-            return None
-        content = result.get("content")
-        if not isinstance(content, str):
-            return None
-        try:
-            # validate=True (#587): the default silently discards
-            # non-alphabet bytes, turning garbage like "####" into a
-            # phantom empty file. GitHub wraps base64 in newlines, so
-            # strip whitespace first; violations raise -> None.
-            raw = base64.b64decode("".join(content.split()), validate=True)
-        except (ValueError, TypeError):
-            return None
-        if len(raw) > MAX_CONTENT_BYTES or b"\x00" in raw:
-            return None
-        try:
-            text = raw.decode("utf-8")
-        except UnicodeDecodeError:
-            return None
+        text = decode_file_content(result)
         # #459: a Git-LFS pointer stub is not the file's content.
-        if _is_lfs_pointer(text):
+        if text is None or _is_lfs_pointer(text):
             return None
         return text
 
@@ -1199,17 +1300,8 @@ class GitHubApp:
         the listing as best-effort. Entry names are validated to be plain
         file names — never paths — since callers join them under ``path``.
         """
-        if (
-            not isinstance(path, str)
-            or not path
-            or path.startswith("/")
-            or any(part in (".", "..") for part in path.split("/"))
-        ):
-            raise ValueError("contents path must be repository-relative")
-        if not isinstance(ref, str) or not re.fullmatch(
-            r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", ref
-        ):
-            raise ValueError("contents ref must be a 40- or 64-character hex SHA")
+        validate_content_path(path)
+        validate_ref(ref)
         try:
             result = self._api_json(
                 "GET",
@@ -1224,16 +1316,7 @@ class GitHubApp:
             raise
         if not isinstance(result, list):
             return []
-        return [
-            entry["name"]
-            for entry in result
-            if isinstance(entry, dict)
-            and entry.get("type") == "file"
-            and isinstance(entry.get("name"), str)
-            and entry["name"]
-            and "/" not in entry["name"]
-            and entry["name"] not in (".", "..")
-        ]
+        return plain_names(result, "file")
 
     def get_issue(self, repo: str, number: int, installation_id: int) -> dict:
         """Fetch one issue (for linked-issue context, issue #19).
@@ -1241,7 +1324,7 @@ class GitHubApp:
         Transport errors (e.g. 404 for a missing issue) propagate; the
         caller treats linked context as best-effort.
         """
-        self._validate_pr_number(number)
+        validate_number(number)
         result = self._api_json(
             "GET", f"{self._repo_path(repo)}/issues/{number}", installation_id
         )
@@ -1256,6 +1339,14 @@ class GitHubApp:
         by the caller. Transport/shape errors propagate ValueError for
         malformed payloads; HTTP errors propagate for the caller to
         treat as best-effort.
+
+        Known limitation (#456): GitHub's code-search endpoint does not
+        accept a minted installation access token and the App permission
+        model has no grantable scope for it, so calls with this adapter's
+        token can 403. Cross-repo context (``linked_repos``) is therefore
+        unavailable on GitHub and the worker logs a warning when it
+        degrades; the method remains for a future user-token path and for
+        adapters/tests that support search.
         """
         if not isinstance(query, str) or not query.strip():
             raise ValueError("search query is required")
@@ -1264,7 +1355,28 @@ class GitHubApp:
         # inject extra search qualifiers (e.g. "user:org") or silently
         # search the wrong repo ("None", non-owner/name strings).
         self._repo_path(repo)
-        search_query = f"{query.strip()} repo:{repo}"
+        # #1414: the caller's query was interpolated verbatim into the
+        # GitHub search string, so a query containing `repo:`/`user:`/
+        # `org:` qualifiers (or a newline starting a new qualifier)
+        # widened or redirected the search despite the validated repo=.
+        # Build the query from plain search terms only and let the
+        # adapter append the one authoritative repo: qualifier.
+        # Quoted phrases stay quoted. Quotes that GitHub might pair up
+        # differently (an odd one, an escaped one) are dropped, or the
+        # repo: qualifier appended below could end up inside a phrase.
+        if query.count('"') % 2 or '\\"' in query:
+            query = query.replace('"', " ")
+        raw_terms = re.findall(r'(?:"[^"]*"|[^\s"])+', query)
+        terms = [
+            term
+            for term in raw_terms
+            if term
+            and not _SEARCH_QUALIFIER_RE.search(term)
+            and not any(ch in term for ch in "\r\n\x00")
+        ]
+        if not terms:
+            raise ValueError("search query is required")
+        search_query = " ".join(terms) + f" repo:{repo}"
         # text_matches fragments are only returned with this media type.
         result = self._api_json(
             "GET",
@@ -1315,7 +1427,7 @@ class GitHubApp:
         the bound"; a partial probe page means >3000 reviews and raises
         instead of overshooting (#1806, #2039).
         """
-        self._validate_pr_number(number)
+        validate_number(number)
         base = f"{self._repo_path(repo)}/pulls/{number}/reviews"
 
         def fetch(page: int) -> list[dict]:
@@ -1363,10 +1475,8 @@ class GitHubApp:
         event: str = "COMMENT",
     ) -> int:
         """Submit one review; COMMENT carries inline findings, APPROVE is the clean-PR LGTM."""
-        self._validate_pr_number(number)
-        if not isinstance(commit_id, str) or not re.fullmatch(
-            r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", commit_id
-        ):
+        validate_number(number)
+        if not isinstance(commit_id, str) or not SHA_RE.fullmatch(commit_id):
             raise ValueError("commit_id must be a 40- or 64-character hex SHA")
         if not isinstance(body, str) or not body.strip():
             raise ValueError("review body is required for the idempotency marker")
@@ -1443,9 +1553,7 @@ class GitHubApp:
         verdict on the code: success means the review job completed.
         Descriptions are truncated to GitHub's 140-char limit.
         """
-        if not isinstance(sha, str) or not re.fullmatch(
-            r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", sha
-        ):
+        if not isinstance(sha, str) or not SHA_RE.fullmatch(sha):
             raise ValueError("status sha must be a 40- or 64-character hex SHA")
         if state not in ("pending", "success", "error", "failure"):
             raise ValueError("status state must be pending, success, error, or failure")
@@ -1473,7 +1581,7 @@ class GitHubApp:
         self, repo: str, number: int, installation_id: int, body: str
     ) -> int:
         """Post a conversation comment on a PR (e.g. `@pascal explain` replies)."""
-        self._validate_pr_number(number)
+        validate_number(number)
         if not isinstance(body, str) or not body.strip():
             raise ValueError("comment body is required")
         result = self._api_json(
@@ -1513,7 +1621,7 @@ class GitHubApp:
         comments updated since the stored review instead of the whole
         history.
         """
-        self._validate_pr_number(number)
+        validate_number(number)
         if since is not None:
             if not isinstance(since, str) or not since.strip():
                 raise ValueError("since must be a non-empty ISO-8601 timestamp")

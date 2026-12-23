@@ -16,6 +16,7 @@ import sys
 import tempfile
 import threading
 import time
+from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import ParseResult, parse_qs, urlparse
@@ -30,8 +31,8 @@ from engine.config import (
 from engine.prompt import PROMPT_VERSION
 
 from . import restore_child_signal_dispositions
-from .store import DeliveryStore
-from .webhook import MAX_BODY_BYTES, handle_webhook
+from .store import DeliveryStore, StoreCorruptionError, WALHeaderInvalidError
+from .webhook import MAX_BODY_BYTES, clean_header_value, handle_webhook
 
 logger = logging.getLogger(__name__)
 WEBHOOK_PATH = "/github/webhook"
@@ -604,323 +605,7 @@ def _dashboard_status(store: DeliveryStore, settings) -> dict:
     }
 
 
-DASHBOARD_HTML = """<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="theme-color" content="#020617">
-<title>Pascal Dashboard</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230f172a' stroke='%23334155'/%3E%3Cpath d='M10 24V8h7a5 5 0 010 10h-7' fill='none' stroke='%2322d3ee' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
-<style>
-/* Theme tokens, taken from assets/pascal-hero.svg (navy bg, cyan->emerald
-   accent, JetBrains Mono wordmark). No web fonts: the dashboard is a
-   local-first tool and must work offline. */
-:root{
-  --bg:#020617; --bg2:#0b1220; --panel:#0f172a; --line:#1e293b; --line2:#334155;
-  --ink:#f8fafc; --muted:#94a3b8; --accent:#22d3ee; --accent2:#34d399;
-  --amber:#fbbf24; --danger:#fb7185; --accent-ink:#031018;
-  --sans:system-ui,-apple-system,"Segoe UI",sans-serif;
-  --mono:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,monospace;
-  color-scheme:dark;
-}
-*{box-sizing:border-box}
-body{
-  margin:0;min-height:100vh;color:var(--ink);font:400 16px/1.55 var(--sans);-webkit-font-smoothing:antialiased;
-  background:
-    radial-gradient(55% 40% at 12% 0%,rgba(34,211,238,.14),transparent 70%),
-    linear-gradient(rgba(30,41,59,.45) 1px,transparent 1px),
-    linear-gradient(90deg,rgba(30,41,59,.45) 1px,transparent 1px),
-    linear-gradient(180deg,var(--bg2),var(--bg));
-  background-size:auto,40px 40px,40px 40px,auto;
-}
-.wrap{max-width:960px;margin:0 auto;padding:32px 24px 64px}
-:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-
-header.top{margin-bottom:28px}
-.brand{display:flex;align-items:center;gap:14px}
-.brand svg{width:40px;height:40px;flex:none}
-h1{font:700 clamp(26px,4vw,38px)/1.1 var(--mono);letter-spacing:-.04em;margin:0}
-h1::after{content:"";display:block;width:132px;height:5px;margin-top:12px;border-radius:3px;background:linear-gradient(90deg,var(--accent),var(--accent2))}
-.tag{margin:12px 0 0;color:var(--accent);font:600 14px var(--mono)}
-
-h2{font:700 19px var(--mono);letter-spacing:-.02em;margin:0 0 14px}
-.panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:20px 22px;margin:0 0 22px}
-
-.auth{display:flex;flex-wrap:wrap;gap:10px;align-items:end;margin-bottom:18px}
-.auth label,.backup label{display:flex;flex-direction:column;gap:6px;font-size:14px;color:var(--muted)}
-.auth label{flex:1 1 280px}
-input,select{background:var(--bg);color:var(--ink);border:1px solid var(--line2);border-radius:8px;padding:9px 12px;font:400 15px var(--sans)}
-input:focus,select:focus{border-color:var(--accent)}
-.btn{padding:10px 18px;border-radius:8px;font:600 15px var(--sans);cursor:pointer;border:1px solid var(--line2);background:var(--panel);color:var(--ink)}
-.btn.primary{background:linear-gradient(90deg,var(--accent),var(--accent2));border-color:transparent;color:var(--accent-ink)}
-.btn:hover{filter:brightness(1.1)}
-.btn:active{filter:brightness(.95)}
-
-#error{margin:0 0 18px}
-#error:not(:empty){padding:12px 16px;border:1px solid rgba(251,113,133,.5);border-radius:8px;background:rgba(251,113,133,.1);color:#fda4af}
-
-.counts{display:flex;flex-wrap:wrap;gap:8px}
-.count{display:inline-flex;align-items:center;gap:8px;padding:6px 14px;border:1px solid var(--line2);border-radius:999px;background:var(--bg2);font:500 14px var(--mono)}
-.count::before{content:"";width:8px;height:8px;border-radius:50%;background:var(--accent)}
-.count.is-complete::before{background:var(--accent2)}
-.count.is-processing::before,.count.is-blocked::before{background:var(--amber)}
-.count.is-failed::before{background:var(--danger)}
-
-#routes{overflow-x:auto}
-table{border-collapse:collapse;width:100%;font-size:14px}
-th,td{padding:8px 10px;text-align:left;border-bottom:1px solid var(--line);white-space:nowrap}
-th{font:600 12px var(--mono);letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
-tr:hover td{background:rgba(34,211,238,.05)}
-
-.backup{display:flex;flex-wrap:wrap;align-items:end;gap:10px;margin:16px 0 0}
-#backup-result{font-size:14px;color:var(--muted);padding-bottom:10px}
-.empty{color:var(--muted);margin:0}
-.btn:disabled{opacity:.5;cursor:not-allowed}
-
-.job{background:var(--panel);border:1px solid var(--line);border-left:3px solid var(--line2);border-radius:10px;margin:0 0 10px}
-.job.is-queued{border-left-color:var(--accent)}
-.job.is-complete{border-left-color:var(--accent2)}
-.job.is-processing,.job.is-blocked{border-left-color:var(--amber)}
-.job.is-failed{border-left-color:var(--danger)}
-.job summary{cursor:pointer;padding:12px 16px;font:500 14px var(--mono)}
-.job summary:hover{color:var(--accent)}
-.job p{margin:0;padding:0 16px 12px;color:var(--muted)}
-.job pre{margin:0 12px 12px;padding:12px 14px;background:var(--bg);border:1px solid var(--line);border-radius:8px;overflow-x:auto;font:400 13px/1.6 var(--mono);white-space:pre-wrap;word-break:break-word}
-
-@media (max-width:640px){
-  .wrap{padding:24px 16px 48px}
-  .panel{padding:16px}
-  .auth .btn{flex:1 1 100%}
-}
-</style>
-</head>
-<body>
-<div class="wrap">
-<header class="top">
-  <div class="brand">
-    <svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7" fill="#0f172a" stroke="#334155"/><path d="M10 24V8h7a5 5 0 010 10h-7" fill="none" stroke="#22d3ee" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>
-    <h1>Pascal Dashboard</h1>
-  </div>
-  <p class="tag">Precision-first AI code review</p>
-</header>
-<div class="auth">
-  <label>Webhook secret <input id="secret" type="password" autocomplete="current-password"></label>
-  <button id="reload" class="btn primary" type="button">Load</button>
-</div>
-<p id="error" role="alert"></p>
-<section class="panel">
-  <h2>Pipeline</h2>
-  <div id="counts" class="counts"></div>
-  <p id="worker" class="worker"></p>
-</section>
-<section class="panel">
-  <h2>Model / provider chain</h2>
-  <div id="routes"></div>
-  <p class="backup"><label>Backup model
-  <select id="backup-model"></select></label>
-  <button id="save-backup" class="btn" type="button" disabled>Save backup model</button>
-  <span id="backup-result"></span></p>
-</section>
-<section>
-  <h2>History</h2>
-  <div id="history"></div>
-</section>
-</div>
-<script>
-(function () {
-  var secretInput = document.getElementById('secret');
-  secretInput.value = sessionStorage.getItem('pascal-secret') || '';
-  function el(tag, text) {
-    var node = document.createElement(tag);
-    if (text !== undefined) node.textContent = text;
-    return node;
-  }
-  function api(path, options) {
-    sessionStorage.setItem('pascal-secret', secretInput.value);
-    var headers = Object.assign(
-      {'X-Pascal-Secret': secretInput.value}, (options && options.headers) || {});
-    return fetch(path, Object.assign({}, options, {headers: headers}))
-      .then(function (r) {
-        return r.text().then(function (text) {
-          var data = null;
-          try { data = JSON.parse(text); } catch (e) { if (r.ok) throw e; data = null; }
-          if (!r.ok) throw new Error((data && data.status) || ('HTTP ' + r.status));
-          return data;
-        });
-      });
-  }
-  function emptyNote(text) {
-    var note = el('p', text);
-    note.className = 'empty';
-    return note;
-  }
-  function renderTable(rows, columns) {
-    var table = el('table');
-    var head = el('tr');
-    columns.forEach(function (c) { head.appendChild(el('th', c)); });
-    table.appendChild(head);
-    rows.forEach(function (row) {
-      var tr = el('tr');
-      columns.forEach(function (c) { tr.appendChild(el('td', String(row[c] ?? ''))); });
-      table.appendChild(tr);
-    });
-    return table;
-  }
-  var loadSeq = 0;
-  var loadsInFlight = 0;
-  function load() {
-    // Sequence guard (#996): a slow first load must not overwrite a
-    // second load's fresher snapshot when responses reorder.
-    var seq = ++loadSeq;
-    loadsInFlight += 1;
-    document.getElementById('error').textContent = '';
-    api('/api/status').then(function (status) {
-      if (seq !== loadSeq) return null;
-      var counts = document.getElementById('counts');
-      counts.textContent = '';
-      var jobStates = Object.keys(status.jobs).sort();
-      if (jobStates.length === 0) {
-        counts.appendChild(emptyNote('No jobs yet'));
-      }
-      jobStates.forEach(function (state) {
-        var pill = el('span', state + ': ' + status.jobs[state]);
-        pill.className = 'count is-' + state;
-        counts.appendChild(pill);
-      });
-      // #674: render worker liveness in the shipped dashboard, not just
-      // in the secret-authenticated /api/status payload.
-      var workerPanel = document.getElementById('worker');
-      var age = status.worker_last_seen_age_s;
-      var ageText = age == null
-        ? ''
-        : ' (last heartbeat ' + Math.round(age) + 's ago)';
-      workerPanel.textContent = status.worker_alive
-        ? 'Worker: alive' + ageText
-        : 'Worker: dead' + (age == null ? ' (no heartbeat recorded)' : ageText);
-      workerPanel.className = 'worker ' + (status.worker_alive ? 'is-alive' : 'is-dead');
-      var routes = document.getElementById('routes');
-      routes.textContent = '';
-      if (status.routes.length === 0) {
-        routes.appendChild(emptyNote(
-          'No model route configured — set a provider API key.'));
-      } else {
-        routes.appendChild(renderTable(status.routes, ['provider', 'base_url', 'models']));
-      }
-      var select = document.getElementById('backup-model');
-      select.textContent = '';
-      var hasModels = false;
-      status.routes.forEach(function (route) {
-        route.models.forEach(function (model) {
-          var option = el('option', model);
-          option.value = model;
-          select.appendChild(option);
-          hasModels = true;
-        });
-      });
-      document.getElementById('save-backup').disabled = !hasModels;
-      return api('/api/history?limit=20');
-    }).then(function (data) {
-      if (!data || seq !== loadSeq) return;
-      var history = document.getElementById('history');
-      history.textContent = '';
-      if (data.jobs.length === 0) {
-        history.appendChild(emptyNote('No jobs yet'));
-      }
-      data.jobs.forEach(function (job) {
-        var details = el('details');
-        details.className = 'job is-' + job.state;
-        details.appendChild(el('summary',
-          job.repo + '#' + job.number + ' [' + job.state + '] ' +
-          (job.head_sha || '').slice(0, 7) + ' — ' + job.comments_count + ' comment(s)' +
-          (job.verify_failed ? ' — verify_failed' : '') +
-          (job.verify_skipped ? ' — verify_skipped' : '')));
-        if (job.comments_count === 0) {
-          details.appendChild(el('p', 'No comments.'));
-        }
-        job.comments.forEach(function (comment) {
-          var pre = el('pre', (comment.path || '?') + ':' + (comment.line ?? '?') +
-            '\\n' + (comment.body || ''));
-          details.appendChild(pre);
-        });
-        history.appendChild(details);
-      });
-    }).catch(function (err) {
-      if (seq !== loadSeq) return;
-      document.getElementById('error').textContent = 'Failed to load: ' + err.message;
-    }).finally(function () {
-      loadsInFlight -= 1;
-    });
-  }
-  document.getElementById('reload').addEventListener('click', load);
-  var saveSeq = 0;
-  document.getElementById('save-backup').addEventListener('click', function () {
-    // Sequence guard (#1547, mirroring loadSeq/#996): a slow first
-    // save must not overwrite a newer second save's result when the
-    // POSTs resolve out of order. Disable the button while in flight
-    // so a second click cannot send a stale POST at all; finish()
-    // always re-enables it (including stale/unsettled completions,
-    // via the fallback timer) so the control can never stay locked.
-    var seq = ++saveSeq;
-    var button = document.getElementById('save-backup');
-    var model = document.getElementById('backup-model').value;
-    if (!model) {
-      document.getElementById('backup-result').textContent =
-        'Model routes unavailable — configure a provider key first.';
-      return;
-    }
-    button.disabled = true;
-    var finished = false;
-    var fallback = setTimeout(function () {
-      // Only this save's own timer may re-enable the button: a stale
-      // timer must not unlock a newer in-flight save (#1547 review).
-      if (seq === saveSeq) finish();
-    }, 30000);
-    function finish() {
-      if (finished) return;
-      finished = true;
-      clearTimeout(fallback);
-      button.disabled = false;
-    }
-    api('/api/backup-model', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({model: model})
-    }).then(function () {
-      if (seq !== saveSeq) {
-        finish();
-        return;
-      }
-      document.getElementById('backup-result').textContent =
-        'Saved ' + model + ' (restart server/worker to apply).';
-      finish();
-    }).catch(function (err) {
-      if (seq !== saveSeq) {
-        finish();
-        return;
-      }
-      var message = err.message === 'settings_unavailable'
-        ? 'Model routes unavailable — configure a provider key first.'
-        : 'Failed: ' + err.message;
-      document.getElementById('backup-result').textContent = message;
-      finish();
-    });
-  });
-  if (secretInput.value) load();
-  // Auto-refresh (#1322): poll while the tab is visible so queue and
-  // liveness changes appear without clicking Load. Skip the tick while a
-  // load is still in flight (Pascal review): a load slower than the
-  // interval would always be superseded by the next tick's loadSeq and
-  // every response would be discarded, piling fetches onto a hung server.
-  setInterval(function () {
-    if (document.visibilityState === 'visible' && secretInput.value &&
-        loadsInFlight === 0) load();
-  }, 20000);
-})();
-</script>
-</body>
-</html>
-"""
+DASHBOARD_HTML = Path(__file__).with_name("dashboard.html").read_text(encoding="utf-8")
 
 
 def _access_log_level(code: object) -> int:
@@ -985,6 +670,58 @@ def create_server(
             )
             self._header_watchdog.daemon = True
             self._header_watchdog.start()
+
+        def handle_one_request(self) -> None:
+            # RFC 7230 §3.5: a server SHOULD ignore at least one empty
+            # line received before the request-line (clients/proxies may
+            # prepend CRLF on connection reuse). BaseHTTPRequestHandler
+            # treats a blank first line as end-of-request and closes with
+            # no response (#1527). Skip leading CRLF/LF lines before
+            # dispatch; the rest matches the stdlib method, where
+            # parse_request() decides close_connection from the protocol
+            # version. The 65536 request-line bound still applies to the
+            # request line, and the skipped blank lines get the same
+            # cumulative bound so a stream of them cannot be used to
+            # read past it; the setup() header watchdog also covers
+            # their total time.
+            try:
+                skipped = 0
+                while True:
+                    self.raw_requestline = self.rfile.readline(65537)
+                    if len(self.raw_requestline) > 65536:
+                        self.requestline = ""
+                        self.request_version = ""
+                        self.command = ""
+                        self.send_error(HTTPStatus.REQUEST_URI_TOO_LONG)
+                        return
+                    if not self.raw_requestline:
+                        self.close_connection = True
+                        return
+                    if self.raw_requestline not in (b"\r\n", b"\n"):
+                        break
+                    skipped += len(self.raw_requestline)
+                    if skipped > 65536:
+                        self.requestline = ""
+                        self.request_version = ""
+                        self.command = ""
+                        self.send_error(HTTPStatus.REQUEST_URI_TOO_LONG)
+                        return
+                if not self.parse_request():
+                    # parse_request already sent the error response.
+                    return
+                mname = "do_" + self.command
+                if not hasattr(self, mname):
+                    self.send_error(
+                        HTTPStatus.NOT_IMPLEMENTED,
+                        "Unsupported method (%r)" % self.command,
+                    )
+                    return
+                getattr(self, mname)()
+                self.wfile.flush()
+            except TimeoutError as exc:
+                self.log_error("Request timed out: %r", exc)
+                self.close_connection = True
+                return
 
         def finish(self) -> None:
             # #1491: handle_one_request() reads the request line BEFORE
@@ -1227,6 +964,10 @@ def create_server(
                     extra_headers={"Retry-After": str(retry_after)},
                 )
                 return
+            if len(self.headers.get_all("X-Pascal-Secret") or []) > 1:
+                # #1411: malformed, like a duplicate webhook header.
+                self._send_early(400, {"status": "duplicate_header"})
+                return
             self._send_early(401, {"status": "unauthorized"})
 
         def _authorized(self) -> bool:
@@ -1234,7 +975,20 @@ def create_server(
             # so a wrong guess at line rate is throttled.
             if self._auth_remaining() > 0:
                 return False
-            provided = self.headers.get("X-Pascal-Secret", "")
+            # #1411: a duplicated credential header is ambiguous between
+            # front parsers (first-wins vs last-wins); reject rather than
+            # authenticate on whichever occurrence email.message.get picks.
+            values = self.headers.get_all("X-Pascal-Secret") or []
+            if len(values) > 1:
+                return False
+            # #1412: legal trailing OWS is trimmed (stdlib strips only
+            # leading OWS); an obs-folded/line-broken value is rejected.
+            provided = clean_header_value(values[0] if values else "")
+            if provided is None:
+                # Malformed, not a guess: it can never match, so it must not
+                # use up a real client's attempts.
+                logger.warning("rejected a line-folded X-Pascal-Secret header")
+                return False
             # Compare as bytes: str compare_digest raises TypeError on
             # non-ASCII headers (latin-1 decoded by http.server).
             try:
@@ -1294,6 +1048,20 @@ def create_server(
             else:
                 self._send(404, {"status": "not_found"}, head_only=True)
 
+        def _strict_get_path(self, parsed: ParseResult) -> str:
+            """The path GET routes on; "" (answered 404) if not canonical (#1413).
+
+            ``urlparse`` drops ``;params`` and ``#fragment``, and stdlib
+            ``parse_request`` collapses a leading ``//``, so one endpoint
+            answered under several wire paths. Absolute-form targets are
+            legitimate (#1512) and keep their path.
+            """
+            parts = self.requestline.split()
+            target = parts[1] if len(parts) >= 2 else ""
+            if target.startswith("//") or parsed.params or "#" in target:
+                return ""
+            return parsed.path
+
         def do_GET(self) -> None:
             parsed = self._parsed_target()
             if parsed is None:
@@ -1301,11 +1069,12 @@ def create_server(
                 # bad-input paths.
                 self._send(400, {"status": "invalid_path"})
                 return
-            if parsed.path == "/healthz":
+            strict_path = self._strict_get_path(parsed)
+            if strict_path == "/healthz":
                 self._send(200, self._healthz_payload())
-            elif parsed.path == "/":
+            elif strict_path == "/":
                 self._send_html(200, DASHBOARD_HTML)
-            elif parsed.path in ("/api/status", "/api/history"):
+            elif strict_path in ("/api/status", "/api/history"):
                 if not self._authorized():
                     self._reject_unauthorized()
                     return
@@ -1353,6 +1122,10 @@ def create_server(
             if raw_length is None:
                 self._send_early(411, {"status": "content_length_required"})
                 return
+            # #734: RFC 9110 §8.6 permits OWS around the field value;
+            # strip it the way http.client strips leading OWS so a
+            # padded legal value is not a 400.
+            raw_length = raw_length.strip(" \t")
             if not raw_length.isdecimal():
                 self._send_early(400, {"status": "invalid_content_length"})
                 return
@@ -1429,9 +1202,15 @@ def create_server(
             #1510: an intermediary honoring TE and this origin honoring CL
             disagree on the body boundary (request-smuggling desync).
             """
+            # #734: duplicate Content-Length headers are equally
+            # ambiguous (first-wins lets two recipients disagree on the
+            # body boundary, even when the values currently agree).
+            # Transfer-Encoding on its own is refused later, with 411.
+            content_lengths = self.headers.get_all("Content-Length") or []
             if (
-                self.headers.get("Transfer-Encoding") is not None
-                and self.headers.get("Content-Length") is not None
+                (self.headers.get("Transfer-Encoding") is not None and content_lengths)
+                or len(content_lengths) > 1
+                or any("," in v for v in content_lengths)
             ):
                 self.close_connection = True
                 self._send(400, {"status": "ambiguous_framing"})
@@ -1456,10 +1235,32 @@ def create_server(
                 return
             if self._reject_ambiguous_framing():
                 return
+            # Checked before Content-Length: a request whose headers disagree is
+            # malformed whatever its body length says.
+            singleton_names = (
+                "X-GitHub-Event",
+                "X-GitHub-Delivery",
+                "X-Hub-Signature-256",
+                "X-Gitlab-Token",
+                "X-Gitlab-Event-UUID",
+                "X-Gitlab-Event",
+            )
+            headers: dict[str, str] = {}
+            for name in singleton_names:
+                # #1411: duplicate singleton security/event headers are a
+                # parser differential; reject the request outright (400)
+                # instead of silently taking the first occurrence.
+                values = self.headers.get_all(name) or []
+                if len(values) > 1:
+                    self._send_early(400, {"status": "duplicate_header"})
+                    return
+                headers[name] = values[0] if values else ""
             raw_length = self.headers.get("Content-Length")
             if raw_length is None:
                 self._send_early(411, {"status": "content_length_required"})
                 return
+            # #734: strip legal trailing OWS before validation.
+            raw_length = raw_length.strip(" \t")
             if not raw_length.isdecimal():
                 self._send_early(400, {"status": "invalid_content_length"})
                 return
@@ -1479,17 +1280,6 @@ def create_server(
             if body is None or len(body) != length:
                 self._send(400, {"status": "truncated_body"})
                 return
-            headers = {
-                name: self.headers.get(name, "")
-                for name in (
-                    "X-GitHub-Event",
-                    "X-GitHub-Delivery",
-                    "X-Hub-Signature-256",
-                    "X-Gitlab-Token",
-                    "X-Gitlab-Event-UUID",
-                    "X-Gitlab-Event",
-                )
-            }
             try:
                 if platform == "gitlab":
                     from .gitlab import handle_gitlab_webhook
@@ -1631,7 +1421,20 @@ def main(argv=None) -> int:
     platform = os.environ.get("PASCAL_PLATFORM", "github").lower()
     if platform not in ("github", "gitlab"):
         raise SystemExit("PASCAL_PLATFORM must be 'github' or 'gitlab'")
-    store = DeliveryStore(os.environ.get("REVIEW_DELIVERY_DB", "data/delivery.sqlite3"))
+    try:
+        store = DeliveryStore(
+            os.environ.get("REVIEW_DELIVERY_DB", "data/delivery.sqlite3")
+        )
+    except (
+        StoreCorruptionError,
+        WALHeaderInvalidError,
+        ValueError,
+        TypeError,
+        OSError,
+    ) as exc:
+        # #1514/#1515/#1516: a corrupt or unopenable ledger, or a WAL that
+        # SQLite would silently discard, is a clean one-line exit at startup.
+        raise SystemExit(str(exc)) from exc
     # Dashboard model display (#76) is best-effort: a keyless/misconfigured
     # environment must not stop webhook intake.
     try:

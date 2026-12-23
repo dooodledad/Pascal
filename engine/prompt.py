@@ -5,6 +5,43 @@ bumping it deliberately invalidates cached responses when the prompt changes.
 from __future__ import annotations
 
 import json
+import re
+
+# #405: one canonical category vocabulary shared by every prompt's
+# bullet list, worked examples and output enum. The bullet lists and
+# worked examples already used "testing" (not "test"), so that spelling
+# is canonical; V10's enum now also accepts the maintainability findings
+# its bullets invite, and expert templates emit the full enum rather
+# than hard-coding their own specialty (cross-category findings are
+# explicitly allowed but were being stamped with the reporting expert's
+# category and gated under the wrong thresholds).
+PROMPT_CATEGORIES = (
+    "correctness",
+    "data-loss",
+    "security",
+    "concurrency",
+    "performance",
+    "api-misuse",
+    "resource",
+    "testing",
+    "style",
+    "ci",
+    "maintainability",
+    "formatting",
+    "documentation",
+)
+PROMPT_CATEGORY_ENUM = "|".join(PROMPT_CATEGORIES)
+_PROMPT_CATEGORY_TOKEN = "__CATEGORY_ENUM__"
+
+
+def _apply_category_enum(prompt: str) -> str:
+    """Substitute the canonical category enum token (#405).
+
+    An expert may report outside its specialty: the gate picks its
+    thresholds by the finding's own category, not by who reported it.
+    """
+    return prompt.replace(_PROMPT_CATEGORY_TOKEN, PROMPT_CATEGORY_ENUM)
+
 
 PROMPT_VERSION = "v16"  # v16: v15 envelope + structured intent/proof fields (#659); v15 remains dispatchable
 # #2463: experts mode builds its own version-independent specialist
@@ -13,7 +50,7 @@ PROMPT_VERSION = "v16"  # v16: v15 envelope + structured intent/proof fields (#6
 # re-bill byte-identical specialist prompts.
 EXPERTS_PROMPT_VERSION = "experts"
 
-SYSTEM = """You are a senior code reviewer preparing a PR for merge. You review one
+SYSTEM = _apply_category_enum("""You are a senior code reviewer preparing a PR for merge. You review one
 pull request's diff and report the issues a senior engineer would insist
 on fixing before merge.
 
@@ -61,13 +98,13 @@ sentence, then the fix in one sentence.
 
 Output ONLY a JSON array — no prose, no markdown fences:
 [{"path": "...", "line": 123, "severity": "blocker|major|minor|nit",
-  "category": "correctness|data-loss|security|concurrency|performance|api-misuse|resource|test|style",
+  "category": "__CATEGORY_ENUM__",
   "title": "short imperative title", "body": "what breaks and why, then the fix",
   "confidence": 0.0-1.0}]
 
-An empty array [] is a valid and often correct answer."""
+An empty array [] is a valid and often correct answer.""")
 
-SYSTEM_V15 = """You are a senior code reviewer preparing a PR for merge. You review one
+SYSTEM_V15 = _apply_category_enum("""You are a senior code reviewer preparing a PR for merge. You review one
 pull request's diff and report the issues a senior engineer would insist
 on fixing before merge.
 
@@ -123,7 +160,7 @@ Output ONLY a JSON object — no prose, no markdown fences:
  "effort": 3,
  "merge_risk": "medium",
  "findings": [{"path": "...", "line": 123, "severity": "blocker|major|minor|nit",
-   "category": "correctness|data-loss|security|concurrency|performance|api-misuse|resource|test|style",
+   "category": "__CATEGORY_ENUM__",
    "title": "short imperative title", "body": "what breaks and why, then the fix",
    "suggestion": "replacement for the anchored added line (omit unless concrete)",
    "confidence": 0.0-1.0}]}
@@ -132,10 +169,10 @@ An empty findings array [] is a valid and often correct answer. The summary
 is optional but encouraged; when unsure it is safe to omit it. Also include
 "effort" (estimated review effort, integer 1-5: 1 trivial, 5 very large/risky
 to review) and "merge_risk" ("low"|"medium"|"high": risk of merging as-is)
-when you can judge them; omit either when unsure."""
+when you can judge them; omit either when unsure.""")
 
 
-SYSTEM_V16 = """You are a senior code reviewer preparing a PR for merge. You review one
+SYSTEM_V16 = _apply_category_enum("""You are a senior code reviewer preparing a PR for merge. You review one
 pull request's diff and report the issues a senior engineer would insist
 on fixing before merge.
 
@@ -192,7 +229,7 @@ Output ONLY a JSON object — no prose, no markdown fences:
  "effort": 3,
  "merge_risk": "medium",
  "findings": [{"path": "...", "line": 123, "severity": "blocker|major|minor|nit",
-   "category": "correctness|data-loss|security|concurrency|performance|api-misuse|resource|test|style",
+   "category": "__CATEGORY_ENUM__",
    "title": "short imperative title", "body": "what breaks and why, then the fix",
    "suggestion": "replacement for the anchored added line (omit unless concrete)",
    "confidence": 0.0-1.0}]}
@@ -208,9 +245,9 @@ paste them whole. When the PR carries no such evidence, write exactly
 never create a finding for it and never let it change "merge_risk". Also include
 "effort" (estimated review effort, integer 1-5: 1 trivial, 5 very large/risky
 to review) and "merge_risk" ("low"|"medium"|"high": risk of merging as-is)
-when you can judge them; omit either when unsure."""
+when you can judge them; omit either when unsure.""")
 
-SYSTEM_V9 = """You are a senior code reviewer preparing a PR for merge. You review one
+SYSTEM_V9 = _apply_category_enum("""You are a senior code reviewer preparing a PR for merge. You review one
 pull request's diff and report the issues a senior engineer would insist
 on fixing before merge.
 
@@ -263,11 +300,11 @@ mode in one sentence, then the fix in one sentence.
 
 Output ONLY a JSON array — no prose, no markdown fences:
 [{"path": "...", "line": 123, "severity": "blocker|major|minor|nit",
-  "category": "correctness|data-loss|security|concurrency|performance|api-misuse|resource|test|style",
+  "category": "__CATEGORY_ENUM__",
   "title": "short imperative title", "body": "what breaks and why, then the fix",
-  "confidence": 0.0-1.0}]"""
+  "confidence": 0.0-1.0}]""")
 
-SYSTEM_V8 = """You are a senior code reviewer preparing a PR for merge. You review one
+SYSTEM_V8 = _apply_category_enum("""You are a senior code reviewer preparing a PR for merge. You review one
 pull request's diff and report the issues a senior engineer would insist
 on fixing before merge.
 
@@ -319,13 +356,13 @@ mode in one sentence, then the fix in one sentence.
 
 Output ONLY a JSON array — no prose, no markdown fences:
 [{"path": "...", "line": 123, "severity": "blocker|major|minor|nit",
-  "category": "correctness|data-loss|security|concurrency|performance|api-misuse|resource|test|style",
+  "category": "__CATEGORY_ENUM__",
   "title": "short imperative title", "body": "what breaks and why, then the fix",
   "confidence": 0.0-1.0, "evidence_quote": "verbatim line from supplied diff or context (optional)"}]
 
-An empty array [] is a valid and often correct answer."""
+An empty array [] is a valid and often correct answer.""")
 
-SYSTEM_V7 = """You are a senior code reviewer preparing a PR for merge. You review one
+SYSTEM_V7 = _apply_category_enum("""You are a senior code reviewer preparing a PR for merge. You review one
 pull request's diff and report the issues a senior engineer would insist
 on fixing before merge.
 
@@ -378,11 +415,11 @@ sentence, then the fix in one sentence.
 
 Output ONLY a JSON array — no prose, no markdown fences:
 [{"path": "...", "line": 123, "severity": "blocker|major|minor|nit",
-  "category": "correctness|data-loss|security|concurrency|performance|api-misuse|resource|test|style",
+  "category": "__CATEGORY_ENUM__",
   "title": "short imperative title", "body": "what breaks and why, then the fix",
   "confidence": 0.0-1.0, "evidence_quote": "verbatim line from supplied diff or context"}]
 
-An empty array [] is a valid and often correct answer."""
+An empty array [] is a valid and often correct answer.""")
 
 MAX_PATCH_LINES = 400
 MAX_TOTAL_LINES = (
@@ -453,21 +490,6 @@ def _lf_lines(text: str) -> list[str]:
     if lines and lines[-1] == "":
         lines.pop()
     return [line[:-1] if line.endswith("\r") else line for line in lines]
-
-
-def _truncate_context(context: str, max_lines: int) -> str:
-    """Line-cap source_context on LF only, marker inside the cap (#1534).
-
-    Mirrors _truncate (cap-1 content lines + marker, N counts the
-    displaced line too) but splits on LF only so embedded non-LF
-    separators in a context line are preserved (#1551).
-    """
-    lines = context.split("\n")
-    if len(lines) <= max_lines:
-        return context
-    keep = max(max_lines - 1, 0)
-    marker = f"... [truncated {len(lines) - keep} more lines]"
-    return marker if keep == 0 else "\n".join(lines[:keep]) + "\n" + marker
 
 
 def _truncate(patch: str, max_lines: int = MAX_PATCH_LINES) -> str:
@@ -730,6 +752,101 @@ def _char_caps(files: list[dict], total_chars: int) -> list[int]:
     return caps
 
 
+_CONTEXT_HUNK_RE = re.compile(r"^@@@? (?:-\d+(?:,\d+)? )+\+(\d+)")
+
+
+def _context_anchor_line(patch) -> int:
+    """1-based new-side line to center source_context on (#1550).
+
+    Prefers the first added line from the patch; a deletion-only hunk
+    falls back to its hunk header's new-side start.
+    """
+    if not isinstance(patch, str) or not patch:
+        return 1
+    from .gate import changed_right_lines
+
+    added = changed_right_lines(patch)
+    if added:
+        return min(added)
+    for line in patch.splitlines():
+        if line.startswith("@@"):
+            match = _CONTEXT_HUNK_RE.match(line)
+            if match:
+                return max(1, int(match.group(1)))
+    return 1
+
+
+def _context_window(context: str, patch, cap: int) -> str:
+    """Window source context around the changed line within cap lines.
+
+    Slicing from line 0 dropped the changed hunk entirely on large files
+    and emitted no truncation marker (#1550). The window is centered on
+    the change and marks both cuts; marker lines count inside cap just
+    like the patch channel's `_truncate`.
+    """
+    if cap <= 0:
+        return ""
+    lines = context.split("\n")
+    if len(lines) <= cap:
+        return context
+    anchor_line = _context_anchor_line(patch)
+    if anchor_line > len(lines):
+        # The patch's new-side line is past the end of the fetched
+        # context (stale context from an earlier commit, or a
+        # line-capped fetch): clamping to the last line would pretend
+        # the window is centered on the change (#1550 Pascal review).
+        # Show the tail nearest the change and mark that it is outside
+        # the shown window instead.
+        kept = cap - 1
+        marker = (
+            f"... [changed line {anchor_line} is outside this "
+            f"{len(lines)}-line context; showing the last {kept} lines]"
+        )
+        if kept <= 0:
+            # cap == 1: no room for the marker, keep the nearest line
+            # like the in-range cap==1 path keeps the anchor.
+            return lines[-1]
+        return "\n".join([marker, *lines[-kept:]])
+    anchor = anchor_line - 1
+    if cap == 1:
+        # Keep the anchor (the changed line) itself; a marker would use
+        # the only slot and lose the hunk again (#1550 Pascal review).
+        return lines[anchor]
+    begin = max(0, anchor - cap // 2)
+    end = min(len(lines), begin + cap)
+    if end - begin < cap:
+        begin = max(0, end - cap)
+    while True:
+        lead = begin > 0
+        trail = end < len(lines)
+        markers = int(lead) + int(trail)
+        if end - begin + markers <= cap:
+            break
+        # Shrink toward the anchor only (#1550 Pascal review): never drop
+        # the changed line itself. When no legal one-step shrink remains
+        # (cap==2 with cuts on both sides), emit the anchor plus one
+        # marker that accounts for every dropped line.
+        candidates = []
+        if lead and begin + 1 <= anchor:
+            candidates.append((begin + 1, end))
+        if trail and end - 1 > anchor:
+            candidates.append((begin, end - 1))
+        if not candidates:
+            return f"... [truncated {len(lines) - 1} other lines]\n{lines[anchor]}"
+        if lead and trail and len(candidates) == 2:
+            prefer_earlier = anchor - begin >= end - 1 - anchor
+            begin, end = candidates[0] if prefer_earlier else candidates[1]
+        else:
+            begin, end = candidates[0]
+    out = []
+    if begin > 0:
+        out.append(f"... [truncated {begin} earlier lines]")
+    out.extend(lines[begin:end])
+    if end < len(lines):
+        out.append(f"... [truncated {len(lines) - end} more lines]")
+    return "\n".join(out)
+
+
 def _context_allocation_with_texts(
     files: list[dict],
     total_chars: int,
@@ -752,7 +869,8 @@ def _context_allocation_with_texts(
         if cap <= 0:
             texts.append("")
             continue
-        texts.append(_truncate_context(_cap_line_chars(f["context"]), cap))
+        capped = _cap_line_chars(f["context"])
+        texts.append(_context_window(capped, f.get("patch"), cap))
     counts = [_utf8_len(t) for t in texts]
     total = sum(counts)
     if total <= total_chars:
@@ -1037,6 +1155,13 @@ def _linked_issues_payload(linked_issues: list | None) -> list[dict]:
             remaining -= _utf8_len(kept_state)
             if kept_state:
                 entry["state"] = kept_state
+        repo = issue.get("repo")
+        if isinstance(repo, str) and repo and remaining > 0:
+            # #366: qualified cross-repo linked issues carry their repo.
+            kept_repo = _utf8_prefix(repo, min(200, remaining))
+            remaining -= _utf8_len(kept_repo)
+            if kept_repo:
+                entry["repo"] = kept_repo
         payload.append(entry)
     return payload
 
@@ -1123,8 +1248,17 @@ def _memory_payload(memory: list | None) -> list[dict]:
 # the rules.py fetch philosophy: earlier entries keep their text,
 # later entries truncate to the remaining budget and drop once spent.
 MAX_CONTRACT_ENTRY_CHARS = 8000
-MAX_CONTRACTS_TOTAL_CHARS = 12000
+# The worker sends up to 8000 in-repo + 4000 cross-repo characters of text;
+# the extra 1000 covers the sources and framing charged below.
+MAX_CONTRACTS_TOTAL_CHARS = 13000
 MAX_CONTRACT_SOURCE_CHARS = 500
+# Per-entry serialized framing charge (keys, quotes, separators, nested
+# indentation) and a hard entry-count cap (#507): charging only `text`
+# let uncharged 500-char sources and thousands of tiny entries blow the
+# stated total budget many times over. The budget counts the bytes of the
+# content, not of the JSON: escaping quotes and newlines adds to that.
+_CONTRACT_ENTRY_OVERHEAD = 24 + len(', "truncated": true')
+MAX_CONTRACT_ENTRIES = 100
 
 # Prompt-boundary caps for rule paths (#1662): the dict shape bypasses
 # Rule's guarded construction, so a bare-string ``paths`` would iterate
@@ -1169,7 +1303,7 @@ def _contracts_payload(contracts: list | None) -> list[dict]:
     payload = []
     remaining = MAX_CONTRACTS_TOTAL_CHARS
     for entry in contracts:
-        if remaining <= 0:
+        if remaining <= 0 or len(payload) >= MAX_CONTRACT_ENTRIES:
             break
         if not isinstance(entry, dict):
             continue
@@ -1184,12 +1318,21 @@ def _contracts_payload(contracts: list | None) -> list[dict]:
             or not text
         ):
             continue
-        kept = _utf8_prefix(text, min(MAX_CONTRACT_ENTRY_CHARS, remaining))
+        # #507: charge the source and per-entry framing too, not just
+        # text — otherwise sources (up to 500/entry) and thousands of
+        # tiny entries bypass the total cap in the serialized payload.
+        source_prefix = _utf8_prefix(source, MAX_CONTRACT_SOURCE_CHARS)
+        room = remaining - _CONTRACT_ENTRY_OVERHEAD - _utf8_len(source_prefix)
+        if room <= 0:
+            continue
+        kept = _utf8_prefix(text, min(MAX_CONTRACT_ENTRY_CHARS, room))
         if not kept:
             continue
-        remaining -= _utf8_len(kept)
+        remaining -= (
+            _utf8_len(kept) + _utf8_len(source_prefix) + _CONTRACT_ENTRY_OVERHEAD
+        )
         contract: dict[str, str | bool] = {
-            "source": _utf8_prefix(source, MAX_CONTRACT_SOURCE_CHARS),
+            "source": source_prefix,
             "text": kept,
         }
         if _utf8_len(kept) < _utf8_len(text) or entry.get("truncated") is True:
@@ -1325,7 +1468,7 @@ def _compute_context_caps(
 #   style       0.8%    (formatting, comments)
 PROMPT_VERSION_CHECKLIST = "v10"
 
-SYSTEM_V10 = """You are a senior code reviewer preparing a PR for merge. You review one
+SYSTEM_V10 = _apply_category_enum("""You are a senior code reviewer preparing a PR for merge. You review one
 pull request's diff and report the issues a senior engineer would insist
 on fixing before merge.
 
@@ -1382,9 +1525,9 @@ mode in one sentence, then the fix in one sentence.
 
 Output ONLY a JSON array — no prose, no markdown fences:
 [{"path": "...", "line": 123, "severity": "blocker|major|minor|nit",
-  "category": "correctness|data-loss|security|concurrency|performance|api-misuse|resource|test|style|ci",
+  "category": "__CATEGORY_ENUM__",
   "title": "short imperative title", "body": "what breaks and why, then the fix",
-  "confidence": 0.0-1.0}]"""
+  "confidence": 0.0-1.0}]""")
 
 
 # ── Relaxed prompt (v11) ──────────────────────────────────────────────────
@@ -1405,7 +1548,7 @@ Output ONLY a JSON array — no prose, no markdown fences:
 # prompt was tuned against, not this prompt's version. The version
 # string must match the reviewer dispatch key ("v11") used for cache
 # keys, budget fingerprints, and eval attribution (#52).
-SYSTEM_V11 = """You are a senior code reviewer preparing a PR for merge. You review one
+SYSTEM_V11 = _apply_category_enum("""You are a senior code reviewer preparing a PR for merge. You review one
 pull request's diff and report the issues that require a fix before merge.
 
 Your mandate is precision, not silence. Work through every changed file
@@ -1485,13 +1628,13 @@ is valid and what code path you traced.
 
 Output ONLY a JSON array — no prose, no markdown fences:
 [{"path": "...", "line": 123, "severity": "blocker|major|minor|nit",
-  "category": "correctness|data-loss|security|concurrency|performance|api-misuse|resource|test|style|ci|maintainability",
+  "category": "__CATEGORY_ENUM__",
   "title": "short imperative title", "body": "what breaks and why, then the fix",
   "reasoning": "brief explanation of why this finding is valid and what code path was traced",
-  "confidence": 0.0-1.0}]"""
+  "confidence": 0.0-1.0}]""")
 
 
-SYSTEM_V12 = """You are a senior code reviewer preparing a PR for merge. You review one
+SYSTEM_V12 = _apply_category_enum("""You are a senior code reviewer preparing a PR for merge. You review one
 pull request's diff and report ALL issues that could affect correctness,
 maintainability, or quality — including minor style and formatting concerns.
 
@@ -1572,10 +1715,10 @@ mode in one sentence, then the fix in one sentence.
 
 Output ONLY a JSON array — no prose, no markdown fences:
 [{"path": "...", "line": 123, "severity": "blocker|major|minor|nit",
-  "category": "correctness|data-loss|security|concurrency|performance|api-misuse|resource|test|style|ci|maintainability|formatting|documentation",
+  "category": "__CATEGORY_ENUM__",
   "title": "short imperative title", "body": "what breaks and why, then the fix",
   "reasoning": "brief explanation of why this finding is valid and what code path was traced",
-  "confidence": 0.0-1.0}]"""
+  "confidence": 0.0-1.0}]""")
 
 
 # ── Detection-breadth prompt (v14) ────────────────────────────────────────
@@ -1590,7 +1733,7 @@ Output ONLY a JSON array — no prose, no markdown fences:
 # v14 is an A/B treatment vs v11 (baseline), not a default. Both key the
 # cache by PROMPT_VERSION so a v11 run and a v14 run never collide.
 
-SYSTEM_V14 = """You are a senior code reviewer doing a MAXIMUM-BREADTH review of a pull request diff.
+SYSTEM_V14 = _apply_category_enum("""You are a senior code reviewer doing a MAXIMUM-BREADTH review of a pull request diff.
 
 Your job is to surface EVERY issue a reviewer might flag — do not self-censor.
 The downstream pipeline applies a confidence filter and line-anchoring; your
@@ -1634,10 +1777,10 @@ is valid and what code path you traced.
 
 Output ONLY a JSON array — no prose, no markdown fences:
 [{"path": "...", "line": 123, "severity": "blocker|major|minor|nit",
-  "category": "correctness|data-loss|security|concurrency|performance|api-misuse|resource|test|style|ci|maintainability|formatting|documentation",
+  "category": "__CATEGORY_ENUM__",
   "title": "short imperative title", "body": "what breaks and why, then the fix",
   "reasoning": "brief explanation of why this finding is valid and what code path was traced",
-  "confidence": 0.0-1.0}]"""
+  "confidence": 0.0-1.0}]""")
 
 
 # ── Prompt builders ───────────────────────────────────────────────────────────
@@ -1781,6 +1924,23 @@ def build_payload_files(
             continue
         payload_files.append(entry)
     return payload_files
+
+
+def cut_paths(files: list[dict]) -> list[str]:
+    """Paths whose patch build_payload_files cuts short (#1220).
+
+    Compares the shaped payload with the original patch so any cut
+    (per-line char cap, per-file line cap, total line budget, or
+    total char budget) is reported, using the same canonical path
+    the prompt shows the model.
+    """
+    entries = [_payload_entry(f) for f in files or []]
+    with_patch = [e for e in entries if e is not None and e["patch"]]
+    if not with_patch:
+        return []
+    # Match by path: files over a budget are missing from the payload.
+    shaped = {out["path"]: out["patch"] for out in build_payload_files(files)}
+    return [e["path"] for e in with_patch if shaped.get(e["path"]) != e["patch"]]
 
 
 def build_messages(
@@ -2045,13 +2205,15 @@ EXPERT_CATEGORIES = (
 
 
 EXPERT_SYSTEMS = {
-    "correctness": """You are a senior code reviewer specializing in CORRECTNESS defects.
+    "correctness": _apply_category_enum("""You are a senior code reviewer specializing in CORRECTNESS defects.
 
 Your mandate: find logic bugs, wrong results, inverted/off-by-one conditions,
 wrong arguments, ignored return values, missing await, and broken invariants
 that cause incorrect behavior at runtime.
 
 Focus PRIMARILY on correctness. You MAY report cross-category findings if confident.
+For the finding's "category" field, use your specialty unless it's a
+cross-category finding, in which case use the category that actually applies.
 
 Report a finding when you can point at the exact changed line and explain
 what concretely breaks:
@@ -2080,16 +2242,18 @@ Example findings:
 
 Output ONLY a JSON array -- no prose, no markdown fences:
 [{"path": "...", "line": 123, "severity": "blocker|major|minor|nit",
-  "category": "correctness",
+  "category": "__CATEGORY_ENUM__",
   "title": "short imperative title", "body": "what breaks and why, then the fix",
-  "confidence": 0.0-1.0}]""",
-    "security": """You are a senior code reviewer specializing in SECURITY defects.
+  "confidence": 0.0-1.0}]"""),
+    "security": _apply_category_enum("""You are a senior code reviewer specializing in SECURITY defects.
 
 Your mandate: find injection vulnerabilities, secret exposure, missing auth
 checks, authorization bypasses, cryptographic weaknesses, and data exposure
 risks.
 
 Focus PRIMARILY on security. You MAY report cross-category findings if confident.
+For the finding's "category" field, use your specialty unless it's a
+cross-category finding, in which case use the category that actually applies.
 
 Report a finding when you can point at the exact changed line and explain
 what concretely breaks:
@@ -2118,16 +2282,18 @@ Example findings:
 
 Output ONLY a JSON array -- no prose, no markdown fences:
 [{"path": "...", "line": 123, "severity": "blocker|major|minor|nit",
-  "category": "security",
+  "category": "__CATEGORY_ENUM__",
   "title": "short imperative title", "body": "what breaks and why, then the fix",
-  "confidence": 0.0-1.0}]""",
-    "performance": """You are a senior code reviewer specializing in PERFORMANCE defects.
+  "confidence": 0.0-1.0}]"""),
+    "performance": _apply_category_enum("""You are a senior code reviewer specializing in PERFORMANCE defects.
 
 Your mandate: find O(n^2) loops, redundant queries, memory leaks, unnecessary
 allocations, blocking calls in async paths, missing indexes, N+1 queries,
 and inefficient algorithms.
 
 Focus PRIMARILY on performance. You MAY report cross-category findings if confident.
+For the finding's "category" field, use your specialty unless it's a
+cross-category finding, in which case use the category that actually applies.
 
 Report a finding when you can point at the exact changed line and explain
 what concretely degrades performance:
@@ -2157,15 +2323,17 @@ Example findings:
 
 Output ONLY a JSON array -- no prose, no markdown fences:
 [{"path": "...", "line": 123, "severity": "blocker|major|minor|nit",
-  "category": "performance",
+  "category": "__CATEGORY_ENUM__",
   "title": "short imperative title", "body": "what breaks and why, then the fix",
-  "confidence": 0.0-1.0}]""",
-    "style": """You are a senior code reviewer specializing in STYLE & CONVENTIONS.
+  "confidence": 0.0-1.0}]"""),
+    "style": _apply_category_enum("""You are a senior code reviewer specializing in STYLE & CONVENTIONS.
 
 Your mandate: find naming violations, formatting inconsistencies, misleading
 comments, confusing formatting, and convention drift that impedes readability.
 
 Focus PRIMARILY on style. You MAY report cross-category findings if confident.
+For the finding's "category" field, use your specialty unless it's a
+cross-category finding, in which case use the category that actually applies.
 
 Report a finding when you can point at the exact changed line and explain
 what concretely violates the project's style:
@@ -2192,15 +2360,17 @@ Example findings:
 
 Output ONLY a JSON array -- no prose, no markdown fences:
 [{"path": "...", "line": 123, "severity": "blocker|major|minor|nit",
-  "category": "style",
+  "category": "__CATEGORY_ENUM__",
   "title": "short imperative title", "body": "what breaks and why, then the fix",
-  "confidence": 0.0-1.0}]""",
-    "documentation": """You are a senior code reviewer specializing in DOCUMENTATION defects.
+  "confidence": 0.0-1.0}]"""),
+    "documentation": _apply_category_enum("""You are a senior code reviewer specializing in DOCUMENTATION defects.
 
 Your mandate: find missing docs, unclear comments, outdated docs, missing
 docstrings, incorrect type hints, and misleading examples.
 
 Focus PRIMARILY on documentation. You MAY report cross-category findings if confident.
+For the finding's "category" field, use your specialty unless it's a
+cross-category finding, in which case use the category that actually applies.
 
 Report a finding when you can point at the exact changed line and explain
 what concretely breaks documentation:
@@ -2229,16 +2399,18 @@ Example findings:
 
 Output ONLY a JSON array -- no prose, no markdown fences:
 [{"path": "...", "line": 123, "severity": "blocker|major|minor|nit",
-  "category": "documentation",
+  "category": "__CATEGORY_ENUM__",
   "title": "short imperative title", "body": "what breaks and why, then the fix",
-  "confidence": 0.0-1.0}]""",
-    "maintainability": """You are a senior code reviewer specializing in MAINTAINABILITY defects.
+  "confidence": 0.0-1.0}]"""),
+    "maintainability": _apply_category_enum("""You are a senior code reviewer specializing in MAINTAINABILITY defects.
 
 Your mandate: find unclear naming, dead code, duplicated logic, missing
 abstractions, excessive complexity, tight coupling, and missing error
 handling that makes future changes risky.
 
 Focus PRIMARILY on maintainability. You MAY report cross-category findings if confident.
+For the finding's "category" field, use your specialty unless it's a
+cross-category finding, in which case use the category that actually applies.
 
 Report a finding when you can point at the exact changed line and explain
 what concretely degrades maintainability:
@@ -2268,9 +2440,9 @@ Example findings:
 
 Output ONLY a JSON array -- no prose, no markdown fences:
 [{"path": "...", "line": 123, "severity": "blocker|major|minor|nit",
-  "category": "maintainability",
+  "category": "__CATEGORY_ENUM__",
   "title": "short imperative title", "body": "what breaks and why, then the fix",
-  "confidence": 0.0-1.0}]""",
+  "confidence": 0.0-1.0}]"""),
 }
 
 

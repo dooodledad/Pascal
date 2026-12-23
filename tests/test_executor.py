@@ -1,6 +1,7 @@
 """TDD for engine.executor bounded check execution (issue #25)."""
 
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -17,6 +18,115 @@ def test_evidence_text_never_includes_argv(tmp_path):
     assert "SUPERSECRET" not in result.evidence_text()
     assert "argv=" not in result.evidence_text()
     assert "exit 0" in result.evidence_text()
+
+
+def _kill_leftover(proc):
+    """Test cleanup: never leak a check child when the regression fires."""
+    import os
+    import signal
+
+    if proc is not None and proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except Exception:  # noqa: BLE001 — best-effort test cleanup
+            pass
+
+
+def _recording_popen(monkeypatch, wrapper_cls=None):
+    """Patch executor's subprocess.Popen to record the real child procs."""
+
+    from engine import executor as executor_mod
+
+    real_popen = executor_mod.subprocess.Popen
+    created = []
+
+    if wrapper_cls is None:
+
+        def popen(*args, **kwargs):
+            proc = real_popen(*args, **kwargs)
+            created.append(proc)
+            return proc
+
+    else:
+
+        def popen(*args, **kwargs):
+            wrapper = wrapper_cls(real_popen, *args, **kwargs)
+            created.append(wrapper)
+            return wrapper
+
+    monkeypatch.setattr(executor_mod.subprocess, "Popen", popen)
+    return created
+
+
+def test_run_check_kills_child_on_keyboard_interrupt_during_wait_786(
+    tmp_path, monkeypatch
+):
+    """Regression #786: KeyboardInterrupt during proc.wait() escaped with
+    the check child still running in its own session (timeout gone)."""
+
+    class InterruptingPopen:
+        def __init__(self, real_popen, *args, **kwargs):
+            self._proc = real_popen(*args, **kwargs)
+            self._interrupted = False
+
+        def __getattr__(self, name):
+            return getattr(self._proc, name)
+
+        def wait(self, timeout=None):
+            if not self._interrupted:
+                self._interrupted = True
+                raise KeyboardInterrupt
+            return self._proc.wait(timeout=timeout)
+
+    created = _recording_popen(monkeypatch, InterruptingPopen)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            run_check(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                workspace=tmp_path,
+                timeout_s=30,
+            )
+        proc = created[0]._proc
+        assert proc.poll() is not None, "check child orphaned after interrupt"
+    finally:
+        for wrapper in created:
+            _kill_leftover(wrapper._proc)
+
+
+def test_run_check_kills_child_on_reader_start_failure_786(tmp_path, monkeypatch):
+    """Regression #786: a second reader Thread.start() raising RuntimeError
+    escaped before cleanup and left the child running with no timeout."""
+    import threading
+
+    from engine import executor as executor_mod
+
+    real_thread = threading.Thread
+    starts = {"n": 0}
+
+    class FailingSecondThread(real_thread):
+        def start(self):
+            starts["n"] += 1
+            if starts["n"] == 2:
+                raise RuntimeError("can't start new thread")
+            super().start()
+
+    monkeypatch.setattr(executor_mod.threading, "Thread", FailingSecondThread)
+    created = _recording_popen(monkeypatch)
+    try:
+        with pytest.raises(RuntimeError, match="can't start new thread"):
+            run_check(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                workspace=tmp_path,
+                timeout_s=30,
+            )
+        assert created[0].poll() is not None, "check child orphaned after start failure"
+    finally:
+        for proc in created:
+            _kill_leftover(proc)
 
 
 def test_ephemeral_workspace_rejects_bad_content_as_valueerror_up_front_1273(
@@ -265,6 +375,41 @@ def test_run_check_forces_readers_off_pipes_held_by_escaped_descendant(tmp_path)
                 pass
 
 
+def test_run_check_close_is_bounded_by_escapee_1469(tmp_path):
+    """Regression #1469: a silently-held pipe made stream.close() block
+    in the reader's buffer lock for the escaped descendant's lifetime,
+    so run_check was unbounded despite the join ladder. A long-lived
+    (60s) escapee must not hold run_check past its ladder."""
+    import subprocess
+    import time
+
+    marker = tmp_path / "escapee.pid"
+    script = (
+        "import subprocess, sys\n"
+        f"subprocess.Popen([sys.executable, '-c', "
+        f"\"import os, time; open({str(marker)!r}, 'w').write(str(os.getpid())); time.sleep(60)\"], "
+        "start_new_session=True)\n"
+        "print('child-done', flush=True)\n"
+    )
+    started = time.time()
+    result = run_check([sys.executable, "-c", script], workspace=tmp_path, timeout_s=20)
+    elapsed = time.time() - started
+    try:
+        assert result.returncode == 0
+        assert result.capture_incomplete is True
+        assert marker.exists()
+        # 5s first join + ~0.1s stop poll + close/re-join; nowhere near
+        # the 60s escapee (pre-fix this blocked the full 60s).
+        assert elapsed < 15, f"run_check took {elapsed:.1f}s (unbounded close)"
+    finally:
+        if marker.exists():
+            try:
+                pid = int(marker.read_text().strip())
+                subprocess.run(["kill", "-9", str(pid)], capture_output=True)
+            except (OSError, ValueError):
+                pass
+
+
 def test_run_check_stdin_is_devnull(tmp_path):
     """A stdin-reading check gets EOF immediately, not the worker's stdin."""
     result = run_check(
@@ -299,25 +444,29 @@ def test_drain_stream_evicts_chunks_in_flight_779():
     [-MAX_OUTPUT_CHARS:] slice alone would hide an unbounded buffer.
     Mutation-verified: deleting the while-eviction loop raises the
     tracemalloc peak from a few KB to ~20 MB."""
+    import os
+    import threading
     import tracemalloc
 
     from engine import executor as executor_mod
 
-    class _Chatty:
-        def __init__(self, count):
-            self.count = count
-            self.i = 0
+    # The reader polls a real descriptor, so feed it through a pipe.
+    read_fd, write_fd = os.pipe()
+    chunk = b"abcdefgh" * 512
 
-        def read(self, n):
-            if self.i >= self.count:
-                return ""
-            self.i += 1
-            return "abcdefgh" * 512  # 4096 chars per read, ~20 MB total
+    def _feed():
+        with open(write_fd, "wb", buffering=0) as pipe:
+            for _ in range(5120):  # ~20 MB total
+                pipe.write(chunk)
 
+    feeder = threading.Thread(target=_feed, daemon=True)
     sink: dict = {}
     tracemalloc.start()
     try:
-        executor_mod._drain_stream(_Chatty(5120), sink, "out")
+        with open(read_fd, "rb", buffering=0) as stream:
+            feeder.start()
+            executor_mod._drain_stream(stream, sink, "out")
+            feeder.join(timeout=10)
         _current, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
@@ -598,6 +747,60 @@ def test_run_check_closes_streams_on_normal_path_1492(tmp_path):
     assert leaked == []
 
 
+def test_ephemeral_workspace_cleans_child_created_deep_tree_1435():
+    """Regression #1435: a check command can create a 1200+ level nested
+    directory tree via relative mkdir/chdir. Cleanup used shutil.rmtree,
+    which recursed per level (RecursionError) or joined absolute paths
+    past PATH_MAX (OSError ENAMETOOLONG), escaping the context exit and
+    leaking the temp dir. Cleanup must be iterative and never raise."""
+    import subprocess
+
+    leaked = None
+    with ephemeral_workspace({"seed.txt": "x = 1\n"}) as root:
+        leaked = root
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import os\n"
+                "for _ in range(1200):\n"
+                "    os.mkdir('d')\n"
+                "    os.chdir('d')\n",
+            ],
+            cwd=root,
+            check=True,
+            timeout=30,
+        )
+    assert not leaked.exists(), "deep tree temp dir leaked after context exit"
+
+
+def test_ephemeral_workspace_cleanup_needs_few_descriptors_1435():
+    """The deep tree must also be cleaned where `ulimit -n` is far below its
+    depth, and with directories the check made inaccessible."""
+    import os
+    import resource
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    here = os.open(".", os.O_RDONLY)
+    # Leave room for the descriptors this process already has open.
+    limit = max(int(fd) for fd in os.listdir("/dev/fd")) + 30
+    try:
+        with ephemeral_workspace({"seed.txt": "x = 1\n"}) as root:
+            os.chdir(root)
+            os.symlink("/", "link")
+            for _ in range(400):
+                os.mkdir("d")
+                os.chdir("d")
+            os.mkdir("locked", 0o000)
+            os.fchdir(here)
+            resource.setrlimit(resource.RLIMIT_NOFILE, (limit, hard))
+        assert not root.exists()
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+        os.fchdir(here)
+        os.close(here)
+
+
 def test_execution_result_has_no_write_only_argv_1602():
     """Regression #1602: ExecutionResult.argv had zero production readers."""
     from dataclasses import fields
@@ -706,3 +909,34 @@ def test_run_check_post_kill_wait_is_bounded_566(tmp_path, monkeypatch):
     assert stub.wait_calls[0] == 0.5
     assert stub.wait_calls[1] is not None
     assert 0 < stub.wait_calls[1] <= executor_mod.KILL_WAIT_TIMEOUT_S
+
+
+def test_ephemeral_workspace_rejects_nfc_nfd_filename_collision_1438():
+    """Regression #1438: APFS stores both spellings of a name as one file,
+    so the check ran against whichever content was written last."""
+    nfc, nfd = "caf\u00e9.py", "cafe\u0301.py"
+    for files in (
+        {nfc: "a", nfd: "b"},
+        {nfd: "a", nfc: "b"},
+        {nfc: "a", nfd + "/x.py": "b"},
+        {nfd + "/x.py": "a", nfc: "b"},
+    ):
+        with pytest.raises(ValueError):
+            with ephemeral_workspace(files):
+                pass
+    with ephemeral_workspace({nfd: "a", "b.py": "b"}) as root:
+        assert (Path(root) / nfc).read_text() == "a"
+
+
+def test_ephemeral_workspace_cleanup_survives_taken_names_1435():
+    """A check that creates the names the cleanup used to move directories
+    to must not leave its tree behind."""
+    from pathlib import Path
+
+    with ephemeral_workspace({"a.py": "x = 1\n"}) as root:
+        for i in range(1, 6):
+            taken = Path(root) / f".pascal-cleanup-{i}"
+            (taken / "sub").mkdir(parents=True)
+            (taken / "sub" / "f.txt").write_text("x")
+        (Path(root) / "d" / "e" / "f").mkdir(parents=True)
+    assert not Path(root).exists()

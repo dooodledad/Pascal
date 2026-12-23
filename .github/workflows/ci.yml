@@ -55,11 +55,15 @@ jobs:
         # Dummy key/env keep the worker loop alive on an empty queue.
         run: |
           openssl genpkey -algorithm RSA -out "$RUNNER_TEMP/gh-key.pem" -pkeyopt rsa_keygen_bits:2048 2>/dev/null
-          # Throwaway key: the image's unprivileged user must be able to read
-          # it, or the worker exits and the HEALTHCHECK below goes unhealthy.
-          chmod 0644 "$RUNNER_TEMP/gh-key.pem"
+          # #416: a hardened 0600 runner-owned key must boot as the runner
+          # uid (--user) with a host-owned data dir; the image's default
+          # uid 10001 cannot read a 0600 bind mount owned by the runner.
+          chmod 600 "$RUNNER_TEMP/gh-key.pem"
+          mkdir -p "$RUNNER_TEMP/pascal-data"
           cid=$(docker run -d --name pascal-smoke -p 8765:8765 \
+            --user "$(id -u):$(id -g)" \
             -v "$RUNNER_TEMP/gh-key.pem:/run/secrets/gh-key.pem:ro" \
+            -v "$RUNNER_TEMP/pascal-data:/app/data" \
             -e GITHUB_WEBHOOK_SECRET=smoke-secret \
             -e GITHUB_APP_ID=12345 \
             -e GITHUB_APP_PRIVATE_KEY_PATH=/run/secrets/gh-key.pem \
@@ -90,7 +94,12 @@ jobs:
             fi
             sleep 1
           done
-          test "$(docker inspect -f '{{.Config.User}}' "$cid")" = "pascal"
+          # #58: the IMAGE's default user is still pascal; this smoke run
+          # overrides it with --user so the 0600 runner-owned key is
+          # readable (#416), which makes the running container's
+          # Config.User the runner uid instead.
+          test "$(docker inspect -f '{{.Config.User}}' pascal-delivery:test)" = "pascal"
+          test "$(docker inspect -f '{{.Config.User}}' "$cid")" = "$(id -u):$(id -g)"
           curl -fsS --max-time 5 --noproxy "127.0.0.1" http://127.0.0.1:8765/healthz
           # The hand-rolled curl above can pass while the image HEALTHCHECK
           # itself is broken (#505): assert Docker's own health status
@@ -138,4 +147,49 @@ jobs:
         # #1319: report coverage for engine + delivery (dashboard JS and
         # entrypoint shell measure 0% by construction, so they are out
         # of scope); report-only — no threshold gate yet.
-        run: python -m pytest -q --cov=engine --cov=delivery --cov-report=term-missing
+        # Tee the output so the --durations table can be summarized below.
+        # pipefail: the default `bash -e` shell would report tee's exit code,
+        # so a failing suite would pass.
+        run: |
+          set -o pipefail
+          python -m pytest -q --cov=engine --cov=delivery --cov-report=term-missing | tee pytest-output.txt
+      - name: Summarize slowest tests
+        # #1318: record the slowest-test durations in the job summary on
+        # every run so suite wall-clock regressions are visible in CI.
+        if: always()
+        run: |
+          {
+            echo "### Slowest tests"
+            echo '```'
+            # No output file if a step before the tests failed.
+            if [ -f pytest-output.txt ]; then
+              sed -n '/slowest .* durations/,$p' pytest-output.txt | head -40
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # The Docker image ships a newer interpreter than the 3.12 jobs above
+  # (#741); exercise lint and the full suite on the interpreter that
+  # actually serves requests, keeping the required check names unchanged.
+  shipped-python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - run: pip install -r requirements-dev.txt
+      - name: Run ruff lint
+        run: ruff check .
+      - name: Check formatting
+        run: ruff format --check .
+      - name: Run tests
+        run: python -m pytest -q

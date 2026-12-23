@@ -243,6 +243,51 @@ def changed_right_lines(patch: str | None) -> set[int]:
     return added
 
 
+_OLD_HUNK = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+
+
+def moved_anchor(patch: str | None, line: int, radius: int = 2) -> int | None:
+    """Where old-side `line` sits in the new file, if the patch edited near it.
+
+    Returns None when no added or removed line is within `radius` lines of
+    it: the code there is as it was, so this patch addressed nothing.
+    """
+    if not isinstance(patch, str):
+        return None
+    old = new = position = None
+    offset, touched = 0, False
+    for text in patch.splitlines():
+        if text.startswith("@@"):
+            match = _OLD_HUNK.match(text)
+            if match:
+                try:
+                    old, new = int(match[1]), int(match[2])
+                except ValueError:
+                    old = new = None
+            else:
+                old = new = None
+            continue
+        if old is None or text.startswith("\\"):
+            continue
+        if text.startswith("+"):
+            touched = touched or abs(old - line) <= radius
+            new += 1
+        else:
+            if old == line:
+                position = new
+            if text.startswith("-"):
+                touched = touched or abs(old - line) <= radius
+            else:
+                new += 1
+            old += 1
+        if old <= line:
+            offset = new - old
+    # Hunks below `line` leave offset alone: they do not move it.
+    if not touched:
+        return None
+    return position if position is not None else line + offset
+
+
 def _normalize_relative_path(path: str) -> str:
     """POSIX-normalize a relative repo path: './src/a.py', 'src//a.py'
     and 'src/./a.py' all become 'src/a.py' (#403). Preconditions: the
@@ -444,6 +489,46 @@ def passes_gate(
     return _passes_gate_validated(
         comment, min_confidence, allow_nits, category_thresholds
     )
+
+
+def gate_rejection_reason(
+    comment: Comment,
+    min_confidence: float,
+    allow_nits: bool,
+    category_thresholds: dict[str, float] | None = None,
+) -> str | None:
+    """Why ``apply_gate`` would drop ``comment``, or None if it passes (#845).
+
+    Mirrors ``_passes_gate_validated`` so the reviewer can surface the
+    findings it discarded as ``rejected_findings`` for the worker's
+    no-APPROVE decision. The check order is the gate's: nit suppression,
+    then an explicit per-category threshold as that category's effective
+    floor (it can lower the bar below ``min_confidence``, #338), then the
+    default 0.9/min_confidence bars. Thresholds are validated by
+    ``apply_gate``; a non-dict mapping raises the same AttributeError as
+    the gate would.
+    """
+    if not is_well_formed(comment):
+        # Never admitted by the gate; keep the historical label so
+        # downstream reason strings stay stable.
+        return "below_confidence"
+    if comment.severity == "nit" and not allow_nits:
+        return "nits_disabled"
+    explicit = (
+        category_thresholds.get(comment.category)
+        if category_thresholds is not None
+        else None
+    )
+    if explicit is not None:
+        # #338: the explicit threshold IS the effective floor for this
+        # category, so a comment the gate keeps must not be reported as
+        # rejected here (the reverse holds too).
+        return None if comment.confidence >= explicit else "below_category_threshold"
+    if comment.category in NIT_CATEGORIES or comment.severity == "nit":
+        floor = max(0.9, min_confidence)
+    else:
+        floor = min_confidence
+    return None if comment.confidence >= floor else "below_confidence"
 
 
 def _normalized_title(title: str) -> str:

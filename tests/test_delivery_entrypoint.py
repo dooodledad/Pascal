@@ -83,6 +83,9 @@ def _boot_env(tmp_path):
             "REVIEW_DRY_RUN": "true",
             # keep PYTHONPATH to the repo so `-m delivery.*` resolves
             "PYTHONPATH": str(REPO_ROOT) + os.pathsep + env.get("PYTHONPATH", ""),
+            # #1648: 0.1s poll granularity instead of 1s so these boot
+            # tests do not burn whole seconds per supervision poll.
+            "POLL_S": "0.1",
         }
     )
     return env, port
@@ -103,6 +106,19 @@ def _wait_healthz(port: int, timeout_s: float = 30.0) -> bool:
             pass
         time.sleep(0.5)
     return False
+
+
+def _healthz_answering(port: int) -> bool:
+    """One-shot /healthz probe (no retry wait) — #1648."""
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+        conn.request("GET", "/healthz")
+        resp = conn.getresponse()
+        ok = resp.status == 200
+        conn.close()
+        return ok
+    except (ConnectionRefusedError, OSError):
+        return False
 
 
 def _child_pids(parent: int) -> set[int]:
@@ -328,7 +344,7 @@ def test_entrypoint_exits_when_server_dies_mid_run(_boot_env):
         os.kill(server_pid, signal.SIGKILL)
         rc = proc.wait(timeout=15)
         assert rc != 0, "entrypoint exited 0 after the server was SIGKILLed"
-        time.sleep(1.0)
+        # _wait_until already polls: no fixed settle sleep (#1648).
         assert _wait_until(lambda: not _pid_alive(worker_pid)), (
             "worker survived the server's death"
         )
@@ -362,11 +378,13 @@ def test_entrypoint_boots_and_reaps_children(_boot_env):
         assert rc == 0, f"entrypoint exited {rc}, want 0"
 
         # none of the entrypoint's children survive as orphans
-        time.sleep(1.0)
+        # (#1648: _wait_until polls; no fixed settle sleep).
         assert _wait_until(lambda: not any(_pid_alive(p) for p in child_pids)), (
             "an entrypoint child survived SIGTERM"
         )
-        assert not _wait_healthz(port, timeout_s=2.0), "healthz still answering"
+        # A single refused-connect probe proves the server is down (#1648):
+        # polling to a 2s timeout only burned 2s proving the negative.
+        assert not _healthz_answering(port), "healthz still answering"
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -392,7 +410,7 @@ def test_entrypoint_kills_term_ignoring_sibling(tmp_path):
     fake_python.write_text(
         "#!/bin/sh\n"
         'case "$2" in\n'
-        "  delivery.server) sleep 2; exit 42 ;;\n"
+        "  delivery.server) sleep 0.5; exit 42 ;;\n"
         "  delivery.worker) trap '' TERM; while :; do sleep 1; done ;;\n"
         "esac\n"
     )
@@ -427,12 +445,11 @@ def test_entrypoint_kills_term_ignoring_sibling(tmp_path):
         assert rc == 42, f"expected server's 42, got {rc}"
         # The worker ignores TERM, so exit is impossible before the
         # grace expires and the KILL lands — and must not hang past it.
-        # Server child sleeps 2s before dying and the 1s grace then
-        # runs out before the KILL (measured ~4.2s total). The lower
-        # bound must exceed the server's own 2s delay: at >= 2 a
-        # deleted grace loop (immediate KILL, the exact #588 harm)
-        # finishes in ~2.1s and still passed (#1615, mutation-verified).
-        assert elapsed >= 3, f"teardown finished in {elapsed:.1f}s, before the grace"
+        # #1648: server child sleeps 0.5s before dying, then the 1s
+        # grace runs out before the KILL (~1.5s total). Without the grace
+        # loop (immediate KILL, the exact #588 harm) it ends at ~0.5s, so
+        # a bound just under 1.5s still fails it (#1615).
+        assert elapsed >= 1.4, f"teardown finished in {elapsed:.1f}s, before the grace"
         assert elapsed < 10, f"teardown took {elapsed:.1f}s"
         err = proc.stderr.read()
         assert "webhook server exited mid-run (exit 42)" in err
@@ -783,7 +800,7 @@ def test_entrypoint_midrun_child_sigterm_is_failure_not_graceful(tmp_path):
     fake_python.write_text(
         "#!/bin/sh\n"
         'case "$2" in\n'
-        "  delivery.server) sleep 2; kill -TERM $$ ;;\n"
+        "  delivery.server) sleep 0.5; kill -TERM $$ ;;\n"
         "  delivery.worker) trap '' TERM; while :; do sleep 1; done ;;\n"
         "esac\n"
     )
@@ -811,6 +828,73 @@ def test_entrypoint_midrun_child_sigterm_is_failure_not_graceful(tmp_path):
         assert rc == 143, f"expected 143, got {rc}"
         err = proc.stderr.read()
         assert "webhook server exited mid-run (exit 143)" in err
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        proc.wait(timeout=5)
+
+
+@pytest.mark.parametrize(
+    ("worker_body", "expected_rc"),
+    [
+        ("sleep 2; kill -TERM $$", 143),
+        ("sleep 2; exit 3", 3),
+    ],
+)
+def test_entrypoint_worker_exit_after_health_propagates_439(
+    tmp_path, worker_body, expected_rc
+):
+    """Regression #439: after the worker is spawned post-health, its exit
+    code must propagate (and its sibling be reaped). The old stale issue
+    text described a 143/130->0 mapping, but #999 removed that mapping:
+    a child signalled mid-run is a failure, never a clean exit 0."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    fake_curl = bindir / "curl"
+    fake_curl.write_text("#!/bin/sh\nexit 0\n")
+    fake_curl.chmod(0o755)
+    pidfile = tmp_path / "server.pid"
+    fake_python = bindir / "python"
+    fake_python.write_text(
+        "#!/bin/sh\n"
+        'case "$2" in\n'
+        f"  delivery.server) echo $$ > {pidfile}; "
+        "trap '' TERM; while :; do sleep 1; done ;;\n"
+        f"  delivery.worker) {worker_body} ;;\n"
+        "esac\n"
+    )
+    fake_python.chmod(0o755)
+    env = dict(os.environ)
+    env["PYTHON"] = str(fake_python)
+    env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
+    env["GITHUB_WEBHOOK_PORT"] = str(_free_port())
+    env["TERM_GRACE_S"] = "1"
+
+    proc = subprocess.Popen(
+        ["sh", str(ENTRYPOINT)],
+        cwd=REPO_ROOT,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        try:
+            rc = proc.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            raise AssertionError("entrypoint hung after worker exited") from None
+        assert rc == expected_rc, f"expected {expected_rc}, got {rc}"
+        err = proc.stderr.read()
+        assert f"delivery worker exited mid-run (exit {expected_rc})" in err, (
+            f"missing worker exit diagnostic: {err!r}"
+        )
+        assert pidfile.exists(), "server never recorded its pid"
+        assert _wait_until(
+            lambda: not _pid_alive(int(pidfile.read_text().strip())), timeout_s=5
+        ), "server sibling orphaned after worker exited"
     finally:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
@@ -922,15 +1006,17 @@ def test_entrypoint_huge_term_grace_falls_back_to_default(tmp_path, grace):
     real_sleep = shutil.which("sleep") or "/bin/sleep"
     sleep_log = tmp_path / "reap-sleeps.log"
     source = ENTRYPOINT.read_text()
-    loop = "        sleep 1\n        _i=$((_i + 1))"
     # The _reap loop and the signal handler's shared grace loop (#318).
-    assert source.count(loop) == 2, "expected the two grace loops"
-    source = source.replace(
-        loop, f"        echo 1 >> {shlex.quote(str(sleep_log))}\n        _i=$((_i + 1))"
-    )
+    for delay in ('"$POLL_S"', "1"):
+        loop = f"        sleep {delay}\n        _i=$((_i + 1))"
+        assert source.count(loop) == 1, f"expected one grace loop sleeping {delay}"
+        source = source.replace(
+            loop,
+            f"        echo 1 >> {shlex.quote(str(sleep_log))}\n        _i=$((_i + 1))",
+        )
     # Supervisor poll uses a short real sleep (server exits once the
     # worker signals READY); the health wait is not reached (curl ok).
-    sup = "    else\n        sleep 1\n        continue"
+    sup = '    else\n        sleep "$POLL_S"\n        continue'
     assert source.count(sup) == 1
     source = source.replace(
         sup, f"    else\n        {shlex.quote(real_sleep)} 0.05\n        continue"
@@ -1109,6 +1195,43 @@ def test_entrypoint_sigterm_during_reap_preserves_child_failure_code(tmp_path):
         except (ProcessLookupError, PermissionError):
             pass
         proc.wait(timeout=5)
+
+
+@pytest.mark.parametrize(
+    ("given", "want"),
+    [
+        ("0.1", "0.1"),
+        ("0.05", "0.05"),
+        ("0.99", "0.99"),
+        ("0.10", "0.10"),
+        ("0.50", "0.50"),
+        ("1", "1"),
+        ("", "1"),  # empty -> default
+        ("0", "1"),  # zero poll would busy-spin
+        ("0.0", "1"),
+        ("abc", "1"),
+        ("1; rm -rf /", "1"),
+        ("100", "1"),  # stretch the poll interval -> default
+    ],
+)
+def test_entrypoint_poll_s_validation(given, want):
+    """Regression #1648: POLL_S is the supervision/health/reap poll
+    granularity. Only 1 or 0.01-0.99 may pass; anything else falls back
+    to 1 so a typo can never busy-spin or stretch the poll interval."""
+    src = ENTRYPOINT.read_text()
+    start = src.index('case "${POLL_S:-1}" in')
+    end = src.index("esac", start) + len("esac")
+    snippet = src[start:end]
+    env = dict(os.environ)
+    env["POLL_S"] = given
+    out = subprocess.run(
+        ["sh", "-c", snippet + '\nprintf %s "$POLL_S"'],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert out.returncode == 0, out.stderr
+    assert out.stdout == want
 
 
 def test_entrypoint_reads_webhook_port_from_dotenv_415(_boot_env, tmp_path):

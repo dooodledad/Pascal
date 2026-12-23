@@ -354,7 +354,7 @@ def test_long_pascal_argument_is_truncated_and_queued_782(tmp_path):
     """Regression #782: a long @pascal explain argument must be truncated
     to the store's 50-char cap and queued (202), not passed through to
     record_command where the cap raises and the webhook 400s, silently
-    losing the command. Mutation-verified: deleting the [:50] slice makes
+    losing the command. Mutation-verified: not cutting it makes
     handle_webhook return 400 invalid_payload with nothing pending."""
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     long_arg = "x" * 70
@@ -370,7 +370,7 @@ def test_long_pascal_argument_is_truncated_and_queued_782(tmp_path):
     pending = store.pending_commands()
     assert len(pending) == 1
     assert pending[0]["command"] == "explain"
-    assert pending[0]["argument"] == "x" * 50
+    assert pending[0]["argument"] == "x" * 49 + "\u2026"
     assert len(pending[0]["argument"]) == 50
 
 
@@ -517,6 +517,25 @@ def test_unsupported_action_and_draft_are_accepted_without_queueing(tmp_path):
     status, body = handle_webhook(headers, raw, SECRET, store)
     assert (status, body) == (202, {"status": "ignored"})
     assert store.claim_next(worker_id="test") is None
+
+
+def test_ready_for_review_requeues_blocked_same_head_job_1304(tmp_path):
+    """Regression #1304: a PR queued while draft (or before it was
+    closed) and blocked when the worker reached it must be reviewable
+    again when GitHub delivers ready_for_review/reopened for the same
+    head — no new commit is needed."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    headers, raw = _request(_payload("opened"), delivery="delivery-open")
+    assert handle_webhook(headers, raw, SECRET, store) == (202, {"status": "queued"})
+    claim = store.claim_next(worker_id="w")
+    assert claim is not None
+    assert store.finish(claim.job_id, claim.lease_token, state="blocked") is True
+
+    headers, raw = _request(_payload("ready_for_review"), delivery="delivery-ready")
+    assert handle_webhook(headers, raw, SECRET, store) == (202, {"status": "duplicate"})
+    claim2 = store.claim_next(worker_id="w")
+    assert claim2 is not None and claim2.job_id == claim.job_id
+    assert claim2.attempt == 1
 
 
 def test_oversized_body_is_rejected_before_signature_check(tmp_path):
@@ -681,6 +700,46 @@ def test_repeated_base_branch_edits_queue_distinct_incarnations_1226(tmp_path):
     assert all(r[1] == "queued" for r in rows)
     claims = [store.claim_next(worker_id="w") for _ in range(5)]
     assert sum(1 for c in claims if c is not None) == 4
+
+
+def test_overlong_command_argument_never_becomes_another_number_1445(tmp_path):
+    """Regression #1445: an over-long argument was truncated to 50 chars
+    before validation, mutating the requested finding number (e.g. a
+    61-char token for #2 became #0). The cut must not read as a number,
+    while a 50-char argument still queues intact."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+
+    def post(argument, comment_id):
+        payload = _comment_payload(body=f"@pascal explain {argument}", number=17)
+        payload["comment"]["id"] = comment_id
+        headers, raw = _request(
+            payload, delivery=f"arg-{comment_id}", event="issue_comment"
+        )
+        return handle_webhook(headers, raw, SECRET, store)
+
+    assert post("0" * 60 + "2", 901) == (202, {"status": "command_queued"})
+    ok_arg = "0" * 49 + "2"
+    assert post(ok_arg, 903) == (202, {"status": "command_queued"})
+    pending = store.pending_commands()
+    assert [cmd["argument"] for cmd in pending] == ["0" * 49 + "\u2026", ok_arg]
+    assert not pending[0]["argument"].isdecimal()
+
+
+def test_empty_command_argument_still_normalized_to_none_1445(tmp_path):
+    """Regression #1445 (Pascal review): dropping the slice must not drop
+    the empty-argument -> None normalization; a bare `@pascal explain`
+    still stores a NULL argument, not ""."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    payload = _comment_payload(body="@pascal explain", number=17)
+    payload["comment"]["id"] = 950
+    headers, raw = _request(payload, delivery="arg-empty", event="issue_comment")
+    assert handle_webhook(headers, raw, SECRET, store) == (
+        202,
+        {"status": "command_queued"},
+    )
+    pending = store.pending_commands()
+    assert len(pending) == 1
+    assert pending[0]["argument"] is None
 
 
 def test_webhook_ignore_paths_without_delivery_id_are_ignored_847(tmp_path):
@@ -881,8 +940,8 @@ def test_webhook_logs_sanitize_untrusted_headers_486(tmp_path, caplog):
 
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     headers = {
-        "X-GitHub-Event": "pull_request\r\n2027-01-01 FAKE INFO event",
-        "X-GitHub-Delivery": "abc\x1b[31mRED-ALERT\x1b[0m\r\nFAKE delivery",
+        "X-GitHub-Event": "pull_request\x1b[2K2027-01-01 FAKE INFO event",
+        "X-GitHub-Delivery": "abc\x1b[31mRED-ALERT\x1b[0m\x85FAKE delivery",
         "X-Hub-Signature-256": "sha256=bad",
     }
     with caplog.at_level(logging.WARNING, logger="delivery.webhook"):
@@ -893,9 +952,17 @@ def test_webhook_logs_sanitize_untrusted_headers_486(tmp_path, caplog):
     ]
     assert msgs
     msg = msgs[-1]
-    for ch in ("\r", "\n", "\x1b"):
+    for ch in ("\r", "\n", "\x1b", "\x85"):
         assert ch not in msg
     assert "RED-ALERT" in msg and "FAKE" in msg
+
+    # #1412: a line break is refused before anything is logged about it.
+    caplog.clear()
+    headers["X-GitHub-Event"] = "pull_request\r\nFAKE INFO event"
+    with caplog.at_level(logging.WARNING, logger="delivery.webhook"):
+        code, _ = handle_webhook(headers, b"{}", SECRET, store)
+    assert code == 400
+    assert "FAKE" not in caplog.text
 
 
 def test_comment_event_ignores_missing_or_nondict_comment(tmp_path):
@@ -1034,6 +1101,25 @@ def test_parse_pascal_command_unicode_whitespace_and_newline_1488():
         assert parse_pascal_command(f"@pascal explain{sep}2") == ("explain", None)
 
 
+def test_parse_pascal_command_ignores_non_mentions_and_code_276():
+    """Regression #276: the regex had no left boundary and fired inside
+    code spans/fences (email addresses, quoted docs)."""
+    assert parse_pascal_command("mail me@pascal review please") is None
+    assert parse_pascal_command("```\n@pascal review\n```") is None
+    assert parse_pascal_command("```python\n@pascal explain 2\n```") is None
+    assert parse_pascal_command("~~~\n@pascal review\n~~~") is None
+    assert parse_pascal_command("```\n@pascal review") is None
+    assert parse_pascal_command("`@pascal explain 2`") is None
+    # Controls: real mentions outside code still parse.
+    assert parse_pascal_command("@pascal review") == ("review", None)
+    assert parse_pascal_command("please @pascal review now") == ("review", "now")
+    assert parse_pascal_command("(@pascal explain 2)") == ("explain", "2)")
+    assert parse_pascal_command("```\n@pascal review\n```\nthen @pascal explain 2") == (
+        "explain",
+        "2",
+    )
+
+
 def test_webhook_missing_delivery_id_rejected_and_not_queued_430(tmp_path):
     """Regression #430: a correctly signed delivery with no
     X-GitHub-Delivery header must be rejected as missing_delivery_id,
@@ -1052,6 +1138,79 @@ def test_webhook_missing_delivery_id_rejected_and_not_queued_430(tmp_path):
         {"status": "missing_delivery_id"},
     )
     assert store.claim_next(worker_id="worker") is None
+
+
+def _dup_headers(pairs):
+    """A Mapping whose .items() yields duplicate header names (like an
+    email.message.Message with repeated fields)."""
+    from email.message import Message
+
+    msg = Message()
+    for key, value in pairs:
+        msg[key] = value
+    return msg
+
+
+def test_direct_call_duplicate_singleton_headers_rejected_1411(tmp_path):
+    """Regression #1411: direct-call mappings were last-wins while the
+    server path was first-wins, so a duplicate X-Hub-Signature-256 (valid,
+    wrong) authenticated directly but failed over HTTP. Duplicates must be
+    rejected uniformly with 400 invalid_header."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    headers, body = _request(_payload(), delivery="dup-sig")
+    dup = _dup_headers(
+        [
+            ("X-GitHub-Event", headers["X-GitHub-Event"]),
+            ("X-GitHub-Delivery", headers["X-GitHub-Delivery"]),
+            ("X-Hub-Signature-256", headers["X-Hub-Signature-256"]),
+            ("X-Hub-Signature-256", "sha256=" + "0" * 64),
+        ]
+    )
+    assert handle_webhook(dup, body, SECRET, store) == (
+        400,
+        {"status": "duplicate_header"},
+    )
+    # Reversed order still rejected, and a duplicated event header too.
+    dup = _dup_headers(
+        [
+            ("X-GitHub-Event", "ping"),
+            ("X-GitHub-Event", headers["X-GitHub-Event"]),
+            ("X-GitHub-Delivery", headers["X-GitHub-Delivery"]),
+            ("X-Hub-Signature-256", headers["X-Hub-Signature-256"]),
+        ]
+    )
+    assert handle_webhook(dup, body, SECRET, store) == (
+        400,
+        {"status": "duplicate_header"},
+    )
+    # A single occurrence still works.
+    assert handle_webhook(headers, body, SECRET, store) == (202, {"status": "queued"})
+
+
+def test_trailing_ows_trimmed_and_obs_fold_rejected_on_singleton_headers_1412(tmp_path):
+    """Regression #1412: legal trailing OWS on signature/event headers
+    dropped otherwise-valid deliveries (401 / 202 ignored); an obs-folded
+    security header was neither normalized nor rejected. Trailing SP/HTAB
+    must be trimmed and an embedded CR/LF rejected with 400."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    headers, raw = _request(_payload(), delivery="ows-valid")
+    headers = {
+        k: (v + " ") if k != "X-GitHub-Event" else (v + "\t")
+        for k, v in headers.items()
+    }
+    assert handle_webhook(headers, raw, SECRET, store) == (202, {"status": "queued"})
+    headers, raw = _request(_payload(), delivery="fold-event")
+    headers["X-GitHub-Event"] = "pull_request\r\n X-Ignored: 1"
+    assert handle_webhook(headers, raw, SECRET, store) == (
+        400,
+        {"status": "invalid_header"},
+    )
+    headers, raw = _request(_payload(), delivery="fold-sig")
+    headers["X-Hub-Signature-256"] = headers["X-Hub-Signature-256"] + "\r\n tail"
+    assert handle_webhook(headers, raw, SECRET, store) == (
+        400,
+        {"status": "invalid_header"},
+    )
 
 
 def test_webhook_invalid_payload_type_guards_430(tmp_path):
@@ -1223,3 +1382,27 @@ def test_comment_actor_login_sanitised_at_record_time_1443(tmp_path):
     assert queue("good-user", "good-login", 800) == (202, {"status": "command_queued"})
     actors = [cmd["actor"] for cmd in store.pending_commands()]
     assert actors == [None, None, None, None, "good-user"]
+
+
+def test_command_parsing_skips_code_but_keeps_quoted_arguments_276():
+    from delivery.webhook import parse_pascal_command
+
+    for quoted in (
+        "`@pascal review`",
+        "`` a ` @pascal review ``",
+        "`one\n@pascal review`",
+        "```\n@pascal review\n```",
+        "~~~ text\n@pascal review",
+        "me\u00e9@pascal review",
+    ):
+        assert parse_pascal_command(quoted) is None, quoted
+    for live in (
+        "use ` then @pascal review",
+        "a `\n\n@pascal review `",  # a blank line ends the paragraph
+        "\\`@pascal review\\`",  # escaped backticks are plain text
+        "```\nx\n```\n@pascal review",
+        "`@pascal explain a` @pascal review",
+    ):
+        assert parse_pascal_command(live) is not None, live
+        assert parse_pascal_command(live)[0] == "review", live
+    assert parse_pascal_command("@pascal explain `a.py`") == ("explain", "`a.py`")

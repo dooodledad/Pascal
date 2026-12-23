@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import re
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import replace
 
 from .budget import SpendAttemptUnsettled, SpendBreachError
@@ -17,12 +18,14 @@ from .gate import (
     file_path_key,
     filter_added_line_comments,
     filter_expert_agreement,
+    gate_rejection_reason,
 )
 from .prompt import (
     EXPERT_SYSTEMS,
     EXPERTS_PROMPT_VERSION,
     PROMPT_VERSION_CHECKLIST,
     build_messages,
+    cut_paths,
     build_messages_expert,
     build_messages_v7,
     build_messages_v8,
@@ -42,6 +45,37 @@ from .verify import VERIFY_PROMPT_VERSION, build_verify_messages
 logger = logging.getLogger(__name__)
 
 VALID_SEVERITIES = ("blocker", "major", "minor", "nit")
+
+# Bound on concurrent specialist/batch passes (#1309): independent
+# model calls run in parallel, but never unboundedly many at once.
+_MAX_PARALLEL_PASSES = 4
+
+
+def _map_parallel(fn, items):
+    """Run ``fn(item)`` on a small bounded pool, returning results in
+    input order (#1309). A single item runs inline without a thread.
+
+    The first exception cancels every pass that has not started, so a
+    spend-integrity failure stops further paid calls. Calls already in
+    flight finish first: they have been sent and must settle."""
+    items = list(items)
+    workers = min(_MAX_PARALLEL_PASSES, len(items))
+    if workers <= 1:
+        return [fn(item) for item in items]
+    with ThreadPoolExecutor(
+        max_workers=workers, thread_name_prefix="review-pass"
+    ) as executor:
+        futures = [executor.submit(fn, item) for item in items]
+        try:
+            for future in as_completed(futures):
+                future.result()
+        except BaseException:
+            # Waits for calls in flight: each holds a spend reservation that
+            # must settle before the job's failure is recorded.
+            executor.shutdown(wait=True, cancel_futures=True)
+            raise
+        return [future.result() for future in futures]
+
 
 # Trust-boundary caps and sanitization for model-supplied comment text
 # (#212). GitHub rejects comment bodies over 65,536 characters, which
@@ -390,9 +424,20 @@ def _parse_versioned(kind: str, text: str, pr: dict, files_override=None) -> lis
 
 
 def _review_files_batch(
-    pr: dict, files: list[dict], settings: Settings, *, budget=None
+    pr: dict,
+    files: list[dict],
+    settings: Settings,
+    *,
+    budget=None,
+    rejected_out: list[dict[str, str]] | None = None,
 ) -> list[Comment]:
-    """Review a batch of files in a single call."""
+    """Review a batch of files in a single call.
+
+    ``rejected_out`` collects this batch's discards (#845) instead of
+    mutating ``pr["rejected_findings"]``: batches run concurrently, so the
+    caller owns the shared pr dict and merges each batch's own list in
+    batch order on the main thread.
+    """
     prompt_version = settings.prompt_version
     build, kind = _builder_parser(prompt_version)
     # #1393: if the payload builder drops every file (e.g. non-string
@@ -440,7 +485,7 @@ def _review_files_batch(
         )
         if c is not None
     ]
-    comments, _ = filter_added_line_comments(
+    comments, anchor_rejected = filter_added_line_comments(
         comments,
         [
             f
@@ -450,14 +495,19 @@ def _review_files_batch(
             and f.get("patch")
         ],
     )
-    comments = apply_gate(
+    gated = apply_gate(
         comments,
         settings.min_confidence,
         settings.allow_nits,
         settings.category_thresholds,
         max_comments=getattr(settings, "max_comments", None),
     )
-    return sorted(comments, key=lambda c: c.sort_key())
+    rejected = list(anchor_rejected) + _gate_rejections(comments, settings, gated)
+    if rejected_out is not None:
+        rejected_out.extend(rejected)
+    else:
+        _record_rejections(pr, rejected)
+    return sorted(gated, key=lambda c: c.sort_key())
 
 
 def _dedupe_comments(comments: list[Comment]) -> list[Comment]:
@@ -1120,6 +1170,67 @@ def _maybe_verify(comments, pr, settings, budget):
     return _apply_verification(comments, pr, settings, budget)
 
 
+def _record_rejections(pr: dict, rejected: list[dict[str, str]]) -> None:
+    """Append reviewer discards to ``pr["rejected_findings"]`` (#845).
+
+    The worker's no-APPROVE decision reads this list; without it the
+    reviewer's anchor/gate drops vanished and an all-discarded review
+    looked identical to a genuinely clean one.
+    """
+    if not rejected:
+        return
+    bucket = pr.setdefault("rejected_findings", [])
+    if isinstance(bucket, list):
+        bucket.extend(rejected)
+
+
+def _gate_rejections(
+    comments: list[Comment], settings: Settings, gated: list[Comment]
+) -> list[dict[str, str]]:
+    """Findings in ``comments`` that the gate kept out of ``gated``.
+
+    Includes those cut by ``max_comments``: verification may still drop
+    every survivor, and the result must not look clean then. Duplicates of
+    a kept finding are not rejections (dedupe drops them, and they have no
+    distinct identity to report).
+
+    The set is computed once — ``comments`` minus ``gated`` — and each
+    dropped comment is classified exactly once: ``over_max_comments`` when
+    it survives the uncapped gate, otherwise ``gate_rejection_reason``.
+    Building a cap list and a reason list from two different predicates
+    recorded a finding twice with conflicting reasons.
+    """
+    uncapped = apply_gate(
+        comments,
+        settings.min_confidence,
+        settings.allow_nits,
+        settings.category_thresholds,
+    )
+    kept = {id(c) for c in gated}
+    reported = {id(c) for c in uncapped if id(c) in kept}
+    rejected = []
+    for c in uncapped:
+        if id(c) in kept:
+            continue
+        reported.add(id(c))
+        rejected.append({"title": c.title, "reason": "over_max_comments"})
+    for c in comments:
+        if id(c) in reported:
+            continue
+        # ``gate_rejection_reason`` mirrors the gate on the updated
+        # thresholds (#338), so a comment it flags really was dropped.
+        reason = gate_rejection_reason(
+            c,
+            settings.min_confidence,
+            settings.allow_nits,
+            settings.category_thresholds,
+        )
+        if reason is not None:
+            reported.add(id(c))
+            rejected.append({"title": c.title, "reason": reason})
+    return rejected
+
+
 def review_pr(pr: dict, settings: Settings, *, budget=None) -> list[Comment]:
     """pr: one record from data/prs.jsonl (title, body, files)."""
     pass_mode = getattr(settings, "pass_mode", "single")
@@ -1149,6 +1260,9 @@ def review_pr(pr: dict, settings: Settings, *, budget=None) -> list[Comment]:
     extra = {}
     if pr.get("update_diff"):
         extra["update_diff"] = pr["update_diff"]
+    # #1220: record files whose patch the prompt builder cuts short so
+    # the worker never approves a diff the model did not fully see.
+    pr["unread_files"] = cut_paths(pr.get("files") or [])
     messages = build(
         pr.get("title", ""),
         pr.get("body") or "",
@@ -1167,17 +1281,20 @@ def review_pr(pr: dict, settings: Settings, *, budget=None) -> list[Comment]:
         )
     raw_findings = _parse_versioned(kind, text, pr)
     comments = [c for c in (to_comment(d) for d in raw_findings) if c is not None]
-    comments, _ = filter_added_line_comments(comments, pr.get("files") or [])
-    comments = sorted(
-        apply_gate(
-            comments,
-            settings.min_confidence,
-            settings.allow_nits,
-            settings.category_thresholds,
-            max_comments=getattr(settings, "max_comments", None),
-        ),
-        key=lambda c: c.sort_key(),
+    comments, anchor_rejected = filter_added_line_comments(
+        comments, pr.get("files") or []
     )
+    gated = apply_gate(
+        comments,
+        settings.min_confidence,
+        settings.allow_nits,
+        settings.category_thresholds,
+        max_comments=getattr(settings, "max_comments", None),
+    )
+    _record_rejections(
+        pr, list(anchor_rejected) + _gate_rejections(comments, settings, gated)
+    )
+    comments = sorted(gated, key=lambda c: c.sort_key())
     return _maybe_verify(comments, pr, settings, budget)
 
 
@@ -1235,10 +1352,12 @@ def review_pr_experts(pr: dict, settings: Settings, *, budget=None) -> list[Comm
     )
     batch_budget = budget.for_batch(shares) if budget is not None else None
     verify_budget = batch_budget
+    pr["unread_files"] = cut_paths(files)
 
     union: list[Comment] = []
     failures: list[Exception] = []
-    for category in categories:
+
+    def run_expert_pass(category: str):
         messages = build_messages_expert(
             pr.get("title", ""),
             pr.get("body") or "",
@@ -1274,6 +1393,16 @@ def review_pr_experts(pr: dict, settings: Settings, *, budget=None) -> list[Comm
             raise
         except Exception as exc:  # noqa: BLE001 — one specialist down ≠ review down
             logger.warning("expert pass %s failed (%s)", category, type(exc).__name__)
+            return None, exc
+        return comments, None
+
+    # Specialists are independent calls (#1309): run them on a bounded
+    # pool but collect in category order so findings/failures stay
+    # deterministic. A spend-integrity failure cancels the passes that
+    # have not started and propagates.
+    results = _map_parallel(run_expert_pass, categories)
+    for comments, exc in results:
+        if exc is not None:
             failures.append(exc)
             continue
         union.extend(comments)
@@ -1286,18 +1415,19 @@ def review_pr_experts(pr: dict, settings: Settings, *, budget=None) -> list[Comm
             raise failures[0]
         raise RuntimeError("experts mode needs at least 2 specialist passes")
 
-    comments, _ = filter_added_line_comments(union, files)
-    comments = filter_expert_agreement(comments, min_experts=2)
-    comments = sorted(
-        apply_gate(
-            comments,
-            settings.min_confidence,
-            settings.allow_nits,
-            settings.category_thresholds,
-            max_comments=getattr(settings, "max_comments", None),
-        ),
-        key=lambda c: c.sort_key(),
+    comments, anchor_rejected = filter_added_line_comments(union, files)
+    agreed = filter_expert_agreement(comments, min_experts=2)
+    gated = apply_gate(
+        agreed,
+        settings.min_confidence,
+        settings.allow_nits,
+        settings.category_thresholds,
+        max_comments=getattr(settings, "max_comments", None),
     )
+    _record_rejections(
+        pr, list(anchor_rejected) + _gate_rejections(agreed, settings, gated)
+    )
+    comments = sorted(gated, key=lambda c: c.sort_key())
     return _maybe_verify(comments, pr, settings, verify_budget)
 
 
@@ -1337,6 +1467,10 @@ def review_pr_per_file(pr: dict, settings: Settings, *, budget=None) -> list[Com
     if budget is not None:
         batch_budget = budget.for_batch(shares)
 
+    # Every batch builds its own prompt with its own caps, so the cuts are
+    # per batch; no prompt here ever holds the full file list.
+    pr["unread_files"] = [p for batch in batches for p in cut_paths(batch)]
+
     # #339: isolate per-batch failures like experts mode — a permanent
     # per-batch failure (e.g. a provider 400 on one batch's content)
     # must not discard findings from batches that already succeeded.
@@ -1352,21 +1486,23 @@ def review_pr_per_file(pr: dict, settings: Settings, *, budget=None) -> list[Com
     risks: list[str] = []
     first_strings: dict[str, str] = {}
     failures: list[Exception] = []
-    succeeded = 0
-    for batch in batches:
+
+    def run_batch(batch):
         # #1311: isolate each batch like experts mode (#654) — one
         # batch's provider/transport/parse failure must not discard
         # findings already paid for by sibling batches. Spend-integrity
-        # failures still propagate immediately, and a review where
-        # every batch failed propagates the first failure instead of
-        # returning a false-clean empty result.
+        # failures still propagate, and a review where every batch failed
+        # propagates the first failure instead of returning a false-clean
+        # empty result.
         scratch = {
             key: value for key, value in pr.items() if key not in _WALKTHROUGH_KEYS
         }
+        scratch["rejected_findings"] = []
         try:
-            batch_comments = _review_files_batch(
-                scratch, batch, settings, budget=batch_budget
+            comments = _review_files_batch(
+                scratch, batch, settings, budget=batch_budget, rejected_out=None
             )
+            return (comments, scratch), None
         except SpendAttemptUnsettled:
             raise
         except Exception as exc:  # noqa: BLE001 — one batch down ≠ review down
@@ -1374,10 +1510,17 @@ def review_pr_per_file(pr: dict, settings: Settings, *, budget=None) -> list[Com
             logger.warning(
                 "per-file batch failed (%s) for %s", type(exc).__name__, paths
             )
+            return None, exc
+
+    # Batches are independent calls (#1309): run them on a bounded pool
+    # and collect in batch order so the union stays deterministic.
+    for outcome, exc in _map_parallel(run_batch, batches):
+        if exc is not None:
             failures.append(exc)
             continue
-        succeeded += 1
+        batch_comments, scratch = outcome
         all_comments.extend(batch_comments)
+        _record_rejections(pr, scratch["rejected_findings"])
         summary = scratch.get("summary")
         if isinstance(summary, str) and summary.strip():
             summaries.append(summary.strip())
@@ -1391,7 +1534,7 @@ def review_pr_per_file(pr: dict, settings: Settings, *, budget=None) -> list[Com
             value = scratch.get(key)
             if isinstance(value, str) and value.strip() and key not in first_strings:
                 first_strings[key] = value
-    if succeeded == 0 and failures:
+    if len(failures) == len(batches) and failures:
         raise failures[0]
     # One whole-PR walkthrough from every batch: summaries are joined in
     # batch order, effort is the max estimate, merge_risk the highest of

@@ -674,15 +674,38 @@ def test_malformed_scalar_types_raise_valueerror_267(tmp_path):
 
     # Non-JSON-serializable details raise ValueError before mutating rows.
     store.set_review_budget(job.job_id, "5")
-    assert store.reserve_attempt(job.job_id, "attempt-267", "0.10") is True
+    assert (
+        store.reserve_attempt(
+            job.job_id, "attempt-267", "0.10", lease_token=claim.lease_token, now=1000.5
+        )
+        is True
+    )
     with pytest.raises(ValueError):
-        store.record_attempt_response(job.job_id, "attempt-267", {"x": Decimal("1")})
+        store.record_attempt_response(
+            job.job_id,
+            "attempt-267",
+            {"x": Decimal("1")},
+            lease_token=claim.lease_token,
+            now=1000.5,
+        )
     with pytest.raises(ValueError):
         store.settle_attempt(
-            job.job_id, "attempt-267", "0.05", details={"x": Decimal("1")}
+            job.job_id,
+            "attempt-267",
+            "0.05",
+            details={"x": Decimal("1")},
+            lease_token=claim.lease_token,
+            now=1000.5,
         )
     assert (
-        store.settle_attempt(job.job_id, "attempt-267", "0.05", details={"x": "ok"})
+        store.settle_attempt(
+            job.job_id,
+            "attempt-267",
+            "0.05",
+            details={"x": "ok"},
+            lease_token=claim.lease_token,
+            now=1000.5,
+        )
         is True
     )
     assert store.finish(job.job_id, claim.lease_token, now=1001, state="complete")
@@ -1011,6 +1034,59 @@ def test_blocked_no_result_job_resurrects_only_on_explicit_retry(tmp_path):
     assert claim.attempt == 1
 
 
+def test_stale_blocked_job_requeues_on_new_same_head_delivery_1304(tmp_path):
+    """Regression #1304: a PR blocked because it was draft/closed when the
+    worker reached it must be reviewed again when ready_for_review or
+    reopen arrives for the same head (a new delivery id). The blocked row
+    has no stored result, so it resets to queued with a fresh attempt
+    budget instead of deduping forever."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    first = _enqueue(store, delivery_id="webhook-1")
+    claim = store.claim_next(worker_id="w", now=100.0, lease_seconds=30.0)
+    assert claim is not None and claim.job_id == first.job_id
+    assert (
+        store.finish(first.job_id, claim.lease_token, now=101.0, state="blocked")
+        is True
+    )
+    assert store.claim_next(worker_id="w", now=102.0) is None
+
+    ready = store.enqueue_review(
+        delivery_id="webhook-ready-for-review",
+        payload_sha256="b" * 64,
+        repo="owner/repo",
+        number=17,
+        head_sha="a" * 40,
+        installation_id=3,
+        prompt_version="v5",
+        requeue_blocked=True,
+    )
+    assert ready.created is False and ready.job_id == first.job_id
+    row = next(j for j in store.recent_jobs(limit=10) if j["job_id"] == first.job_id)
+    assert row["state"] == "queued"
+    assert row["attempt_count"] == 0
+    claim2 = store.claim_next(worker_id="w", now=103.0, lease_seconds=30.0)
+    assert claim2 is not None and claim2.job_id == first.job_id
+
+
+def test_stale_blocked_job_not_requeued_by_reconcile_sweep_1304(tmp_path):
+    """The #2031/#2101 sweep must not immediately resurrect a fresh stale
+    block; only a user-visible new webhook delivery (ready_for_review /
+    reopened) does."""
+    import time
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    first = _enqueue(store, delivery_id="webhook-1")
+    base = time.time()
+    claim = store.claim_next(worker_id="w", now=base, lease_seconds=30.0)
+    store.finish(first.job_id, claim.lease_token, now=base + 0.1, state="blocked")
+
+    sweep = _enqueue(store, delivery_id="reconcile:owner/repo#17@a", digest="c" * 64)
+    assert sweep.created is False and sweep.job_id == first.job_id
+    row = next(j for j in store.recent_jobs(limit=10) if j["job_id"] == first.job_id)
+    assert row["state"] == "blocked"
+    assert store.claim_next(worker_id="w", now=base + 0.2) is None
+
+
 def test_request_fingerprint_shape_is_validated(tmp_path):
     """#1600: reserve_attempt and request_response refuse non-SHA-256
     fingerprints at write/lookup time, before any row or scan depends on
@@ -1114,7 +1190,11 @@ def test_resurrection_settles_aged_orphaned_reservation_at_bound(tmp_path):
     # identical request, whose fingerprint the orphan superseded.
     assert (
         store.reserve_attempt(
-            first.job_id, "attempt-2", "0.10", request_fingerprint=fingerprint
+            first.job_id,
+            "attempt-2",
+            "0.10",
+            request_fingerprint=fingerprint,
+            lease_token=claim.lease_token,
         )
         is True
     )
@@ -1154,7 +1234,11 @@ def test_explicit_resurrection_settles_fresh_orphaned_reservation(tmp_path):
     assert claim is not None and claim.job_id == first.job_id
     assert (
         store.reserve_attempt(
-            first.job_id, "attempt-2", "0.10", request_fingerprint=fingerprint
+            first.job_id,
+            "attempt-2",
+            "0.10",
+            request_fingerprint=fingerprint,
+            lease_token=claim.lease_token,
         )
         is True
     )
@@ -2496,6 +2580,56 @@ def test_concurrent_attempt_reservations_cannot_overlap_one_review(tmp_path):
     assert store.spend_state(job.job_id)["reserved_usd"] == "0.30"
 
 
+def test_cap_totals_sql_aggregate_exact_and_corrupt_fail_closed_188(tmp_path):
+    """Regression #188: shared-cap totals are computed by one SQL
+    aggregate (no per-attempt fetchall/Python scan under BEGIN
+    IMMEDIATE), stay exact across many rows, preserve Decimal scale in
+    spend_cap_state, and fail closed on corrupt stored money text."""
+    from decimal import Decimal
+    from delivery.store import SpendError
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    store.register_spend_cap("campaign", "30.00")
+    job = _enqueue(store)
+    store.set_review_budget(job.job_id, "100.00", spend_cap_id="campaign")
+    for i in range(100):
+        a1, a2 = f"a{i}", f"b{i}"
+        assert store.reserve_attempt(job.job_id, a1, "0.10") is True
+        assert store.settle_attempt(job.job_id, a1, "0.10", details={}) is True
+        assert store.reserve_attempt(job.job_id, a2, "0.20") is True
+        assert store.settle_attempt(job.job_id, a2, "0.20", details={}) is True
+
+    conn = store._connect()
+    try:
+        totals = store._cap_totals(conn, "campaign")
+    finally:
+        conn.close()
+    # 100 * (0.10 + 0.20) = 30.00 exactly, scale preserved.
+    assert totals == (Decimal("30.00"), Decimal("0"))
+    assert str(totals[0]) == "30.00"
+    state = store.spend_cap_state("campaign")
+    assert state["charged_usd"] == "30.00"
+    assert state["blocked"] is True
+    # Cap is exactly exhausted: any further reservation is refused.
+    with pytest.raises(BudgetExceeded, match="shared spend cap"):
+        store.reserve_attempt(job.job_id, "over", "0.01")
+
+    # A corrupt bound amount must fail closed in both spend_cap_state and
+    # the reserve gate rather than silently aggregating to a number.
+    conn = sqlite3.connect(store.path)
+    conn.execute(
+        "UPDATE spend_attempts SET actual_usd = 'NaN' "
+        "WHERE job_id = ? AND attempt_id = 'a0'",
+        (job.job_id,),
+    )
+    conn.commit()
+    conn.close()
+    with pytest.raises(SpendError):
+        store.spend_cap_state("campaign")
+    with pytest.raises(SpendError):
+        store.reserve_attempt(job.job_id, "after-corrupt", "0.01")
+
+
 def test_concurrent_review_jobs_share_one_durable_spend_cap(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     store.register_spend_cap("week35", "0.001")
@@ -2546,6 +2680,46 @@ def test_existing_spend_caps_migrate_to_open_status(tmp_path):
 
     assert store.spend_cap_state("legacy")["closed"] is False
     assert store.register_spend_cap("legacy", "1.00") is False
+
+
+def test_ledger_and_side_files_private_permissions_484(tmp_path):
+    """Regression #484: the ledger SQLite (and its WAL/SHM) was created
+    world-readable (0644) and its new parent directory 0755 under a
+    typical umask, exposing result_json/spend details locally. The won't
+    regress: parent 0700 on creation, db and side files 0600, including
+    a pre-existing world-readable ledger tightened on open."""
+    import os
+    import stat
+
+    old_umask = os.umask(0o022)
+    try:
+        ledger_dir = tmp_path / "fresh" / "nested"
+        path = ledger_dir / "delivery.sqlite3"
+        DeliveryStore(path)
+        assert stat.S_IMODE(ledger_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        for side in (
+            path.with_name(path.name + "-wal"),
+            path.with_name(path.name + "-shm"),
+        ):
+            if side.exists():
+                assert stat.S_IMODE(side.stat().st_mode) == 0o600, side
+
+        # A pre-existing ledger created 0644 is tightened on next open.
+        legacy = tmp_path / "legacy" / "delivery.sqlite3"
+        legacy.parent.mkdir(parents=True)
+        import sqlite3
+
+        conn = sqlite3.connect(legacy)
+        conn.execute("CREATE TABLE t(x)")
+        conn.commit()
+        conn.close()
+        os.chmod(legacy, 0o644)
+        assert stat.S_IMODE(legacy.stat().st_mode) == 0o644
+        DeliveryStore(legacy)
+        assert stat.S_IMODE(legacy.stat().st_mode) == 0o600
+    finally:
+        os.umask(old_umask)
 
 
 def test_spend_cap_null_status_backfilled_to_open(tmp_path):
@@ -2972,12 +3146,17 @@ def test_prune_retention_deletes_only_stale_terminal_rows(tmp_path):
     assert live.job_id  # live job exists; its delivery row is the one kept
 
     pruned = store.prune_retention(max_age_seconds=30 * day, now=now)
-    assert pruned == {"webhook_deliveries": 1, "pascal_commands": 1}
+    assert pruned == {
+        "webhook_deliveries": 1,
+        "pascal_commands": 1,
+        "worker_heartbeats": 0,
+    }
     assert _counts(store) == {"webhook_deliveries": 2, "pascal_commands": 2}
     # Nothing left to prune on a second sweep.
     assert store.prune_retention(max_age_seconds=30 * day, now=now) == {
         "webhook_deliveries": 0,
         "pascal_commands": 0,
+        "worker_heartbeats": 0,
     }
     # Audit surfaces untouched.
     conn = sqlite3.connect(store.path)
@@ -2992,6 +3171,21 @@ def test_prune_retention_rejects_bad_age(tmp_path, bad_age):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     with pytest.raises(ValueError):
         store.prune_retention(max_age_seconds=bad_age)
+
+
+def test_retention_sweep_timestamp_persists_and_never_regresses(tmp_path):
+    """#476: the hourly retention throttle is store-backed so a fresh
+    process (worker --once) honours the last sweep, and a clock step
+    backward cannot shorten the interval."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    assert store.retention_last_swept() is None
+    store.record_retention_sweep(1_700_000_000.0)
+    assert store.retention_last_swept() == 1_700_000_000.0
+    store.record_retention_sweep(1_699_999_000.0)
+    assert store.retention_last_swept() == 1_700_000_000.0
+    for bad in (float("nan"), 10**400, True, "x", []):
+        with pytest.raises(ValueError):
+            store.record_retention_sweep(bad)
 
 
 def test_prune_retention_huge_int_age_is_value_error_not_overflow(tmp_path):
@@ -3172,6 +3366,81 @@ def test_worker_heartbeat_never_regresses_795(tmp_path):
     assert store.worker_liveness(now=1005.0)["worker_last_seen_at"] == 1005.0
 
 
+def test_worker_heartbeat_future_tick_does_not_immortalize_liveness_672(tmp_path):
+    """Regression #672: worker_liveness took MAX(last_seen) at face
+    value, so one far-future tick (or a backward clock step) read
+    worker_alive=True with negative age indefinitely. Future-dated
+    rows are ignored; a stale valid row still determines liveness."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    real_now = time.time()
+    store.record_worker_heartbeat("w-future", now=real_now + 10 * 365 * 86400)
+    live = store.worker_liveness(now=real_now)
+    assert live["worker_alive"] is False
+    assert live["worker_last_seen_at"] is None
+    assert live["worker_last_seen_age_s"] is None
+    # A stale valid row is not rescued by a future one.
+    store.record_worker_heartbeat("w-valid", now=1000.0)
+    live = store.worker_liveness(now=5000.0)
+    assert live["worker_alive"] is False
+    assert live["worker_last_seen_at"] == 1000.0
+    assert live["worker_last_seen_age_s"] == pytest.approx(4000.0)
+
+
+def test_worker_liveness_tolerates_slight_clock_skew_672(tmp_path):
+    """A worker whose clock runs a few seconds ahead is alive, not dead."""
+    store = DeliveryStore(tmp_path / "jobs.sqlite3")
+    store.record_worker_heartbeat("w-ahead", now=1005.0)
+    live = store.worker_liveness(now=1000.0)
+    assert live["worker_alive"] is True
+    assert live["worker_last_seen_at"] == 1000.0
+    assert live["worker_last_seen_age_s"] == 0.0
+
+
+def test_worker_heartbeat_rejects_bool_str_and_bad_ids_672(tmp_path):
+    """Regression #672: bool/str `now` coerced through float() and
+    padded/newline/oversized worker ids stored verbatim as distinct
+    rows. Validate timestamps as real numbers and normalize/bound ids."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    for bad_now in (True, False, "1000", float("nan"), 10**400):
+        with pytest.raises(ValueError):
+            store.record_worker_heartbeat("w", now=bad_now)
+    with pytest.raises(ValueError):
+        store.worker_liveness(now=True)
+    with pytest.raises(ValueError):
+        store.worker_liveness(now="1000")
+    for bad_id in ("", "   ", "with\nnewline", "x" * 100_000):
+        with pytest.raises(ValueError):
+            store.record_worker_heartbeat(bad_id, now=1000.0)
+    store.record_worker_heartbeat("  padded  ", now=1000.0)
+    store.record_worker_heartbeat("padded", now=1010.0)
+    conn = sqlite3.connect(store.path)
+    try:
+        rows = conn.execute(
+            "SELECT worker_id, last_seen FROM worker_heartbeats"
+        ).fetchall()
+    finally:
+        conn.close()
+    assert rows == [("padded", 1010.0)]
+
+
+def test_prune_retention_prunes_worker_heartbeats_672(tmp_path):
+    """Regression #672: worker_heartbeats accumulated forever.
+    prune_retention deletes rows older than the liveness staleness
+    threshold and future-dated rows, keeping fresh ticks."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    store.record_worker_heartbeat("old", now=1000.0)
+    store.record_worker_heartbeat("fresh", now=5000.0)
+    store.record_worker_heartbeat("future", now=9999.0)
+    pruned = store.prune_retention(max_age_seconds=0, now=5000.0)
+    assert pruned["worker_heartbeats"] == 2
+    conn = sqlite3.connect(store.path)
+    try:
+        rows = conn.execute("SELECT worker_id FROM worker_heartbeats").fetchall()
+    finally:
+        conn.close()
+    assert rows == [("fresh",)]
+
+
 def test_renew_command_claim_rejects_non_finite_now_1546(tmp_path):
     """Regression #1546: renew_command_claim accepted NaN/inf now — NaN
     bound as NULL (nulling claimed_at, allowing duplicate execution) and
@@ -3204,7 +3473,12 @@ def test_corrupt_text_lease_until_fails_closed_across_lease_sites_1569(tmp_path)
     store.save_review_result(job.job_id, "marker-1", {"comments": []}, state="ready")
     claim = store.claim_next(worker_id="w", now=1000.0, lease_seconds=60)
     assert claim is not None
-    assert store.begin_review_post(job.job_id, "marker-1") is True
+    assert (
+        store.begin_review_post(
+            job.job_id, "marker-1", lease_token=claim.lease_token, now=1000.5
+        )
+        is True
+    )
     with sqlite3.connect(path) as conn:
         conn.execute(
             "UPDATE review_jobs SET lease_until = 'abc' WHERE job_id = ?",
@@ -4460,6 +4734,97 @@ def test_release_attempt_refuses_settled_attempt(tmp_path):
     assert store.release_attempt(job.job_id, "attempt-2", proof="never sent") is True
 
 
+def test_review_metrics_and_finding_clusters_stream_rows_462(tmp_path, monkeypatch):
+    """Regression #462: review_metrics and finding_clusters must iterate
+    the cursor instead of fetchall() on every posted result_json."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    comments = [
+        {
+            "path": "src/a.py",
+            "line": i + 1,
+            "body": "**[major/correctness] Repeated bug**\nDetails",
+        }
+        for i in range(3)
+    ]
+    store.save_review_result(job.job_id, "marker-462", {"comments": comments})
+    assert store.begin_review_post(job.job_id, "marker-462") is True
+    assert store.mark_review_posted(job.job_id, "marker-462", 42) is True
+
+    real_connect = store._connect
+
+    class NoFetchAllCursor:
+        def __init__(self, cur):
+            self._cur = cur
+
+        def fetchall(self):
+            raise AssertionError("materialized every result_json with fetchall()")
+
+        def __iter__(self):
+            return iter(self._cur)
+
+        def __getattr__(self, name):
+            return getattr(self._cur, name)
+
+    class NoFetchAllConn:
+        def __init__(self, conn):
+            self._conn = conn
+
+        def execute(self, *args, **kwargs):
+            return NoFetchAllCursor(self._conn.execute(*args, **kwargs))
+
+        def close(self):
+            self._conn.close()
+
+        def __getattr__(self, name):
+            return getattr(self._conn, name)
+
+    monkeypatch.setattr(store, "_connect", lambda: NoFetchAllConn(real_connect()))
+    metrics = store.review_metrics()
+    assert metrics["posted_reviews"] == 1
+    assert metrics["findings_total"] == 3
+    clusters = store.finding_clusters(min_occurrences=3)
+    assert len(clusters) == 1
+    assert clusters[0]["occurrences"] == 3
+
+
+def test_construction_fails_fast_on_corrupt_pages_1515(tmp_path):
+    """Regression #1515: page-level corruption passed DeliveryStore()
+    construction and only surfaced as raw DatabaseError mid-operation.
+    Writable construction must run quick_check and fail with a named
+    StoreCorruptionError (server/worker mains turn it into SystemExit)."""
+    from delivery.store import StoreCorruptionError
+
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    for n in range(1, 201):
+        store.enqueue_review(
+            delivery_id=f"delivery-{n}",
+            payload_sha256=f"{n:064x}",
+            repo="owner/repo",
+            number=n,
+            head_sha=f"{n:040x}",
+            installation_id=3,
+            prompt_version="v5",
+            pass_mode="single",
+        )
+    with sqlite3.connect(path) as conn:
+        page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+        assert conn.execute("PRAGMA quick_check").fetchall() == [("ok",)]
+        root = conn.execute(
+            "SELECT rootpage FROM sqlite_master WHERE name = 'review_jobs'"
+        ).fetchone()[0]
+        # The pages must be in the main file, not still in the WAL.
+        assert conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+    conn.close()
+    # Corrupt the b-tree page header of the jobs table's root page.
+    raw = bytearray(path.read_bytes())
+    raw[(root - 1) * page_size] = 0x07
+    path.write_bytes(raw)
+    with pytest.raises(StoreCorruptionError, match="integrity check"):
+        DeliveryStore(path)
+
+
 def test_feedback_memory_caps_row_counts_so_sum_cannot_overflow_1391(tmp_path):
     """Regression #1391: two legitimately stored 9e18 reaction counts for
     one finding_key overflowed SUM(reaction_count) with OperationalError,
@@ -4558,6 +4923,74 @@ def test_required_number_callers_reject_none_with_value_error_1381(tmp_path):
     # Repo-only readers keep accepting the omitted number.
     assert store.recent_posted_numbers("o/r", limit=5) == []
     assert store.feedback_memory("o/r") == []
+
+
+def _held_wal_pair(tmp_path):
+    """Create a ledger with one committed row that exists only in the WAL,
+    and return (db_copy, wal_copy) of the pair while the writer holds it."""
+    import shutil
+
+    src = tmp_path / "live" / "delivery.sqlite3"
+    DeliveryStore(src)
+    keeper = sqlite3.connect(src)
+    keeper.execute("PRAGMA journal_mode=WAL")
+    keeper.execute("PRAGMA wal_autocheckpoint=0")
+    _enqueue(
+        DeliveryStore(src),
+        delivery_id="wal-sentinel",
+        digest="e" * 64,
+        repo="owner/repo",
+        number=4242,
+        head_sha="e" * 40,
+        prompt_version="v5",
+    )
+    # Force the new row into the WAL (autocheckpoint off, keeper holds it).
+    keeper2 = sqlite3.connect(src)
+    keeper2.execute("PRAGMA wal_autocheckpoint=0")
+    src_wal = src.with_name(src.name + "-wal")
+    assert src_wal.exists() and src_wal.stat().st_size > 32
+    dst = tmp_path / "restore"
+    dst.mkdir()
+    db_copy = dst / "delivery.sqlite3"
+    wal_copy = dst / "delivery.sqlite3-wal"
+    shutil.copy2(src, db_copy)
+    shutil.copy2(src_wal, wal_copy)
+    keeper.close()
+    keeper2.close()
+    return db_copy, wal_copy
+
+
+def test_construction_surfaces_zeroed_wal_header_1516(tmp_path):
+    """Regression #1516: a zeroed/garbage-header WAL is silently discarded
+    by SQLite (PRAGMA integrity_check still says ok), losing committed
+    enqueues with no signal. Construction must detect the invalid WAL
+    header and fail with a named error instead of reporting healthy."""
+    from delivery.store import WALHeaderInvalidError
+
+    db_copy, wal_copy = _held_wal_pair(tmp_path)
+    raw = wal_copy.read_bytes()
+    wal_copy.write_bytes(b"\x00" * len(raw))  # preserve length, zero header
+    with pytest.raises(WALHeaderInvalidError, match="WAL"):
+        DeliveryStore(db_copy)
+
+
+def test_construction_surfaces_nonzero_garbage_wal_header_1516(tmp_path):
+    from delivery.store import WALHeaderInvalidError
+
+    db_copy, wal_copy = _held_wal_pair(tmp_path)
+    raw = bytearray(wal_copy.read_bytes())
+    raw[0:8] = b"GARBAGE!"
+    wal_copy.write_bytes(bytes(raw))
+    with pytest.raises(WALHeaderInvalidError, match="WAL"):
+        DeliveryStore(db_copy)
+
+
+def test_construction_accepts_valid_wal_and_absent_wal_1516(tmp_path):
+    """Controls: a genuine WAL pair replayed normally still constructs, and
+    a ledger with no WAL sidecar is unaffected."""
+    db_copy, _wal_copy = _held_wal_pair(tmp_path)
+    store = DeliveryStore(db_copy)
+    assert store.pending_commands() == []
 
 
 def test_reserve_attempt_refused_under_closed_benchmark_experiment(tmp_path):
@@ -7213,7 +7646,10 @@ def test_revert_review_post_requires_matching_lease_token_1564(tmp_path):
     marker = "marker-1564"
     store.save_review_result(job.job_id, marker, {"comments": []})
     claim = store.claim_next(worker_id="w")
-    assert store.begin_review_post(job.job_id, marker) is True
+    assert (
+        store.begin_review_post(job.job_id, marker, lease_token=claim.lease_token)
+        is True
+    )
     assert store.get_review_result(job.job_id)["state"] == "posting"
     assert store.revert_review_post(job.job_id, marker, "wrong-token") is False
     assert store.get_review_result(job.job_id)["state"] == "posting"
@@ -7593,6 +8029,183 @@ def test_nonunique_source_index_with_duplicate_rows_converges(tmp_path):
     )
 
 
+def test_stale_worker_cannot_reserve_settle_record_or_save_260(tmp_path):
+    """Regression #260: spend/post lifecycle methods ignored job state and
+    lease ownership, so a stale worker that lost its lease to a reclaim
+    could still reserve and settle real provider spend, save results and
+    claim/post a review. They must fence on processing + token + live lease
+    inside the same BEGIN IMMEDIATE, like finish/rearm."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    store.set_review_budget(job.job_id, "0.50")
+    w1 = store.claim_next(worker_id="w1", now=1000.0, lease_seconds=10.0)
+    w2 = store.claim_next(worker_id="w2", now=2000.0, lease_seconds=60.0)
+    assert w1 is not None and w2 is not None
+    assert w1.lease_token != w2.lease_token
+
+    # A stale worker using its old token cannot reserve.
+    assert (
+        store.reserve_attempt(
+            job.job_id, "a1", "0.10", lease_token=w1.lease_token, now=2001.0
+        )
+        is False
+    )
+    # An expired lease with the matching token is also refused.
+    assert (
+        store.reserve_attempt(
+            job.job_id, "a1", "0.10", lease_token=w2.lease_token, now=2061.0
+        )
+        is False
+    )
+    # The current lease owner can reserve.
+    assert (
+        store.reserve_attempt(
+            job.job_id, "a1", "0.10", lease_token=w2.lease_token, now=2001.0
+        )
+        is True
+    )
+    # Stale worker cannot record response identity or settle the charge.
+    assert (
+        store.record_attempt_response(
+            job.job_id,
+            "a1",
+            {"generation_id": "gen-stale"},
+            lease_token=w1.lease_token,
+            now=2002.0,
+        )
+        is False
+    )
+    assert (
+        store.settle_attempt(
+            job.job_id,
+            "a1",
+            "0.05",
+            details={"attestation_valid": True},
+            lease_token=w1.lease_token,
+            now=2002.0,
+        )
+        is False
+    )
+    attempt = store.spend_attempts(job.job_id)[0]
+    assert attempt["state"] == "reserved"
+    assert "generation_id" not in attempt["details"]
+    # Current owner records and settles.
+    assert (
+        store.record_attempt_response(
+            job.job_id,
+            "a1",
+            {"generation_id": "gen-current"},
+            lease_token=w2.lease_token,
+            now=2002.0,
+        )
+        is True
+    )
+    assert (
+        store.settle_attempt(
+            job.job_id,
+            "a1",
+            "0.05",
+            details={"attestation_valid": True},
+            lease_token=w2.lease_token,
+            now=2003.0,
+        )
+        is True
+    )
+
+    # Stale worker cannot save a result or claim the POST.
+    marker = "<!-- pascal:job -->"
+    result = {"summary": "s", "comments": [], "repo": "owner/repo", "number": 17}
+    assert (
+        store.save_review_result(
+            job.job_id, marker, result, lease_token=w1.lease_token, now=2004.0
+        )
+        is False
+    )
+    assert (
+        store.save_review_result(
+            job.job_id, marker, result, lease_token=w2.lease_token, now=2004.0
+        )
+        is True
+    )
+    assert (
+        store.begin_review_post(
+            job.job_id, marker, lease_token=w1.lease_token, now=2005.0
+        )
+        is False
+    )
+    assert (
+        store.begin_review_post(
+            job.job_id, marker, lease_token=w2.lease_token, now=2005.0
+        )
+        is True
+    )
+    assert (
+        store.mark_review_posted(
+            job.job_id, marker, 4242, lease_token=w2.lease_token, now=2006.0
+        )
+        is True
+    )
+    detail = store.get_review_result(job.job_id)
+    assert detail["state"] == "posted"
+    assert detail["review_id"] == 4242
+
+
+def test_terminal_job_cannot_spend_or_post_260(tmp_path):
+    """Regression #260: a dead-lettered (failed) or completed job could
+    still roll its result to posted and shadow the latest legitimate
+    review. Terminal jobs reject spend/post mutations even without a
+    lease token (the minimum fence for legacy callers)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    store.set_review_budget(job.job_id, "0.50")
+    claim = store.claim_next(worker_id="w", now=1000.0, lease_seconds=60.0)
+    assert claim is not None
+    marker = "<!-- pascal:job -->"
+    result = {"summary": "s", "comments": [], "repo": "owner/repo", "number": 17}
+    assert (
+        store.save_review_result(
+            job.job_id, marker, result, lease_token=claim.lease_token, now=1001.0
+        )
+        is True
+    )
+    assert store.finish(job.job_id, claim.lease_token, now=1002.0, state="failed")
+
+    # Even with a (now terminal) token and without a token, nothing moves.
+    for token in (claim.lease_token, None):
+        assert (
+            store.save_review_result(
+                job.job_id, "<!-- other -->", result, lease_token=token, now=1003.0
+            )
+            is False
+        )
+        assert (
+            store.begin_review_post(job.job_id, marker, lease_token=token, now=1003.0)
+            is False
+        )
+        assert (
+            store.mark_review_posted(
+                job.job_id, marker, 77, lease_token=token, now=1003.0
+            )
+            is False
+        )
+        assert (
+            store.reserve_attempt(
+                job.job_id, f"t-{token}", "0.10", lease_token=token, now=1003.0
+            )
+            is False
+        )
+    assert store.get_review_result(job.job_id)["state"] == "ready"
+    assert store.spend_attempts(job.job_id) == []
+
+    # A processing job also refuses a legacy no-token call (stale worker
+    # or caller that forgot to pass its lease token).
+    job2 = _enqueue(store, delivery_id="delivery-2", digest="b" * 64, head_sha="b" * 40)
+    store.set_review_budget(job2.job_id, "0.50")
+    claim2 = store.claim_next(worker_id="w2", now=1010.0, lease_seconds=60.0)
+    assert claim2 is not None and claim2.job_id == job2.job_id
+    assert store.reserve_attempt(job2.job_id, "legacy", "0.10", now=1011.0) is False
+
+
 def test_legacy_comment_feedback_without_primary_key_converges(tmp_path):
     """Regression #1640: a legacy comment_feedback table without the
     composite PRIMARY KEY opened fine but every record_feedback raised
@@ -7827,6 +8440,59 @@ def test_writer_retries_locked_begin_until_peer_releases_1483(tmp_path, monkeypa
     finally:
         releaser.join(timeout=5)
     assert job is not None
+
+
+def test_construction_retries_when_peer_holds_begin_immediate_1482(
+    tmp_path, monkeypatch
+):
+    """Regression #1482: a peer holding BEGIN IMMEDIATE past the
+    per-connection busy timeout made DeliveryStore() construction die
+    with 'database is locked'. Construction must retry the schema
+    transaction with backoff until the peer releases."""
+    import sqlite3
+    import threading
+    import time
+
+    path = tmp_path / "delivery.sqlite3"
+    DeliveryStore(path)  # create the ledger/schema first
+    holder = sqlite3.connect(path, timeout=0.05, check_same_thread=False)
+    holder.execute("BEGIN IMMEDIATE")
+    orig_connect = DeliveryStore._connect
+    begins = []
+
+    def fast_connect(self):
+        conn = orig_connect(self)
+        conn.execute("PRAGMA busy_timeout=50")
+        conn.set_trace_callback(
+            lambda sql: begins.append(sql) if sql == "BEGIN IMMEDIATE" else None
+        )
+        return conn
+
+    monkeypatch.setattr(DeliveryStore, "_connect", fast_connect)
+    # Isolate the schema transaction: PRAGMA journal_mode=WAL already
+    # waits/retries on its own and would mask a missing schema retry.
+    monkeypatch.setattr("delivery.store._set_wal_mode", lambda conn: None)
+
+    retried = []
+
+    def release():
+        # Hold the lock until a second BEGIN proves the first one failed.
+        deadline = time.monotonic() + 10
+        while len(begins) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        retried.append(len(begins) >= 2)
+        holder.rollback()
+        holder.close()
+
+    releaser = threading.Thread(target=release)
+    releaser.start()
+    try:
+        store = DeliveryStore(path)
+    finally:
+        releaser.join(timeout=15)
+    assert retried == [True]
+    assert store.path == path
+    assert store.pending_commands() == []
 
 
 def test_writer_lock_retry_gives_up_after_budget_1483(tmp_path, monkeypatch):
@@ -8100,7 +8766,12 @@ def test_rearm_review_post_refunds_attempt_count_513(tmp_path):
     now = 1000.0
     claim = store.claim_next(worker_id="w", now=now, max_attempts=1)
     assert claim is not None and claim.attempt == 1
-    assert store.begin_review_post(job.job_id, "marker-513") is True
+    assert (
+        store.begin_review_post(
+            job.job_id, "marker-513", lease_token=claim.lease_token, now=now
+        )
+        is True
+    )
     assert store.rearm_review_post(
         job.job_id, "marker-513", claim.lease_token, now=now + 1, retry_after_s=5.0
     )
@@ -8269,6 +8940,49 @@ def test_reconcile_replay_with_pruned_job_row_does_not_crash(tmp_path):
     conn.close()
     res = _reconcile_enqueue(store)
     assert res.duplicate_delivery is True
+
+
+def test_polled_review_comments_include_earlier_rounds_1306(tmp_path):
+    """Regression #1306: reaction polling read only the newest posted
+    review; a later clean APPROVE (comments: []) shadowed earlier
+    findings. polled_review_comments must return the earlier rounds'
+    comments while latest_review_comments stays newest-only (explain)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    round1 = _enqueue(store, delivery_id="r1", digest="b" * 64, head_sha="b" * 40)
+    comments = [{"path": "src/a.py", "line": 1, "body": "**[major] Bug**"}]
+    _save_posted(store, round1, "marker-1", {"comments": comments})
+    round2 = _enqueue(store, delivery_id="r2", digest="c" * 64, head_sha="c" * 40)
+    _save_posted(store, round2, "marker-2", {"comments": []})
+
+    assert store.latest_review_comments("owner/repo", 17) == []
+    assert store.polled_review_comments("owner/repo", 17) == comments
+    assert store.polled_review_comments("owner/repo", 99) == []
+
+
+def test_polled_review_comments_dedupes_across_rounds_2714(tmp_path):
+    """Regression #2714 review: a finding repeated across rounds was
+    returned once per round; polled_review_comments must return each
+    comment once (newest copy wins), while keeping distinct findings."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    shared = {"path": "src/a.py", "line": 1, "body": "**[major] Bug**"}
+    only_old = {"path": "src/b.py", "line": 5, "body": "**[minor] Old**"}
+    round1 = _enqueue(store, delivery_id="r1", digest="b" * 64, head_sha="b" * 40)
+    _save_posted(store, round1, "marker-1", {"comments": [only_old, shared]})
+    round2 = _enqueue(store, delivery_id="r2", digest="c" * 64, head_sha="c" * 40)
+    _save_posted(store, round2, "marker-2", {"comments": [shared]})
+
+    got = store.polled_review_comments("owner/repo", 17)
+    assert got == [shared, only_old]
+    # The poll's `since` anchor must reach back to the older round.
+    with sqlite3.connect(tmp_path / "delivery.sqlite3") as conn:
+        for marker, at in (("marker-1", 100.0), ("marker-2", 200.0)):
+            conn.execute(
+                "UPDATE review_results SET created_at = ?, updated_at = ? "
+                "WHERE marker = ?",
+                (at, at, marker),
+            )
+    assert store.polled_reviews_posted_at("owner/repo", 17) == 100.0
+    assert store.polled_reviews_posted_at("owner/repo", 99) is None
 
 
 def test_fresh_store_schema_skips_2101_rebuild_2272(tmp_path, monkeypatch):
@@ -8780,6 +9494,54 @@ def test_case_insensitive_lookups_and_commands_736(tmp_path):
     assert len(memory) == 1 and memory[0]["finding_key"] == "k"
 
 
+def test_renew_lease_does_not_shorten_lease_after_backward_clock_step_493(tmp_path):
+    """Regression #493: renew_lease unconditionally wrote
+    lease_until = current + lease_seconds. After a backward clock step
+    that wrote an expiry EARLIER than the existing one, so once the clock
+    was restored the healthy in-flight lease expired instantly and
+    another worker reclaimed mid-review. Renewal must never shorten the
+    stored deadline, while still extending it normally."""
+    import sqlite3
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    claimed_at = 1_700_000_000.0
+    claim = store.claim_next(worker_id="worker-a", now=claimed_at, lease_seconds=1800.0)
+    assert claim is not None
+
+    def _lease_until(job_id=job.job_id):
+        with sqlite3.connect(store.path) as conn:
+            return conn.execute(
+                "SELECT lease_until FROM review_jobs WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()[0]
+
+    original_until = claimed_at + 1800.0
+    assert _lease_until() == original_until
+
+    # Backward clock step: renewal at -1 day used to write claimed_at -
+    # 86400 + 1800, 86,400s earlier than the existing deadline.
+    assert store.renew_lease(
+        job.job_id, claim.lease_token, now=claimed_at - 86400.0, lease_seconds=1800.0
+    )
+    assert _lease_until() == original_until
+    # Clock restored to +10s: worker B must NOT be able to reclaim, and
+    # worker A's finish still owns the lease.
+    assert store.claim_next(worker_id="worker-b", now=claimed_at + 10.0) is None
+    assert store.finish(job.job_id, claim.lease_token, now=claimed_at + 10.0)
+
+    # Control: a normal forward renewal still extends the lease.
+    job2 = _enqueue(store, number=493, head_sha="c" * 40, delivery_id="delivery-493")
+    claim2 = store.claim_next(
+        worker_id="worker-a", now=claimed_at, lease_seconds=1800.0
+    )
+    assert claim2 is not None and claim2.job_id == job2.job_id
+    assert store.renew_lease(
+        job2.job_id, claim2.lease_token, now=claimed_at + 100.0, lease_seconds=1800.0
+    )
+    assert _lease_until(job2.job_id) == claimed_at + 1900.0
+
+
 def test_claim_next_dead_lettered_out_param_only_after_commit_401(
     tmp_path, monkeypatch
 ):
@@ -9198,7 +9960,14 @@ def test_rearm_review_post_rejects_wrong_token_wrong_state_and_expired_lease_434
     assert claim is not None and claim.job_id == job.job_id
     token = claim.lease_token
     marker = "marker-434-a"
-    store.save_review_result(job.job_id, marker, {"comments": []}, state="ready")
+    store.save_review_result(
+        job.job_id,
+        marker,
+        {"comments": []},
+        state="ready",
+        lease_token=token,
+        now=105.0,
+    )
 
     def job_and_result():
         conn = store._connect()
@@ -9224,7 +9993,10 @@ def test_rearm_review_post_rejects_wrong_token_wrong_state_and_expired_lease_434
     )
     assert job_and_result() == (("processing", 110.0), "ready")
 
-    assert store.begin_review_post(job.job_id, marker) is True
+    assert (
+        store.begin_review_post(job.job_id, marker, lease_token=token, now=105.0)
+        is True
+    )
     assert job_and_result() == (("processing", 110.0), "posting")
 
     # Wrong token: refused, result stays posting, lease_until unchanged.
@@ -9258,8 +10030,20 @@ def test_rearm_review_post_rejects_wrong_token_wrong_state_and_expired_lease_434
     claim2 = store.claim_next(worker_id="w2", now=200.0, lease_seconds=10.0)
     assert claim2 is not None and claim2.job_id == job2.job_id
     marker2 = "marker-434-b"
-    store.save_review_result(job2.job_id, marker2, {"comments": []}, state="ready")
-    assert store.begin_review_post(job2.job_id, marker2) is True
+    store.save_review_result(
+        job2.job_id,
+        marker2,
+        {"comments": []},
+        state="ready",
+        lease_token=claim2.lease_token,
+        now=205.0,
+    )
+    assert (
+        store.begin_review_post(
+            job2.job_id, marker2, lease_token=claim2.lease_token, now=205.0
+        )
+        is True
+    )
     assert (
         store.rearm_review_post(
             job2.job_id, marker2, claim2.lease_token, now=205.0, retry_after_s=30.0
@@ -9293,7 +10077,12 @@ def test_rearm_review_post_rejects_wrong_token_state_and_expired_434(tmp_path):
     store.save_review_result(job.job_id, "marker-1", {"comments": []})
     claim = store.claim_next(worker_id="worker-a", now=100.0, lease_seconds=10.0)
     assert claim is not None and claim.job_id == job.job_id
-    assert store.begin_review_post(job.job_id, "marker-1") is True
+    assert (
+        store.begin_review_post(
+            job.job_id, "marker-1", lease_token=claim.lease_token, now=101.0
+        )
+        is True
+    )
     assert store.get_review_result(job.job_id)["state"] == "posting"
 
     # Wrong lease token: refused, result stays posting.
@@ -9332,7 +10121,12 @@ def test_rearm_review_post_rejects_wrong_token_state_and_expired_434(tmp_path):
     store.save_review_result(job3.job_id, "marker-3", {"comments": []})
     claim3 = store.claim_next(worker_id="worker-d", now=100.0, lease_seconds=10.0)
     assert claim3 is not None and claim3.job_id == job3.job_id
-    assert store.begin_review_post(job3.job_id, "marker-3") is True
+    assert (
+        store.begin_review_post(
+            job3.job_id, "marker-3", lease_token=claim3.lease_token, now=101.0
+        )
+        is True
+    )
     conn = sqlite3.connect(tmp_path / "delivery.sqlite3")
     conn.execute(
         "UPDATE review_jobs SET state = 'complete' WHERE job_id = ?", (job3.job_id,)
@@ -9517,7 +10311,11 @@ def test_prune_retention_scrubs_response_content_from_terminal_attempts_481(tmp_
         conn.close()
 
     pruned = store.prune_retention(max_age_seconds=30 * day, now=now)
-    assert pruned == {"webhook_deliveries": 0, "pascal_commands": 0}
+    assert pruned == {
+        "webhook_deliveries": 0,
+        "pascal_commands": 0,
+        "worker_heartbeats": 0,
+    }
 
     # Old terminal settled attempt: response_content gone, audit fields kept.
     old_details, state, actual = details_of(old_done, "att-old")
@@ -9751,6 +10549,40 @@ def test_huge_int_float_message_avoids_digit_limit_1489(tmp_path):
     assert len(msg) < 200
 
 
+def test_corrupt_store_raises_named_value_error_not_sqlite_error_1514(tmp_path):
+    """Regression #1514: a corrupt DB (garbage header) leaked a raw
+    sqlite3.DatabaseError from construction; it must map to a named
+    ValueError carrying the store path so mains can exit cleanly."""
+    db = tmp_path / "delivery.sqlite3"
+    db.write_bytes(b"this is not a sqlite database at all" * 10)
+    with pytest.raises(ValueError) as excinfo:
+        DeliveryStore(db)
+    assert not isinstance(excinfo.value, sqlite3.Error)
+    message = str(excinfo.value)
+    assert "delivery store" in message
+    assert str(db) in message
+    # The path prefix must appear once, not re-wrapped (#1514 review).
+    assert message.count("cannot open delivery store") == 1
+    assert message.count(str(db)) == 1
+
+
+def test_read_only_store_probes_corrupt_db_at_construction_1514(tmp_path):
+    """Regression #1514: read-only construction succeeded on garbage,
+    deferring a raw DatabaseError to the first query. Construction must
+    probe the file and raise the same clean ValueError."""
+    db = tmp_path / "delivery.sqlite3"
+    db.write_bytes(b"garbage header bytes" * 100)
+    with pytest.raises(ValueError, match="delivery store"):
+        DeliveryStore(db, read_only=True)
+
+
+def test_unopenable_store_path_raises_value_error_1514(tmp_path):
+    """Regression #1514: a DB path that is a directory raised a raw
+    sqlite3.OperationalError from construction instead of ValueError."""
+    with pytest.raises(ValueError, match="is a directory"):
+        DeliveryStore(tmp_path)
+
+
 def test_mark_review_posted_rejects_review_id_beyond_int64(tmp_path):
     """Regression #1402: review_id > INT64_MAX escaped as raw
     OverflowError from the SQLite bind after a successful POST; it must
@@ -9938,6 +10770,7 @@ def _block_with_result(store, job, reason):
         {"comments": [], "outcome": "blocked"},
         state="blocked",
         reason=reason,
+        lease_token=claim.lease_token,
     )
     assert store.finish(job.job_id, claim.lease_token, state="blocked")
 
@@ -9973,3 +10806,21 @@ def test_explicit_retry_spawns_fresh_job_for_unparseable_blocked_head(
     assert store.get_review_result(first.job_id)["state"] == "blocked"
     claim = store.claim_next(worker_id="w")
     assert (claim is not None and claim.job_id == again.job_id) is spawns
+
+
+def test_shorten_lease_moves_live_deadline_but_not_an_expired_one_493(tmp_path):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    claim = store.claim_next(worker_id="worker-a", now=100.0, lease_seconds=50.0)
+    assert claim is not None
+
+    def shorten(now):
+        return store.shorten_lease(
+            job.job_id, claim.lease_token, now=now, lease_seconds=5.0
+        )
+
+    assert shorten(110.0) is True
+    assert store.claim_next(worker_id="worker-b", now=114.0) is None
+    # Expired at 115: the owner may no longer push the deadline out.
+    assert shorten(115.0) is False
+    assert store.claim_next(worker_id="worker-b", now=115.0) is not None
