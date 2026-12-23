@@ -25,6 +25,7 @@ from .prompt import (
     EXPERTS_PROMPT_VERSION,
     PROMPT_VERSION_CHECKLIST,
     build_messages,
+    cut_paths,
     build_messages_expert,
     build_messages_v7,
     build_messages_v8,
@@ -1259,6 +1260,9 @@ def review_pr(pr: dict, settings: Settings, *, budget=None) -> list[Comment]:
     extra = {}
     if pr.get("update_diff"):
         extra["update_diff"] = pr["update_diff"]
+    # #1220: record files whose patch the prompt builder cuts short so
+    # the worker never approves a diff the model did not fully see.
+    pr["unread_files"] = cut_paths(pr.get("files") or [])
     messages = build(
         pr.get("title", ""),
         pr.get("body") or "",
@@ -1348,6 +1352,7 @@ def review_pr_experts(pr: dict, settings: Settings, *, budget=None) -> list[Comm
     )
     batch_budget = budget.for_batch(shares) if budget is not None else None
     verify_budget = batch_budget
+    pr["unread_files"] = cut_paths(files)
 
     union: list[Comment] = []
     failures: list[Exception] = []
@@ -1461,6 +1466,10 @@ def review_pr_per_file(pr: dict, settings: Settings, *, budget=None) -> list[Com
     batch_budget = None
     if budget is not None:
         batch_budget = budget.for_batch(shares)
+
+    # Every batch builds its own prompt with its own caps, so the cuts are
+    # per batch; no prompt here ever holds the full file list.
+    pr["unread_files"] = [p for batch in batches for p in cut_paths(batch)]
 
     # #339: isolate per-batch failures like experts mode — a permanent
     # per-batch failure (e.g. a provider 400 on one batch's content)

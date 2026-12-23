@@ -279,6 +279,15 @@ close that gap:
 Each review call returns an object envelope: a short PR summary (written at
 the top of the review body) plus the findings. Findings that fix on a single
 added line carry a GitHub `suggestion` block you can apply in one click.
+
+Prompt diffs are capped at **400 lines per file** and **1500 lines in
+total** (plus per-line/per-patch character budgets). When any file's patch
+is cut short, Pascal **never posts an APPROVE**: a clean truncated review
+ends as "no postable findings" with a `Pascal review partial, too large to
+read in full: <path>` commit status, and the cut paths are recorded on the
+stored result and logged. Push a smaller diff (or split the PR) to get an
+approval.
+
 ## Model Routing
 
 Pascal uses a **route chain** — each entry in `engine/config.py:ROUTES` defines a provider endpoint, model(s), and the environment variable that must be set for the route to be active. A keyed route without its key is **skipped entirely** (never invented, never billed); the keyless Kilo route (`""` key) is always in the chain, no key required. The local route is not in `ROUTES`: it is built on demand from `LOCAL_API_KEY` + `REVIEW_LOCAL_BASE_URL` (default `http://localhost:8080/v1`), because an operator-hosted endpoint (Ollama/vLLM/llama.cpp) names its own models, which are deliberately outside the Hermes set.

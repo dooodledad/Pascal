@@ -6274,6 +6274,54 @@ def test_worker_resume_approves_only_truly_clean_result(tmp_path, monkeypatch):
     assert events == ["APPROVE"]
 
 
+@pytest.mark.parametrize("lines, event", [(10, "APPROVE"), (1000, None)])
+def test_cut_diff_is_never_approved_1220(tmp_path, monkeypatch, lines, event):
+    """Regression #1220: a diff cut by the prompt line caps must not be
+    approved; the review ends no_comments and the status says partial."""
+    patch = f"@@ -0,0 +1,{lines} @@\n" + "\n".join("+x = 1" for _ in range(lines))
+
+    class Recording(RepoRulesGitHub):
+        events: list = []
+
+        def create_review(self, *args, event="COMMENT", **kwargs):
+            self.events.append(event)
+            return 42
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    github = Recording(
+        files={}, listing=[], pull_files=[{"filename": "src/big.py", "patch": patch}]
+    )
+    Recording.events = []
+    statuses = []
+    github.create_status = lambda *args, **kwargs: statuses.append((args, kwargs))
+
+    def chat(messages, settings, version, *, budget=None):
+        _fake_review(store)(None, settings, budget=budget)
+        return "[]"
+
+    monkeypatch.setattr("engine.reviewer.chat", chat)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+    )
+
+    result = worker.run_once(worker_id="test", now=time.time())
+
+    assert github.events == ([event] if event else [])
+    assert result is not None
+    assert result["status"] == ("posted" if event else "no_comments")
+    if event is None:
+        assert "too large to read in full" in result.get("reason", "")
+        assert "src/big.py" in result.get("reason", "")
+        final = str(statuses[-1])
+        assert "Pascal review partial, " in final and "src/big.py" in final
+
+
 def test_claim_lease_not_born_expired_after_slow_drain(tmp_path, monkeypatch):
     """Regression #980: claim sampled after drain, not at tick start."""
     import time as _time
