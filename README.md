@@ -28,7 +28,7 @@
 ## Quick Start
 
 ### 1. Prerequisites
-- Python 3.12+
+- Python 3.12 (tested in CI; newer 3.x is not covered)
 - A GitHub App with **Pull requests: Read & Write**, **Contents: Read**, **Commit statuses: Read & Write**, **Issues: Read & Write**, **Webhooks: Active**
 - A local model server (Ollama, vLLM, llama.cpp) on `http://localhost:8080/v1` **or** an API key for a remote provider
 
@@ -58,7 +58,7 @@ REVIEW_MODEL=auto          # or pin a specific model id
 OPENROUTER_API_KEY=sk-or-...
 CROWLLM_API_KEY=...
 # NVIDIA_API_KEY=...  (route commented out)
-NOUS_API_KEY=...
+# NOUS_API_KEY=...  (route commented out)
 ```
 
 ### 4. Run the Webhook Server
@@ -318,6 +318,7 @@ Pascal uses a **route chain** — each entry in `engine/config.py:ROUTES` define
 | `REVIEW_LOCAL_RETRY_ATTEMPTS` | 5 | Attempt count for local route retries (1–20) |
 | `REVIEW_VERIFY` | false | Adversarial verification pass over findings (separate model call per review) |
 | `REVIEW_VERIFY_EXEC_CMD` | — | Optional operator check command run in an ephemeral workspace during verification; output is evidence only, never auto-approval. NOT a security sandbox (runs with worker UID + network) — enable only for trusted repos (env-only, never repo config) |
+| `REVIEW_PROMPT_VERSION` | v6 (engine); v16 (worker/CLI) | Prompt version to run (`v6`, `v7`, `v8`, `v9`, `v10`, `v11`, `v12`, `v14`, `v15`, `v16`); the worker stamps the queued job's version and the local CLI defaults to the worker prompt |
 | `REVIEW_PASS_MODE` | single | `single` \| `per_file` \| `checklist` \| `experts` (specialist deep mode: correctness/security/performance passes, findings must be agreed by ≥2 specialists) |
 | `REVIEW_EXPERT_CATEGORIES` | correctness,security,performance | Specialists for `experts` mode (comma list of known specialists: correctness/security/performance/style/documentation/maintainability). Unknown or duplicate entries are dropped; fewer than two valid entries falls back to the default correctness,security,performance trio because the agreement gate needs at least two specialists to pass a finding |
 | `REVIEW_MAX_BLENDED_RATE` | 0.3 | $/Mtok cap (OpenRouter only) |
@@ -355,7 +356,7 @@ The delivery server serves a small dashboard at `http://127.0.0.1:8765/` showing
 
 ### GitLab mode (experimental)
 
-Set `PASCAL_PLATFORM=gitlab` on both the server and the worker to run the same pipeline against GitLab instead of GitHub: merge-request webhook intake (`X-Gitlab-Token` must equal `GITHUB_WEBHOOK_SECRET`), MR diffs as changed files, discussions as inline comments, commit statuses via the GitLab statuses API. Auth is a single API token (`GITLAB_TOKEN`, `PRIVATE-TOKEN` header) against `GITLAB_API_URL` (default `https://gitlab.com/api/v4`). v1 limits: `@pascal` comment commands and reaction-feedback polling are not yet wired for GitLab events, and review posting is marker-note-first then best-effort discussions (a failed discussion is logged and skipped; the marker note drives crash recovery).
+Set `PASCAL_PLATFORM=gitlab` on both the server and the worker to run the same pipeline against GitLab instead of GitHub: merge-request webhook intake, MR diffs as changed files, discussions as inline comments, commit statuses via the GitLab statuses API. Configure the GitLab project webhook with the same URL path as GitHub — `https://<your-domain>/github/webhook` (there is no `/gitlab/webhook`; that path returns 404, the server dispatches GitLab payloads on `/github/webhook` when `PASCAL_PLATFORM=gitlab`) — and set the webhook's secret token equal to `GITHUB_WEBHOOK_SECRET` (sent as `X-Gitlab-Token` and verified on every request). Auth is a single API token (`GITLAB_TOKEN`, `PRIVATE-TOKEN` header) against `GITLAB_API_URL` (default `https://gitlab.com/api/v4`). v1 limits: `@pascal` comment commands and reaction-feedback polling are not yet wired for GitLab events, and review posting is marker-note-first then best-effort discussions (a failed discussion is logged and skipped; the marker note drives crash recovery).
 
 ### Per-repo config & rules (`.pascal/`)
 
