@@ -429,6 +429,19 @@ def _review_files_batch(
     # patches), skip the billed call instead of sending an empty payload.
     if not build_payload_files(files):
         return []
+    extra = {}
+    if prompt_version in ("v15", "v16") and isinstance(pr.get("update_diff"), list):
+        # #830: forward the follow-up diff in per_file mode too, scoped
+        # to this batch's files so each batch gets only its own changes
+        # (no N-way duplication of the whole update_diff).
+        batch_paths = {file_path_key(f) for f in files or [] if isinstance(f, dict)}
+        scoped = [
+            f
+            for f in pr["update_diff"]
+            if isinstance(f, dict) and file_path_key(f) in batch_paths
+        ]
+        if scoped:
+            extra["update_diff"] = scoped
     messages = build(
         pr.get("title", ""),
         pr.get("body") or "",
@@ -437,6 +450,7 @@ def _review_files_batch(
         linked_issues=pr.get("linked_issues"),
         memory=pr.get("feedback_memory"),
         contracts=pr.get("contracts"),
+        **extra,
     )
     kwargs = {"budget": budget} if budget is not None else {}
     text = chat(messages, settings, prompt_version, **kwargs)
@@ -1323,6 +1337,19 @@ def review_pr_experts(pr: dict, settings: Settings, *, budget=None) -> list[Comm
     return _maybe_verify(comments, pr, settings, verify_budget)
 
 
+# Envelope walkthrough fields parse_review_v15 / _parse_versioned can set
+# on pr (#340): parsed on a scratch copy per batch in per-file mode.
+_WALKTHROUGH_KEYS = (
+    "summary",
+    "effort",
+    "merge_risk",
+    "intent",
+    "proof",
+    "update_summary",
+)
+_MERGE_RISK_ORDER = {"low": 0, "medium": 1, "high": 2}
+
+
 def review_pr_per_file(pr: dict, settings: Settings, *, budget=None) -> list[Comment]:
     """Review PR by processing files in focused batches, then union + dedupe."""
     all_files = _normalized_patch_files(pr)
@@ -1353,17 +1380,37 @@ def review_pr_per_file(pr: dict, settings: Settings, *, budget=None) -> list[Com
     # logged and collected, and only raised (the first one) when every
     # batch failed, so a total failure still surfaces to the worker.
     all_comments = []
+    # #340: parse each batch's v15/v16 envelope against a scratch copy so
+    # batch 1's summary/effort/merge_risk do not permanently stick on the
+    # shared pr dict; aggregate the per-batch walkthrough extras below.
+    summaries: list[str] = []
+    efforts: list[int] = []
+    risks: list[str] = []
+    first_strings: dict[str, str] = {}
     failures: list[Exception] = []
 
     def run_batch(batch):
         # #1311: isolate each batch like experts mode (#654) — one
         # batch's provider/transport/parse failure must not discard
         # findings already paid for by sibling batches. Spend-integrity
+<<<<<<< HEAD
         # failures still propagate, and a review where every batch failed
         # propagates the first failure instead of returning a false-clean
         # empty result.
         try:
             return _review_files_batch(pr, batch, settings, budget=batch_budget), None
+=======
+        # failures still propagate immediately, and a review where
+        # every batch failed propagates the first failure instead of
+        # returning a false-clean empty result.
+        scratch = {
+            key: value for key, value in pr.items() if key not in _WALKTHROUGH_KEYS
+        }
+        try:
+            batch_comments = _review_files_batch(
+                scratch, batch, settings, budget=batch_budget
+            )
+>>>>>>> origin/main
         except SpendAttemptUnsettled:
             raise
         except Exception as exc:  # noqa: BLE001 — one batch down ≠ review down
@@ -1380,8 +1427,36 @@ def review_pr_per_file(pr: dict, settings: Settings, *, budget=None) -> list[Com
             failures.append(exc)
             continue
         all_comments.extend(batch_comments)
+<<<<<<< HEAD
     if len(failures) == len(batches) and failures:
+=======
+        summary = scratch.get("summary")
+        if isinstance(summary, str) and summary.strip():
+            summaries.append(summary.strip())
+        effort = scratch.get("effort")
+        if isinstance(effort, int) and not isinstance(effort, bool):
+            efforts.append(effort)
+        risk = scratch.get("merge_risk")
+        if risk in _MERGE_RISK_ORDER:
+            risks.append(risk)
+        for key in ("intent", "proof", "update_summary"):
+            value = scratch.get(key)
+            if isinstance(value, str) and value.strip() and key not in first_strings:
+                first_strings[key] = value
+    if succeeded == 0 and failures:
+>>>>>>> origin/main
         raise failures[0]
+    # One whole-PR walkthrough from every batch: summaries are joined in
+    # batch order, effort is the max estimate, merge_risk the highest of
+    # low/medium/high. Caller-provided values still win.
+    if summaries and not pr.get("summary"):
+        pr["summary"] = " ".join(dict.fromkeys(summaries))
+    if efforts and "effort" not in pr:
+        pr["effort"] = max(efforts)
+    if risks and "merge_risk" not in pr:
+        pr["merge_risk"] = max(risks, key=_MERGE_RISK_ORDER.__getitem__)
+    for key, value in first_strings.items():
+        pr.setdefault(key, value)
 
     # Union + dedupe by (path, line), keeping highest confidence,
     # then re-apply the per-PR cap (#149), then verify the capped
