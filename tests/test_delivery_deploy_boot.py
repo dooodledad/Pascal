@@ -260,6 +260,7 @@ def test_dockerignore_excludes_nested_secrets_and_sqlite_sidecars():
     for path in ignored:
         assert _dockerignore_ignored(path, patterns), path
     # Source files that ship must stay in-context.
+<<<<<<< ours
     for path in (
         "engine/config.py",
         "delivery/server.py",
@@ -290,6 +291,10 @@ def test_dockerignore_excludes_nested_pycache_and_egg_info():
     for path in ignored:
         assert _dockerignore_ignored(path, patterns), path
     for path in ("engine/config.py", "delivery/server.py", "scripts/review.py"):
+=======
+    for path in ("engine/config.py", "delivery/server.py", "scripts/review.py", "index.html",
+                 "delivery/dashboard.html"):
+>>>>>>> theirs
         assert not _dockerignore_ignored(path, patterns), path
 
 
