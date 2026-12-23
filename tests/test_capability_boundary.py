@@ -344,14 +344,15 @@ _PINNED_SUBPROCESS_REFS: dict[str, dict[str, int]] = {
     # Popen: 2 references — the run_check call plus the
     # `proc: subprocess.Popen` type annotation on _kill_group (#726).
     "engine/executor.py": {"Popen": 2},
-    # run: exactly 2 references — the runner=subprocess.run defaults in
-    # fetch_diff and _repo_root (the #693 git rev-parse --show-toplevel
-    # probe). Real run CALLS stay pinned by this count: any added third
-    # reference fails.
+    # run: exactly 3 references — the runner=subprocess.run defaults in
+    # fetch_diff, _repo_root (the #693 git rev-parse --show-toplevel
+    # probe) and untracked_files (#559's git ls-files probe, fixed argv,
+    # timeout + DEVNULL stdin). Real run CALLS stay pinned by this count:
+    # any added fourth reference fails.
     # Popen: 3 references — the streaming git diff call (#225), the
     # _run_check_command call, plus the `proc: subprocess.Popen` type
     # annotation on _kill_group.
-    "scripts/review.py": {"run": 2, "Popen": 3},
+    "scripts/review.py": {"run": 3, "Popen": 3},
 }
 
 

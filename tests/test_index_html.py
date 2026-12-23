@@ -545,6 +545,40 @@ def test_hero_ships_responsive_webp_variants_with_png_fallback():
     )
 
 
+def _relative_luminance(hex_color: str) -> float:
+    value = hex_color.lstrip("#")
+    channels = [int(value[i : i + 2], 16) / 255 for i in (0, 2, 4)]
+
+    def linear(c: float) -> float:
+        return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+
+    r, g, b = (linear(c) for c in channels)
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def _contrast_ratio(a: str, b: str) -> float:
+    la, lb = _relative_luminance(a), _relative_luminance(b)
+    hi, lo = max(la, lb), min(la, lb)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def test_light_mode_step_counter_contrast_meets_wcag_aa_575():
+    """Regression #575: the light-scheme --accent2 (#059669) used for the
+    "How a review happens" step counters on the light --bg (#f4f8fa) was
+    3.53:1 — below the 4.5:1 AA floor for 13px text. The light token must
+    clear 4.5:1; the dark-scheme pairing is unchanged."""
+    html = PAGE.read_text(encoding="utf-8")
+    light = re.search(r"--accent2:(#[0-9a-fA-F]{6});", html)
+    assert light is not None
+    assert _contrast_ratio(light.group(1), "#f4f8fa") >= 4.5
+    # The step counters still use the token (the fix is the token, not
+    # dropping the colour).
+    assert (
+        ".flow li::before{content:counter(s);display:block;font:500 13px var(--mono);color:var(--accent2)"
+        in html
+    )
+
+
 def test_social_share_meta_declares_image_details_and_twitter_fields():
     """Regression #1670: og:image carried no alt/dimensions/type and only
     twitter:card existed, so shared links had no alt text and crawlers got

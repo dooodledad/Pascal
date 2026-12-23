@@ -600,6 +600,17 @@ def _normalize_detail_keys(details: dict) -> dict:
 _SQLITE_INT64_MAX = 2**63 - 1
 
 
+# The shared-cap attempt rollup query (reserve_attempt and
+# spend_cap_state). Hoisted to a module constant so the covering-index
+# regression test (#739) runs EXPLAIN QUERY PLAN on the exact production
+# SQL instead of a hand-written look-alike.
+_CAP_JOINED_ATTEMPTS_SQL = (
+    "SELECT a.state, a.reserved_usd, a.actual_usd "
+    "FROM spend_attempts a JOIN review_spend_caps j "
+    "ON j.job_id = a.job_id WHERE j.cap_id = ?"
+)
+
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS review_jobs (
     job_id          TEXT PRIMARY KEY,
@@ -683,6 +694,11 @@ CREATE TABLE IF NOT EXISTS review_spend_caps (
     job_id      TEXT PRIMARY KEY REFERENCES review_budgets(job_id),
     cap_id      TEXT NOT NULL REFERENCES spend_caps(cap_id)
 );
+-- #739: reverse cap_id lookups (reserve_attempt's cap JOIN and
+-- spend_cap_state) full-scanned every binding on each RPC otherwise;
+-- spend bindings are never pruned, so the scan grew without bound.
+CREATE INDEX IF NOT EXISTS idx_review_spend_caps_cap
+    ON review_spend_caps(cap_id, job_id);
 CREATE TABLE IF NOT EXISTS spend_attempts (
     job_id       TEXT NOT NULL REFERENCES review_jobs(job_id),
     attempt_id   TEXT NOT NULL,
@@ -725,6 +741,9 @@ CREATE TABLE IF NOT EXISTS benchmark_spend_experiment_caps (
     experiment_id TEXT PRIMARY KEY REFERENCES benchmark_spend_experiments(experiment_id),
     spend_cap_id  TEXT NOT NULL REFERENCES spend_caps(cap_id)
 );
+-- #739: reserve_attempt probes this table by spend_cap_id.
+CREATE INDEX IF NOT EXISTS idx_benchmark_spend_experiment_caps_spend_cap
+    ON benchmark_spend_experiment_caps(spend_cap_id, experiment_id);
 CREATE TABLE IF NOT EXISTS pascal_commands (
     command_id       TEXT PRIMARY KEY,
     repo             TEXT NOT NULL,
@@ -745,9 +764,10 @@ CREATE INDEX IF NOT EXISTS idx_pascal_commands_pending
 -- Companion covering index for known_repos() (#1793).
 CREATE INDEX IF NOT EXISTS idx_pascal_commands_repo_install_created
     ON pascal_commands(repo, installation_id, created_at);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_pascal_commands_source
-    ON pascal_commands(repo, source_kind, source_comment_id)
-    WHERE source_comment_id IS NOT NULL AND source_kind IS NOT NULL;
+-- idx_pascal_commands_source is created in __init__ AFTER the
+-- source_kind column migration (#402): putting it in _SCHEMA failed on
+-- pre-source_kind DBs because CREATE INDEX cannot reference a column
+-- the legacy table does not have yet.
 CREATE TABLE IF NOT EXISTS comment_feedback (
     repo           TEXT NOT NULL,
     number         INTEGER NOT NULL CHECK (number > 0),
@@ -1104,6 +1124,9 @@ class DeadLetter:
     installation_id: int
     pass_mode: str = "single"
     allow_draft: bool = False
+    # #516: outcome for a job the scan completed with an already-final
+    # result ("posted"/"dry_run"); "" for blocked/failed dead letters.
+    result_state: str = ""
 
 
 @dataclass(frozen=True)
@@ -3367,7 +3390,11 @@ class DeliveryStore:
                         "WHERE job_id = ?",
                         (job_state, current, row[0]),
                     )
-                    if dead_lettered is not None and job_state != "complete":
+                    # #516: a posted/dry_run result is stamped complete
+                    # here, but nobody would resume it to post its success
+                    # status — report the outcome through dead_lettered too
+                    # so the worker can post the terminal success status.
+                    if dead_lettered is not None:
                         pending_dead_letters.append(
                             DeadLetter(
                                 _coerce_text(row[0]),
@@ -3377,6 +3404,9 @@ class DeliveryStore:
                                 row[4],
                                 pass_mode=_coerce_text(row[6]),
                                 allow_draft=bool(row[8]),
+                                result_state=(
+                                    result_state if job_state == "complete" else ""
+                                ),
                             )
                         )
                     continue
@@ -3780,12 +3810,7 @@ class DeliveryStore:
         bound only through a benchmark experiment mapped to the cap. A job
         carrying both bindings to the same cap is counted once.
         """
-        rows = conn.execute(
-            "SELECT a.state, a.reserved_usd, a.actual_usd "
-            "FROM spend_attempts a JOIN review_spend_caps j "
-            "ON j.job_id = a.job_id WHERE j.cap_id = ?",
-            (cap_id,),
-        ).fetchall()
+        rows = conn.execute(_CAP_JOINED_ATTEMPTS_SQL, (cap_id,)).fetchall()
         try:
             extra = conn.execute(
                 "SELECT a.state, a.reserved_usd, a.actual_usd "
@@ -4651,7 +4676,7 @@ class DeliveryStore:
             raise KeyError("review result does not exist")
         with closing(self._connect()) as conn:
             row = conn.execute(
-                "SELECT marker, result_json, state, review_id, reason "
+                "SELECT marker, result_json, state, review_id, reason, updated_at "
                 "FROM review_results WHERE job_id = ?",
                 (job_id,),
             ).fetchone()
@@ -4663,6 +4688,7 @@ class DeliveryStore:
             "state": row[2],
             "review_id": row[3],
             "reason": row[4],
+            "updated_at": row[5],
         }
 
     def begin_review_post(self, job_id: str, marker: str) -> bool:
