@@ -9130,7 +9130,6 @@ def test_review_metrics_skips_non_canonical_settled_money_spellings_1462(tmp_pat
     conn.close()
 
 
-<<<<<<< HEAD
 def test_legacy_narrow_checks_open_with_pending_rescue_and_marker_dedupe_2201(
     tmp_path,
 ):
@@ -9217,6 +9216,22 @@ def test_legacy_narrow_checks_open_with_pending_rescue_and_marker_dedupe_2201(
     assert any(r[2] == "blocked" for r in rows), rows
     assert reopened2 is not None
 =======
+=======
+def test_huge_int_float_message_avoids_digit_limit_1489(tmp_path):
+    """Regression #1489: _to_float's OverflowError handler repr'd the
+    offending int, so 10**5000 raised the 4300-digit ValueError instead
+    of the documented message. delivery/store.py already imports
+    bounded_repr at module top (from engine.safe_repr import bounded_repr)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    with pytest.raises(ValueError) as excinfo:
+        store.record_worker_heartbeat("w", now=10**5000)
+    msg = str(excinfo.value)
+    assert "value must be finite" in msg
+    assert "Exceeds the limit" not in msg
+    assert len(msg) < 200
+
+
+>>>>>>> origin/main
 def test_mark_review_posted_rejects_review_id_beyond_int64(tmp_path):
     """Regression #1402: review_id > INT64_MAX escaped as raw
     OverflowError from the SQLite bind after a successful POST; it must

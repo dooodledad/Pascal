@@ -106,11 +106,20 @@ def _command_re(app_slug: object = None) -> re.Pattern[str]:
         slug = "pascal"  # unusable slug: plain mention only
     alternatives = "pascal" if slug == "pascal" else rf"(?:pascal|{re.escape(slug)})"
     mention = rf"{alternatives}(?:\[bot\])?"
+    # #1488: same-line Unicode horizontal whitespace (NBSP/em-space) for
+    # the argument separator; mention-to-verb may wrap onto the next line.
+    # #2459 (Pascal review): \s also matches the Unicode line separators
+    # NEL (U+0085), LS (U+2028) and PS (U+2029), and the separator class
+    # is also bounded to exclude the other str.splitlines() boundaries
+    # (VT, FF, FS/GS/RS) — an argument on a new line must stay unparsed.
     # #1444: the verb boundary must reject word chars AND hyphens.
     # `\b` fired on hyphen-glued compound tokens (`review-foo` spent a
-    # paid review; `explain-1` swallowed the number as no argument).
+    # paid review; `explain-1` swallowed the number as no argument), so
+    # the boundary is a negative lookahead, not `\b`.
     return re.compile(
-        rf"@{mention}[ \t]+(review|explain)(?![\w-])(?:[ \t]+(\S+))?", re.IGNORECASE
+        rf"@{mention}\s+(review|explain)(?![\w-])"
+        r"(?:[^\S\r\n\v\f\x1c-\x1e\u0085\u2028\u2029]+(\S+))?",
+        re.IGNORECASE,
     )
 
 
