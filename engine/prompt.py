@@ -405,6 +405,28 @@ MAX_LINE_CHARS = 2000
 MAX_PATCH_CHARS = 60_000
 MAX_TOTAL_PATCH_CHARS = 150_000
 MAX_CONTEXT_CHARS = 60_000
+# #293: PR title/description are untrusted free text that used to enter
+# the prompt payload verbatim, bypassing the line/patch budgets. Cap
+# them (UTF-8 bytes, like the other prompt budgets) at the shared
+# payload boundary with a visible truncation marker.
+MAX_PR_TITLE_CHARS = 500
+MAX_PR_BODY_CHARS = 8000
+_PR_TRUNCATION_MARKER = "... [truncated]"
+
+
+def _cap_pr_text(value, max_bytes: int):
+    """Cap a PR title/description string at max_bytes UTF-8 bytes (#293).
+
+    Non-string/empty values keep the old ``value or ""`` payload shape.
+    """
+    if not isinstance(value, str):
+        return value if value else ""
+    if _utf8_len(value) <= max_bytes:
+        return value
+    keep = max(max_bytes - _utf8_len(_PR_TRUNCATION_MARKER), 0)
+    return _utf8_prefix(value, keep) + _PR_TRUNCATION_MARKER
+
+
 # Total source_context chars across ALL files (#1755 Pascal): the
 # per-file 60k cap alone let N files each ship 60k — up to
 # MAX_CONTEXT_LINES(600) x MAX_LINE_CHARS(2000) per file by lines is
@@ -1019,6 +1041,17 @@ def _linked_issues_payload(linked_issues: list | None) -> list[dict]:
     return payload
 
 
+# Prompt-boundary budgets for _memory_payload (#233): the worker already
+# bounds feedback memory upstream (10 entries / 2000 chars), but the
+# JSONL/eval paths pass pr["feedback_memory"] straight through. Cap the
+# entry count and total path+title bytes at the boundary so many
+# max-size entries cannot blow the prompt.
+MAX_MEMORY_PATH_CHARS = 500
+MAX_MEMORY_TITLE_CHARS = 300
+MAX_MEMORY_ENTRIES = 100
+MAX_MEMORY_TOTAL_CHARS = 12000
+
+
 def _memory_payload(memory: list | None) -> list[dict]:
     """Feedback-memory entries (issue #18) as untrusted prompt data.
 
@@ -1032,7 +1065,10 @@ def _memory_payload(memory: list | None) -> list[dict]:
     if not isinstance(memory, (list, tuple)):
         return []
     payload = []
+    remaining = MAX_MEMORY_TOTAL_CHARS
     for entry in memory:
+        if len(payload) >= MAX_MEMORY_ENTRIES or remaining <= 0:
+            break
         if not isinstance(entry, dict):
             continue
         signal = entry.get("signal")
@@ -1061,10 +1097,14 @@ def _memory_payload(memory: list | None) -> list[dict]:
             finding_title = ""
         if not isinstance(path, str) or not isinstance(finding_title, str):
             continue
+        kept_path = _utf8_prefix(path, min(MAX_MEMORY_PATH_CHARS, remaining))
+        remaining -= _utf8_len(kept_path)
+        kept_title = _utf8_prefix(finding_title, min(MAX_MEMORY_TITLE_CHARS, remaining))
+        remaining -= _utf8_len(kept_title)
         payload.append(
             {
-                "path": _utf8_prefix(path, 500),
-                "finding_title": _utf8_prefix(finding_title, 300),
+                "path": kept_path,
+                "finding_title": kept_title,
                 "signal": signal,
                 "positive": positive,
                 "negative": negative,
@@ -2367,8 +2407,12 @@ def _build_messages_with_system(
     # objects) or huge ints would ride into the billed prompt or crash
     # json.dumps. Normalize non-str to "" like the sibling payload helpers.
     payload = {
-        "title": title if isinstance(title, str) else "",
-        "description": body if isinstance(body, str) else "",
+        "title": _cap_pr_text(
+            title if isinstance(title, str) else "", MAX_PR_TITLE_CHARS
+        ),
+        "description": _cap_pr_text(
+            body if isinstance(body, str) else "", MAX_PR_BODY_CHARS
+        ),
         "files": payload_files,
     }
     if update_diff:
