@@ -6770,7 +6770,6 @@ def test_worker_runs_review_with_queued_prompt_version(tmp_path, monkeypatch):
     assert seen["prompt_version"] == "v15"
 
 
-<<<<<<< HEAD
 def test_main_corrupt_store_exits_cleanly_1515(monkeypatch, tmp_path):
     """Regression #1515: a corrupt ledger raises StoreCorruptionError
     from construction; worker.main must convert it into the clean
@@ -6785,7 +6784,8 @@ def test_main_corrupt_store_exits_cleanly_1515(monkeypatch, tmp_path):
     monkeypatch.setattr(worker_module, "DeliveryStore", corrupt)
     with pytest.raises(SystemExit, match="integrity check"):
         worker_module.main()
-=======
+
+
 def test_worker_marks_budget_truncated_context_file_443(tmp_path, monkeypatch):
     """Regression #443: a context file cut mid-text by the char budget is
     flagged context_truncated so verify-exec excludes it; a full-context
@@ -6828,7 +6828,6 @@ def test_worker_marks_budget_truncated_context_file_443(tmp_path, monkeypatch):
     assert not by_name["src/a.py"].get("context_truncated")
     assert by_name["src/b.py"]["context"] == "B" * 5
     assert by_name["src/b.py"]["context_truncated"] is True
->>>>>>> origin/main
 
 
 def test_worker_configured_prompt_version_applies_to_default_stamped_job_2277(
