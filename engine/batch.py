@@ -220,14 +220,6 @@ def _claim_path(key: str) -> Path:
     return batch_dir() / f"{key}.json"
 
 
-<<<<<<< HEAD
-# A claim file holding valid JSON that is not an object (#172), as opposed
-# to a missing or unreadable one (None).
-_CORRUPT_CLAIM = object()
-
-
-def _read_claim(key: str) -> dict | object | None:
-=======
 def _owner_path(key: str) -> Path:
     return batch_dir() / "owners" / f"{key}.owner"
 
@@ -275,8 +267,12 @@ def cached_owner_allows(key: str, base_url: str, provider_only) -> bool:
     return recorded == expected
 
 
-def _read_claim(key: str) -> dict | None:
->>>>>>> origin/main
+# A claim file holding valid JSON that is not an object (#172), as opposed
+# to a missing or unreadable one (None).
+_CORRUPT_CLAIM = object()
+
+
+def _read_claim(key: str) -> dict | object | None:
     path = _claim_path(key)
     # #1590: never block on a non-regular file (FIFO, device); the
     # O_NONBLOCK open + fstat S_ISREG in cache.read_regular_text closes
