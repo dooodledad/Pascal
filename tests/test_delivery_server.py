@@ -704,6 +704,36 @@ def test_dashboard_api_handles_non_json_error_responses(tmp_path):
         server.server_close()
 
 
+def test_dashboard_api_storage_and_fetch_sync_throws_530(tmp_path):
+    """Regression #530: where sessionStorage throws SecurityError, the
+    dashboard script must not abort (Load/Save handlers stay live) and
+    api() must not throw synchronously — storage writes go through the
+    best-effort writeSecret() memory fallback and fetch() construction
+    is wrapped so a sync throw surfaces through the .catch handlers."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+        _response, body = _get(server, "/")
+        html = body.decode() if isinstance(body, (bytes, bytearray)) else str(body)
+        assert "function writeSecret(value)" in html
+        assert "catch (e) { return storedSecret; }" in html
+        assert "catch (e) {}" in html
+        # api() itself must never touch sessionStorage directly.
+        api_body = html.split("function api(path, options) {", 1)[1].split(
+            "\n  }", 1)[0]
+        assert api_body.strip()
+        assert "sessionStorage" not in api_body
+        assert "writeSecret(secretInput.value)" in api_body
+        assert "new Promise(function (resolve)" in api_body
+        # Load/Save handlers are registered after the storage restore, so
+        # the restore throws above would otherwise strand them.
+        assert "getElementById('reload').addEventListener('click', load)" in html
+        assert "getElementById('save-backup').addEventListener('click'" in html
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_healthz_surfaces_worker_liveness_674(tmp_path):
     """Regression #674: /healthz (the unauthenticated endpoint used by
     Docker HEALTHCHECK, entrypoint probes and monitors) omitted the

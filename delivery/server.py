@@ -668,10 +668,15 @@ tr:hover td{background:rgba(34,211,238,.05)}
     return node;
   }
   function api(path, options) {
-    sessionStorage.setItem('pascal-secret', secretInput.value);
+    writeSecret(secretInput.value);
     var headers = Object.assign(
       {'X-Pascal-Secret': secretInput.value}, (options && options.headers) || {});
-    return fetch(path, Object.assign({}, options, {headers: headers}))
+    // #530: fetch() can also throw synchronously (e.g. a malformed
+    // request in a locked-down context); route that through a rejected
+    // promise so the existing .catch handlers still display it.
+    return new Promise(function (resolve) {
+      resolve(fetch(path, Object.assign({}, options, {headers: headers})));
+    })
       .then(function (r) {
         return r.text().then(function (text) {
           var data = null;
