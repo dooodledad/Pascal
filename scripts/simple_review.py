@@ -15,7 +15,9 @@ from scripts.review import _cli_settings
 def _load_pr(path: Path) -> dict:
     if not path.is_file():
         raise FileNotFoundError(f"PR file not found: {path}")
-    text = path.read_text()
+    # #317: an explicit encoding avoids the parent locale (C locale rejected
+    # valid UTF-8) and strips a leading BOM that would fail json.loads.
+    text = path.read_text(encoding="utf-8-sig")
 
     def _parse(raw: str) -> dict:
         try:

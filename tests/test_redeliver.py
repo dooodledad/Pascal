@@ -79,6 +79,37 @@ def test_redeliver_listing_http_error_and_deep_json_return_zero_1276():
     assert redeliver_failed(FakeApp(None, listing_body=b"[" * 5000 + b"]" * 5000)) == 0
 
 
+def test_redeliver_bounded_read_has_total_deadline_1313(monkeypatch):
+    """Regression #1313: the listing read was capped but had no total
+    deadline (socket timeout is per-recv only), so a slow-drip body
+    could hold the cron forever. _read_bounded must receive timeout_s."""
+    seen = {}
+    real = redeliver_module._read_bounded
+
+    def spy(response, *, cap=None, timeout_s=None):
+        seen["cap"] = cap
+        seen["timeout_s"] = timeout_s
+        return real(response, cap=cap, timeout_s=timeout_s)
+
+    monkeypatch.setattr(redeliver_module, "_read_bounded", spy)
+    app = FakeApp([{"id": 1, "guid": "a", "status": "failed"}])
+    assert redeliver_failed(app) == 1
+    assert seen["timeout_s"] is not None and seen["timeout_s"] > 0
+    assert seen["cap"] == redeliver_module._MAX_LISTING_BYTES
+
+
+def test_redeliver_deep_or_huge_json_is_clean_listing_error_1313():
+    """Regression #1313: deeply nested or huge-int JSON must surface as
+    the module's clean ListingError, not a raw parse exception."""
+    import pytest
+
+    deep = b"[" * 5000 + b"]" * 5000
+    huge_int = b'{"id": ' + b"9" * 5000 + b"}"
+    for body in (deep, huge_int):
+        with pytest.raises(redeliver_module.ListingError, match="invalid JSON"):
+            redeliver_failed(FakeApp(None, listing_body=body), strict_listing=True)
+
+
 def test_redeliver_failed_post_continues_remaining_1276():
     """Regression #1276: one failed POST must not skip later deliveries;
     only successful resends are counted."""
@@ -149,7 +180,7 @@ def test_main_empty_key_path_returns_1_without_traceback(monkeypatch, capsys):
 def test_main_success_path_still_resends(monkeypatch, capsys, tmp_path):
     """The guard must not break the normal cron flow."""
     key = tmp_path / "key.pem"
-    key.write_bytes(b"fake-key")
+    key.write_bytes(_rsa_pem())
     monkeypatch.setenv("GITHUB_APP_ID", "12345")
     monkeypatch.setenv("GITHUB_APP_PRIVATE_KEY_PATH", str(key))
     monkeypatch.setattr(redeliver_module, "load_dotenv", lambda: None)
@@ -199,9 +230,21 @@ def test_main_returns_1_when_every_resend_post_fails_2461(
     assert "2 resend request(s) failed" in captured.err
 
 
+def _rsa_pem() -> bytes:
+    """A real key: GitHubApp parses it at construction (#307)."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    return rsa.generate_private_key(public_exponent=65537, key_size=2048).private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+
+
 def test_main_returns_0_when_all_resends_succeed_2461(monkeypatch, capsys, tmp_path):
     key = tmp_path / "key.pem"
-    key.write_bytes(b"fake-key")
+    key.write_bytes(_rsa_pem())
     app = FakeApp([{"id": 1, "guid": "a", "status": "failed"}])
     monkeypatch.setenv("GITHUB_APP_ID", "12345")
     monkeypatch.setenv("GITHUB_APP_PRIVATE_KEY_PATH", str(key))

@@ -1,5 +1,6 @@
 import base64
 import json
+from pathlib import Path
 import pytest
 from datetime import datetime, timezone
 from urllib.parse import unquote, parse_qs, urlsplit
@@ -235,6 +236,39 @@ def test_api_json_refuses_oversized_response(tmp_path, monkeypatch):
     monkeypatch.setattr(app, "installation_token", lambda _installation_id: "tok")
     with pytest.raises(ValueError, match="exceeds"):
         app._api_json("GET", "/repos/o/r/pulls/1", 3)
+
+
+def test_adapter_json_recursion_is_value_error_821(tmp_path, monkeypatch):
+    """Regression #821: deeply nested JSON made json.loads raise
+    RecursionError out of the token mint and _api_json, escaping the
+    worker's ValueError terminal/retry split. Both must raise ValueError.
+
+    RecursionError is injected deterministically: whether a 5000-deep
+    payload trips the C json scanner depends on the interpreter's C
+    recursion budget/stack (it did NOT raise on the CI runner), so the
+    adapter contract is pinned by making json.loads raise the error."""
+    import json as _json
+
+    path, _ = _key_file(tmp_path)
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            return _Response(b"{}")
+
+    def bomb(*_args, **_kwargs):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    app._opener = FakeOpener()
+    monkeypatch.setattr(_json, "loads", bomb)
+    with pytest.raises(ValueError, match="invalid JSON"):
+        app._fetch_installation_token(3, now=0.0)
+
+    app2 = GitHubApp(app_id="12345", private_key_path=path)
+    app2._opener = FakeOpener()
+    monkeypatch.setattr(app2, "installation_token", lambda _installation_id: "tok")
+    with pytest.raises(ValueError, match="invalid JSON"):
+        app2._api_json("GET", "/repos/o/r/pulls/1", 3)
 
 
 def test_api_text_sends_headers_and_decodes_strict_utf8(tmp_path, monkeypatch):
@@ -1476,6 +1510,52 @@ def test_get_file_contents_validates_path_and_ref(tmp_path):
         app.get_file_contents("o/r", "a.py", "not-a-sha", 3)
 
 
+def test_github_app_rejects_invalid_private_key_at_init_307(tmp_path):
+    """Regression #307: construction only checked non-empty bytes, so a
+    garbage/truncated key or a public-key mix-up constructed fine and
+    failed on the first token mint with a PyJWT InvalidKeyError. Parse
+    the PEM (and require RSA) at init with a named ValueError."""
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    path = tmp_path / "garbage.pem"
+    path.write_bytes(b"not a pem at all")
+    with pytest.raises(ValueError, match="not a valid PEM private key"):
+        GitHubApp(app_id="12345", private_key_path=path)
+
+    path.write_bytes(b"")
+    with pytest.raises(ValueError, match="empty"):
+        GitHubApp(app_id="12345", private_key_path=path)
+
+    _, public_key = _key_file(tmp_path)
+    pub_path = tmp_path / "pub.pem"
+    pub_path.write_bytes(
+        public_key.public_bytes(
+            serialization.Encoding.PEM,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+    )
+    with pytest.raises(ValueError, match="not a valid PEM private key"):
+        GitHubApp(app_id="12345", private_key_path=pub_path)
+
+    ec_key = ec.generate_private_key(ec.SECP256R1())
+    ec_path = tmp_path / "ec.pem"
+    ec_path.write_bytes(
+        ec_key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    with pytest.raises(ValueError, match="must be an RSA private key"):
+        GitHubApp(app_id="12345", private_key_path=ec_path)
+
+    # A valid RSA key still constructs and mints.
+    valid_dir = tmp_path / "valid"
+    valid_dir.mkdir()
+    rsa_path, _ = _key_file(valid_dir)
+    assert GitHubApp(app_id="12345", private_key_path=rsa_path).app_id == "12345"
+
+
 def test_get_file_contents_rejects_alphabet_free_garbage_base64(tmp_path, monkeypatch):
     """Regression #587: b64decode(validate=False) discards non-alphabet
     bytes, so '####' decoded to a phantom empty file instead of None.
@@ -1503,6 +1583,90 @@ def test_get_file_contents_rejects_alphabet_free_garbage_base64(tmp_path, monkey
     assert app.get_file_contents("o/r", "b.py", "a" * 40, 3) is None  # garbage+letter
     assert app.get_file_contents("o/r", "c.py", "a" * 40, 3) == ""  # genuinely empty
     assert app.get_file_contents("o/r", "d.py", "a" * 40, 3) == "wrapped ok\n"
+
+
+def test_api_evicts_cached_token_and_retries_once_on_401_308(tmp_path, monkeypatch):
+    """Regression #308: a revoked/time-valid-cached token 401'd every
+    call until natural expiry. _api_json/_api_text must evict the
+    rejected token and retry exactly once with a freshly minted one."""
+    import urllib.error
+
+    path, _ = _key_file(tmp_path)
+    now = 1_800_000_000
+    monkeypatch.setattr(github.time, "time", lambda: now)
+    far = (
+        datetime.fromtimestamp(now + 3600, tz=timezone.utc)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+    for method_name, api_body, expected in (
+        ("_api_json", {"ok": True}, {"ok": True}),
+        ("_api_text", b"diff-body", "diff-body"),
+    ):
+        token_calls = []
+        api_auth = []
+
+        class FakeOpener:
+            def open(self, request, timeout):
+                if "/access_tokens" in request.full_url:
+                    token_calls.append(1)
+                    return _Response(
+                        {"token": f"tok-{len(token_calls)}", "expires_at": far}
+                    )
+                auth = request.get_header("Authorization")
+                api_auth.append(auth)
+                if auth == "Bearer tok-1":
+                    raise urllib.error.HTTPError(
+                        request.full_url, 401, "Bad credentials", {}, None
+                    )
+                return _Response(api_body)
+
+        app = GitHubApp(app_id="12345", private_key_path=path)
+        app._opener = FakeOpener()
+        call = getattr(app, method_name)
+        if method_name == "_api_json":
+            got = call("GET", "/repos/o/r", 3)
+        else:
+            got = call("GET", "/repos/o/r", 3, "application/vnd.github.diff")
+        assert got == expected, method_name
+        assert len(token_calls) == 2, method_name
+        assert api_auth == ["Bearer tok-1", "Bearer tok-2"], method_name
+        assert app._tokens[3][0] == "tok-2", method_name
+        # Healed: the next call reuses tok-2 without another mint.
+        if method_name == "_api_json":
+            assert app._api_json("GET", "/repos/o/r", 3) == expected
+        else:
+            assert (
+                app._api_text("GET", "/repos/o/r", 3, "application/vnd.github.diff")
+                == expected
+            )
+        assert len(token_calls) == 2 and api_auth[-1] == "Bearer tok-2"
+
+    # A persistent 401 retries only once (two API attempts, two mints)
+    # and propagates the HTTPError instead of looping.
+    token_calls = []
+    api_calls = []
+
+    class Always401:
+        def open(self, request, timeout):
+            if "/access_tokens" in request.full_url:
+                token_calls.append(1)
+                return _Response(
+                    {"token": f"tok-{len(token_calls)}", "expires_at": far}
+                )
+            api_calls.append(request.get_header("Authorization"))
+            raise urllib.error.HTTPError(
+                request.full_url, 401, "Bad credentials", {}, None
+            )
+
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    app._opener = Always401()
+    with pytest.raises(urllib.error.HTTPError) as excinfo:
+        app._api_json("GET", "/repos/o/r", 3)
+    assert excinfo.value.code == 401
+    assert len(api_calls) == 2
+    assert len(token_calls) == 2
 
 
 def test_create_status_rejects_non_string_description_and_target_url(
@@ -1545,10 +1709,11 @@ def test_github_app_expands_tilde_in_private_key_path(tmp_path, monkeypatch):
     startup because the tilde was never expanded."""
     home = tmp_path / "home"
     home.mkdir()
-    (home / "key.pem").write_bytes(b"fake-key-bytes")
+    # #307: the key is parsed at construction, so use a real RSA PEM.
+    _key_file(home)
     monkeypatch.setenv("HOME", str(home))
-    app = GitHubApp(app_id="123", private_key_path="~/key.pem")
-    assert app._private_key == b"fake-key-bytes"
+    app = GitHubApp(app_id="123", private_key_path="~/app.pem")
+    assert app._private_key == (home / "app.pem").read_bytes()
 
 
 def test_github_compare_pull_files_maps_and_validates(tmp_path, monkeypatch):
@@ -2210,6 +2375,51 @@ def test_list_open_pull_requests_rejects_malformed(tmp_path, monkeypatch):
         app.list_open_pull_requests("owner/repo", 3)
 
 
+def test_list_review_comments_outdated_line_falls_back_to_original_line_457(
+    tmp_path,
+):
+    """Regression #457: GitHub returns line=null (with original_line set)
+    for comments whose diff line went outdated; pass original_line through
+    so the reaction-feedback poll can match stored findings."""
+    path, _ = _key_file(tmp_path)
+    comments = [
+        {
+            "id": 1,
+            "path": "a.py",
+            "line": None,
+            "original_line": 7,
+            "body": "stored",
+            "reactions": {"+1": 2},
+        },
+        {"id": 2, "path": "a.py", "line": 5, "original_line": 7, "body": "current"},
+        {"id": 3, "path": "a.py", "line": 0, "original_line": 9, "body": "zero"},
+        {"id": 4, "path": "a.py", "line": -1, "original_line": 9, "body": "neg"},
+        {"id": 5, "path": "a.py", "line": True, "original_line": 9, "body": "bool"},
+        {"id": 6, "path": "a.py", "line": "8", "original_line": 9, "body": "str"},
+        {"id": 7, "path": "a.py", "line": None, "original_line": None, "body": "none"},
+        {
+            "id": 8,
+            "path": "a.py",
+            "line": None,
+            "original_line": True,
+            "body": "bad-orig",
+        },
+    ]
+
+    class FakeOpener:
+        def open(self, request, timeout=None):
+            return _Response(comments)
+
+    app = GitHubApp(app_id="1", private_key_path=path)
+    app._opener = FakeOpener()
+    app.installation_token = lambda _installation_id: "tok"
+    out = app.list_review_comments("o/r", 7, 1)
+    assert [c["line"] for c in out] == [7, 5, 9, 9, 9, 9, None, None]
+    assert out[0]["original_line"] == 7
+    assert out[0]["path"] == "a.py"
+    assert out[0]["body"] == "stored"
+
+
 def test_list_open_pull_requests_exactly_at_page_bound_succeeds(tmp_path, monkeypatch):
     """Pascal on #1774/#1806: exactly 30 full pages (3000 open PRs) is
     accepted via an EMPTY probe at page 31; any non-empty probe page
@@ -2255,6 +2465,34 @@ def test_list_open_pull_requests_exactly_at_page_bound_succeeds(tmp_path, monkey
                 app.list_open_pull_requests("owner/repo", 3)
         else:
             assert len(app.list_open_pull_requests("owner/repo", 3)) == 3000
+
+
+def test_get_file_contents_rejects_git_lfs_pointer_459(tmp_path, monkeypatch):
+    """Regression #459: a Git-LFS pointer stub is not file content."""
+    import base64 as _b64
+
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    pointer = b"version https://git-lfs.github.com/spec/v1\noid sha256:abc\nsize 1234\n"
+    responses = iter(
+        [
+            {
+                "type": "file",
+                "encoding": "base64",
+                "content": _b64.b64encode(pointer).decode(),
+                "size": len(pointer),
+            },
+            {
+                "type": "file",
+                "encoding": "base64",
+                "content": _b64.b64encode(b"real content\n").decode(),
+                "size": 13,
+            },
+        ]
+    )
+    monkeypatch.setattr(app, "_api_json", lambda *a, **k: next(responses))
+    assert app.get_file_contents("o/r", "a.py", "a" * 40, 3) is None
+    assert app.get_file_contents("o/r", "b.py", "a" * 40, 3) == "real content\n"
 
 
 @pytest.mark.parametrize(
@@ -2323,10 +2561,14 @@ def test_list_pull_files_fills_trailing_space_filename_from_diff(tmp_path, monke
     ]
 
 
-def test_list_installation_repos_uses_jwt_and_paginates_1780(tmp_path, monkeypatch):
-    """Regression #1780: repos with zero ledger history need app-JWT
-    discovery — GET /app/installations then each installation's
-    /repositories (paginated 100/page), returning (full_name, id)."""
+def test_list_installation_repos_uses_installation_tokens_and_paginates_1780(
+    tmp_path, monkeypatch
+):
+    """Regression #1780: repos with zero ledger history need discovery —
+    GET /app/installations (app JWT), then GET /installation/repositories
+    with each installation's own token (paginated 100/page), returning
+    (full_name, id). GitHub has no /app/installations/{id}/repositories:
+    calling it 404s and discovery silently never worked."""
     path, _ = _key_file(tmp_path)
     requests = []
 
@@ -2335,37 +2577,40 @@ def test_list_installation_repos_uses_jwt_and_paginates_1780(tmp_path, monkeypat
             requests.append(request)
             url = urlsplit(request.full_url)
             page = int(parse_qs(url.query)["page"][0])
+            auth = request.get_header("Authorization")
             if url.path == "/app/installations":
                 assert page == 1
+                assert auth == "Bearer app-jwt"
                 return _Response([{"id": 7}, {"id": 9}])
-            if url.path == "/app/installations/7/repositories":
+            if url.path == "/installation/repositories":
+                if auth == "Bearer token-9":
+                    return _Response(
+                        {
+                            "total_count": 1,
+                            "repositories": [{"full_name": "other/repo"}],
+                        }
+                    )
+                assert auth == "Bearer token-7"
                 if page == 1:
                     repos = [{"full_name": f"owner/r{i}"} for i in range(100)]
                     return _Response({"total_count": 101, "repositories": repos})
                 return _Response(
                     {"total_count": 101, "repositories": [{"full_name": "owner/last"}]}
                 )
-            if url.path == "/app/installations/9/repositories":
-                return _Response(
-                    {"total_count": 1, "repositories": [{"full_name": "other/repo"}]}
-                )
-            raise AssertionError(url.path)
+            raise github.urllib.error.HTTPError(
+                request.full_url, 404, "Not Found", {}, None
+            )
 
     monkeypatch.setattr(github.urllib.request, "build_opener", lambda *_: FakeOpener())
     app = GitHubApp(app_id="12345", private_key_path=path)
-    # Discovery must use the app JWT, never an installation token.
-    monkeypatch.setattr(
-        app, "installation_token", lambda _id: (_ for _ in ()).throw(AssertionError())
-    )
+    monkeypatch.setattr(app, "_make_jwt", lambda: "app-jwt")
+    monkeypatch.setattr(app, "installation_token", lambda i: f"token-{i}")
     pairs = app.list_installation_repos()
     assert len(pairs) == 102
     assert pairs[0] == ("owner/r0", 7)
     assert pairs[100] == ("owner/last", 7)
     assert pairs[101] == ("other/repo", 9)
-    assert all(
-        r.headers.get("Authorization", "").startswith("Bearer ") for r in requests
-    )
-    assert requests[0].method == "GET"
+    assert all(r.method == "GET" for r in requests)
 
 
 def test_list_installation_repos_rejects_malformed_pages_1780(tmp_path, monkeypatch):
@@ -2392,6 +2637,7 @@ def test_list_installation_repos_rejects_malformed_pages_1780(tmp_path, monkeypa
         github.urllib.request, "build_opener", lambda *_: BadRepoOpener()
     )
     app = GitHubApp(app_id="12345", private_key_path=path)
+    monkeypatch.setattr(app, "installation_token", lambda i: f"token-{i}")
     with pytest.raises(ValueError, match="invalid installation repositories"):
         app.list_installation_repos()
 
@@ -2412,6 +2658,7 @@ def test_list_installation_repos_rejects_malformed_envelope_1780(tmp_path, monke
         github.urllib.request, "build_opener", lambda *_: BadEnvelopeOpener()
     )
     app = GitHubApp(app_id="12345", private_key_path=path)
+    monkeypatch.setattr(app, "installation_token", lambda i: f"token-{i}")
     with pytest.raises(ValueError, match="invalid installation repositories"):
         app.list_installation_repos()
 
@@ -2553,6 +2800,34 @@ def test_split_diff_patches_keys_combined_diff_sections(header):
     }
 
 
+def test_list_review_comments_passes_since_filter_369(tmp_path, monkeypatch):
+    """Regression #369: an optional `since` keyword is forwarded as the
+    GitHub `since` query parameter so reaction-feedback polling only
+    fetches comments updated since the stored review instead of paging
+    through the PR's entire history. Without `since` the URL is
+    unchanged; malformed timestamps are rejected."""
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    urls = []
+
+    def fake_api(method, api_path, installation_id, payload=None):
+        urls.append(api_path)
+        return [{"id": 99, "body": "b"}]
+
+    monkeypatch.setattr(app, "_api_json", fake_api)
+    app.list_review_comments("owner/repo", 17, 3)
+    assert "since=" not in urls[-1]
+
+    app.list_review_comments("owner/repo", 17, 3, since="2026-01-02T03:04:05Z")
+    assert "since=2026-01-02T03%3A04%3A05Z" in urls[-1]
+    assert "per_page=100" in urls[-1]
+
+    with pytest.raises(ValueError, match="since"):
+        app.list_review_comments("owner/repo", 17, 3, since="")
+    with pytest.raises(ValueError, match="since"):
+        app.list_review_comments("owner/repo", 17, 3, since=123)
+
+
 def test_create_review_rejects_blank_inline_comment_body_1577(tmp_path, monkeypatch):
     """Regression #1577: empty/whitespace-only inline bodies were the only
     inline field without a strip check, sinking the atomic review POST
@@ -2604,6 +2879,56 @@ def test_github_app_directory_key_path_raises_valueerror_1500(tmp_path):
         GitHubApp(app_id="12345", private_key_path=key_dir)
 
 
+def test_github_app_warns_on_loose_private_key_mode_1503(tmp_path, caplog):
+    """Regression #1503: a group/world-readable private key constructed
+    silently. Construction now logs a warning naming the path (never
+    refuses: #416 depends on 0644 keys still working)."""
+    import logging
+
+    key_file, _public_key = _key_file(tmp_path)
+    key_file.chmod(0o644)
+    with caplog.at_level(logging.WARNING, logger="delivery.github"):
+        GitHubApp(app_id="12345", private_key_path=key_file)
+    assert any(
+        "group/world-accessible" in rec.getMessage()
+        and str(key_file) in rec.getMessage()
+        for rec in caplog.records
+    )
+
+    caplog.clear()
+    key_file.chmod(0o600)
+    with caplog.at_level(logging.WARNING, logger="delivery.github"):
+        GitHubApp(app_id="12345", private_key_path=key_file)
+    assert not any(
+        "group/world-accessible" in rec.getMessage() for rec in caplog.records
+    )
+
+
+def test_github_app_stat_failure_has_distinct_permission_warning_1503(
+    tmp_path, caplog, monkeypatch
+):
+    """A failed stat must not claim the key has mode 0000."""
+    import logging
+
+    key_file, _public_key = _key_file(tmp_path)
+    key_file.chmod(0o600)
+    original_stat = Path.stat
+
+    def fail_key_stat(path, *args, **kwargs):
+        if path == key_file:
+            raise OSError("permission denied")
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", fail_key_stat)
+    with caplog.at_level(logging.WARNING, logger="delivery.github"):
+        GitHubApp(app_id="12345", private_key_path=key_file)
+    message = " ".join(rec.getMessage() for rec in caplog.records)
+    assert "Could not stat" in message
+    assert "permission denied" in message
+    assert "group/world-accessible" not in message
+    assert "mode 0000" not in message
+
+
 def test_single_no_redirect_handler_definition_1456():
     """Regression #1456: _NoRedirectHandler was duplicated in delivery.github
     and engine.providers (and imported by gitlab through delivery.github).
@@ -2613,6 +2938,35 @@ def test_single_no_redirect_handler_definition_1456():
 
     assert github._NoRedirectHandler is providers._NoRedirectHandler
     assert gitlab._NoRedirectHandler is providers._NoRedirectHandler
+
+
+def test_github_app_private_key_read_is_capped_1499(tmp_path):
+    """Regression #1499: the startup key read had no bound, buffering a
+    32MiB file and retaining it for process life; it is now capped at
+    64 KiB with a named ValueError (exact cap still accepted)."""
+    cap = github.MAX_PRIVATE_KEY_BYTES
+    # A real PEM (#307 parses the key at construction); the accepted
+    # case must retain the parsed key, not a size-capped blob.
+    ok, _public_key = _key_file(tmp_path)
+    app = GitHubApp(app_id="123", private_key_path=ok)
+    assert app._private_key == ok.read_bytes()
+    # The boundary is `> cap`, not `>= cap`: a real PEM padded with
+    # trailing newlines to exactly the cap must still be accepted (and
+    # parsed), so a future off-by-one cannot pass unnoticed.
+    pem = ok.read_bytes()
+    exact = tmp_path / "exact.pem"
+    exact.write_bytes(pem + b"\n" * (cap - len(pem)))
+    # #1503 warns (never refuses) on a group/world-accessible key, but the
+    # fixture is a real credential: keep it 0600 so the boundary case
+    # exercises only the size cap.
+    exact.chmod(0o600)
+    assert exact.stat().st_size == cap
+    exact_app = GitHubApp(app_id="123", private_key_path=exact)
+    assert exact_app._private_key == exact.read_bytes()
+    huge = tmp_path / "huge.pem"
+    huge.write_bytes(b"k" * (cap + 1))
+    with pytest.raises(ValueError, match="exceeds"):
+        GitHubApp(app_id="123", private_key_path=huge)
 
 
 def test_installation_token_cache_expires_on_monotonic_clock_after_backward_step_492(
@@ -2659,9 +3013,11 @@ def test_make_jwt_normalizes_key_parse_failures_to_valueerror_1498(tmp_path):
     """Regression #1498: a garbage/unsupported key surfaced raw
     InvalidKeyError/TypeError/AttributeError from jwt.encode, escaping
     the worker's ValueError blocked path; it is now a chained ValueError."""
-    bad = tmp_path / "garbage.pem"
-    bad.write_bytes(b"not a pem key")
-    app = GitHubApp(app_id="123", private_key_path=bad)
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="123", private_key_path=path)
+    # #307 rejects a garbage file at construction; corrupt the loaded key
+    # so the signing-time guard is still exercised.
+    app._private_key = b"not a pem key"
     with pytest.raises(ValueError, match="not usable") as excinfo:
         app._make_jwt()
     assert excinfo.value.__cause__ is not None
@@ -2672,9 +3028,8 @@ def test_make_jwt_does_not_masquerade_unrelated_exceptions_1498(tmp_path, monkey
     ValueError; unrelated encode errors keep their retry semantics."""
     import delivery.github as github_mod
 
-    key = tmp_path / "garbage.pem"
-    key.write_bytes(b"not a pem key")
-    app = github_mod.GitHubApp(app_id="123", private_key_path=key)
+    path, _ = _key_file(tmp_path)
+    app = github_mod.GitHubApp(app_id="123", private_key_path=path)
 
     def boom(*_args, **_kwargs):
         raise RuntimeError("transient signer failure")
