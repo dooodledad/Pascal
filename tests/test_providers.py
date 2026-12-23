@@ -1155,6 +1155,33 @@ def test_select_target_none_when_nothing_eligible(monkeypatch):
     assert providers.select_target("https://openrouter.ai/api/v1", [], "k") is None
 
 
+def test_case_variant_duplicate_slug_rows_price_as_one_slug_478():
+    """Regression #478: provider_name casing varies between rows, so
+    grouping by exact slug let a 'Dup' cheap row price the pin while the
+    dearest 'DUP' row remained serveable under the same case-insensitive
+    pin. The group is priced, and spelled, like its dearest row."""
+    eps = [
+        _ep("Dup", "0.0000001", "0.0000001"),  # $0.10/Mtok
+        _ep("DUP", "0.00002", "0.00002"),  # $20/Mtok
+        _ep("Good", "0.000001", "0.000001"),  # $1/Mtok
+    ]
+    candidates = providers._endpoint_candidates(eps)
+    assert [(round(c[0] * 1e6, 2), c[3]) for c in candidates] == [
+        (20.0, "DUP"),
+        (1.0, "Good"),
+    ]
+    cap = 0.30 / 1_000_000
+    with pytest.raises(providers.OverBudgetError):
+        providers.cheapest_provider_slug(eps, max_rate=cap)
+    # Cap above the dearest row passes.
+    dup_only = eps[:2]
+    assert (
+        providers.cheapest_provider_slug(dup_only, max_rate=25.0 / 1_000_000) == "DUP"
+    )
+    # Selection compares the worst-row price, so Good wins.
+    assert providers.cheapest_provider_slug(eps) == "Good"
+
+
 def test_select_target_caches_one_fetch_per_model(monkeypatch):
     calls = []
 
@@ -2222,6 +2249,22 @@ def test_local_route_cost_bounds_cover_docker_hostnames():
         assert bounds.price_policy_id == "local-free-local-model"
 
 
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "http://localhost:8080@evil.example/v1",
+        "http://host.docker.internal@evil.example/v1",
+        "https://localhost:8080/v1",
+        "http://evil.example/v1",
+    ],
+)
+def test_local_free_bound_rejects_nonlocal_url_authorities(base_url):
+    with pytest.raises(providers.UnpriceableRoute):
+        providers.direct_cost_bounds(
+            "local", base_url, "model-a", [{"role": "user", "content": "hi"}]
+        )
+
+
 def test_local_free_bound_requires_the_local_provider_conjunct_829():
     """Regression #829: the $0 local-free bound is for the ``local``
     provider only. A different provider pointed at a localhost / docker-host
@@ -3110,33 +3153,6 @@ def test_is_openrouter_rejects_non_official_url_components_1408(base_url, expect
     assert providers.is_openrouter(base_url) is expected
 
 
-<<<<<<< HEAD
-def test_case_variant_duplicate_slug_rows_price_as_one_slug_478():
-    """Regression #478: provider_name casing varies between rows, so
-    grouping by exact slug let a 'Dup' cheap row price the pin while the
-    dearest 'DUP' row remained serveable under the same case-insensitive
-    pin. Group by slug.lower() and keep the first row's display slug."""
-    eps = [
-        _ep("Dup", "0.0000001", "0.0000001"),  # $0.10/Mtok
-        _ep("DUP", "0.00002", "0.00002"),  # $20/Mtok
-        _ep("Good", "0.000001", "0.000001"),  # $1/Mtok
-    ]
-    candidates = providers._endpoint_candidates(eps)
-    assert [(round(c[0] * 1e6, 2), c[3]) for c in candidates] == [
-        (20.0, "Dup"),
-        (1.0, "Good"),
-    ]
-    cap = 0.30 / 1_000_000
-    with pytest.raises(providers.OverBudgetError):
-        providers.cheapest_provider_slug(eps, max_rate=cap)
-    # Cap above the dearest row passes and keeps the display slug.
-    dup_only = eps[:2]
-    assert (
-        providers.cheapest_provider_slug(dup_only, max_rate=25.0 / 1_000_000) == "Dup"
-    )
-    # Selection compares the worst-row price, so Good wins.
-    assert providers.cheapest_provider_slug(eps) == "Good"
-=======
 def test_inline_spend_facts_accepts_decimal_cost_and_dict_usage_283():
     """Regression #283: inline spend facts dropped Decimal usage.cost and
     read token fields via getattr only (missing dict-shaped usage), which
@@ -3225,4 +3241,3 @@ def test_check_provider_sequence_rejects_non_iterable_and_mapping_2497(bad):
             "k",
             allowed_providers=bad,
         )
->>>>>>> origin/main

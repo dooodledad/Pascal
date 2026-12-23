@@ -1041,6 +1041,17 @@ def _linked_issues_payload(linked_issues: list | None) -> list[dict]:
     return payload
 
 
+# Prompt-boundary budgets for _memory_payload (#233): the worker already
+# bounds feedback memory upstream (10 entries / 2000 chars), but the
+# JSONL/eval paths pass pr["feedback_memory"] straight through. Cap the
+# entry count and total path+title bytes at the boundary so many
+# max-size entries cannot blow the prompt.
+MAX_MEMORY_PATH_CHARS = 500
+MAX_MEMORY_TITLE_CHARS = 300
+MAX_MEMORY_ENTRIES = 100
+MAX_MEMORY_TOTAL_CHARS = 12000
+
+
 def _memory_payload(memory: list | None) -> list[dict]:
     """Feedback-memory entries (issue #18) as untrusted prompt data.
 
@@ -1054,7 +1065,10 @@ def _memory_payload(memory: list | None) -> list[dict]:
     if not isinstance(memory, (list, tuple)):
         return []
     payload = []
+    remaining = MAX_MEMORY_TOTAL_CHARS
     for entry in memory:
+        if len(payload) >= MAX_MEMORY_ENTRIES or remaining <= 0:
+            break
         if not isinstance(entry, dict):
             continue
         signal = entry.get("signal")
@@ -1083,10 +1097,14 @@ def _memory_payload(memory: list | None) -> list[dict]:
             finding_title = ""
         if not isinstance(path, str) or not isinstance(finding_title, str):
             continue
+        kept_path = _utf8_prefix(path, min(MAX_MEMORY_PATH_CHARS, remaining))
+        remaining -= _utf8_len(kept_path)
+        kept_title = _utf8_prefix(finding_title, min(MAX_MEMORY_TITLE_CHARS, remaining))
+        remaining -= _utf8_len(kept_title)
         payload.append(
             {
-                "path": _utf8_prefix(path, 500),
-                "finding_title": _utf8_prefix(finding_title, 300),
+                "path": kept_path,
+                "finding_title": kept_title,
                 "signal": signal,
                 "positive": positive,
                 "negative": negative,
