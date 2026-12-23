@@ -1362,10 +1362,10 @@ def _run_check_command(command: str) -> tuple[int, str]:
             signal.signal(signum, _signal_cleanup_handler)
         except (OSError, ValueError):
             previous_handlers.pop(signum, None)
-    for reader in readers:
-        reader.start()
     timed_out = False
     try:
+        for reader in readers:
+            reader.start()
         try:
             returncode = proc.wait(timeout=_CHECK_TIMEOUT_S)
         except subprocess.TimeoutExpired:
@@ -1379,11 +1379,23 @@ def _run_check_command(command: str) -> tuple[int, str]:
                 returncode = proc.wait(timeout=30)
             except subprocess.TimeoutExpired:
                 returncode = 124
-    except KeyboardInterrupt:
-        # Ctrl-C: the child has its own session (start_new_session),
-        # so it never sees the terminal SIGINT — kill its group
-        # before propagating or it is orphaned and keeps running.
+    except BaseException:
+        # #786: Ctrl-C (the child has its own session, so it never sees
+        # the terminal SIGINT), a reader.start() failure, SystemExit or
+        # any other non-timeout error used to skip the kill entirely —
+        # orphaning the child with the check timeout gone — and left the
+        # CLI signal handlers and active-proc marker pointing at it.
         _kill_group(proc)
+        # A second Ctrl-C while reaping must not skip the cleanup below. The
+        # first exception is raised again after it, so the caller still stops.
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError, KeyboardInterrupt):
+            proc.wait(timeout=30)
+        for reader in readers:
+            if reader.ident is not None:
+                reader.join(timeout=2)
+        for stream in (proc.stdout, proc.stderr):
+            with contextlib.suppress(OSError, ValueError):
+                stream.close()
         _active_check_proc.proc = None  # type: ignore[attr-defined]
         _restore_signal_handlers(previous_handlers)
         raise

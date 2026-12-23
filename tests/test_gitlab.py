@@ -1921,6 +1921,24 @@ def test_gitlab_webhook_queues_opened_mr_414(tmp_path):
     )
 
 
+def test_gitlab_trailing_ows_token_trimmed_and_obs_fold_rejected_1412(tmp_path):
+    """Regression #1412: GitLab twin — trailing OWS on X-Gitlab-Token is
+    legal and must authenticate; an obs-folded token/event is a 400."""
+    store = DeliveryStore(tmp_path / "s.sqlite3")
+    headers, body = _gitlab_request(_mr_payload())
+    headers["X-Gitlab-Token"] = "secret "
+    assert handle_gitlab_webhook(headers, body, "secret", store) == (
+        202,
+        {"status": "queued"},
+    )
+    headers, body = _gitlab_request(_mr_payload())
+    headers["X-Gitlab-Token"] = "secret\r\n evil"
+    assert handle_gitlab_webhook(headers, body, "secret", store) == (
+        400,
+        {"status": "invalid_header"},
+    )
+
+
 def test_get_pull_request_draft_precedence_honors_work_in_progress():
     """Regression #1672: draft=False + work_in_progress=True must
     normalize to draft=True (webhook twin at :654 semantics).
