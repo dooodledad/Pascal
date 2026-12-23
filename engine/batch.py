@@ -289,7 +289,12 @@ def cached_owner_allows(key: str, base_url: str, provider_only) -> bool:
     return recorded == expected
 
 
-def _read_claim(key: str) -> dict | None:
+# A claim file holding valid JSON that is not an object (#172), as opposed
+# to a missing or unreadable one (None).
+_CORRUPT_CLAIM = object()
+
+
+def _read_claim(key: str) -> dict | object | None:
     path = _claim_path(key)
     # #1590: never block on a non-regular file (FIFO, device); the
     # O_NONBLOCK open + fstat S_ISREG in cache.read_regular_text closes
@@ -305,15 +310,11 @@ def _read_claim(key: str) -> dict | None:
         # raising a raw RecursionError that escapes the BatchError contract.
         _clear_torn_claim(path)
         return None
-    # #688 residual: a claim file must hold a JSON object. A parser that
-    # accepts depth 5000 (newer CPython C decoders do) returns the nested
-    # array instead of raising, and any other non-object body parses
-    # cleanly too — either would reach claim.get(...) in call() and
-    # escape the BatchError contract as an AttributeError. reconcile()
-    # already skips non-dict claims; match it here.
+    # #688 residual: a claim file must hold a JSON object, or claim.get(...)
+    # escapes the BatchError contract as an AttributeError.
     if not isinstance(data, dict):
         _clear_torn_claim(path)
-        return None
+        return _CORRUPT_CLAIM
     return data
 
 
@@ -571,7 +572,8 @@ def _tombstone(key: str, claim: dict | None = None) -> None:
     are logged and never raised: the claim stays, and the next pass
     retries the tombstone.
     """
-    data = dict(claim) if isinstance(claim, dict) else (_read_claim(key) or {})
+    current = claim if isinstance(claim, dict) else _read_claim(key)
+    data = dict(current) if isinstance(current, dict) else {}
     data.setdefault("custom_id", key)
     data["dead"] = True
     data["dead_at"] = time.time()
@@ -765,6 +767,15 @@ def call(
     if cached is not None:
         return cached
     claim = _read_claim(custom_id)
+    if claim is _CORRUPT_CLAIM:
+        # #172: valid JSON that is not an object (scalar/list/null, partial
+        # or corrupt write) must not crash on .get(); treat it like an
+        # unresolved claim and never resubmit.
+        raise BatchError(
+            f"unresolved batch claim for {custom_id} — the claim file is "
+            f"corrupt (not a JSON object); refusing to resubmit. Delete "
+            f"{_claim_path(custom_id)} to reset if you know it failed."
+        )
     if claim is not None and claim.get("owner") not in (None, owner):
         # #983: a claim made under a different provider pin/base_url
         # must not be adopted — polling it would bill the wrong route.
