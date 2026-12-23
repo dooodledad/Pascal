@@ -215,19 +215,28 @@ def _claim_path(key: str) -> Path:
     return batch_dir() / f"{key}.json"
 
 
-# Sentinel distinguishes valid non-object JSON from a missing/unreadable claim.
+# A claim file holding valid JSON that is not an object (#172), as opposed
+# to a missing or unreadable one (None).
 _CORRUPT_CLAIM = object()
 
 
 def _read_claim(key: str) -> dict | object | None:
-    # O_NONBLOCK + regular-file check avoids blocking on FIFOs/devices.
-    text = cache.read_regular_text(_claim_path(key))
+    path = _claim_path(key)
+    # #1590: never block on a non-regular file (FIFO, device); the
+    # O_NONBLOCK open + fstat S_ISREG in cache.read_regular_text closes
+    # the check-then-open race of Path.is_file() + read_text().
+    text = cache.read_regular_text(path)
     if text is None:
         return None
     try:
         data = json.loads(text)
     except (ValueError, RecursionError):
+        # #688: deeply nested JSON raises RecursionError (not ValueError);
+        # treat it as an unreadable claim so call() stands down instead of
+        # raising a raw RecursionError that escapes the BatchError contract.
         return None
+    # #688 residual: a claim file must hold a JSON object, or claim.get(...)
+    # escapes the BatchError contract as an AttributeError.
     return data if isinstance(data, dict) else _CORRUPT_CLAIM
 
 
@@ -426,7 +435,8 @@ def _tombstone(key: str, claim: dict | None = None) -> None:
     are logged and never raised: the claim stays, and the next pass
     retries the tombstone.
     """
-    data = dict(claim) if isinstance(claim, dict) else (_read_claim(key) or {})
+    current = claim if isinstance(claim, dict) else _read_claim(key)
+    data = dict(current) if isinstance(current, dict) else {}
     data.setdefault("custom_id", key)
     data["dead"] = True
     data["dead_at"] = time.time()
@@ -596,7 +606,7 @@ def call(
     if cached is not None:
         return cached
     claim = _read_claim(custom_id)
-    if claim is _CORRUPT_CLAIM or (claim is not None and not isinstance(claim, dict)):
+    if claim is _CORRUPT_CLAIM:
         # #172: valid JSON that is not an object (scalar/list/null, partial
         # or corrupt write) must not crash on .get(); treat it like an
         # unresolved claim and never resubmit.
