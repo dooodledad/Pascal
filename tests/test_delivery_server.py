@@ -1913,6 +1913,29 @@ def test_create_server_ipv4_host_stays_ipv4(tmp_path):
         server.server_close()
 
 
+def test_effective_webhook_host_reads_dotenv_526(tmp_path, monkeypatch):
+    """Regression #526: effective_webhook_host resolves GITHUB_WEBHOOK_HOST
+    through the same .env loader as main(), falling back to the caller's
+    default only when neither the process env nor .env sets it."""
+    from delivery.server import effective_webhook_host
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("GITHUB_WEBHOOK_HOST", raising=False)
+    (tmp_path / ".env").write_text("GITHUB_WEBHOOK_HOST=127.0.0.1\n")
+    assert effective_webhook_host("0.0.0.0") == "127.0.0.1"
+
+    # Real process env still wins over .env (loader contract, #50).
+    monkeypatch.setenv("GITHUB_WEBHOOK_HOST", "10.0.0.5")
+    assert effective_webhook_host("0.0.0.0") == "10.0.0.5"
+
+    # Neither set: the caller's default (the container's 0.0.0.0) applies;
+    # a blank value is treated as unset rather than as a bind target.
+    monkeypatch.delenv("GITHUB_WEBHOOK_HOST", raising=False)
+    (tmp_path / ".env").write_text("GITHUB_WEBHOOK_HOST=\n")
+    assert effective_webhook_host("0.0.0.0") == "0.0.0.0"
+    assert effective_webhook_host() == "127.0.0.1"
+
+
 def test_main_occupied_port_exits_cleanly_not_traceback(tmp_path, monkeypatch):
     """Regression #1622: a second instance on an occupied port must
     exit cleanly (SystemExit naming host:port), not traceback a raw

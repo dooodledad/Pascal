@@ -267,6 +267,21 @@ def _env_port() -> int:
     return port
 
 
+def effective_webhook_host(default: str = "127.0.0.1") -> str:
+    """The bind host the server will listen on, including .env (#526).
+
+    Reads .env through the same loader as main() so the entrypoint can
+    apply its container default (0.0.0.0) only when neither the process
+    environment nor .env sets GITHUB_WEBHOOK_HOST: an explicit loopback
+    host in .env (a co-located reverse proxy) must not be overridden by
+    the entrypoint's export, because the loader's real-env precedence
+    would then pin 0.0.0.0 for the whole run.
+    """
+    load_dotenv()
+    host = (os.environ.get("GITHUB_WEBHOOK_HOST") or "").strip()
+    return host or default
+
+
 def effective_webhook_port() -> int:
     """The port the server will listen on, including .env (#415).
 
