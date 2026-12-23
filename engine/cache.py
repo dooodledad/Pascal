@@ -21,6 +21,7 @@ import logging
 import os
 import stat
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -265,6 +266,19 @@ def _prune_cache_dir(
             excess -= 1
 
 
+# #368: pruning is best-effort housekeeping; scanning the whole cache
+# directory on every write made the write pay ~20x at the 1000-file cap.
+# Prune at most once per interval per cache directory (the first write
+# always prunes), so cost no longer scales with write volume while the
+# bounds are restored by the next pass.
+_PRUNE_INTERVAL_S = 30.0
+_PRUNE_THROTTLE: dict[Path, float] = {}
+# write() is called from worker threads (batch filing), so the throttle
+# bookkeeping (get, bounded clear, set) is guarded; the prune scan itself
+# stays outside the lock because it touches the filesystem only.
+_PRUNE_THROTTLE_LOCK = threading.Lock()
+_MAX_PRUNE_THROTTLE_DIRS = 256
+
 _MAX_CACHE_KEY_VISITS = 10_000
 
 
@@ -481,12 +495,26 @@ def write(key: str, content: str) -> bool:
                 pass
             finally:
                 os.close(dir_fd)
-        try:
-            _prune_cache_dir(
-                directory, max_cache_files(), max_cache_age_s(), keep=cache_file
-            )
-        except Exception:  # noqa: BLE001 — pruning must never break a write
-            pass
+        now = time.monotonic()
+        with _PRUNE_THROTTLE_LOCK:
+            last_prune = _PRUNE_THROTTLE.get(directory)
+        if (
+            last_prune is None
+            or now - last_prune >= _PRUNE_INTERVAL_S
+            or now < last_prune
+        ):
+            try:
+                _prune_cache_dir(
+                    directory, max_cache_files(), max_cache_age_s(), keep=cache_file
+                )
+            except Exception:  # noqa: BLE001 — pruning must never break a write
+                pass
+            else:
+                with _PRUNE_THROTTLE_LOCK:
+                    if len(_PRUNE_THROTTLE) >= _MAX_PRUNE_THROTTLE_DIRS:
+                        # worst case: one extra prune each
+                        _PRUNE_THROTTLE.clear()
+                    _PRUNE_THROTTLE[directory] = now
     finally:
         try:
             os.unlink(temp_path)

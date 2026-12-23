@@ -80,7 +80,12 @@ python -m delivery.worker --concurrency 4
 ### 6. Deploy with Docker (one command)
 ```bash
 docker build -t pascal .
+# The key must already be saved here (see GitHub App Setup): Docker creates
+# a directory in place of a missing file.
+test -f "$HOME/.config/pascal/private-key.pem"
+mkdir -p "$HOME/.config/pascal/data"
 docker run -d --restart unless-stopped \
+  --user "$(id -u):$(id -g)" \
   --cap-drop=ALL \
   --security-opt=no-new-privileges \
   --read-only \
@@ -94,11 +99,21 @@ docker run -d --restart unless-stopped \
   -e LOCAL_API_KEY=your-local-key \
   -e REVIEW_MODEL=auto \
   -e REVIEW_LOCAL_BASE_URL=http://host.docker.internal:8080/v1 \
-  -v /host/path/to/key.pem:/app/private-key.pem:ro \
-  -v pascal-data:/app/data \
+  -v "$HOME/.config/pascal/private-key.pem:/app/private-key.pem:ro" \
+  -v "$HOME/.config/pascal/data:/app/data" \
   -p 127.0.0.1:8765:8765 \
   pascal
 ```
+
+The image runs as the unprivileged `pascal` user (uid 10001) by default.
+A bind-mounted private key keeps its host uid and mode, so a correctly
+hardened `chmod 600` key owned by your host user is **not** readable by
+uid 10001. `--user "$(id -u):$(id -g)"` runs the container as your host
+user (making the 0600 key readable) and the host-owned data directory
+keeps `/app/data` writable for the SQLite ledger — do **not** `chmod 644`
+the key. (If you prefer the image's default uid 10001, make the mounted
+key and data path readable/writable by that uid instead, e.g. via
+`chown 10001:10001` on the host.)
 
 `--add-host=host.docker.internal:host-gateway` maps `host.docker.internal`
 to the host on Linux Docker Engine, where that hostname does not resolve
@@ -461,6 +476,7 @@ pascal/
 │   ├── github.py     # GitHub App auth, PR fetch, review post
 │   ├── gitlab.py     # GitLab MR/issue client, webhook handling
 │   ├── webhook.py    # Authenticated GitHub pull-request webhook intake
+│   ├── adapter_common.py # Input checks shared by the GitHub and GitLab clients
 │   ├── platform.py   # Platform (GitHub/GitLab) dispatch selected by PASCAL_PLATFORM
 │   ├── review_payload.py # Validate findings against changed lines before review creation
 │   ├── store.py      # SQLite queue, leases, spend ledger
