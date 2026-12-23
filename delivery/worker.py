@@ -873,6 +873,29 @@ def _marker_safe(text: str) -> str:
     return text.replace("<!-- pascal:", "<! -- pascal:")
 
 
+# ATX (`#`) headings.
+_MD_HEADING_RE = re.compile(r"(?m)(^|(?<=\r))([ \t]{0,3})#")
+# The `===`/`---` underline that turns the line above it into a setext
+# heading. After a blank line `---` is only a horizontal rule.
+_MD_UNDERLINE_RE = re.compile(
+    r"(\S[ \t]*(?:\r\n|\r|\n)[ \t]{0,3})(?=(?:=+|-+)[ \t]*(?:[\r\n]|\Z))"
+)
+
+
+def _prose_safe(text: str) -> str:
+    """Neutralise forged markers and markdown headings in prose (#807, #1508).
+
+    Intent/proof are rendered verbatim under fixed ``## Intent`` /
+    ``## Proof`` headings; a PR author can plant ``\n\n## Proof`` or a
+    fake ``## Review details`` in the description for the model to copy
+    into these fields. Escaping the first ``#`` of a line-leading heading
+    run, or the first character of a setext underline, renders it as
+    literal text instead of a sibling section.
+    """
+    text = _MD_HEADING_RE.sub(r"\2\\#", _marker_safe(text))
+    return _MD_UNDERLINE_RE.sub(r"\1\\", text)
+
+
 def _stored_comments_valid(comments: object) -> bool:
     """True when every stored inline comment is safe to post (#1386).
 
@@ -4495,9 +4518,9 @@ class DeliveryWorker:
             else ""
         )
         if intent_text:
-            segments.append(f"## Intent\n\n{_marker_safe(intent_text)}")
+            segments.append(f"## Intent\n\n{_prose_safe(intent_text)}")
         if proof_text:
-            segments.append(f"## Proof\n\n{_marker_safe(proof_text)}")
+            segments.append(f"## Proof\n\n{_prose_safe(proof_text)}")
         elif intent_text:
             segments.append(f"## Proof\n\n{_NO_PROOF_LINE}")
         # Follow-up rounds (#634): name the files that changed since
