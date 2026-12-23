@@ -45,7 +45,7 @@ from engine.safe_repr import log_safe
 from .github import MAX_CONTENT_BYTES, _is_lfs_pointer, _read_bounded
 from .platform import PageBoundExceeded
 from .store import RESERVED_DELIVERY_PREFIXES, DeliveryConflict
-from .webhook import MAX_BODY_BYTES
+from .webhook import MAX_BODY_BYTES, allowed_installations, installation_authorized
 
 logger = logging.getLogger(__name__)
 
@@ -280,13 +280,20 @@ class GitLabClient:
     def get_pull_request(self, repo: str, number: int, installation_id: int) -> dict:
         return self._mr_to_pr(self._get_mr(repo, number))
 
-    def list_open_pull_requests(self, repo: str, installation_id: int) -> list[dict]:
+    def list_open_pull_requests(
+        self,
+        repo: str,
+        installation_id: int,
+        *,
+        on_page=None,
+    ) -> list[dict]:
         """Fetch every opened MR (#1772 reconciliation), protocol-shaped.
 
         Paging is inline rather than via `_paged_dicts` so the query
         rides in the same literal as the path: a bare .../merge_requests
         literal is the MR-creation shape the capability boundary bans
-        (#1772 review).
+        (#1772 review). ``on_page`` runs before each page fetch so the
+        worker can enforce its pass deadline mid-listing (#1782).
         """
         project = self._project_path(repo)
         mrs: list[dict] = []
@@ -303,6 +310,8 @@ class GitLabClient:
             return result
 
         for page in range(1, _MAX_PAGES + 1):
+            if on_page is not None:
+                on_page()
             result = fetch(page)
             mrs.extend(result)
             if len(result) < 100:
@@ -310,6 +319,8 @@ class GitLabClient:
         # Exactly _MAX_PAGES full pages: only an EMPTY probe page confirms
         # "exactly at the bound"; a partial probe page means >3000 records
         # and must raise instead of overshooting (#1806).
+        if on_page is not None:
+            on_page()
         if fetch(_MAX_PAGES + 1):
             raise PageBoundExceeded("GitLab response exceeds the supported page bound")
         return [self._mr_to_pr(mr) for mr in mrs]
@@ -442,6 +453,16 @@ class GitLabClient:
             raise ValueError("GitLab compare result incomplete (compare_timeout)")
         if any(not isinstance(d, dict) for d in result["diffs"]):
             raise ValueError("GitLab returned an invalid compare record")
+        # #745: compare(prev, head) after a force-push rewind has no
+        # commits reachable from head that are not in prev, yet returns
+        # the reversed tree diff. Treat a non-empty diffs list with an
+        # empty commits list as non-forward so the worker degrades to
+        # full-PR scope instead of narrating removed code as new work.
+        commits = result.get("commits")
+        if isinstance(commits, list) and not commits and result["diffs"]:
+            raise ValueError(
+                "GitLab compare is not forward (no commits from prior head)"
+            )
         return self._diffs_to_files(result["diffs"], mark_omitted=False)
 
     def get_file_contents(
@@ -1084,6 +1105,17 @@ def handle_gitlab_webhook(headers, body: bytes, secret: str, store) -> tuple[int
         or project_id <= 0
     ):
         return 400, {"status": "invalid_payload"}
+    # #1351: enforce the same deployment allowlist as the GitHub
+    # handler before any project's MR is queued/billed. The GitLab
+    # tenancy key is the project id, consistent with enqueue_review.
+    allowed = allowed_installations()
+    if not installation_authorized(allowed, project_id):
+        logger.warning(
+            "gitlab webhook %s rejected: installation_not_allowed id=%r",
+            delivery_id,
+            project_id,
+        )
+        return 403, {"status": "installation_not_allowed"}
     try:
         result = store.enqueue_review(
             delivery_id=delivery_id,

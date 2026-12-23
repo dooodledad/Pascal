@@ -1475,6 +1475,44 @@ def test_per_file_v7_evidence_quote_must_be_in_batch(monkeypatch):
     assert [c.title for c in out] == ["OwnQuote"]
 
 
+def test_exec_evidence_excludes_context_truncated_files_443(monkeypatch):
+    """Regression #443: the executor requires full head content, so a
+    budget-truncated context file must not be materialized in the
+    workspace for the operator check command."""
+    seen = {}
+
+    class FakeResult:
+        def evidence_text(self):
+            return "evidence"
+
+    def fake_run(argv, workspace):
+        import os
+
+        seen["files"] = sorted(os.listdir(workspace))
+        return FakeResult()
+
+    monkeypatch.setattr(reviewer, "run_check", fake_run)
+    from engine.gate import file_path_key
+
+    pr = _pr()
+    pr["files"] = [
+        {
+            "path": "full.py",
+            "patch": "@@ -1 +1 @@\n+x",
+            "context": "x = 1\n",
+        },
+        {
+            "path": "cut.py",
+            "patch": "@@ -1 +1 @@\n+y",
+            "context": "def f():\n    return (1 +",
+            "context_truncated": True,
+        },
+    ]
+    out = reviewer._exec_evidence(pr, _settings(verify_exec_cmd="/bin/true"))
+    assert out == "evidence"
+    assert seen["files"] == [file_path_key(pr["files"][0])] == ["full.py"]
+
+
 @pytest.mark.parametrize(
     "fields",
     [
@@ -2432,6 +2470,56 @@ def test_per_file_verify_splits_budget_equally_with_batches(monkeypatch):
         pr, _settings(verify=False, pass_mode="per_file"), budget=FakeBudget()
     )
     assert shares[0] == 2
+
+
+def test_per_file_v15_walkthrough_aggregates_all_batches_340(monkeypatch):
+    """Regression #340: _parse_versioned wrote summary/effort/merge_risk
+    onto the shared pr dict with first-wins semantics, so in per-file
+    mode batch 1's envelope permanently won and the worker posted a
+    subset summary/effort/risk as the whole-PR walkthrough. Batch extras
+    must now be parsed against a scratch copy and aggregated across all
+    batches (summaries joined, effort maxed, merge_risk highest)."""
+    responses = iter(
+        [
+            json.dumps(
+                {
+                    "summary": "Only explains batch 1 files.",
+                    "effort": 1,
+                    "merge_risk": "low",
+                    "findings": [],
+                }
+            ),
+            json.dumps(
+                {
+                    "summary": "Batch 2 adds the parser.",
+                    "effort": 3,
+                    "merge_risk": "high",
+                    "findings": [],
+                }
+            ),
+        ]
+    )
+    calls = {"n": 0}
+
+    def fake_chat(*a, **k):
+        calls["n"] += 1
+        return next(responses)
+
+    monkeypatch.setattr(
+        reviewer, "_group_files_for_review", lambda files: [[files[0]], [files[1]]]
+    )
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    pr = _pr()
+    pr["files"] = [
+        {"path": "a.py", "patch": "@@ -9 +10 @@\n+x"},
+        {"path": "b.py", "patch": "@@ -9 +10 @@\n+y"},
+    ]
+    reviewer.review_pr(pr, _settings(prompt_version="v15", pass_mode="per_file"))
+    assert calls["n"] == 2
+    assert "Only explains batch 1 files." in pr["summary"]
+    assert "Batch 2 adds the parser." in pr["summary"]
+    assert pr["effort"] == 3
+    assert pr["merge_risk"] == "high"
 
 
 @pytest.mark.parametrize("confidence", [5, "9", 1.01, -0.01, "-1", 10])
