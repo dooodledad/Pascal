@@ -1241,6 +1241,25 @@ def test_readme_routing_prose_names_keyless_kilo_1423():
     assert "keyless" in env and "Kilo route (every cloud route ahead of it) fail" in env
 
 
+def test_docs_do_not_claim_nonexistent_direct_byok_providers_322():
+    """Regression #322: README and index.html listed direct
+    OpenAI/Anthropic/Google BYOK routes that the code never calls
+    (active ROUTES only carry OpenRouter/CrowLLM/Kilo plus the local
+    hatch; no OPENAI_API_KEY/ANTHROPIC_API_KEY/GOOGLE_API_KEY env is
+    read). Remove those providers from the BYOK/provider lists."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    readme = (root / "README.md").read_text()
+    index = (root / "index.html").read_text()
+    assert "Anthropic" not in readme
+    assert "Google" not in readme
+    assert "OpenAI, " not in readme
+    assert "Anthropic" not in index
+    assert "Google" not in index
+    assert "<li>OpenAI</li>" not in index
+
+
 def test_readme_docker_example_has_restart_policy_1555():
     """Regression #1555: the one-command docker run example must carry
     --restart unless-stopped, matching the supervision section's advice,
@@ -1399,6 +1418,48 @@ def test_readme_structure_tree_describes_entrypoint_supervision():
     assert "worker (fg)" not in tree_line
     assert "server (bg)" in tree_line
     assert "worker (bg)" in tree_line
+
+
+def test_readme_project_structure_lists_all_shipped_modules_331():
+    """Regression #331: README's Project Structure tree omitted whole
+    shipped surfaces (delivery/gitlab.py, webhook.py, platform.py,
+    review_payload.py, and scripts/review.py, report.py, draft_rules.py,
+    redeliver.py) and described scripts/ as only simple_review."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    tree = (root / "README.md").read_text().split("## Project Structure", 1)[1]
+    tree = tree.split("## Contributing", 1)[0]
+    for folder, expected in (
+        (
+            "delivery",
+            (
+                "server.py",
+                "worker.py",
+                "github.py",
+                "gitlab.py",
+                "store.py",
+                "webhook.py",
+                "platform.py",
+                "review_payload.py",
+                "entrypoint.sh",
+            ),
+        ),
+        (
+            "scripts",
+            (
+                "review.py",
+                "simple_review.py",
+                "report.py",
+                "draft_rules.py",
+                "redeliver.py",
+            ),
+        ),
+    ):
+        for name in expected:
+            assert (root / folder / name).exists(), (folder, name)
+            assert name in tree, name
+    assert "simple_review: one-off local review runner" not in tree
 
 
 def test_install_dir_dotenv_anchors_load(tmp_path, monkeypatch):
