@@ -213,6 +213,11 @@ _DEFAULT_LEASE_S = 1800.0
 # worker that knows an attempt failed should not leave the job
 # unclaimable for the full lease.
 _RETRY_DELAYS_S = (60.0, 300.0, 900.0, 1800.0)
+# #490: a reclaim that finds a result stuck in `posting` with no remote
+# marker must wait this long after `begin_review_post` before blocking it —
+# the original poster may still be inside create_review (bounded by the
+# client's 10s timeout) and will record the real review id when it returns.
+_POST_RECLAIM_GRACE_S = 120.0
 # Bound run_once's wait for an in-flight renewal write before shortening
 # the retry lease (#2228); if it doesn't finish, leave the full lease.
 _RETRY_SHORTEN_LOCK_WAIT_S = 2.0
@@ -4567,7 +4572,15 @@ class DeliveryWorker:
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "no_comments"}
         event = "APPROVE" if not result.get("comments") else "COMMENT"
-        return self._deliver(claim, prior["marker"], result, state, now, event=event)
+        return self._deliver(
+            claim,
+            prior["marker"],
+            result,
+            state,
+            now,
+            event=event,
+            post_started_at=prior.get("updated_at"),
+        )
 
     def _resolved_bot_login(self) -> str | None:
         """Bot identity for marker ownership checks (#274).
@@ -4592,6 +4605,7 @@ class DeliveryWorker:
         now: float,
         *,
         event: str = "COMMENT",
+        post_started_at: object = None,
     ) -> dict:
         comments = result.get("comments", [])
         if not isinstance(comments, list) or not _stored_comments_valid(comments):
@@ -4772,6 +4786,27 @@ class DeliveryWorker:
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "posted", "review_id": review_id}
         if state == "posting":
+            # #490: the lease can expire while the original poster is
+            # still inside create_review (a forward clock step makes it
+            # instant). Blocking immediately would strand a live review
+            # as "outcome unresolved" and make the original poster's
+            # mark_review_posted conflict when it returns. Defer the
+            # block for one grace period well past the 10s create
+            # timeout so the marker lookup (or the poster's own
+            # mark_review_posted) can settle the outcome first.
+            if (
+                isinstance(post_started_at, (int, float))
+                and not isinstance(post_started_at, bool)
+                and math.isfinite(post_started_at)
+                and now - post_started_at < _POST_RECLAIM_GRACE_S
+            ):
+                logger.warning(
+                    "review job %s: unresolved POST within grace period, "
+                    "deferring block",
+                    claim.job_id,
+                )
+                self._retry_shorten_pending = True
+                return {"job_id": claim.job_id, "status": "retry_later"}
             self.store.block_review_result(
                 claim.job_id,
                 marker,
@@ -4929,7 +4964,21 @@ class DeliveryWorker:
         except Exception as exc:  # noqa: BLE001 — marker lookup is the only safe recovery
             logger.warning("GitHub review POST outcome uncertain (%s)", _describe(exc))
             return {"job_id": claim.job_id, "status": "post_uncertain"}
-        self.store.mark_review_posted(claim.job_id, marker, review_id)
+        try:
+            self.store.mark_review_posted(claim.job_id, marker, review_id)
+        except (SpendSettlementConflict, KeyError) as exc:
+            # #490: another worker may have blocked the result while
+            # this POST was in flight; the review exists on GitHub, but
+            # the stored state refuses the transition. Degrade to the
+            # existing uncertain-POST outcome instead of raising out of
+            # _deliver (the reconcile path re-reads the remote marker).
+            logger.warning(
+                "review %s posted on GitHub but result state could not be "
+                "recorded (%s)",
+                review_id,
+                exc,
+            )
+            return {"job_id": claim.job_id, "status": "post_uncertain"}
         if not self._finish(claim, now=now, state="complete"):
             return {"job_id": claim.job_id, "status": "lease_lost"}
         return {"job_id": claim.job_id, "status": "posted", "review_id": review_id}

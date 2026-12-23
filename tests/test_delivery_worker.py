@@ -645,7 +645,11 @@ def test_uncertain_post_without_remote_marker_is_blocked_not_retried(
 
     first = worker.run_once(worker_id="first", now=now)
     assert first is not None and first["status"] == "post_uncertain"
+    # #490: a reclaim inside the grace period defers; past it, blocks.
     second = worker.run_once(worker_id="second", now=now + 11)
+    assert second is not None and second["status"] == "retry_later"
+    assert store.get_review_result(job.job_id)["state"] == "posting"
+    second = worker.run_once(worker_id="second", now=now + 200)
 
     assert second is not None
     assert second["status"] == "blocked"
@@ -2892,7 +2896,7 @@ def test_unresolved_post_outcome_block_is_not_handed_on_as_a_takeover(
     from delivery.worker import _reason_ended
 
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
-    _job(store)
+    job = _job(store)
 
     class LostPostGitHub(FakeGitHub):
         def create_review(self, *args, **kwargs):
@@ -2914,9 +2918,13 @@ def test_unresolved_post_outcome_block_is_not_handed_on_as_a_takeover(
     first = worker.run_once(worker_id="first", now=now)
     assert first is not None and first["status"] == "post_uncertain", first
     assert github.create_count == 1
-    # The lease expires (a worker that died mid-POST): the reclaim blocks
+    # The lease expires (a worker that died mid-POST): the reclaim waits
+    # out the #490 grace period for the original poster, then blocks
     # rather than resubmitting.
     second = worker.run_once(worker_id="second", now=now + 11)
+    assert second is not None and second["status"] == "retry_later", second
+    assert store.get_review_result(job.job_id)["state"] == "posting"
+    second = worker.run_once(worker_id="second", now=now + 200)
     assert second is not None and second["status"] == "blocked", second
     assert (
         second["reason"] == "previous GitHub POST outcome unresolved; not resubmitting"
@@ -10654,6 +10662,98 @@ def test_main_bad_gitlab_api_url_exits_cleanly(monkeypatch, tmp_path):
     )
     with pytest.raises(SystemExit, match="GITLAB_API_URL"):
         worker_module.main()
+
+
+def test_reclaim_within_grace_does_not_block_in_flight_posting_worker_490(
+    tmp_path, monkeypatch
+):
+    """Regression #490: worker A is inside create_review (result state
+    'posting', fresh updated_at) when its lease expires and worker B
+    reclaims. B must not block the result as "outcome unresolved" while
+    the POST is younger than the grace period; A's POST then lands and
+    mark_review_posted records the real review id instead of raising
+    SpendSettlementConflict on a blocked result."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    now = time.time()
+    b_result = {}
+
+    class InFlightGitHub(_PostingGitHub):
+        def __init__(self, on_create=None):
+            super().__init__()
+            self.on_create = on_create
+
+        def create_review(self, repo, number, installation_id, **kwargs):
+            review_id = super().create_review(repo, number, installation_id, **kwargs)
+            if self.on_create is not None:
+                self.on_create()
+            return review_id
+
+    bob = DeliveryWorker(
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+        lease_seconds=10,
+    )
+
+    def reclaim_from_b():
+        # A's 10s lease is expired from B's point of view (+11s), but the
+        # result was posted moments ago (real wall time), inside grace.
+        b_result["value"] = bob.run_once(worker_id="second", now=now + 11)
+
+    alice = DeliveryWorker(
+        store,
+        cast(GitHubApp, InFlightGitHub(on_create=reclaim_from_b)),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+        lease_seconds=10,
+    )
+    first = alice.run_once(worker_id="first", now=now)
+    # A's review landed after B deferred; the result is posted with the
+    # real id, never blocked, and B did not resubmit.
+    assert b_result["value"] is not None
+    assert b_result["value"]["status"] == "retry_later", b_result
+    assert first is not None and first["status"] == "lease_lost", first
+    stored = store.get_review_result(job.job_id)
+    assert stored["state"] == "posted"
+    assert stored["review_id"] == 42
+
+
+def test_reclaim_past_grace_blocks_unresolved_post_490(tmp_path, monkeypatch):
+    """Past the #490 grace period a posting result with no remote marker
+    still blocks as unresolved (the original poster had its chance)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+
+    class LostPostGitHub(FakeGitHub):
+        def create_review(self, *args, **kwargs):
+            self.create_count += 1
+            raise TimeoutError("response lost after GitHub accepted review")
+
+    github = LostPostGitHub()
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+        lease_seconds=10,
+    )
+    now = time.time()
+    first = worker.run_once(worker_id="first", now=now)
+    assert first is not None and first["status"] == "post_uncertain"
+    second = worker.run_once(worker_id="second", now=now + 200)
+    assert second is not None and second["status"] == "blocked", second
+    assert "unresolved" in second["reason"]
+    assert store.get_review_result(job.job_id)["state"] == "blocked"
 
 
 def test_main_explicit_argv_once_flag_reaches_loop(monkeypatch, tmp_path):

@@ -4666,7 +4666,7 @@ class DeliveryStore:
             raise KeyError("review result does not exist")
         with closing(self._connect()) as conn:
             row = conn.execute(
-                "SELECT marker, result_json, state, review_id, reason "
+                "SELECT marker, result_json, state, review_id, reason, updated_at "
                 "FROM review_results WHERE job_id = ?",
                 (job_id,),
             ).fetchone()
@@ -4678,6 +4678,7 @@ class DeliveryStore:
             "state": row[2],
             "review_id": row[3],
             "reason": row[4],
+            "updated_at": row[5],
         }
 
     def begin_review_post(self, job_id: str, marker: str) -> bool:
