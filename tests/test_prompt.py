@@ -505,12 +505,20 @@ def test_contracts_payload_enforces_total_budget():
     big = "x" * MAX_CONTRACT_ENTRY_CHARS
     entries = [{"source": f"c{i}.yaml", "text": big} for i in range(50)]
     payload = _contracts_payload(entries)
-    total = sum(len(e["text"]) for e in payload)
-    assert total == MAX_CONTRACTS_TOTAL_CHARS
-    assert len(payload) == 2  # 8000 + 4000(truncated), rest dropped
+    # #507: the total charge includes source + per-entry framing.
+    from engine.prompt import _CONTRACT_ENTRY_OVERHEAD
+
+    charged = sum(
+        len(e["text"]) + len(e["source"]) + _CONTRACT_ENTRY_OVERHEAD for e in payload
+    )
+    assert charged == MAX_CONTRACTS_TOTAL_CHARS
+    assert len(payload) == 2  # 8000 + rest(truncated), rest dropped
     assert len(payload[0]["text"]) == MAX_CONTRACT_ENTRY_CHARS
-    assert (
-        len(payload[1]["text"]) == MAX_CONTRACTS_TOTAL_CHARS - MAX_CONTRACT_ENTRY_CHARS
+    assert payload[1]["truncated"] is True
+    assert len(payload[1]["text"]) == (
+        MAX_CONTRACTS_TOTAL_CHARS
+        - MAX_CONTRACT_ENTRY_CHARS
+        - 2 * (len("c0.yaml") + _CONTRACT_ENTRY_OVERHEAD)
     )
 
 
@@ -530,9 +538,18 @@ def test_contract_context_reports_truncation_at_both_prompt_caps():
         "text": "b" * MAX_CONTRACT_ENTRY_CHARS,
         "truncated": True,
     }
+    from engine.prompt import _CONTRACT_ENTRY_OVERHEAD
+
+    expected_third = (
+        MAX_CONTRACTS_TOTAL_CHARS
+        - (1 + len("short.md") + _CONTRACT_ENTRY_OVERHEAD)
+        - (MAX_CONTRACT_ENTRY_CHARS + len("first.md") + _CONTRACT_ENTRY_OVERHEAD)
+        - len("next.md")
+        - _CONTRACT_ENTRY_OVERHEAD
+    )
     assert total_capped == {
         "source": "next.md",
-        "text": "c" * (MAX_CONTRACTS_TOTAL_CHARS - MAX_CONTRACT_ENTRY_CHARS - 1),
+        "text": "c" * expected_third,
         "truncated": True,
     }
 
@@ -541,6 +558,8 @@ def test_contracts_payload_matches_worker_upstream_budgets():
     """In-repo (<=8000 total) + cross-repo (<=4000) pass untruncated."""
     from engine.prompt import _contracts_payload
 
+    # #507: the total also charges sources and per-entry framing, and has
+    # headroom for them so these bounds still fit.
     entries = [
         {"source": "openapi.yaml", "text": "a" * 8000},
         {"source": "owner/repo:src/x.py", "text": "b" * 4000},
@@ -2479,6 +2498,7 @@ def test_build_payload_files_non_iterable_container_returns_empty():
     assert build_payload_files("abc") == []
 
 
+<<<<<<< HEAD
 def test_cut_paths_reports_files_dropped_from_the_payload_1220(monkeypatch):
     """A file left out of the payload must not shift the comparison."""
     from engine import prompt
@@ -2489,3 +2509,28 @@ def test_cut_paths_reports_files_dropped_from_the_payload_1220(monkeypatch):
         {"path": "b.py", "patch": "@@ -1 +1 @@\n+y"},
     ]
     assert prompt.cut_paths(files) == ["a-very-long-path.py"]
+=======
+def test_contracts_payload_bounds_sources_and_entry_count_507():
+    """Regression #507: _contracts_payload charged only text, so 500-char
+    sources and thousands of tiny entries bypassed the total cap in the
+    serialized payload (~6.4 MB). Sources, framing, and entry count must
+    all be charged/bounded."""
+    import json
+
+    from engine.prompt import (
+        MAX_CONTRACTS_TOTAL_CHARS,
+        _contracts_payload,
+    )
+
+    # The issue's repro: 20,000 entries each with a 500-char source.
+    huge = _contracts_payload([{"source": "a" * 500, "text": "y"}] * 20000)
+    assert len(json.dumps(huge)) < 3 * MAX_CONTRACTS_TOTAL_CHARS
+    assert len(huge) <= 100
+
+    # Many tiny entries with short sources are entry-count bounded too.
+    tiny = _contracts_payload(
+        [{"source": f"s{i}.yaml", "text": "y"} for i in range(20000)]
+    )
+    assert len(tiny) <= 100
+    assert len(json.dumps(tiny)) < 2 * MAX_CONTRACTS_TOTAL_CHARS
+>>>>>>> origin/main
