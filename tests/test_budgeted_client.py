@@ -11,6 +11,7 @@ import pytest
 import httpx2
 import openai
 
+from delivery import store as delivery_store
 from delivery.store import DeliveryStore, SpendSettlementConflict
 from engine import client as client_mod
 from engine.budget import (
@@ -365,6 +366,46 @@ def test_budgeted_invalid_generation_id_settles_at_reservation_maximum_1591(
     assert store.spend_state(job.job_id)["reserved_usd"] == "0"
     with pytest.raises(SpendAttemptUnsettled):
         budget.cached_response()
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda r: setattr(r, "choices", []),
+        lambda r: setattr(r, "choices", None),
+        lambda r: setattr(r.choices[0], "message", None),
+    ],
+    ids=["empty-choices", "none-choices", "none-message"],
+)
+def test_budgeted_chat_malformed_response_settles_at_bound_278(
+    tmp_path, monkeypatch, mutate
+):
+    """Regression #278: a malformed 200 response shape (empty choices,
+    missing message) used to escape extraction before
+    record_response and retain a reservation with no recoverable identity,
+    wedging the job forever."""
+    response = _openrouter_inline_response()
+    mutate(response)
+    store, job, budget, settings, sent = _openrouter_harness(
+        monkeypatch,
+        tmp_path,
+        generation_stats=_unavailable_generation_record,
+        response=response,
+    )
+
+    with pytest.raises(SpendAttemptUnsettled, match="malformed shape"):
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], settings, "v5", budget=budget
+        )
+    assert sent["calls"] == 1
+    attempt = store.spend_attempts(job.job_id)[-1]
+    assert attempt["state"] == "settled"
+    assert attempt["details"]["attestation_valid"] is False
+    assert attempt["details"]["cost_basis"] == client_mod.RESERVATION_MAXIMUM_COST_BASIS
+    assert store.spend_state(job.job_id)["reserved_usd"] == "0"
+    # The job is not wedged: a fresh attempt reserves and settles normally.
+    assert budget.reserve("attempt-after", Decimal("0.001200")) is True
+    assert budget.settle("attempt-after", Decimal("0"), details={"x": "ok"}) is True
 
 
 def test_budgeted_chat_refuses_when_neither_source_reports_a_cost(
@@ -7639,41 +7680,166 @@ def test_chat_does_not_fall_back_on_store_unresolved_spend_attempt_1372(
     monkeypatch.setattr(store, "reserve_attempt", real_reserve)
 
 
-@pytest.mark.parametrize(
-    "mutate",
-    [
-        lambda r: setattr(r, "choices", []),
-        lambda r: setattr(r, "choices", None),
-        lambda r: setattr(r.choices[0], "message", None),
-    ],
-    ids=["empty-choices", "none-choices", "none-message"],
-)
-def test_budgeted_chat_malformed_response_settles_at_bound_278(
-    tmp_path, monkeypatch, mutate
-):
-    """Regression #278: a malformed 200 response shape (empty choices,
-    missing message) used to escape extraction before
-    record_response and retain a reservation with no recoverable identity,
-    wedging the job forever."""
-    response = _openrouter_inline_response()
-    mutate(response)
-    store, job, budget, settings, sent = _openrouter_harness(
-        monkeypatch,
-        tmp_path,
-        generation_stats=_unavailable_generation_record,
-        response=response,
+def _local_completion_job(tmp_path, monkeypatch, finish_reasons):
+    """A $0 local-route job whose gateway answers with ``finish_reasons`` in turn."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(client_mod.time, "sleep", lambda _s: None)
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = store.enqueue_review(
+        delivery_id="local-unusable",
+        payload_sha256="a" * 64,
+        repo="owner/repo",
+        number=1,
+        head_sha="b" * 40,
+        installation_id=1,
+        prompt_version="v15",
+    )
+    store.set_review_budget(job.job_id, "0.50")
+    budget = ReviewBudget(ledger=store, job_id=job.job_id, max_completion_tokens=100)
+    route = Route(
+        provider="local",
+        base_url="http://localhost:3001/v1",
+        api_key="local-key",
+        models=("auto",),
+    )
+    settings = Settings(
+        base_url=route.base_url,
+        api_key="local-key",
+        model="auto",
+        min_confidence=0.5,
+        allow_nits=False,
+        routes=(route,),
+        max_blended_rate=10.0,
+        local_retry_enabled=True,
+        local_retry_attempts=3,
+    )
+    sends = []
+
+    def respond(request):
+        finish = finish_reasons[min(len(sends), len(finish_reasons) - 1)]
+        sends.append(finish)
+        return httpx2.Response(
+            200,
+            request=request,
+            json={
+                "id": f"gen-{len(sends)}",
+                "model": "served-model",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": f"answer-{len(sends)}",
+                        },
+                        "finish_reason": finish,
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 100,
+                    "total_tokens": 110,
+                },
+            },
+        )
+
+    real_client = openai.DefaultHttpxClient
+    monkeypatch.setattr(
+        openai,
+        "DefaultHttpxClient",
+        lambda **kwargs: real_client(transport=httpx2.MockTransport(respond), **kwargs),
     )
 
-    with pytest.raises(SpendAttemptUnsettled, match="malformed shape"):
-        client_mod.chat(
-            [{"role": "user", "content": "hi"}], settings, "v5", budget=budget
+    def review():
+        return client_mod.chat(
+            [{"role": "user", "content": "hi"}], settings, "v15", budget=budget
         )
-    assert sent["calls"] == 1
-    attempt = store.spend_attempts(job.job_id)[-1]
-    assert attempt["state"] == "settled"
-    assert attempt["details"]["attestation_valid"] is False
-    assert attempt["details"]["cost_basis"] == client_mod.RESERVATION_MAXIMUM_COST_BASIS
-    assert store.spend_state(job.job_id)["reserved_usd"] == "0"
-    # The job is not wedged: a fresh attempt reserves and settles normally.
-    assert budget.reserve("attempt-after", Decimal("0.001200")) is True
-    assert budget.settle("attempt-after", Decimal("0"), details={"x": "ok"}) is True
+
+    return store, job, budget, sends, review
+
+
+@pytest.mark.parametrize("finish", ["length", "content_filter"])
+def test_budgeted_zero_bound_unusable_completion_is_retried(
+    tmp_path, monkeypatch, finish
+):
+    """A $0 route bills nothing, so one truncated or filtered completion must
+    not block the head: the same request is sent again."""
+    store, job, budget, sends, review = _local_completion_job(
+        tmp_path, monkeypatch, [finish, "stop"]
+    )
+
+    assert review() == "answer-2"
+
+    assert len(sends) == 2
+    first, second = store.spend_attempts(job.job_id)
+    assert first["state"] == "settled"
+    assert first["details"]["attestation_valid"] is False
+    assert first["details"]["resurrection_superseded"] is True
+    assert second["details"]["attestation_valid"] is True
+    # The discarded answer must neither be replayed nor poison recovery.
+    assert budget.cached_response() == "answer-2"
+
+
+def test_budgeted_zero_bound_always_truncated_blocks_but_sweep_can_retry(
+    tmp_path, monkeypatch
+):
+    """Retries are bounded by the route cap. The job still blocks, but it must
+    not leave the queue for good: the aged block is resurrected by the sweep."""
+    store, job, _budget, sends, review = _local_completion_job(
+        tmp_path, monkeypatch, ["length"]
+    )
+    claim = store.claim_next(worker_id="worker-1")
+
+    with pytest.raises(SpendAttemptUnsettled, match="truncated at") as exc_info:
+        review()
+    assert exc_info.value.recoverable is False
+    assert len(sends) == 3
+    assert store.finish(claim.job_id, claim.lease_token, state="blocked")
+
+    later = (
+        delivery_store.time.time() + delivery_store.RESURRECTION_ORPHAN_MIN_AGE_S + 1
+    )
+    monkeypatch.setattr(delivery_store.time, "time", lambda: later)
+    store.enqueue_review(
+        delivery_id="reconcile:owner/repo#1@" + "b" * 40,
+        payload_sha256="c" * 64,
+        repo="owner/repo",
+        number=1,
+        head_sha="b" * 40,
+        installation_id=1,
+        prompt_version="v15",
+    )
+    again = store.claim_next(worker_id="worker-2")
+    assert again is not None and again.job_id == job.job_id
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_explicit_retry_of_blocked_job_asks_a_free_route_again(
+    tmp_path, monkeypatch, explicit
+):
+    """A $0 route can answer with something unusable downstream (an advert
+    instead of JSON). The worker blocks the job, and `@pascal review` must ask
+    again rather than replay that answer. A redelivery that revives a
+    dead-lettered job must still reuse it."""
+    store, job, budget, sends, review = _local_completion_job(
+        tmp_path, monkeypatch, ["stop"]
+    )
+    claim = store.claim_next(worker_id="worker-1")
+    assert review() == "answer-1"
+    state = "blocked" if explicit else "failed"
+    assert store.finish(claim.job_id, claim.lease_token, state=state)
+
+    store.enqueue_review(
+        delivery_id="command:retry" if explicit else "redelivery",
+        payload_sha256="d" * 64,
+        repo="owner/repo",
+        number=1,
+        head_sha="b" * 40,
+        installation_id=1,
+        prompt_version="v15",
+        explicit_retry=explicit,
+    )
+
+    # Both deliveries requeue the job; only the explicit one asks again.
+    assert store.claim_next(worker_id="worker-2") is not None
+    assert review() == ("answer-2" if explicit else "answer-1")
+    assert len(sends) == (2 if explicit else 1)

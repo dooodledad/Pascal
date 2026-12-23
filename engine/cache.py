@@ -128,6 +128,53 @@ def _is_cache_tmp_name(name: str) -> bool:
     )
 
 
+# A freshly written entry is never evicted by a prune running within this
+# window, regardless of which process owns the prune (#690). The old
+# per-process `keep` carve-out protected only the writing process's own
+# entry: another worker pruning concurrently could still delete a
+# just-written answer on a stale future-mtime ordering.
+_CACHE_WRITE_GRACE_S = 1.0
+
+# Snapshot of the stat fields used to decide whether an entry is still the
+# same file observed during the scan (re-checked immediately before unlink).
+_StatSnapshot = tuple[int, int, int, int]
+
+
+def _stat_snapshot(st: os.stat_result) -> _StatSnapshot:
+    return (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
+
+
+def _entry_unchanged(path: Path, snapshot: _StatSnapshot) -> bool:
+    """True iff `path` still matches the snapshot taken during the scan.
+
+    Re-stat via open+fstat immediately before unlink (#690) so a file
+    replaced with fresh content between scan and unlink is never deleted
+    on the stale snapshot.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+    return _stat_snapshot(st) == snapshot
+
+
+def _unlink_unchanged(path: Path, snapshot: _StatSnapshot) -> bool:
+    """Unlink `path` only if it is unchanged; True iff it was removed."""
+    if not _entry_unchanged(path, snapshot):
+        return False
+    try:
+        path.unlink()
+    except OSError:
+        return False
+    return True
+
+
 def _prune_cache_dir(
     directory: Path,
     max_files: int,
@@ -144,11 +191,15 @@ def _prune_cache_dir(
     repeat request re-billed silently. Age eviction still applies
     to it on later writes. Skipping keep does not consume an
     eviction slot (#1037): the required number of other oldest
-    survivors is removed, so the directory still ends at max_files."""
+    survivors is removed, so the directory still ends at max_files.
+
+    Entries younger than the shared grace window are also protected from
+    every process's prune (#690), and each candidate is re-stat'd right
+    before unlink so a file replaced since the scan is left alone."""
     now_ref = time.time() if now is None else now
     cutoff = now_ref - max_age_s
     tmp_cutoff = now_ref - _TMP_ORPHAN_AGE_S
-    aged: list[tuple[float, Path]] = []
+    aged: list[tuple[float, Path, _StatSnapshot]] = []
     tmp_orphans: list[Path] = []
     # os.scandir + filename-shape filter before any stat (#2258): the
     # old Path.glob("*.json") + is_file() + _is_cache_owned() path did
@@ -175,12 +226,8 @@ def _prune_cache_dir(
                 try:
                     if not entry.is_file(follow_symlinks=True):
                         continue
-                    aged.append(
-                        (
-                            entry.stat(follow_symlinks=True).st_mtime,
-                            Path(entry.path),
-                        )
-                    )
+                    st = entry.stat(follow_symlinks=True)
+                    aged.append((st.st_mtime, Path(entry.path), _stat_snapshot(st)))
                 except OSError:
                     continue
     except OSError:
@@ -198,24 +245,24 @@ def _prune_cache_dir(
     # over rather than consuming a slot and leaving the directory
     # above max_files (the #611 guard protected keep but shorted the
     # eviction count by one).
-    survivors = [(mtime, entry) for mtime, entry in aged if mtime >= cutoff]
-    for mtime, entry in aged:
-        if mtime < cutoff:
-            try:
-                entry.unlink()
-            except OSError:
-                pass
+
+    def _young(mtime: float) -> bool:
+        # Symmetric window (#690): tolerate a writer whose clock is slightly
+        # ahead, but not far-future/restored mtimes.
+        return abs(now_ref - mtime) < _CACHE_WRITE_GRACE_S
+
+    survivors = [item for item in aged if item[0] >= cutoff]
+    for mtime, entry, snapshot in aged:
+        if mtime < cutoff and not _young(mtime):
+            _unlink_unchanged(entry, snapshot)
     excess = max(0, len(survivors) - max_files)
-    for mtime, entry in survivors:
+    for mtime, entry, snapshot in survivors:
         if excess <= 0:
             break
-        if entry == keep:
+        if entry == keep or _young(mtime):
             continue
-        try:
-            entry.unlink()
+        if _unlink_unchanged(entry, snapshot):
             excess -= 1
-        except OSError:
-            pass
 
 
 _MAX_CACHE_KEY_VISITS = 10_000
