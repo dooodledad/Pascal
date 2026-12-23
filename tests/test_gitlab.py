@@ -12,8 +12,9 @@ from delivery.store import DeliveryStore
 
 
 class _Response:
-    def __init__(self, body):
+    def __init__(self, body, headers=None):
         self.body = body if isinstance(body, bytes) else json.dumps(body).encode()
+        self.headers = headers or {}
         self._offset = 0
 
     def __enter__(self):
@@ -82,6 +83,22 @@ def test_gitlab_api_json_closes_http_error_response_789():
     assert excinfo.value.code == 404
     assert excinfo.value.headers["X-Probe"] == "1"
     assert fp.closed
+
+
+def test_api_json_decodes_gzipped_response_1495():
+    """Regression #1495: GitLab _api_json shares GitHub's bounded reader
+    and must decode gzipped JSON bodies."""
+    import gzip
+
+    payload = json.dumps({"ok": True}).encode()
+
+    class Opener:
+        def open(self, request, timeout):
+            return _Response(gzip.compress(payload), {"Content-Encoding": "gzip"})
+
+    client = GitLabClient("tok")
+    client._opener = Opener()
+    assert client._api_json("GET", "/user") == {"ok": True}
 
 
 def test_gitlab_client_strips_token_before_storing_and_sending():

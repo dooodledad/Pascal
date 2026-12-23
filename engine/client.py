@@ -130,6 +130,36 @@ class _EmptyCompletion(_DeterministicRefusal):
     """Deterministic empty/whitespace completion refusal (#1539, #2417)."""
 
 
+class _ResponseDecodeError(_DeterministicRefusal):
+    """The provider sent a body that cannot be decoded (#1495).
+
+    Resending the same request gets the same undecodable body, so it is
+    deterministic and never retried.
+    """
+
+
+def _is_response_decode_error(exc: BaseException | None) -> bool:
+    """Whether ``exc`` wraps an HTTP body decoding failure (#1495).
+
+    The OpenAI SDK wraps httpx's DecodingError (lying Content-Encoding:
+    gzip over an identity body) in APIConnectionError, which both the SDK
+    and Pascal historically classified retryable (18 sends). Identify the
+    decode error by class/module without importing httpx (the SDK may use
+    httpx2 or classic httpx).
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        cls = type(current)
+        if cls.__name__ in ("DecodingError", "ContentDecodingError"):
+            top = cls.__module__.split(".", 1)[0]
+            if top in ("httpx", "httpx2", "httpcore"):
+                return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
 class _MalformedResponse(_DeterministicRefusal):
     """Deterministic provider response-decode failure (#1496).
 
@@ -746,6 +776,12 @@ def _call_route(
                     f"provider returned malformed JSON: {e}"
                 ) from e
             except Exception as e:  # noqa: BLE001 — transient provider errors, retried
+                if _is_response_decode_error(e):
+                    # #1495: the body is undecodable as delivered —
+                    # retrying the same request cannot fix it.
+                    raise _ResponseDecodeError(
+                        f"provider response could not be decoded: {e}"
+                    ) from e
                 # #176: only retry transient failures (408/429/5xx/timeout/
                 # connection); a permanent error fails this route at once.
                 if not _is_transient_legacy_error(e):
