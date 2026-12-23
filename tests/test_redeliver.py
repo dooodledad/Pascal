@@ -242,6 +242,111 @@ def _rsa_pem() -> bytes:
     )
 
 
+def test_redeliver_skips_permanent_4xx_and_old_deliveries_1305():
+    """Regression #1305: deliveries rejected with 4xx (401/403/400/409)
+    were resent on every cron run, and entries older than GitHub's
+    3-day window too. Only transport (0) and 5xx within 3 days resend."""
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc)
+    recent = (now - timedelta(hours=1)).isoformat()
+    old = (now - timedelta(days=5)).isoformat()
+    app = FakeApp(
+        [
+            {
+                "id": 1,
+                "guid": "g401",
+                "status": "failed",
+                "status_code": 401,
+                "delivered_at": recent,
+            },
+            {
+                "id": 2,
+                "guid": "g403",
+                "status": "failed",
+                "status_code": 403,
+                "delivered_at": recent,
+            },
+            {
+                "id": 3,
+                "guid": "g400",
+                "status": "failed",
+                "status_code": 400,
+                "delivered_at": recent,
+            },
+            {
+                "id": 4,
+                "guid": "g409",
+                "status": "failed",
+                "status_code": 409,
+                "delivered_at": recent,
+            },
+            {
+                "id": 5,
+                "guid": "g500",
+                "status": "failed",
+                "status_code": 500,
+                "delivered_at": recent,
+            },
+            {
+                "id": 6,
+                "guid": "g0",
+                "status": "failed",
+                "status_code": 0,
+                "delivered_at": recent,
+            },
+            {
+                "id": 7,
+                "guid": "gold",
+                "status": "failed",
+                "status_code": 503,
+                "delivered_at": old,
+            },
+            {
+                "id": 8,
+                "guid": "gok",
+                "status": "OK",
+                "status_code": 200,
+                "delivered_at": recent,
+            },
+        ]
+    )
+    assert redeliver_failed(app) == 2
+    assert app.posted == ["6", "5"]
+
+
+def test_redeliver_partial_rows_age_applies_but_missing_code_resends_2713():
+    """Regression #2713: the age window applies regardless of status_code
+    (GitHub cannot redeliver past 3 days); a recent row with missing or
+    unparseable status_code keeps the historical resend behavior instead of
+    being dropped, matching the corrected docstring."""
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc)
+    recent = (now - timedelta(hours=1)).isoformat()
+    old = (now - timedelta(days=5)).isoformat()
+    app = FakeApp(
+        [
+            {
+                "id": 1,
+                "guid": "g-nocode-recent",
+                "status": "failed",
+                "delivered_at": recent,
+            },
+            {"id": 2, "guid": "g-nocode-old", "status": "failed", "delivered_at": old},
+            {
+                "id": 3,
+                "guid": "g-strcode-recent",
+                "status": "failed",
+                "status_code": "junk",
+                "delivered_at": recent,
+            },
+        ]
+    )
+    assert redeliver_failed(app) == 2
+    assert app.posted == ["3", "1"]
+
+
 def test_main_returns_0_when_all_resends_succeed_2461(monkeypatch, capsys, tmp_path):
     key = tmp_path / "key.pem"
     key.write_bytes(_rsa_pem())

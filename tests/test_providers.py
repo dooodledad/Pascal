@@ -774,8 +774,9 @@ def test_full_tie_keeps_catalog_order():
 
 
 class _FakeResp:
-    def __init__(self, body):
+    def __init__(self, body, headers=None):
         self._body = body
+        self.headers = headers or {}
         self._offset = 0
 
     def read(self, size=-1):
@@ -1153,6 +1154,33 @@ def test_select_target_none_when_nothing_eligible(monkeypatch):
     monkeypatch.setattr(providers, "fetch_endpoints", _catalog({"m/x": []}))
     assert providers.select_target("https://openrouter.ai/api/v1", ["m/x"], "k") is None
     assert providers.select_target("https://openrouter.ai/api/v1", [], "k") is None
+
+
+def test_case_variant_duplicate_slug_rows_price_as_one_slug_478():
+    """Regression #478: provider_name casing varies between rows, so
+    grouping by exact slug let a 'Dup' cheap row price the pin while the
+    dearest 'DUP' row remained serveable under the same case-insensitive
+    pin. The group is priced, and spelled, like its dearest row."""
+    eps = [
+        _ep("Dup", "0.0000001", "0.0000001"),  # $0.10/Mtok
+        _ep("DUP", "0.00002", "0.00002"),  # $20/Mtok
+        _ep("Good", "0.000001", "0.000001"),  # $1/Mtok
+    ]
+    candidates = providers._endpoint_candidates(eps)
+    assert [(round(c[0] * 1e6, 2), c[3]) for c in candidates] == [
+        (20.0, "DUP"),
+        (1.0, "Good"),
+    ]
+    cap = 0.30 / 1_000_000
+    with pytest.raises(providers.OverBudgetError):
+        providers.cheapest_provider_slug(eps, max_rate=cap)
+    # Cap above the dearest row passes.
+    dup_only = eps[:2]
+    assert (
+        providers.cheapest_provider_slug(dup_only, max_rate=25.0 / 1_000_000) == "DUP"
+    )
+    # Selection compares the worst-row price, so Good wins.
+    assert providers.cheapest_provider_slug(eps) == "Good"
 
 
 def test_select_target_caches_one_fetch_per_model(monkeypatch):
@@ -1614,6 +1642,87 @@ def test_generation_stats_refuses_record_for_another_generation(monkeypatch):
     )
     assert result["id"] == "gen-abc"
     assert result["total_cost"] == Decimal("0.0012")
+
+
+def test_read_bounded_decodes_gzip_and_typed_rejects_unknown_encoding_1495():
+    """Regression #1495: urllib readers never decoded Content-Encoding:
+    gzip, so a valid gzipped body died as a raw UnicodeDecodeError (and
+    fetch_endpoints silently degraded to []). Decode gzip with a bounded
+    output cap and raise a typed ContentEncodingError for corrupt or
+    unsupported encodings."""
+    import gzip
+
+    payload = json.dumps({"data": {"endpoints": [{"name": "p"}]}}).encode()
+
+    class Resp:
+        def __init__(self, body, headers):
+            self._body, self.headers, self._offset = body, headers, 0
+
+        def read(self, n=-1):
+            if n is None or n < 0:
+                out = self._body[self._offset :]
+                self._offset = len(self._body)
+                return out
+            out = self._body[self._offset : self._offset + n]
+            self._offset += len(out)
+            return out
+
+    gz = gzip.compress(payload)
+    assert providers.read_bounded(Resp(gz, {"Content-Encoding": "gzip"})) == payload
+    assert (
+        providers.read_bounded(Resp(payload, {"Content-Encoding": "identity"}))
+        == payload
+    )
+    # Unsupported encoding is a typed, catchable error (ValueError family).
+    with pytest.raises(providers.ContentEncodingError):
+        providers.read_bounded(Resp(payload, {"Content-Encoding": "br"}))
+    # A body that lies about gzip is rejected, never accepted as identity.
+    with pytest.raises(providers.ContentEncodingError):
+        providers.read_bounded(Resp(payload, {"Content-Encoding": "gzip"}))
+    # A gzip bomb is bounded by the decompressed cap, not held in memory.
+    bomb = gzip.compress(b"x" * 10_000)
+    with pytest.raises(ValueError, match="exceeds"):
+        providers.read_bounded(Resp(bomb, {"Content-Encoding": "gzip"}), cap=1000)
+
+
+def test_fetch_endpoints_decodes_gzipped_catalog_1495(monkeypatch):
+    """Regression #1495: a gzipped catalog used to look like a failed
+    fetch and silently return [] (unpinned/uncapped route)."""
+    import gzip
+
+    payload = json.dumps(
+        {"data": {"endpoints": [{"name": "p", "pricing": {}}]}}
+    ).encode()
+    _patch_catalog_open(
+        monkeypatch,
+        lambda *a, **kw: _FakeResp(
+            gzip.compress(payload), {"Content-Encoding": "gzip"}
+        ),
+    )
+    eps = providers.fetch_endpoints("https://openrouter.ai/api/v1", "m/x", "k")
+    assert eps == [{"name": "p", "pricing": {}}]
+
+
+def test_generation_stats_decodes_gzipped_record_1495(monkeypatch):
+    """Regression #1495: a gzipped generation record must parse, not die
+    with a raw UnicodeDecodeError."""
+    import gzip
+
+    payload = json.dumps({"data": {"id": "gen-abc", "total_cost": 0.5}}).encode()
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            return _FakeResp(gzip.compress(payload), {"Content-Encoding": "gzip"})
+
+    monkeypatch.setattr(
+        providers.urllib.request, "build_opener", lambda *_: FakeOpener()
+    )
+    stats = providers.get_generation_stats(
+        "https://openrouter.ai/api/v1", "k", "gen-abc", wait_s=0
+    )
+    from decimal import Decimal as _Decimal
+
+    assert stats["total_cost"] == _Decimal("0.5")
 
 
 def test_generation_stats_reads_once_when_the_record_is_not_yet_visible(monkeypatch):
@@ -2109,6 +2218,77 @@ def test_provider_pin_single_flights_cold_catalog_fetch(monkeypatch):
     )
 
 
+def test_transient_empty_catalog_is_not_cached_444(monkeypatch):
+    """Regression #444: a transient empty catalog must not poison the TTL —
+    the next call refetches and succeeds once the catalog recovers."""
+    responses = iter([[], ENDPOINTS["data"]["endpoints"]])
+    calls = []
+
+    def fake_fetch(base_url, model, api_key):
+        calls.append(model)
+        return next(responses)
+
+    monkeypatch.setattr(providers, "fetch_endpoints", fake_fetch)
+    assert providers.provider_pin("https://openrouter.ai/api/v1", "m/x", "k") is None
+    pin = providers.provider_pin("https://openrouter.ai/api/v1", "m/x", "k")
+    assert pin == {"provider": {"only": ["CheapBlend"], "allow_fallbacks": False}}
+    assert calls == ["m/x", "m/x"]
+
+
+def test_select_target_recovers_after_empty_catalog_444(monkeypatch):
+    responses = iter([[], ENDPOINTS["data"]["endpoints"]])
+    calls = []
+
+    def fake_fetch(base_url, model, api_key):
+        calls.append(model)
+        return next(responses)
+
+    monkeypatch.setattr(providers, "fetch_endpoints", fake_fetch)
+    if hasattr(providers, "select_target"):
+        first = providers.select_target("https://openrouter.ai/api/v1", ["m/x"], "k")
+        assert first is None
+        second = providers.select_target("https://openrouter.ai/api/v1", ["m/x"], "k")
+        assert second is not None
+    assert len(calls) == 2
+
+
+def test_empty_catalog_single_flight_does_not_cascade_444(monkeypatch):
+    """Concurrent callers on an empty/hidden catalog share the leader's
+    empty result instead of each refetching in turn."""
+    import threading
+
+    calls = []
+    entered = threading.Event()
+    release = threading.Event()
+
+    def fake_fetch(base_url, model, api_key):
+        calls.append(model)
+        entered.set()
+        assert release.wait(timeout=5)
+        return []
+
+    monkeypatch.setattr(providers, "fetch_endpoints", fake_fetch)
+    results = []
+
+    def call_pin():
+        results.append(
+            providers.provider_pin("https://openrouter.ai/api/v1", "m/x", "k")
+        )
+
+    threads = [threading.Thread(target=call_pin) for _ in range(4)]
+    for t in threads:
+        t.start()
+    assert entered.wait(timeout=3)
+    import time as _time
+
+    _time.sleep(0.1)
+    release.set()
+    for t in threads:
+        t.join(timeout=5)
+    assert results == [None, None, None, None]
+    assert len(calls) == 1, calls
+
+
 def test_catalog_single_flight_does_not_serialize_distinct_models(monkeypatch):
     """Regression #606: single-flight is per key — a slow fetch for
     model A must not block a fetch for model B (the parallel cold
@@ -2289,6 +2469,66 @@ def test_serialized_prompt_bound_refuses_deeply_nested_messages():
         providers.direct_cost_bounds(
             "openai", "https://api.openai.com/v1", "gpt-6-luna", messages
         )
+
+
+def test_fetch_endpoints_rejects_traversal_and_quotes_segments_333(monkeypatch):
+    """Regression #333: fetch_endpoints interpolated the model id into
+    the URL unquoted, so crafted ids escaped the /models/<model>/endpoints
+    path (traversal, query/fragment injection) or emitted whitespace and
+    control characters. Traversal/invalid ids must never reach the
+    transport, and reserved chars in valid ids must be percent-encoded
+    per segment while keeping author/model slashes and the :variant."""
+    seen = []
+
+    class _Resp:
+        def __init__(self):
+            self._sent = False
+
+        def read(self, n=-1):
+            if self._sent:
+                return b""
+            self._sent = True
+            return b'{"data": {"endpoints": []}}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def fake_open(req, timeout=None):
+        seen.append(req.full_url)
+        return _Resp()
+
+    _patch_catalog_open(monkeypatch, fake_open)
+    for bad in (
+        "../../generation?id=gen-secret",
+        "a/../b",
+        "..",
+        "a b",
+        "m\nBad: 1",
+        "m?x=1",
+        "m#frag",
+        "m\x00x",
+        "",
+        "a//b",
+        ".",
+        "a/./b",
+    ):
+        assert (
+            providers.fetch_endpoints("https://openrouter.ai/api/v1", bad, "k") == []
+        ), bad
+    assert seen == []
+
+    providers.fetch_endpoints("https://openrouter.ai/api/v1", "author/m:free", "k")
+    assert seen[-1] == "https://openrouter.ai/api/v1/models/author/m:free/endpoints"
+
+    # Reserved chars inside a segment are percent-encoded; slashes and the
+    # :variant suffix stay structural.
+    providers.fetch_endpoints("https://openrouter.ai/api/v1", "author/m%2f:free", "k")
+    assert seen[-1] == (
+        "https://openrouter.ai/api/v1/models/author/m%252f:free/endpoints"
+    )
 
 
 def test_delayed_catalog_miss_does_not_overwrite_fresh_entry(monkeypatch):
@@ -3185,6 +3425,44 @@ def test_is_openrouter_rejects_non_official_url_components_1408(base_url, expect
     assert providers.is_openrouter(base_url) is expected
 
 
+def test_unpriced_healthy_row_disqualifies_whole_slug_1401(monkeypatch):
+    """Regression #1401: legacy grouping dropped unpriced healthy rows
+    per-row, so the cap passed on a pin whose serveable set included the
+    unpriced row. The whole slug must now be unpriceable: a mixed
+    catalog skips it in favour of a fully priced slug, and a catalog
+    with only unpriceable rows refuses instead of going unpinned."""
+    foo_priced = _ep("Foo", "0.00000029", "0.00000029")
+    foo_unpriced = _ep("Foo", "0", "0") | {"pricing": {}}
+    bar = _ep("Bar", "0.00000025", "0.00000025")
+
+    # Mixed: Foo is unpriceable as a whole; Bar is selected.
+    assert providers.cheapest_provider_slug([foo_priced, foo_unpriced, bar]) == "Bar"
+    # Only Foo: no priced candidate.
+    assert providers.cheapest_provider_slug([foo_priced, foo_unpriced]) is None
+
+    # Invalid discount on one healthy row is also unpriceable.
+    foo_discount = _ep("Foo", "10", "10") | {
+        "pricing": {"prompt": "10", "completion": "10", "discount": "garbage"}
+    }
+    assert providers.cheapest_provider_slug([foo_priced, foo_discount]) is None
+
+    # provider_pin refuses instead of returning None (unpinned send).
+    monkeypatch.setattr(
+        providers, "fetch_endpoints", lambda *a: [foo_priced, foo_unpriced]
+    )
+    providers._catalog_cache.clear()
+    with pytest.raises(providers.UnpriceableRoute, match="pricing"):
+        providers.provider_pin("https://openrouter.ai/api/v1", "m/x", "k", max_rate=0.3)
+    # With a fully priced alternative, provider_pin pins Bar.
+    monkeypatch.setattr(
+        providers, "fetch_endpoints", lambda *a: [foo_priced, foo_unpriced, bar]
+    )
+    providers._catalog_cache.clear()
+    assert providers.provider_pin(
+        "https://openrouter.ai/api/v1", "m/x", "k", max_rate=0.3
+    ) == {"provider": {"only": ["Bar"], "allow_fallbacks": False}}
+
+
 def test_inline_spend_facts_accepts_decimal_cost_and_dict_usage_283():
     """Regression #283: inline spend facts dropped Decimal usage.cost and
     read token fields via getattr only (missing dict-shaped usage), which
@@ -3273,3 +3551,23 @@ def test_check_provider_sequence_rejects_non_iterable_and_mapping_2497(bad):
             "k",
             allowed_providers=bad,
         )
+
+
+def test_fetch_endpoints_lone_surrogate_model_id_degrades_333():
+    """quote() cannot encode a lone surrogate; it must not raise."""
+    assert (
+        providers.fetch_endpoints("https://openrouter.ai/api/v1", "a/\ud800", "k") == []
+    )
+
+
+def test_decode_content_encoding_refuses_a_second_gzip_member_1495():
+    """Only the first member was decoded and the rest silently dropped."""
+    import gzip
+
+    body = gzip.compress(b"a" * 10) + gzip.compress(b"b" * 10)
+    with pytest.raises(providers.ContentEncodingError, match="trailing data"):
+        providers.decode_content_encoding(body, "gzip", cap=100)
+    assert (
+        providers.decode_content_encoding(gzip.compress(b"a" * 100), "gzip", cap=100)
+        == b"a" * 100
+    )

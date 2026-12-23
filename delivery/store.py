@@ -6,6 +6,7 @@ import hashlib
 import logging
 import math
 import json
+import os
 import re
 import sqlite3
 import time
@@ -36,6 +37,16 @@ _MAX_REVIEW_MARKER_CHARS = 2048
 # rounding. Validated in claim_next/renew_lease and the worker ctor.
 MAX_LEASE_SECONDS = 86400.0
 
+
+class StoreCorruptionError(sqlite3.DatabaseError):
+    """The ledger file failed SQLite's integrity check at startup (#1515).
+
+    A DatabaseError subclass so callers that already handle SQLite
+    failures still catch it; writable construction fails fast with this
+    named error instead of letting corruption surface mid-operation.
+    """
+
+
 # Terminal review-job states: once here a job is never claimed again,
 # so its dedupe row is the only ledger row that becomes safe to
 # prune once it is also older than the retention window (#455).
@@ -50,6 +61,9 @@ DEFAULT_MAX_ATTEMPTS = 5
 # 60s is ~12 missed ticks — a detectable stall without false positives
 # on a live-but-idle worker (#568).
 WORKER_HEARTBEAT_STALE_AFTER_S = 60.0
+# Bounded length for a heartbeat worker id (#672): padded/newline/100k
+# variants must not each collect their own immortal-or-stale row.
+_WORKER_ID_MAX_CHARS = 200
 # A reserved spend attempt older than this at job resurrection (#1838)
 # is settled at its reservation bound instead of blocking the
 # resurrected job forever: every provider send is hard-timeout-bounded
@@ -675,6 +689,12 @@ CREATE INDEX IF NOT EXISTS idx_review_jobs_claim
 -- job_id LIMIT 1 into one ordered seek. IF NOT EXISTS migrates old DBs.
 CREATE INDEX IF NOT EXISTS idx_review_jobs_queued_order
     ON review_jobs(state, created_at, job_id);
+-- recent_jobs() orders the never-pruned review_jobs by (created_at DESC,
+-- job_id DESC) with a LIMIT (#518); without this index SQLite full-scans
+-- the table and builds a temp B-tree on every dashboard status/history
+-- load.
+CREATE INDEX IF NOT EXISTS idx_review_jobs_recent
+    ON review_jobs(created_at DESC, job_id DESC);
 -- known_repos() aggregates MAX(updated_at) per (repo, installation_id)
 -- every sweep (#1793): a covering index lets that GROUP BY stream
 -- without scanning the whole ledger or building a temp B-tree.
@@ -785,9 +805,20 @@ CREATE TABLE IF NOT EXISTS comment_feedback (
     finding_title  TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (repo, number, comment_id, sentiment)
 );
+-- feedback_memory()'s finding_key index is created by init's migration
+-- (#522) AFTER any legacy-missing finding_key column is added — creating
+-- it here would fail on a legacy comment_feedback table without that
+-- column (#1636 class).
 CREATE TABLE IF NOT EXISTS worker_heartbeats (
     worker_id TEXT PRIMARY KEY,
     last_seen REAL NOT NULL
+);
+-- #2448: once-per-job marker that the "review in progress" commit
+-- status was actually posted. Lets a retry after an attempt-1 crash
+-- before the status POST publish it, while #2205 retries stay quiet.
+CREATE TABLE IF NOT EXISTS review_job_pending_status (
+    job_id    TEXT PRIMARY KEY,
+    posted_at REAL NOT NULL
 );
 """
 
@@ -845,6 +876,10 @@ def _older_claim_row(queued_row, expired_row):
 _WRITE_LOCK_RETRY_TOTAL_S = 60.0
 _WRITE_LOCK_BACKOFF_S = (0.05, 0.1, 0.2, 0.4, 0.8, 1.0)
 
+# #1482: opening the store must also survive a peer that holds the write
+# lock for minutes (e.g. a dead-letter scan of a large backlog).
+_INIT_LOCK_TIMEOUT_S = 300.0
+
 
 def _begin_write(
     conn: sqlite3.Connection,
@@ -881,6 +916,10 @@ def _begin_write(
             attempt += 1
 
 
+class StoreOpenError(ValueError):
+    """The delivery ledger could not be opened or initialised (#1514)."""
+
+
 def _set_wal_mode(conn: sqlite3.Connection, *, timeout_s: float = 10.0) -> None:
     deadline = time.monotonic() + timeout_s
     while True:
@@ -893,6 +932,24 @@ def _set_wal_mode(conn: sqlite3.Connection, *, timeout_s: float = 10.0) -> None:
             if "locked" not in str(exc).lower() or time.monotonic() >= deadline:
                 raise
             time.sleep(0.01)
+
+
+def _verify_store_integrity(conn: sqlite3.Connection) -> None:
+    """Fail writable construction on file/page corruption (#1515).
+
+    ``PRAGMA quick_check`` scans every b-tree and index page; without it
+    a corrupt leaf/index passed construction and later raised raw
+    DatabaseError from unrelated reads while enqueues kept succeeding.
+    """
+    try:
+        rows = [row[0] for row in conn.execute("PRAGMA quick_check").fetchall()]
+    except sqlite3.DatabaseError as exc:
+        raise StoreCorruptionError(
+            f"delivery store failed integrity check: {exc}"
+        ) from exc
+    if rows != ["ok"]:
+        detail = rows[0] if rows else "no result"
+        raise StoreCorruptionError(f"delivery store failed integrity check: {detail}")
 
 
 def _rescue_indexed_columns(conn: sqlite3.Connection) -> None:
@@ -1319,6 +1376,22 @@ class DeliveryStore:
     def __init__(
         self, path: str | Path = "data/delivery.sqlite3", *, read_only: bool = False
     ):
+        # #1514: corrupt/unopenable ledgers raise a named ValueError at
+        # construction rather than leaking raw sqlite3 errors into the
+        # worker/server startup traceback; both mains map it to a clean
+        # SystemExit mirroring their config handling.
+        try:
+            self._initialize(path, read_only=read_only)
+        except StoreCorruptionError:
+            raise  # already named and explained (#1515)
+        except sqlite3.Error as exc:
+            raise StoreOpenError(
+                f"cannot open delivery store {Path(path).expanduser()}: {exc}"
+            ) from exc
+
+    def _initialize(
+        self, path: str | Path = "data/delivery.sqlite3", *, read_only: bool = False
+    ):
         # #552: a blank path must be rejected before Path() normalizes it
         # ("" -> "." which dies as a raw sqlite OperationalError, "   "
         # silently creates a space-named ledger in the cwd).
@@ -1342,12 +1415,217 @@ class DeliveryStore:
         if read_only:
             if not self.path.is_file():
                 raise FileNotFoundError(f"read-only store does not exist: {self.path}")
+            # #1514: probe readability now instead of deferring the raw
+            # DatabaseError to the first query on a corrupt file.
+            with closing(self._connect()) as conn:
+                conn.execute("PRAGMA schema_version").fetchone()
             return
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        # #484: the ledger holds private diff quotes and journalled
+        # model responses; create its directory private and keep the
+        # database (and WAL/SHM side files) 0600 like the response cache.
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        # Migration: legacy narrower CHECK constraints (#1637).
+        # CREATE TABLE IF NOT EXISTS no-ops on legacy DBs, so an old
+        # review_results CHECK lacking 'posting'/'blocked' wedged
+        # begin_review_post (and claim_next's dead-letter UPDATE) with
+        # raw IntegrityError, and an old spend_attempts CHECK lacking
+        # 'breach' turned an overrun settle into raw IntegrityError and
+        # left the attempt reserved forever. Rebuild each table when its
+        # stored DDL lacks the widened token, intersecting columns so an
+        # extra old column never wedges the copy (#973 pattern).
+        # #2201: this must run BEFORE the startup repairs below
+        # (_rescue_indexed_columns writes 'breach', marker dedupe writes
+        # 'blocked'); otherwise a legacy narrow CHECK raises raw
+        # IntegrityError in the first transaction and every boot fails.
         with closing(self._connect()) as conn:
             _set_wal_mode(conn)
+            _verify_store_integrity(conn)
+            conn.execute("PRAGMA foreign_keys=OFF")
             try:
-                conn.execute("BEGIN IMMEDIATE")
+                _begin_write(conn, total_s=_INIT_LOCK_TIMEOUT_S)
+                fk_before = {
+                    tuple(row) for row in conn.execute("PRAGMA foreign_key_check")
+                }
+                rr_row = conn.execute(
+                    "SELECT sql FROM sqlite_master "
+                    "WHERE type = 'table' AND name = 'review_results'"
+                ).fetchone()
+                rr_sql = rr_row[0] if rr_row and rr_row[0] else ""
+                if rr_sql and ("posting" not in rr_sql or "blocked" not in rr_sql):
+                    new_columns = [
+                        "job_id",
+                        "marker",
+                        "result_json",
+                        "state",
+                        "review_id",
+                        "reason",
+                        "created_at",
+                        "updated_at",
+                    ]
+                    indexes = []
+                    for _row in conn.execute(
+                        "SELECT name, sql FROM sqlite_master "
+                        "WHERE type = 'index' AND tbl_name = 'review_results' "
+                        "AND sql IS NOT NULL"
+                    ):
+                        _cols = [
+                            r[2]
+                            for r in conn.execute(f"PRAGMA index_info({_row[0]!r})")
+                        ]
+                        if any(c not in new_columns for c in _cols):
+                            continue
+                        indexes.append(_row[1])
+                    columns = [
+                        row[1]
+                        for row in conn.execute("PRAGMA table_info(review_results)")
+                        if row[1] in new_columns
+                    ]
+                    column_list = ", ".join(columns)
+                    conn.execute("DROP TABLE IF EXISTS review_results_new")
+                    conn.execute(
+                        "CREATE TABLE review_results_new ("
+                        "job_id TEXT PRIMARY KEY REFERENCES review_jobs(job_id), "
+                        # #2201: no UNIQUE here — a legacy table may hold
+                        # duplicate markers, and the marker dedupe runs in
+                        # the following transaction (now that the widened
+                        # CHECK accepts 'blocked') before uq_review_results_marker
+                        # is restored there.
+                        "marker TEXT NOT NULL, "
+                        "result_json TEXT NOT NULL, "
+                        "state TEXT NOT NULL CHECK (state IN "
+                        "('dry_run', 'ready', 'posting', 'posted', 'blocked')), "
+                        "review_id INTEGER, reason TEXT, "
+                        "created_at REAL NOT NULL, updated_at REAL NOT NULL"
+                        ")"
+                    )
+                    conn.execute(
+                        f"INSERT INTO review_results_new ({column_list}) "
+                        f"SELECT {column_list} FROM review_results"
+                    )
+                    conn.execute("DROP TABLE review_results")
+                    conn.execute(
+                        "ALTER TABLE review_results_new RENAME TO review_results"
+                    )
+                    for index_sql in indexes:
+                        if "uq_review_results_marker" in index_sql:
+                            continue
+                        try:
+                            conn.execute(index_sql)
+                        except sqlite3.OperationalError as exc:
+                            logger.warning(
+                                "skipping legacy review_results index during "
+                                "rebuild: %s",
+                                exc,
+                            )
+                    # Restore the marker uniqueness invariant right here
+                    # (unconditionally, after deduping any legacy
+                    # duplicates) rather than relying on the later repair
+                    # transaction.
+                    _dedupe_review_result_markers(conn)
+                    conn.execute(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS uq_review_results_marker "
+                        "ON review_results(marker)"
+                    )
+                sa_row = conn.execute(
+                    "SELECT sql FROM sqlite_master "
+                    "WHERE type = 'table' AND name = 'spend_attempts'"
+                ).fetchone()
+                sa_sql = sa_row[0] if sa_row and sa_row[0] else ""
+                if sa_sql and "breach" not in sa_sql:
+                    new_columns = [
+                        "job_id",
+                        "attempt_id",
+                        "reserved_usd",
+                        "actual_usd",
+                        "state",
+                        "details_json",
+                        "created_at",
+                        "settled_at",
+                    ]
+                    indexes = []
+                    for _row in conn.execute(
+                        "SELECT name, sql FROM sqlite_master "
+                        "WHERE type = 'index' AND tbl_name = 'spend_attempts' "
+                        "AND sql IS NOT NULL"
+                    ):
+                        _cols = [
+                            r[2]
+                            for r in conn.execute(f"PRAGMA index_info({_row[0]!r})")
+                        ]
+                        if any(c not in new_columns for c in _cols):
+                            continue
+                        indexes.append(_row[1])
+                    columns = [
+                        row[1]
+                        for row in conn.execute("PRAGMA table_info(spend_attempts)")
+                        if row[1] in new_columns
+                    ]
+                    column_list = ", ".join(columns)
+                    select_list = column_list
+                    if "state" not in columns:
+                        # #2201: pre-state legacy tables (repaired by
+                        # _rescue_indexed_columns later) lack the NOT NULL
+                        # state column the widened table declares; seed
+                        # 'reserved' and let the #1976 rescue backfill it
+                        # from actual_usd in the next transaction.
+                        column_list = f"{column_list}, state"
+                        select_list = f"{select_list}, 'reserved'"
+                    conn.execute("DROP TABLE IF EXISTS spend_attempts_new")
+                    conn.execute(
+                        "CREATE TABLE spend_attempts_new ("
+                        "job_id TEXT NOT NULL REFERENCES review_jobs(job_id), "
+                        "attempt_id TEXT NOT NULL, "
+                        "reserved_usd TEXT NOT NULL, "
+                        "actual_usd TEXT, "
+                        "state TEXT NOT NULL CHECK (state IN "
+                        "('reserved', 'settled', 'not_sent', 'breach')), "
+                        "details_json TEXT NOT NULL, "
+                        "created_at REAL NOT NULL, settled_at REAL, "
+                        "PRIMARY KEY (job_id, attempt_id)"
+                        ")"
+                    )
+                    conn.execute(
+                        f"INSERT INTO spend_attempts_new ({column_list}) "
+                        f"SELECT {select_list} FROM spend_attempts"
+                    )
+                    conn.execute("DROP TABLE spend_attempts")
+                    conn.execute(
+                        "ALTER TABLE spend_attempts_new RENAME TO spend_attempts"
+                    )
+                    for index_sql in indexes:
+                        try:
+                            conn.execute(index_sql)
+                        except sqlite3.OperationalError as exc:
+                            logger.warning(
+                                "skipping legacy spend_attempts index during "
+                                "rebuild: %s",
+                                exc,
+                            )
+                fk_after = {
+                    tuple(row) for row in conn.execute("PRAGMA foreign_key_check")
+                }
+                introduced = fk_after - fk_before
+                if introduced:
+                    raise RuntimeError(
+                        "foreign key check failed after check-constraint migration"
+                    )
+                if fk_before:
+                    logger.warning(
+                        "%d pre-existing foreign key violation(s) "
+                        "tolerated during check-constraint migration "
+                        "(not introduced by the rebuild)",
+                        len(fk_before),
+                    )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.execute("PRAGMA foreign_keys=ON")
+
+        with closing(self._connect()) as conn:
+            try:
+                _begin_write(conn, total_s=_INIT_LOCK_TIMEOUT_S)
                 _rescue_indexed_columns(conn)
                 _dedupe_pascal_command_sources(conn)
                 _execute_schema(conn, _SCHEMA)
@@ -1469,6 +1747,16 @@ class DeliveryStore:
                         conn.execute(
                             f"ALTER TABLE comment_feedback ADD COLUMN {column} {ddl}"
                         )
+                # #522: feedback_memory filters repo + finding_key and
+                # groups by finding_key on every job attempt; without
+                # this index SQLite scans every repo row and builds a
+                # temp B-tree for the GROUP BY (the table is never
+                # pruned). Created here so legacy tables have the
+                # finding_key column first.
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_comment_feedback_repo_finding "
+                    "ON comment_feedback(repo, finding_key)"
+                )
                 # #1640: a legacy comment_feedback table created without
                 # the composite PRIMARY KEY opened fine, but every
                 # record_feedback raised ON CONFLICT arbiter error
@@ -1569,7 +1857,7 @@ class DeliveryStore:
             # transaction) and stays off only for this migration.
             conn.execute("PRAGMA foreign_keys=OFF")
             try:
-                conn.execute("BEGIN IMMEDIATE")
+                _begin_write(conn, total_s=_INIT_LOCK_TIMEOUT_S)
                 job_columns = {
                     row[1] for row in conn.execute("PRAGMA table_info(review_jobs)")
                 }
@@ -2027,7 +2315,7 @@ class DeliveryStore:
                 # inits both see a pre-received_at ledger and the loser
                 # runs ALTER TABLE on the rebuilt table, raising
                 # "duplicate column name: received_at".
-                conn.execute("BEGIN IMMEDIATE")
+                _begin_write(conn, total_s=_INIT_LOCK_TIMEOUT_S)
                 columns = [
                     row[1] for row in conn.execute("PRAGMA table_info(review_jobs)")
                 ]
@@ -2252,176 +2540,6 @@ class DeliveryStore:
             finally:
                 conn.execute("PRAGMA foreign_keys=ON")
 
-        # Migration: legacy narrower CHECK constraints (#1637).
-        # CREATE TABLE IF NOT EXISTS no-ops on legacy DBs, so an old
-        # review_results CHECK lacking 'posting'/'blocked' wedged
-        # begin_review_post (and claim_next's dead-letter UPDATE) with
-        # raw IntegrityError, and an old spend_attempts CHECK lacking
-        # 'breach' turned an overrun settle into raw IntegrityError and
-        # left the attempt reserved forever. Rebuild each table when its
-        # stored DDL lacks the widened token, intersecting columns so an
-        # extra old column never wedges the copy (#973 pattern).
-        with closing(self._connect()) as conn:
-            conn.execute("PRAGMA foreign_keys=OFF")
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                fk_before = {
-                    tuple(row) for row in conn.execute("PRAGMA foreign_key_check")
-                }
-                rr_row = conn.execute(
-                    "SELECT sql FROM sqlite_master "
-                    "WHERE type = 'table' AND name = 'review_results'"
-                ).fetchone()
-                rr_sql = rr_row[0] if rr_row and rr_row[0] else ""
-                if rr_sql and ("posting" not in rr_sql or "blocked" not in rr_sql):
-                    new_columns = [
-                        "job_id",
-                        "marker",
-                        "result_json",
-                        "state",
-                        "review_id",
-                        "reason",
-                        "created_at",
-                        "updated_at",
-                    ]
-                    indexes = []
-                    for _row in conn.execute(
-                        "SELECT name, sql FROM sqlite_master "
-                        "WHERE type = 'index' AND tbl_name = 'review_results' "
-                        "AND sql IS NOT NULL"
-                    ):
-                        _cols = [
-                            r[2]
-                            for r in conn.execute(f"PRAGMA index_info({_row[0]!r})")
-                        ]
-                        if any(c not in new_columns for c in _cols):
-                            continue
-                        indexes.append(_row[1])
-                    columns = [
-                        row[1]
-                        for row in conn.execute("PRAGMA table_info(review_results)")
-                        if row[1] in new_columns
-                    ]
-                    column_list = ", ".join(columns)
-                    conn.execute("DROP TABLE IF EXISTS review_results_new")
-                    conn.execute(
-                        "CREATE TABLE review_results_new ("
-                        "job_id TEXT PRIMARY KEY REFERENCES review_jobs(job_id), "
-                        "marker TEXT NOT NULL UNIQUE, "
-                        "result_json TEXT NOT NULL, "
-                        "state TEXT NOT NULL CHECK (state IN "
-                        "('dry_run', 'ready', 'posting', 'posted', 'blocked')), "
-                        "review_id INTEGER, reason TEXT, "
-                        "created_at REAL NOT NULL, updated_at REAL NOT NULL"
-                        ")"
-                    )
-                    conn.execute(
-                        f"INSERT INTO review_results_new ({column_list}) "
-                        f"SELECT {column_list} FROM review_results"
-                    )
-                    conn.execute("DROP TABLE review_results")
-                    conn.execute(
-                        "ALTER TABLE review_results_new RENAME TO review_results"
-                    )
-                    for index_sql in indexes:
-                        if "uq_review_results_marker" in index_sql:
-                            continue
-                        try:
-                            conn.execute(index_sql)
-                        except sqlite3.OperationalError as exc:
-                            logger.warning(
-                                "skipping legacy review_results index during "
-                                "rebuild: %s",
-                                exc,
-                            )
-                sa_row = conn.execute(
-                    "SELECT sql FROM sqlite_master "
-                    "WHERE type = 'table' AND name = 'spend_attempts'"
-                ).fetchone()
-                sa_sql = sa_row[0] if sa_row and sa_row[0] else ""
-                if sa_sql and "breach" not in sa_sql:
-                    new_columns = [
-                        "job_id",
-                        "attempt_id",
-                        "reserved_usd",
-                        "actual_usd",
-                        "state",
-                        "details_json",
-                        "created_at",
-                        "settled_at",
-                    ]
-                    indexes = []
-                    for _row in conn.execute(
-                        "SELECT name, sql FROM sqlite_master "
-                        "WHERE type = 'index' AND tbl_name = 'spend_attempts' "
-                        "AND sql IS NOT NULL"
-                    ):
-                        _cols = [
-                            r[2]
-                            for r in conn.execute(f"PRAGMA index_info({_row[0]!r})")
-                        ]
-                        if any(c not in new_columns for c in _cols):
-                            continue
-                        indexes.append(_row[1])
-                    columns = [
-                        row[1]
-                        for row in conn.execute("PRAGMA table_info(spend_attempts)")
-                        if row[1] in new_columns
-                    ]
-                    column_list = ", ".join(columns)
-                    conn.execute("DROP TABLE IF EXISTS spend_attempts_new")
-                    conn.execute(
-                        "CREATE TABLE spend_attempts_new ("
-                        "job_id TEXT NOT NULL REFERENCES review_jobs(job_id), "
-                        "attempt_id TEXT NOT NULL, "
-                        "reserved_usd TEXT NOT NULL, "
-                        "actual_usd TEXT, "
-                        "state TEXT NOT NULL CHECK (state IN "
-                        "('reserved', 'settled', 'not_sent', 'breach')), "
-                        "details_json TEXT NOT NULL, "
-                        "created_at REAL NOT NULL, settled_at REAL, "
-                        "PRIMARY KEY (job_id, attempt_id)"
-                        ")"
-                    )
-                    conn.execute(
-                        f"INSERT INTO spend_attempts_new ({column_list}) "
-                        f"SELECT {column_list} FROM spend_attempts"
-                    )
-                    conn.execute("DROP TABLE spend_attempts")
-                    conn.execute(
-                        "ALTER TABLE spend_attempts_new RENAME TO spend_attempts"
-                    )
-                    for index_sql in indexes:
-                        try:
-                            conn.execute(index_sql)
-                        except sqlite3.OperationalError as exc:
-                            logger.warning(
-                                "skipping legacy spend_attempts index during "
-                                "rebuild: %s",
-                                exc,
-                            )
-                fk_after = {
-                    tuple(row) for row in conn.execute("PRAGMA foreign_key_check")
-                }
-                introduced = fk_after - fk_before
-                if introduced:
-                    raise RuntimeError(
-                        "foreign key check failed after check-constraint migration"
-                    )
-                if fk_before:
-                    logger.warning(
-                        "%d pre-existing foreign key violation(s) "
-                        "tolerated during check-constraint migration "
-                        "(not introduced by the rebuild)",
-                        len(fk_before),
-                    )
-                conn.commit()
-            except Exception:
-                conn.rollback()
-                raise
-            finally:
-                conn.execute("PRAGMA foreign_keys=ON")
-
         # #2213: plain (non-partial) tuple lookup index for the per-head
         # probes (enqueue_review existing-head lookup, head_leftover,
         # has_other_prompt_version_jobs). idx_review_jobs_head is partial
@@ -2444,6 +2562,18 @@ class DeliveryStore:
             conn.execute("PRAGMA query_only=ON")
         else:
             conn = sqlite3.connect(self.path, timeout=10.0)
+            # #484: SQLite creates the db/WAL/SHM with umask defaults;
+            # restrict them on every writable connect so secrets stay
+            # private (and pre-existing ledgers are tightened too).
+            for candidate in (
+                self.path,
+                Path(f"{self.path}-wal"),
+                Path(f"{self.path}-shm"),
+            ):
+                try:
+                    os.chmod(candidate, 0o600)
+                except OSError:
+                    pass  # absent, or a filesystem or owner that forbids it
         # #2136: decode-replace invalid UTF-8 TEXT on every connection.
         # The default strict text_factory raised OperationalError during
         # fetch on one corrupt cell, killing the worker's claim/reconcile
@@ -3497,6 +3627,64 @@ class DeliveryStore:
                 raise ValueError(
                     "renewal time and lease must be finite; lease must be positive"
                 )
+            # #493: never shorten lease_until. After a backward clock
+            # step every stored expiry is > current, so an unconditional
+            # `lease_until = current + lease_seconds` wrote an expiry
+            # earlier than the existing one; when the clock was restored
+            # the healthy in-flight lease expired instantly and another
+            # worker could reclaim mid-review. MAX keeps the later of
+            # the two (lease_until is non-null thanks to the predicate).
+            cursor = conn.execute(
+                "UPDATE review_jobs SET updated_at = ?, "
+                "lease_until = MAX(lease_until, ?) "
+                "WHERE job_id = ? AND state = 'processing' AND lease_token = ? "
+                "AND typeof(lease_until) IN ('integer', 'real') "
+                "AND lease_until > ?",
+                (current, expiry, job_id, lease_token, current),
+            )
+            conn.commit()
+            return cursor.rowcount == 1
+
+    def shorten_lease(
+        self,
+        job_id: str,
+        lease_token: str,
+        *,
+        now: float | None = None,
+        lease_seconds: float,
+    ) -> bool:
+        """Set a live lease to end at now + lease_seconds, for retry backoff.
+
+        Unlike renew_lease this may move the deadline earlier. It also moves
+        it later when less than the delay is left, or the retry would come
+        before its backoff is over. An expired
+        lease is left alone, because another worker may own the job by now.
+        """
+        self._ensure_writable()
+        requested_now = None if now is None else _to_float(now)
+        base_now = requested_now if requested_now is not None else time.time()
+        if (
+            isinstance(lease_seconds, bool)
+            or not isinstance(lease_seconds, (int, float))
+            or (requested_now is not None and not _is_finite(requested_now))
+            or not _is_finite(lease_seconds)
+            or lease_seconds <= 0
+            or (
+                requested_now is not None
+                and not _is_finite(requested_now + lease_seconds)
+            )
+            or lease_seconds > MAX_LEASE_SECONDS
+            or base_now + lease_seconds <= base_now
+        ):
+            raise ValueError(
+                "retry time and delay must be finite; delay must be positive"
+            )
+        if not isinstance(job_id, str) or not isinstance(lease_token, str):
+            return False
+        with closing(self._connect()) as conn:
+            _begin_write(conn)
+            current = time.time() if requested_now is None else requested_now
+            expiry = current + lease_seconds
             cursor = conn.execute(
                 "UPDATE review_jobs SET updated_at = ?, lease_until = ? "
                 "WHERE job_id = ? AND state = 'processing' AND lease_token = ? "
@@ -4293,12 +4481,20 @@ class DeliveryStore:
                     "response identity must precede settlement"
                 )
             prior_details = _loads_spend_details(row[1])
-            combined_details = prior_details | _normalize_detail_keys(details)
-            if "generation_id" in prior_details:
-                if prior_details == combined_details:
-                    conn.commit()
-                    return False
-                raise SpendSettlementConflict("attempt response identity changed")
+            normalized_details = _normalize_detail_keys(details)
+            combined_details = prior_details | normalized_details
+            # #259: a recorded detail key is immutable — a second record
+            # call may add new keys but must never rewrite an existing one
+            # (in particular the reserved request_fingerprint, which would
+            # otherwise let the answer be reused under a fingerprint that
+            # was never reserved). Exact replays are idempotent regardless
+            # of whether generation_id is present yet.
+            for key, value in normalized_details.items():
+                if key in prior_details and prior_details[key] != value:
+                    raise SpendSettlementConflict("attempt response identity changed")
+            if prior_details == combined_details:
+                conn.commit()
+                return False
             details_json = _dumps_json(combined_details)
             conn.execute(
                 "UPDATE spend_attempts SET details_json = ? "
@@ -4444,16 +4640,21 @@ class DeliveryStore:
             raise ValueError("review budget has not been configured")
         conn = self._connect()
         try:
-            budget = conn.execute(
-                "SELECT limit_usd FROM review_budgets WHERE job_id = ?", (job_id,)
-            ).fetchone()
-            if budget is None:
-                raise ValueError("review budget has not been configured")
-            rows = conn.execute(
-                "SELECT state, reserved_usd, actual_usd FROM spend_attempts "
-                "WHERE job_id = ?",
-                (job_id,),
-            ).fetchall()
+            # #399: same snapshot for the budget and attempt rows.
+            conn.execute("BEGIN")
+            try:
+                budget = conn.execute(
+                    "SELECT limit_usd FROM review_budgets WHERE job_id = ?", (job_id,)
+                ).fetchone()
+                if budget is None:
+                    raise ValueError("review budget has not been configured")
+                rows = conn.execute(
+                    "SELECT state, reserved_usd, actual_usd FROM spend_attempts "
+                    "WHERE job_id = ?",
+                    (job_id,),
+                ).fetchall()
+            finally:
+                conn.rollback()  # read-only: just end the snapshot
         finally:
             conn.close()
         charged = sum(
@@ -4497,12 +4698,18 @@ class DeliveryStore:
             )
         conn = self._connect()
         try:
-            cap = conn.execute(
-                "SELECT limit_usd, status FROM spend_caps WHERE cap_id = ?", (cap_id,)
-            ).fetchone()
-            if cap is None:
-                raise KeyError(f"unknown shared spend cap {cap_id!r}")
-            rows = self._cap_attempt_rows(conn, cap_id)
+            # #399: same snapshot for the cap row and its attempt rows.
+            conn.execute("BEGIN")
+            try:
+                cap = conn.execute(
+                    "SELECT limit_usd, status FROM spend_caps WHERE cap_id = ?",
+                    (cap_id,),
+                ).fetchone()
+                if cap is None:
+                    raise KeyError(f"unknown shared spend cap {cap_id!r}")
+                rows = self._cap_attempt_rows(conn, cap_id)
+            finally:
+                conn.rollback()  # read-only: just end the snapshot
         finally:
             conn.close()
         charged = sum(
@@ -5279,6 +5486,10 @@ class DeliveryStore:
           so a very late redelivery of an old comment re-queues it —
           by then the answer it would recompute has long been
           superseded.
+        * ``worker_heartbeats`` — deleted once older than the
+          liveness staleness threshold (#672) or dated further ahead
+          than that, whatever ``max_age_seconds`` is: liveness ignores
+          both, and heartbeat rows must not grow forever.
 
         ``review_jobs``, ``review_results``, ``spend_attempts`` and
         ``comment_feedback`` are deliberately untouched: jobs are
@@ -5335,6 +5546,14 @@ class DeliveryStore:
                 "AND processed_at < ?",
                 (cutoff,),
             ).rowcount
+            heartbeats = conn.execute(
+                "DELETE FROM worker_heartbeats WHERE last_seen < ? OR last_seen > ?",
+                # Not the caller's window: a stale heartbeat has no use.
+                (
+                    current - WORKER_HEARTBEAT_STALE_AFTER_S,
+                    current + WORKER_HEARTBEAT_STALE_AFTER_S,
+                ),
+            ).rowcount
             # #481: scrub raw model responses from attempts that can no
             # longer be reused (terminal job + past the window). The
             # row itself, its costs, state and attestation fields stay
@@ -5359,7 +5578,11 @@ class DeliveryStore:
                     (_dumps_json(details), job_id, attempt_id),
                 )
             conn.commit()
-        return {"webhook_deliveries": deliveries, "pascal_commands": commands}
+        return {
+            "webhook_deliveries": deliveries,
+            "pascal_commands": commands,
+            "worker_heartbeats": heartbeats,
+        }
 
     def _latest_posted_review_row(self, repo: str, number: int):
         """(result_json, created_at) of the newest POSTED review result."""
@@ -5397,24 +5620,59 @@ class DeliveryStore:
             return []
         return [c for c in comments if isinstance(c, dict)]
 
-    def latest_review_posted_at(self, repo: str, number: int) -> float | None:
-        """created_at of the newest POSTED review result (#369).
+    def _polled_reviews(self, repo: str, number: int) -> list[tuple[float, list]]:
+        """(created_at, comments) of the newest 5 non-empty POSTED reviews.
 
-        Anchors the reaction-feedback poll's ``since`` filter to the
-        review whose findings latest_review_comments returns; None when
-        there is no valid posted result.
+        Reaction feedback polling must match against findings from earlier
+        rounds too (#1306): a later clean APPROVE review has no comments
+        and used to shadow the PR's earlier findings. The scan is bounded;
+        ordering matches _latest_posted_review_row (#400).
         """
-        row = self._latest_posted_review_row(repo, number)
-        if row is None:
-            return None
-        created_at = row[1]
-        if (
-            isinstance(created_at, bool)
-            or not isinstance(created_at, (int, float))
-            or not math.isfinite(created_at)
-        ):
-            return None
-        return created_at
+        repo = self._validate_command(repo, number, require_number=True)
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT r.result_json, r.created_at FROM review_results r "
+                "JOIN review_jobs j ON j.job_id = r.job_id "
+                "WHERE j.repo = ? AND j.number = ? AND r.state = 'posted' "
+                "AND typeof(r.updated_at) IN ('integer', 'real') "
+                "AND r.updated_at > -9e999 AND r.updated_at < 9e999 "
+                "AND typeof(r.created_at) IN ('integer', 'real') "
+                "AND r.created_at > -9e999 AND r.created_at < 9e999 "
+                "ORDER BY r.updated_at DESC, r.created_at DESC LIMIT 50",
+                (repo, number),
+            ).fetchall()
+        reviews: list[tuple[float, list]] = []
+        for raw, created_at in rows:
+            result = _loads_result_json(raw)
+            items = result.get("comments") if isinstance(result, dict) else None
+            if not isinstance(items, list):
+                continue
+            found = [c for c in items if isinstance(c, dict)]
+            if found:
+                reviews.append((created_at, found))
+                if len(reviews) >= 5:
+                    break
+        return reviews
+
+    def polled_review_comments(self, repo: str, number: int) -> list[dict]:
+        """Findings whose reactions are polled, newest review first (#1306).
+
+        A finding repeated unchanged in several rounds is returned once.
+        Explain still uses latest_review_comments (single newest review).
+        """
+        comments: list[dict] = []
+        for _created_at, found in self._polled_reviews(repo, number):
+            comments.extend(c for c in found if c not in comments)
+        return comments
+
+    def polled_reviews_posted_at(self, repo: str, number: int) -> float | None:
+        """created_at of the oldest review polled_review_comments covers.
+
+        Anchors the reaction-feedback poll's ``since`` filter (#369); a
+        newer anchor would filter out the earlier rounds' comments.
+        """
+        reviews = self._polled_reviews(repo, number)
+        return min((created_at for created_at, _ in reviews), default=None)
 
     def known_repos(self) -> list[tuple[str, int]]:
         """Distinct (repo, installation_id) pairs ever delivered (#1772).
@@ -5834,21 +6092,29 @@ class DeliveryStore:
         since_value = float(since) if since is not None else None
         severity_re = re.compile(r"^\*\*\[(blocker|major|minor|nit)/")
         with closing(self._connect()) as conn:
-            job_rows = conn.execute(
-                "SELECT j.repo, j.state, j.created_at, r.state, r.result_json "
-                "FROM review_jobs j LEFT JOIN review_results r ON r.job_id = j.job_id "
-                "WHERE (? IS NULL OR (j.created_at >= ? AND j.created_at <= ?)) "
-                "ORDER BY j.created_at",
-                (since_value, since_value, _now),
-            ).fetchall()
-            cost_rows = conn.execute(
-                "SELECT j.repo, j.created_at, a.actual_usd "
-                "FROM spend_attempts a JOIN review_jobs j ON j.job_id = a.job_id "
-                "WHERE a.state IN ('settled', 'breach') "
-                "AND a.actual_usd IS NOT NULL "
-                "AND (? IS NULL OR (j.created_at >= ? AND j.created_at <= ?))",
-                (since_value, since_value, _now),
-            ).fetchall()
+            # #399: one deferred read transaction for both SELECTs so WAL
+            # serves a single snapshot; autocommit let a concurrent
+            # enqueue commit between them, leaving per-repo costs not
+            # summing to cost_usd_total.
+            conn.execute("BEGIN")
+            try:
+                job_rows = conn.execute(
+                    "SELECT j.repo, j.state, j.created_at, r.state, r.result_json "
+                    "FROM review_jobs j LEFT JOIN review_results r ON r.job_id = j.job_id "
+                    "WHERE (? IS NULL OR (j.created_at >= ? AND j.created_at <= ?)) "
+                    "ORDER BY j.created_at",
+                    (since_value, since_value, _now),
+                ).fetchall()
+                cost_rows = conn.execute(
+                    "SELECT j.repo, j.created_at, a.actual_usd "
+                    "FROM spend_attempts a JOIN review_jobs j ON j.job_id = a.job_id "
+                    "WHERE a.state IN ('settled', 'breach') "
+                    "AND a.actual_usd IS NOT NULL "
+                    "AND (? IS NULL OR (j.created_at >= ? AND j.created_at <= ?))",
+                    (since_value, since_value, _now),
+                ).fetchall()
+            finally:
+                conn.rollback()  # read-only: just end the snapshot
         repos: dict[str, dict] = {}
         daily: dict[str, dict] = {}
         findings_by_severity = {
@@ -6111,16 +6377,32 @@ class DeliveryStore:
     def record_worker_heartbeat(
         self, worker_id: str, *, now: float | None = None
     ) -> None:
-        """Record a worker liveness tick (#568).
+        """Record a worker liveness tick (#568, #672).
 
         Upserted per worker id; the freshest row across workers is the
-        pipeline's liveness signal. Refuses blank ids and non-finite
-        times so a corrupt tick can never masquerade as fresh.
+        pipeline's liveness signal. Ids are stripped and bounded (no
+        control characters) so padding/newline/oversized variants
+        cannot accumulate separate rows, and `now` must be a real
+        finite number — bool/str/non-finite values are refused instead
+        of coercing (`True` -> 1.0, `"1000"` -> 1000.0) so a corrupt
+        tick can never masquerade as fresh.
         """
         self._ensure_writable()
-        if not isinstance(worker_id, str) or not worker_id.strip():
+        if not isinstance(worker_id, str):
             raise ValueError("worker_id is required")
-        current = time.time() if now is None else _to_float(now)
+        normalized = worker_id.strip()
+        if not normalized:
+            raise ValueError("worker_id is required")
+        if len(normalized) > _WORKER_ID_MAX_CHARS or any(
+            ord(ch) < 0x20 or ord(ch) == 0x7F for ch in normalized
+        ):
+            raise ValueError("worker_id is invalid")
+        if now is None:
+            current = time.time()
+        else:
+            if isinstance(now, bool) or not isinstance(now, (int, float)):
+                raise ValueError("heartbeat time must be a real number")
+            current = _to_float(now)
         if not _is_finite(current):
             raise ValueError("heartbeat time must be finite")
         with closing(self._connect()) as conn:
@@ -6142,19 +6424,59 @@ class DeliveryStore:
                 "AND last_seen > -1e308 AND last_seen < 1e308 "
                 "AND last_seen > excluded.last_seen "
                 "THEN last_seen ELSE excluded.last_seen END",
-                (worker_id, current),
+                (normalized, current),
+            )
+            conn.commit()
+
+    def pending_status_posted(self, job_id: str) -> bool:
+        """True when this job's pending commit status was recorded posted (#2448)."""
+        if not isinstance(job_id, str) or not job_id:
+            return False
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT 1 FROM review_job_pending_status WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+        return row is not None
+
+    def record_pending_status_posted(
+        self, job_id: str, *, now: float | None = None
+    ) -> None:
+        """Record that this job's pending commit status was posted (#2448)."""
+        self._ensure_writable()
+        if not isinstance(job_id, str) or not job_id:
+            raise ValueError("job_id is required")
+        current = time.time() if now is None else _to_float(now)
+        if not _is_finite(current):
+            raise ValueError("status time must be finite")
+        with closing(self._connect()) as conn:
+            conn.execute(
+                "INSERT INTO review_job_pending_status (job_id, posted_at) "
+                "VALUES (?, ?) ON CONFLICT(job_id) DO UPDATE SET "
+                "posted_at = excluded.posted_at",
+                (job_id, current),
             )
             conn.commit()
 
     def worker_liveness(self, *, now: float | None = None) -> dict:
-        """Freshest worker heartbeat and its age (#568).
+        """Freshest worker heartbeat and its age (#568, #672).
 
         `worker_alive` is True iff some worker ticked within
         WORKER_HEARTBEAT_STALE_AFTER_S. With no heartbeat ever
         recorded, age/last_seen are None and the worker reads dead —
         a never-started worker must not look healthy.
+
+        Rows dated further ahead than that same window (a backward clock
+        step or a corrupt tick) are ignored: taking MAX(last_seen) at face value let one
+        far-future tick make a genuinely dead worker read alive
+        indefinitely.
         """
-        current = time.time() if now is None else _to_float(now)
+        if now is None:
+            current = time.time()
+        else:
+            if isinstance(now, bool) or not isinstance(now, (int, float)):
+                raise ValueError("liveness time must be a real number")
+            current = _to_float(now)
         if not _is_finite(current):
             raise ValueError("liveness time must be finite")
         # #1389: legacy/corrupt rows can hold non-numeric or non-finite
@@ -6172,8 +6494,13 @@ class DeliveryStore:
                 number = float(value)
             except (TypeError, ValueError, OverflowError):
                 continue
-            if _is_finite(number):
-                numeric.append(number)
+            # A future-dated row (clock step, corrupt tick) must not make a
+            # dead worker read alive; slight clock skew still counts as now.
+            if (
+                _is_finite(number)
+                and number <= current + WORKER_HEARTBEAT_STALE_AFTER_S
+            ):
+                numeric.append(min(number, current))
         if not numeric:
             return {
                 "worker_alive": False,

@@ -1,5 +1,8 @@
 name: CI
 
+permissions:
+  contents: read
+
 on:
   push:
     branches: [main]
@@ -18,6 +21,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
@@ -40,6 +45,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Build delivery image
         run: docker build -t pascal-delivery:test .
       - name: Boot image as non-root until healthy
@@ -118,6 +125,8 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
@@ -135,4 +144,26 @@ jobs:
       - run: pip install -r requirements-dev.txt
       - name: Run tests
         # Pascal engine + delivery suite (offline: fakes/mocks only).
-        run: python -m pytest -q
+        # #1319: report coverage for engine + delivery (dashboard JS and
+        # entrypoint shell measure 0% by construction, so they are out
+        # of scope); report-only — no threshold gate yet.
+        # Tee the output so the --durations table can be summarized below.
+        # pipefail: the default `bash -e` shell would report tee's exit code,
+        # so a failing suite would pass.
+        run: |
+          set -o pipefail
+          python -m pytest -q --cov=engine --cov=delivery --cov-report=term-missing | tee pytest-output.txt
+      - name: Summarize slowest tests
+        # #1318: record the slowest-test durations in the job summary on
+        # every run so suite wall-clock regressions are visible in CI.
+        if: always()
+        run: |
+          {
+            echo "### Slowest tests"
+            echo '```'
+            # No output file if a step before the tests failed.
+            if [ -f pytest-output.txt ]; then
+              sed -n '/slowest .* durations/,$p' pytest-output.txt | head -40
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

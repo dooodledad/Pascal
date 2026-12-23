@@ -16,6 +16,7 @@ import sys
 import tempfile
 import threading
 import time
+from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import ParseResult, parse_qs, urlparse
@@ -30,7 +31,7 @@ from engine.config import (
 from engine.prompt import PROMPT_VERSION
 
 from . import restore_child_signal_dispositions
-from .store import DeliveryStore
+from .store import DeliveryStore, StoreCorruptionError
 from .webhook import MAX_BODY_BYTES, handle_webhook
 
 logger = logging.getLogger(__name__)
@@ -97,6 +98,12 @@ _EARLY_DRAIN_DEADLINE_S = 0.5
 # mid-request; main() joins tracked handlers up to this fixed deadline
 # so in-flight writes finish without hanging shutdown on a slow client.
 _HANDLER_DRAIN_TIMEOUT_S = 2.0
+# Bounded receive drain for a shed connection (#650): the client has
+# usually already written its request head/body into our receive queue,
+# and closing with unread data makes the kernel answer with an RST that
+# races the 503 we just wrote. Drain what is already queued (bounded in
+# bytes) so real senders parse the 503 instead of ECONNRESET.
+_SHED_DRAIN_MAX_BYTES = 1 << 20
 # Dashboard auth throttling (#1594): the X-Pascal-Secret header is the
 # only gate for /api/* and the backup-model POST, and it doubles as the
 # webhook HMAC key. Unlimited wrong guesses could dictionary-attack a
@@ -129,6 +136,16 @@ class _DeliveryHTTPServer(ThreadingHTTPServer):
 
     def process_request(self, request, client_address):
         if not self._request_slots.acquire(blocking=False):
+            # #650: shedding must be observable — return a minimal 503
+            # so senders can retry-classify the overload, and log the
+            # drop so operators can see intake shedding happening.
+            logger.warning(
+                "request shed: all %d handler slots busy (peer %s)",
+                _MAX_ACTIVE_REQUESTS,
+                client_address,
+            )
+            self._send_overloaded(request)
+            self._drain_shed_request(request)
             self.shutdown_request(request)
             return
         # #1665 review: register the thread BEFORE start() so a
@@ -149,6 +166,46 @@ class _DeliveryHTTPServer(ThreadingHTTPServer):
                 self._handler_threads.discard(thread)
             self._request_slots.release()
             raise
+
+    @staticmethod
+    def _send_overloaded(request) -> None:
+        """Best-effort minimal 503 for a shed connection (#650)."""
+        body = b'{"status": "overloaded"}'
+        response = (
+            b"HTTP/1.0 503 Service Unavailable\r\n"
+            b"Content-Type: application/json\r\n"
+            b"Retry-After: 1\r\n"
+            b"Content-Length: " + str(len(body)).encode("ascii") + b"\r\n"
+            b"Connection: close\r\n"
+            b"\r\n" + body
+        )
+        try:
+            request.sendall(response)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _drain_shed_request(request) -> None:
+        """Half-close and discard already-received bytes before closing (#650).
+
+        Closing a socket that still has unread data in its receive queue
+        makes the kernel emit an RST, which can beat the 503 to the client
+        and surface as ECONNRESET/EPIPE instead of the status. Shut down
+        our write half (the peer sees EOF after the 503) and discard what
+        the client already sent. This runs on the accept thread, so it
+        never waits for more: a slow peer must not stall intake.
+        """
+        try:
+            request.shutdown(socket.SHUT_WR)
+            request.setblocking(False)
+            drained = 0
+            while drained < _SHED_DRAIN_MAX_BYTES:
+                chunk = request.recv(65536)
+                if not chunk:
+                    break
+                drained += len(chunk)
+        except OSError:
+            pass  # nothing left to read (BlockingIOError) or the peer is gone
 
     def process_request_thread(self, request, client_address):
         thread = threading.current_thread()
@@ -674,17 +731,36 @@ tr:hover td{background:rgba(34,211,238,.05)}
 <script>
 (function () {
   var secretInput = document.getElementById('secret');
-  secretInput.value = sessionStorage.getItem('pascal-secret') || '';
+  // #530: sessionStorage access throws SecurityError where site data is
+  // blocked (sandboxed/third-party contexts). Storage is a convenience
+  // only, so every access is best-effort with an in-memory fallback —
+  // a throw here must never abort the IIFE and leave Load/Save inert.
+  var storedSecret = null;
+  function readSecret() {
+    // The value typed on this page wins: storage may have refused it.
+    if (storedSecret !== null) return storedSecret;
+    try { return sessionStorage.getItem('pascal-secret'); } catch (e) { return null; }
+  }
+  function writeSecret(value) {
+    storedSecret = value;
+    try { sessionStorage.setItem('pascal-secret', value); } catch (e) {}
+  }
+  secretInput.value = readSecret() || '';
   function el(tag, text) {
     var node = document.createElement(tag);
     if (text !== undefined) node.textContent = text;
     return node;
   }
   function api(path, options) {
-    sessionStorage.setItem('pascal-secret', secretInput.value);
+    writeSecret(secretInput.value);
     var headers = Object.assign(
       {'X-Pascal-Secret': secretInput.value}, (options && options.headers) || {});
-    return fetch(path, Object.assign({}, options, {headers: headers}))
+    // #530: fetch() can also throw synchronously (e.g. a malformed
+    // request in a locked-down context); route that through a rejected
+    // promise so the existing .catch handlers still display it.
+    return new Promise(function (resolve) {
+      resolve(fetch(path, Object.assign({}, options, {headers: headers})));
+    })
       .then(function (r) {
         return r.text().then(function (text) {
           var data = null;
@@ -712,10 +788,12 @@ tr:hover td{background:rgba(34,211,238,.05)}
     return table;
   }
   var loadSeq = 0;
+  var loadsInFlight = 0;
   function load() {
     // Sequence guard (#996): a slow first load must not overwrite a
     // second load's fresher snapshot when responses reorder.
     var seq = ++loadSeq;
+    loadsInFlight += 1;
     document.getElementById('error').textContent = '';
     api('/api/status').then(function (status) {
       if (seq !== loadSeq) return null;
@@ -785,11 +863,17 @@ tr:hover td{background:rgba(34,211,238,.05)}
             '\\n' + (comment.body || ''));
           details.appendChild(pre);
         });
+        if (job.comments_count > job.comments.length) {
+          details.appendChild(el('p', 'Showing first ' + job.comments.length +
+            ' of ' + job.comments_count + ' comments.'));
+        }
         history.appendChild(details);
       });
     }).catch(function (err) {
       if (seq !== loadSeq) return;
       document.getElementById('error').textContent = 'Failed to load: ' + err.message;
+    }).finally(function () {
+      loadsInFlight -= 1;
     });
   }
   document.getElementById('reload').addEventListener('click', load);
@@ -847,6 +931,15 @@ tr:hover td{background:rgba(34,211,238,.05)}
     });
   });
   if (secretInput.value) load();
+  // Auto-refresh (#1322): poll while the tab is visible so queue and
+  // liveness changes appear without clicking Load. Skip the tick while a
+  // load is still in flight (Pascal review): a load slower than the
+  // interval would always be superseded by the next tick's loadSeq and
+  // every response would be discarded, piling fetches onto a hung server.
+  setInterval(function () {
+    if (document.visibilityState === 'visible' && secretInput.value &&
+        loadsInFlight === 0) load();
+  }, 20000);
 })();
 </script>
 </body>
@@ -916,6 +1009,58 @@ def create_server(
             )
             self._header_watchdog.daemon = True
             self._header_watchdog.start()
+
+        def handle_one_request(self) -> None:
+            # RFC 7230 §3.5: a server SHOULD ignore at least one empty
+            # line received before the request-line (clients/proxies may
+            # prepend CRLF on connection reuse). BaseHTTPRequestHandler
+            # treats a blank first line as end-of-request and closes with
+            # no response (#1527). Skip leading CRLF/LF lines before
+            # dispatch; the rest matches the stdlib method, where
+            # parse_request() decides close_connection from the protocol
+            # version. The 65536 request-line bound still applies to the
+            # request line, and the skipped blank lines get the same
+            # cumulative bound so a stream of them cannot be used to
+            # read past it; the setup() header watchdog also covers
+            # their total time.
+            try:
+                skipped = 0
+                while True:
+                    self.raw_requestline = self.rfile.readline(65537)
+                    if len(self.raw_requestline) > 65536:
+                        self.requestline = ""
+                        self.request_version = ""
+                        self.command = ""
+                        self.send_error(HTTPStatus.REQUEST_URI_TOO_LONG)
+                        return
+                    if not self.raw_requestline:
+                        self.close_connection = True
+                        return
+                    if self.raw_requestline not in (b"\r\n", b"\n"):
+                        break
+                    skipped += len(self.raw_requestline)
+                    if skipped > 65536:
+                        self.requestline = ""
+                        self.request_version = ""
+                        self.command = ""
+                        self.send_error(HTTPStatus.REQUEST_URI_TOO_LONG)
+                        return
+                if not self.parse_request():
+                    # parse_request already sent the error response.
+                    return
+                mname = "do_" + self.command
+                if not hasattr(self, mname):
+                    self.send_error(
+                        HTTPStatus.NOT_IMPLEMENTED,
+                        "Unsupported method (%r)" % self.command,
+                    )
+                    return
+                getattr(self, mname)()
+                self.wfile.flush()
+            except TimeoutError as exc:
+                self.log_error("Request timed out: %r", exc)
+                self.close_connection = True
+                return
 
         def finish(self) -> None:
             # #1491: handle_one_request() reads the request line BEFORE
@@ -1066,8 +1211,12 @@ def create_server(
                 self.end_headers()
                 if not head_only:
                     self.wfile.write(raw)
-            except ConnectionError:
-                pass  # peer gone (#987): nothing to report to
+            except (ConnectionError, TimeoutError):
+                # #1383: peer gone (#987) OR a write timeout on a
+                # stalled peer. Narrow on purpose (Pascal review): other
+                # OSErrors (EBADF/EINVAL from a misused wfile, etc.)
+                # are genuine server bugs and must surface.
+                pass
 
         def _send_html(self, status: int, html: str) -> None:
             raw = html.encode("utf-8")
@@ -1083,8 +1232,8 @@ def create_server(
                 self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(raw)
-            except ConnectionError:
-                pass  # peer gone (#987)
+            except (ConnectionError, TimeoutError):
+                pass  # #1383: peer gone or write timeout; other OSErrors surface
 
         def _peer_ip(self) -> str:
             try:
@@ -1221,6 +1370,20 @@ def create_server(
             else:
                 self._send(404, {"status": "not_found"}, head_only=True)
 
+        def _strict_get_path(self, parsed: ParseResult) -> str:
+            """The path GET routes on; "" (answered 404) if not canonical (#1413).
+
+            ``urlparse`` drops ``;params`` and ``#fragment``, and stdlib
+            ``parse_request`` collapses a leading ``//``, so one endpoint
+            answered under several wire paths. Absolute-form targets are
+            legitimate (#1512) and keep their path.
+            """
+            parts = self.requestline.split()
+            target = parts[1] if len(parts) >= 2 else ""
+            if target.startswith("//") or parsed.params or "#" in target:
+                return ""
+            return parsed.path
+
         def do_GET(self) -> None:
             parsed = self._parsed_target()
             if parsed is None:
@@ -1228,11 +1391,12 @@ def create_server(
                 # bad-input paths.
                 self._send(400, {"status": "invalid_path"})
                 return
-            if parsed.path == "/healthz":
+            strict_path = self._strict_get_path(parsed)
+            if strict_path == "/healthz":
                 self._send(200, self._healthz_payload())
-            elif parsed.path == "/":
+            elif strict_path == "/":
                 self._send_html(200, DASHBOARD_HTML)
-            elif parsed.path in ("/api/status", "/api/history"):
+            elif strict_path in ("/api/status", "/api/history"):
                 if not self._authorized():
                     self._reject_unauthorized()
                     return
@@ -1280,6 +1444,10 @@ def create_server(
             if raw_length is None:
                 self._send_early(411, {"status": "content_length_required"})
                 return
+            # #734: RFC 9110 §8.6 permits OWS around the field value;
+            # strip it the way http.client strips leading OWS so a
+            # padded legal value is not a 400.
+            raw_length = raw_length.strip(" \t")
             if not raw_length.isdecimal():
                 self._send_early(400, {"status": "invalid_content_length"})
                 return
@@ -1356,9 +1524,15 @@ def create_server(
             #1510: an intermediary honoring TE and this origin honoring CL
             disagree on the body boundary (request-smuggling desync).
             """
+            # #734: duplicate Content-Length headers are equally
+            # ambiguous (first-wins lets two recipients disagree on the
+            # body boundary, even when the values currently agree).
+            # Transfer-Encoding on its own is refused later, with 411.
+            content_lengths = self.headers.get_all("Content-Length") or []
             if (
-                self.headers.get("Transfer-Encoding") is not None
-                and self.headers.get("Content-Length") is not None
+                (self.headers.get("Transfer-Encoding") is not None and content_lengths)
+                or len(content_lengths) > 1
+                or any("," in v for v in content_lengths)
             ):
                 self.close_connection = True
                 self._send(400, {"status": "ambiguous_framing"})
@@ -1387,6 +1561,8 @@ def create_server(
             if raw_length is None:
                 self._send_early(411, {"status": "content_length_required"})
                 return
+            # #734: strip legal trailing OWS before validation.
+            raw_length = raw_length.strip(" \t")
             if not raw_length.isdecimal():
                 self._send_early(400, {"status": "invalid_content_length"})
                 return
@@ -1558,7 +1734,14 @@ def main(argv=None) -> int:
     platform = os.environ.get("PASCAL_PLATFORM", "github").lower()
     if platform not in ("github", "gitlab"):
         raise SystemExit("PASCAL_PLATFORM must be 'github' or 'gitlab'")
-    store = DeliveryStore(os.environ.get("REVIEW_DELIVERY_DB", "data/delivery.sqlite3"))
+    try:
+        store = DeliveryStore(
+            os.environ.get("REVIEW_DELIVERY_DB", "data/delivery.sqlite3")
+        )
+    except (StoreCorruptionError, ValueError, TypeError, OSError) as exc:
+        # #1514/#1515: a corrupt or unopenable ledger is a clean one-line exit
+        # at startup, not a raw sqlite3 traceback later.
+        raise SystemExit(str(exc)) from exc
     # Dashboard model display (#76) is best-effort: a keyless/misconfigured
     # environment must not stop webhook intake.
     try:

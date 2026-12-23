@@ -391,6 +391,12 @@ context_files = ["@file:openapi.yaml"]  # in-repo contract files fetched at the 
 linked_repos = ["owner/sibling"]       # also search these repos for call sites of symbols this diff defines (code-search context, capped)
 ```
 
+Note: cross-repo code search works on GitLab, but GitHub's code-search endpoint
+does not accept minted GitHub App installation tokens (no grantable app
+permission), so `linked_repos` is currently unavailable on GitHub — Pascal logs
+a warning once per linked repo per job when the configured search fails and
+continues the review without that context.
+
 Plain-language rules live in `.pascal/rules/*.md` (markdown body = rule text; optional frontmatter `paths: [...]` globs + `severity:`). `AGENTS.md`, `CLAUDE.md`, and `.cursorrules` at the repo root are auto-detected as always-applicable rules. Rules are injected into the prompt as untrusted data under a total size budget (8k chars).
 
 Config and rules are read from the PR's **base** branch head, not the PR head — so a PR cannot weaken its own review by editing `.pascal/` in the same PR; changes take effect once merged. Repeated findings in posted reviews can be mined into *draft* rules with `python -m scripts.draft_rules` (clusters same path+title across posted history; drafts are written to `./draft-rules/` for human review/import — never auto-enabled).
@@ -399,7 +405,7 @@ Config and rules are read from the PR's **base** branch head, not the PR head �
 
 When a PR title/body references an issue (`Closes #123`, `Fixes #1, #2`, `Refs #7`), Pascal fetches those issues (title/body/state, capped at 5 issues / 8k chars total) and injects them into the prompt as untrusted context, so findings can be checked against the stated intent. Missing or inaccessible issues are silently skipped.
 
-👍/👎 reactions on posted findings are recorded per finding (path + title) and aggregated per repo: findings reviewers repeatedly confirm or refute (≥3 reactions) re-enter later prompts as a capped feedback-memory window (`confirmed-useful` / `often-refuted`). Memory is prompt calibration only — it never changes model routing, budgets, or the precision gate. On re-review (each push), prior findings that no longer appear in the new review are listed as "Addressed in <sha>" in the review body, so fixed findings get a visible close-out signal (full GraphQL thread resolution is a follow-on).
+👍/👎 reactions on posted findings are recorded per finding (path + title) and aggregated per repo: findings reviewers repeatedly confirm or refute (≥3 reactions) re-enter later prompts as a capped feedback-memory window (`confirmed-useful` / `often-refuted`). Memory is prompt calibration only — it never changes model routing, budgets, or the precision gate. On re-review (each push), prior findings whose code changed since the last review and that are not raised again are listed as "Addressed in <sha>" in the review body, so fixed findings get a visible close-out signal (full GraphQL thread resolution is a follow-on).
 
 **Reaction feedback is untrusted, adversarial input.** GitHub's aggregate reaction counts include every account able to react — on a public repo that includes the PR author and any sockpuppet accounts — and the finding title is model-generated. A motivated actor can therefore plant reactions on one PR to steer the prompt memory on later PRs (prompt-integrity/calibration poisoning). Treat feedback memory strictly as best-effort calibration, never as a trusted or security-relevant signal; public-repo operators who consider this surface unacceptable should restrict Pascal to trusted/private repos (the polling is best-effort and never required for a review to run).
 

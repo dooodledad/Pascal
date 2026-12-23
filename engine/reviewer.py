@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import re
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import replace
 
 from .budget import SpendAttemptUnsettled, SpendBreachError
@@ -42,6 +43,37 @@ from .verify import VERIFY_PROMPT_VERSION, build_verify_messages
 logger = logging.getLogger(__name__)
 
 VALID_SEVERITIES = ("blocker", "major", "minor", "nit")
+
+# Bound on concurrent specialist/batch passes (#1309): independent
+# model calls run in parallel, but never unboundedly many at once.
+_MAX_PARALLEL_PASSES = 4
+
+
+def _map_parallel(fn, items):
+    """Run ``fn(item)`` on a small bounded pool, returning results in
+    input order (#1309). A single item runs inline without a thread.
+
+    The first exception cancels every pass that has not started, so a
+    spend-integrity failure stops further paid calls. Calls already in
+    flight finish first: they have been sent and must settle."""
+    items = list(items)
+    workers = min(_MAX_PARALLEL_PASSES, len(items))
+    if workers <= 1:
+        return [fn(item) for item in items]
+    with ThreadPoolExecutor(
+        max_workers=workers, thread_name_prefix="review-pass"
+    ) as executor:
+        futures = [executor.submit(fn, item) for item in items]
+        try:
+            for future in as_completed(futures):
+                future.result()
+        except BaseException:
+            # Waits for calls in flight: each holds a spend reservation that
+            # must settle before the job's failure is recorded.
+            executor.shutdown(wait=True, cancel_futures=True)
+            raise
+        return [future.result() for future in futures]
+
 
 # Trust-boundary caps and sanitization for model-supplied comment text
 # (#212). GitHub rejects comment bodies over 65,536 characters, which
@@ -917,6 +949,11 @@ def _exec_evidence(pr: dict, settings: Settings) -> str:
         # the gate applies, via file_path_key (#1040).
         path = file_path_key(f)
         context = f.get("context")
+        # #443: the executor contract requires full head content; a file
+        # cut mid-text by the context char budget would fabricate false
+        # check failures, so it is excluded from the workspace.
+        if f.get("context_truncated") is True:
+            continue
         if isinstance(path, str) and path and isinstance(context, str) and context:
             files[path] = context
     if not files:
@@ -1233,7 +1270,8 @@ def review_pr_experts(pr: dict, settings: Settings, *, budget=None) -> list[Comm
 
     union: list[Comment] = []
     failures: list[Exception] = []
-    for category in categories:
+
+    def run_expert_pass(category: str):
         messages = build_messages_expert(
             pr.get("title", ""),
             pr.get("body") or "",
@@ -1269,6 +1307,16 @@ def review_pr_experts(pr: dict, settings: Settings, *, budget=None) -> list[Comm
             raise
         except Exception as exc:  # noqa: BLE001 — one specialist down ≠ review down
             logger.warning("expert pass %s failed (%s)", category, type(exc).__name__)
+            return None, exc
+        return comments, None
+
+    # Specialists are independent calls (#1309): run them on a bounded
+    # pool but collect in category order so findings/failures stay
+    # deterministic. A spend-integrity failure cancels the passes that
+    # have not started and propagates.
+    results = _map_parallel(run_expert_pass, categories)
+    for comments, exc in results:
+        if exc is not None:
             failures.append(exc)
             continue
         union.extend(comments)
@@ -1294,6 +1342,19 @@ def review_pr_experts(pr: dict, settings: Settings, *, budget=None) -> list[Comm
         key=lambda c: c.sort_key(),
     )
     return _maybe_verify(comments, pr, settings, verify_budget)
+
+
+# Envelope walkthrough fields parse_review_v15 / _parse_versioned can set
+# on pr (#340): parsed on a scratch copy per batch in per-file mode.
+_WALKTHROUGH_KEYS = (
+    "summary",
+    "effort",
+    "merge_risk",
+    "intent",
+    "proof",
+    "update_summary",
+)
+_MERGE_RISK_ORDER = {"low": 0, "medium": 1, "high": 2}
 
 
 def review_pr_per_file(pr: dict, settings: Settings, *, budget=None) -> list[Comment]:
@@ -1326,19 +1387,30 @@ def review_pr_per_file(pr: dict, settings: Settings, *, budget=None) -> list[Com
     # logged and collected, and only raised (the first one) when every
     # batch failed, so a total failure still surfaces to the worker.
     all_comments = []
+    # #340: parse each batch's v15/v16 envelope against a scratch copy so
+    # batch 1's summary/effort/merge_risk do not permanently stick on the
+    # shared pr dict; aggregate the per-batch walkthrough extras below.
+    summaries: list[str] = []
+    efforts: list[int] = []
+    risks: list[str] = []
+    first_strings: dict[str, str] = {}
     failures: list[Exception] = []
-    succeeded = 0
-    for batch in batches:
+
+    def run_batch(batch):
         # #1311: isolate each batch like experts mode (#654) — one
         # batch's provider/transport/parse failure must not discard
         # findings already paid for by sibling batches. Spend-integrity
-        # failures still propagate immediately, and a review where
-        # every batch failed propagates the first failure instead of
-        # returning a false-clean empty result.
+        # failures still propagate, and a review where every batch failed
+        # propagates the first failure instead of returning a false-clean
+        # empty result.
+        scratch = {
+            key: value for key, value in pr.items() if key not in _WALKTHROUGH_KEYS
+        }
         try:
-            batch_comments = _review_files_batch(
-                pr, batch, settings, budget=batch_budget
+            comments = _review_files_batch(
+                scratch, batch, settings, budget=batch_budget
             )
+            return (comments, scratch), None
         except SpendAttemptUnsettled:
             raise
         except Exception as exc:  # noqa: BLE001 — one batch down ≠ review down
@@ -1346,12 +1418,42 @@ def review_pr_per_file(pr: dict, settings: Settings, *, budget=None) -> list[Com
             logger.warning(
                 "per-file batch failed (%s) for %s", type(exc).__name__, paths
             )
+            return None, exc
+
+    # Batches are independent calls (#1309): run them on a bounded pool
+    # and collect in batch order so the union stays deterministic.
+    for outcome, exc in _map_parallel(run_batch, batches):
+        if exc is not None:
             failures.append(exc)
             continue
-        succeeded += 1
+        batch_comments, scratch = outcome
         all_comments.extend(batch_comments)
-    if succeeded == 0 and failures:
+        summary = scratch.get("summary")
+        if isinstance(summary, str) and summary.strip():
+            summaries.append(summary.strip())
+        effort = scratch.get("effort")
+        if isinstance(effort, int) and not isinstance(effort, bool):
+            efforts.append(effort)
+        risk = scratch.get("merge_risk")
+        if risk in _MERGE_RISK_ORDER:
+            risks.append(risk)
+        for key in ("intent", "proof", "update_summary"):
+            value = scratch.get(key)
+            if isinstance(value, str) and value.strip() and key not in first_strings:
+                first_strings[key] = value
+    if len(failures) == len(batches) and failures:
         raise failures[0]
+    # One whole-PR walkthrough from every batch: summaries are joined in
+    # batch order, effort is the max estimate, merge_risk the highest of
+    # low/medium/high. Caller-provided values still win.
+    if summaries and not pr.get("summary"):
+        pr["summary"] = " ".join(dict.fromkeys(summaries))
+    if efforts and "effort" not in pr:
+        pr["effort"] = max(efforts)
+    if risks and "merge_risk" not in pr:
+        pr["merge_risk"] = max(risks, key=_MERGE_RISK_ORDER.__getitem__)
+    for key, value in first_strings.items():
+        pr.setdefault(key, value)
 
     # Union + dedupe by (path, line), keeping highest confidence,
     # then re-apply the per-PR cap (#149), then verify the capped

@@ -520,7 +520,8 @@ def test_experts_re_raises_spend_breach_668(monkeypatch, fail_on):
         reviewer.review_pr_experts(
             _expert_pr(), _settings(pass_mode="experts", verify=False)
         )
-    assert calls["n"] == fail_on
+    # Passes run at the same time (#1309): those already sent finish.
+    assert fail_on <= calls["n"] <= 3
 
 
 def test_review_pr_experts_degenerate_categories_raise_clear_error(monkeypatch):
@@ -1315,6 +1316,76 @@ def test_review_pr_experts_parse_crash_counts_as_failed_pass(monkeypatch):
     assert [(c.title, c.expert_origin) for c in out] == [("same bug", "security")]
 
 
+def test_map_parallel_returns_results_in_input_order_1309():
+    import time
+
+    def slow(item):
+        # Earlier items finish last: result order must still be input order.
+        time.sleep(0.05 if item == 0 else 0.0)
+        return item * 10
+
+    assert reviewer._map_parallel(slow, [0, 1, 2, 3]) == [0, 10, 20, 30]
+
+
+def test_experts_passes_run_concurrently_1309(monkeypatch):
+    import threading
+
+    barrier = threading.Barrier(3, timeout=5)
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        # All three specialists must be in flight at once; a sequential
+        # loop breaks the barrier and fails the quorum.
+        barrier.wait()
+        system = messages[0]["content"]
+        if "specializing in CORRECTNESS" in system:
+            return _finding(10, "same bug", 0.9)
+        if "specializing in SECURITY" in system:
+            return _finding(10, "same bug", 0.85)
+        return "[]"
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    out = reviewer.review_pr(
+        _expert_pr(), _settings(pass_mode="experts", min_confidence=0.7)
+    )
+    assert [(c.title, c.expert_origin) for c in out] == [("same bug", "correctness")]
+
+
+def test_per_file_batches_run_concurrently_1309(monkeypatch):
+    import threading
+
+    barrier = threading.Barrier(2, timeout=5)
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        barrier.wait()
+        return "[]"
+
+    monkeypatch.setattr(
+        reviewer,
+        "_group_files_for_review",
+        lambda files: [[files[0]], [files[1]]],
+    )
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    pr = _pr()
+    pr["files"] = [
+        {"path": "a.py", "patch": "@@ -9 +10 @@\n+x"},
+        {"path": "b.py", "patch": "@@ -9 +10 @@\n+y"},
+    ]
+    assert reviewer.review_pr(pr, _settings(pass_mode="per_file")) == []
+
+
+def test_experts_spend_attempt_unsettled_propagates_1309(monkeypatch):
+    from engine.budget import SpendAttemptUnsettled
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        if "specializing in SECURITY" in messages[0]["content"]:
+            raise SpendAttemptUnsettled("a prior model call may be billed")
+        return _finding(10, "same bug", 0.9)
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    with pytest.raises(SpendAttemptUnsettled, match="may be billed"):
+        reviewer.review_pr(_expert_pr(), _settings(pass_mode="experts"))
+
+
 def test_review_pr_experts_parse_crashes_below_quorum_propagate(monkeypatch):
     """Regression #654: 1 success + 1 route-down + 1 parse crash is
     below the 2-quorum, so the first failure propagates instead of
@@ -1473,6 +1544,44 @@ def test_per_file_v7_evidence_quote_must_be_in_batch(monkeypatch):
     monkeypatch.setattr(reviewer, "chat", lambda *a, **k: finding_ok)
     out = reviewer.review_pr(pr, _settings(prompt_version="v7", pass_mode="per_file"))
     assert [c.title for c in out] == ["OwnQuote"]
+
+
+def test_exec_evidence_excludes_context_truncated_files_443(monkeypatch):
+    """Regression #443: the executor requires full head content, so a
+    budget-truncated context file must not be materialized in the
+    workspace for the operator check command."""
+    seen = {}
+
+    class FakeResult:
+        def evidence_text(self):
+            return "evidence"
+
+    def fake_run(argv, workspace):
+        import os
+
+        seen["files"] = sorted(os.listdir(workspace))
+        return FakeResult()
+
+    monkeypatch.setattr(reviewer, "run_check", fake_run)
+    from engine.gate import file_path_key
+
+    pr = _pr()
+    pr["files"] = [
+        {
+            "path": "full.py",
+            "patch": "@@ -1 +1 @@\n+x",
+            "context": "x = 1\n",
+        },
+        {
+            "path": "cut.py",
+            "patch": "@@ -1 +1 @@\n+y",
+            "context": "def f():\n    return (1 +",
+            "context_truncated": True,
+        },
+    ]
+    out = reviewer._exec_evidence(pr, _settings(verify_exec_cmd="/bin/true"))
+    assert out == "evidence"
+    assert seen["files"] == [file_path_key(pr["files"][0])] == ["full.py"]
 
 
 @pytest.mark.parametrize(
@@ -2034,14 +2143,18 @@ def test_per_file_mode_re_caps_union_at_max_comments(monkeypatch):
     but never re-capped the union, so two batches each returning their
     cap-1 top finding yielded 2 comments for a per-PR cap of 1."""
     batch_count = {"n": 0}
+    count_lock = __import__("threading").Lock()
 
     def fake_chat(messages, settings, prompt_version, **kwargs):
-        # Batch order follows _group_files_for_review: [[a,b],[c]].
         # Each batch returns exactly its own cap-1 top finding, valid
         # against that batch's added lines, so per-batch filtering
         # cannot collapse them — only the missing union re-cap can.
-        batch_count["n"] += 1
-        if batch_count["n"] == 1:
+        # Identify the batch by its unique patch marker rather than
+        # call order: batches run concurrently (#1309).
+        with count_lock:
+            batch_count["n"] += 1
+        payload = json.dumps(messages)
+        if "marker-b" in payload:
             return json.dumps(
                 [
                     {
@@ -2073,8 +2186,8 @@ def test_per_file_mode_re_caps_union_at_max_comments(monkeypatch):
     pr = _pr()
     pr["files"] = [
         {"path": "a.py", "patch": "@@ -9 +10 @@\n+x"},
-        {"path": "b.py", "patch": "@@ -19 +20 @@\n+y"},
-        {"path": "c.py", "patch": "@@ -29 +30 @@\n+z"},
+        {"path": "b.py", "patch": "@@ -19 +20 @@\n+marker-b"},
+        {"path": "c.py", "patch": "@@ -29 +30 @@\n+marker-c"},
     ]
     batches = reviewer._group_files_for_review(pr["files"])
     assert len(batches) >= 2  # premise: >1 batch, else cap multiplies nothing
@@ -2432,6 +2545,56 @@ def test_per_file_verify_splits_budget_equally_with_batches(monkeypatch):
         pr, _settings(verify=False, pass_mode="per_file"), budget=FakeBudget()
     )
     assert shares[0] == 2
+
+
+def test_per_file_v15_walkthrough_aggregates_all_batches_340(monkeypatch):
+    """Regression #340: _parse_versioned wrote summary/effort/merge_risk
+    onto the shared pr dict with first-wins semantics, so in per-file
+    mode batch 1's envelope permanently won and the worker posted a
+    subset summary/effort/risk as the whole-PR walkthrough. Batch extras
+    must now be parsed against a scratch copy and aggregated across all
+    batches (summaries joined, effort maxed, merge_risk highest)."""
+    responses = iter(
+        [
+            json.dumps(
+                {
+                    "summary": "Only explains batch 1 files.",
+                    "effort": 1,
+                    "merge_risk": "low",
+                    "findings": [],
+                }
+            ),
+            json.dumps(
+                {
+                    "summary": "Batch 2 adds the parser.",
+                    "effort": 3,
+                    "merge_risk": "high",
+                    "findings": [],
+                }
+            ),
+        ]
+    )
+    calls = {"n": 0}
+
+    def fake_chat(*a, **k):
+        calls["n"] += 1
+        return next(responses)
+
+    monkeypatch.setattr(
+        reviewer, "_group_files_for_review", lambda files: [[files[0]], [files[1]]]
+    )
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    pr = _pr()
+    pr["files"] = [
+        {"path": "a.py", "patch": "@@ -9 +10 @@\n+x"},
+        {"path": "b.py", "patch": "@@ -9 +10 @@\n+y"},
+    ]
+    reviewer.review_pr(pr, _settings(prompt_version="v15", pass_mode="per_file"))
+    assert calls["n"] == 2
+    assert "Only explains batch 1 files." in pr["summary"]
+    assert "Batch 2 adds the parser." in pr["summary"]
+    assert pr["effort"] == 3
+    assert pr["merge_risk"] == "high"
 
 
 @pytest.mark.parametrize("confidence", [5, "9", 1.01, -0.01, "-1", 10])
@@ -3362,3 +3525,25 @@ def test_to_comment_drops_blank_finding_with_whitespace_suggestion_2629():
     )
     assert kept is not None
     assert kept.suggestion == "    return x"
+
+
+def test_map_parallel_failure_cancels_passes_that_have_not_started_1309():
+    import threading
+
+    started = []
+    failed = threading.Event()
+
+    def run(item):
+        started.append(item)
+        if item == 0:
+            failed.set()
+            raise RuntimeError("unsettled")
+        # Keep the other workers busy until well after the failure.
+        assert failed.wait(timeout=5)
+        threading.Event().wait(0.2)
+
+    with pytest.raises(RuntimeError, match="unsettled"):
+        reviewer._map_parallel(run, range(50))
+    # The four first passes, plus at most the one that took over the failed
+    # worker before the rest were cancelled.
+    assert len(started) <= reviewer._MAX_PARALLEL_PASSES + 1
