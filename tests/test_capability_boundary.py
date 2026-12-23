@@ -119,7 +119,8 @@ def test_no_forbidden_capability_strings_anywhere():
     in a string literal. (The guardrail table itself is a test, not
     scanned source, so it may name them.)"""
     offenders = []
-    for path in _source_files():
+    # The dashboard's script lives in delivery/dashboard.html: scan it too.
+    for path in _source_files() + sorted((ROOT / "delivery").glob("*.html")):
         text = _read(path)
         for needle in _FORBIDDEN_SUBSTRINGS:
             if needle in text:

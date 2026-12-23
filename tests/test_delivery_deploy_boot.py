@@ -316,6 +316,7 @@ def test_dockerignore_excludes_nested_secrets_and_sqlite_sidecars():
         "delivery/server.py",
         "scripts/review.py",
         "index.html",
+        "delivery/dashboard.html",
     ):
         assert not _dockerignore_ignored(path, patterns), path
 
