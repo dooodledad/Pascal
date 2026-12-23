@@ -3151,6 +3151,16 @@ def test_search_code_strips_query_side_qualifiers_1414(tmp_path, monkeypatch):
     app.search_code("owner/repo", "path:src language:python std::move", 3)
     q = parse_qs(urlparse(seen["path"]).query)["q"][0]
     assert q == "path:src language:python std::move repo:owner/repo"
+    # Phrases and backslashes keep their meaning; quotes that do not pair up
+    # cleanly go, so that they cannot swallow the appended qualifier.
+    for query, expected in (
+        ('"exact phrase" foo\\bar', '"exact phrase" foo\\bar'),
+        ('sym "open', "sym open"),
+        ('"a\\" sym', "a\\ sym"),
+    ):
+        app.search_code("owner/repo", query, 3)
+        q = parse_qs(urlparse(seen["path"]).query)["q"][0]
+        assert q == f"{expected} repo:owner/repo", query
 
 
 def test_list_pull_files_invalid_filename_on_counted_change_is_omitted_1359(
