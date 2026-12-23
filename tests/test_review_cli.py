@@ -2011,6 +2011,59 @@ def test_apply_suggestions_cap_counts_applied_not_considered():
         assert [(a["path"], a["line"]) for a in applied] == [("a.py", 3)]
 
 
+def test_main_fix_missing_check_command_aborts_before_model_rounds_464(
+    monkeypatch, tmp_path, capsys
+):
+    """Regression #464: a missing --check-command binary must fail fast
+    once a non-empty diff exists — before any billed model round or
+    suggestion apply — and be reported as a missing command, not as a
+    failed check (exit 127)."""
+    fixable = [_comment(path="src/a.py", line=1, title="fix me", suggestion="new")]
+    calls = _fix_main_setup(monkeypatch, tmp_path, [fixable])
+
+    def no_check(_cmd):
+        raise AssertionError("missing binary must be caught before running")
+
+    monkeypatch.setattr(cli, "_run_check_command", no_check)
+    rc = cli.main(["--fix", "--check-command", "pascal-no-such-binary-xyz --check"])
+    assert rc == 1
+    assert calls["prs"] == []
+    assert (tmp_path / "src" / "a.py").read_text() == "old\nkeep\n"
+    err = capsys.readouterr().err
+    assert "check command not found" in err.lower()
+    assert "pascal-no-such-binary-xyz" in err
+    assert "Check command failed" not in err
+
+
+def test_main_fix_malformed_check_command_aborts_before_model_rounds_464(
+    monkeypatch, tmp_path, capsys
+):
+    fixable = [_comment(path="src/a.py", line=1, title="fix me", suggestion="new")]
+    calls = _fix_main_setup(monkeypatch, tmp_path, [fixable])
+    rc = cli.main(["--fix", "--check-command", "echo 'unterminated"])
+    assert rc == 1
+    assert calls["prs"] == []
+    assert "invalid check command" in capsys.readouterr().err
+
+
+def test_main_fix_missing_check_command_stays_lazy_when_diff_empty_464(
+    monkeypatch, tmp_path, capsys
+):
+    """The preflight runs only once a non-empty diff exists: an empty
+    tree must not resolve settings or report the missing binary."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "fetch_diff", lambda **kw: "")
+    monkeypatch.setattr(
+        Settings, "from_env", classmethod(lambda cls, **kw: pytest.fail("settings"))
+    )
+    monkeypatch.setattr(cli, "review_pr", lambda pr, s: pytest.fail("review"))
+    rc = cli.main(["--fix", "--check-command", "pascal-no-such-binary-xyz --check"])
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "check command" not in captured.err.lower()
+    assert "No findings." in captured.out
+
+
 def test_apply_suggestions_cap_selects_in_confidence_order():
     """Review regression (#1244 follow-up): with >20 applicable
     suggestions the cap must be spent in CONFIDENCE order, not in

@@ -41,6 +41,7 @@ import math
 import os
 import re
 import shlex
+import shutil
 import signal
 import stat
 import subprocess
@@ -1011,6 +1012,29 @@ def _drain_tail(stream, keep: int = _CHECK_TAIL_CHARS) -> str:
     return tail
 
 
+def _preflight_check_command(command: str) -> str | None:
+    """Return an error message when the check command cannot be spawned (#464).
+
+    A typo'd or missing executable used to surface only after a billed
+    model round and applied edits, as a generic "Check command failed
+    (exit 127)". Validate the command line up front (once a non-empty
+    diff is confirmed) so the loop aborts immediately and names the
+    missing command.
+    """
+    try:
+        argv = shlex.split(command)
+    except ValueError as exc:
+        return f"invalid check command: {exc}"
+    if not argv:
+        return "empty check command"
+    if shutil.which(argv[0]) is None:
+        return (
+            f"check command not found or not executable: {argv[0]!r} "
+            "— fix --check-command or omit it"
+        )
+    return None
+
+
 def _run_check_command(command: str) -> tuple[int, str]:
     """Run the user's check command (no shell); return (exit, output tail).
 
@@ -1398,6 +1422,7 @@ def _run_fix_loop(args) -> int:
     # Settings resolve lazily on the first non-empty diff: an empty
     # tree must not require model keys to report "no changes".
     settings = None
+    check_preflighted = False
     for iteration in range(args.max_fix_iterations + 1):
         try:
             diff = fetch_diff()
@@ -1416,6 +1441,12 @@ def _run_fix_loop(args) -> int:
             if applied_total > 0:
                 comments = []
             break
+        if args.check_command and not check_preflighted:
+            check_preflighted = True
+            problem = _preflight_check_command(args.check_command)
+            if problem is not None:
+                print(problem, file=sys.stderr)
+                return 1
         allowed_paths = {f["filename"] for f in pr["files"] if f.get("patch")}
         # Snapshot BEFORE the (billed, multi-second) review call (#1618):
         # the working tree the model reviews is what suggestions are
