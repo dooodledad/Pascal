@@ -77,6 +77,7 @@ API costs one timeout window, not one per candidate.
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import math
@@ -85,11 +86,14 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation, ROUND_CEILING
+from decimal import Decimal, InvalidOperation, Overflow, ROUND_CEILING
 from typing import NamedTuple
 from urllib.parse import urlencode, urlsplit
+
+from .safe_repr import log_safe
 
 logger = logging.getLogger(__name__)
 
@@ -181,7 +185,9 @@ def _fetch_endpoints_cached(base_url: str, model: str, api_key: str) -> list[dic
                 flight.wait()
                 # #444: only non-empty catalogs are cached, so a follower
                 # waking to no fresh entry shares the leader's empty
-                # result instead of refetching in a serial cascade.
+                # result instead of refetching in a serial cascade. The
+                # leader fills the cache before it releases the flight, so
+                # a non-empty result is always visible here.
                 fresh = _bounded_cache_get(_catalog_cache, key)
                 if fresh is not None and time.monotonic() - fresh[0] < CATALOG_TTL_S:
                     return fresh[1]
@@ -296,7 +302,12 @@ def canonical_model_slug(base_url: str, model: str, api_key: str) -> str | None:
                     # generation-record model names (#863).
                     slug = canonical.strip()
             except Exception as e:  # noqa: BLE001 — resolution is best-effort
-                logger.warning("canonical slug lookup failed for %s (%s)", model, e)
+                # #789: close an HTTPError response body before dropping it.
+                if isinstance(e, urllib.error.HTTPError):
+                    e.close()
+                logger.warning(
+                    "canonical slug lookup failed for %s (%s)", model, log_safe(e)
+                )
             # Cache both outcomes: success for the full TTL, failure for
             # the short negative window (#2054). Every leader path reaches
             # here, so followers waiting on the Event always re-read a
@@ -342,7 +353,12 @@ def _validate_deadline(value, name: str) -> float:
     instead of a raw comparison error mid-loop."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise TypeError(f"{name} must be a number of seconds")
-    result = float(value)
+    try:
+        result = float(value)
+    except OverflowError as exc:
+        # #1356: a huge int cannot convert to float; the documented
+        # contract is ValueError, not a raw OverflowError.
+        raise ValueError(f"{name} must be finite and non-negative") from exc
     if not math.isfinite(result) or result < 0:
         raise ValueError(f"{name} must be finite and non-negative")
     return result
@@ -372,7 +388,33 @@ def read_bounded(
     chunks: list[bytes] = []
     total = 0
     while True:
-        chunk = response.read(65536)
+        try:
+            chunk = response.read(65536)
+        except http.client.IncompleteRead as exc:
+            # #1494: a chunked body missing only its terminating zero-
+            # length chunk makes http.client raise IncompleteRead with
+            # the fully decoded payload in .partial. Discarding it lost
+            # complete JSON (and wedged an ambiguous-fate batch claim).
+            # Keep the received bytes under the same cap/deadline.
+            # #2674: a Content-Length body cut short ALSO raises
+            # IncompleteRead, but .partial is then only a prefix of a
+            # truncated body; accepting it silently returned corrupted
+            # data to callers that do not json.loads the bytes. Only
+            # chunked responses are recoverable; re-raise otherwise.
+            if not getattr(response, "chunked", False):
+                raise
+            chunk = exc.partial or b""
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > cap:
+                raise ValueError(f"provider response exceeds {cap} byte cap")
+            chunks.append(chunk)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"provider response exceeded {timeout_s}s total read deadline"
+                )
+            break
         if not chunk:
             break
         total += len(chunk)
@@ -444,6 +486,14 @@ class ProviderCostBounds:
     # modestly-capped review before sending (#768). ``None`` prices the
     # reservation at ``max_prompt_tokens``.
     reserve_prompt_tokens: int | None = None
+    # The worst-row equal-weight blended rate among the priced catalog
+    # rows behind these bounds (#452). Selection gates the cap on the
+    # slug's dearest row; per-attempt rechecks (#1651) must use the same
+    # metric, not the blend of the per-field maxima (which is >= and
+    # differs when the max prompt and max completion rates come from
+    # different rows). None for direct routes / hand-built bounds with
+    # no catalog rows: callers fall back to the blend of field rates.
+    worst_row_blended_rate: Decimal | None = None
 
     def __post_init__(self) -> None:
         # #1262: reject negative/NaN/bool rates and token bounds at
@@ -479,6 +529,29 @@ class ProviderCostBounds:
             or self.reserve_prompt_tokens > self.max_prompt_tokens
         ):
             raise ValueError("reserve_prompt_tokens must be within max_prompt_tokens")
+        if self.worst_row_blended_rate is not None and (
+            not isinstance(self.worst_row_blended_rate, Decimal)
+            or not self.worst_row_blended_rate.is_finite()
+            or self.worst_row_blended_rate < 0
+        ):
+            raise ValueError(
+                "worst_row_blended_rate must be a finite non-negative Decimal"
+            )
+
+    def blended_rate_for_cap(self) -> float:
+        """The equal-weight blended rate compared to MAX_BLENDED_RATE.
+
+        The worst-row blend when the bounds know their catalog rows
+        (#1651): selection approved the route by that metric (#452), so
+        a per-attempt recheck must not reject it on the first attempt
+        with no catalog change just because the maximum prompt and
+        completion rates came from different rows. Bounds without row
+        data (direct routes) fall back to the blend of their rates.
+        """
+        rate = self.worst_row_blended_rate
+        if rate is None:
+            rate = (self.prompt_rate + self.completion_rate) / 2
+        return float(rate)
 
     def rates_for_prompt_tokens(self, prompt_tokens: int) -> tuple[Decimal, Decimal]:
         if (
@@ -495,8 +568,18 @@ class ProviderCostBounds:
         scale = Decimal("1000000")
         quantum = Decimal("0.000001")
         prompt_rate, completion_rate = self.rates_for_prompt_tokens(prompt_tokens)
-        prompt = (prompt_rate * scale).quantize(quantum, rounding=ROUND_CEILING)
-        completion = (completion_rate * scale).quantize(quantum, rounding=ROUND_CEILING)
+        try:
+            prompt = (prompt_rate * scale).quantize(quantum, rounding=ROUND_CEILING)
+            completion = (completion_rate * scale).quantize(
+                quantum, rounding=ROUND_CEILING
+            )
+        except (InvalidOperation, Overflow) as exc:
+            # #169: a finite non-negative rate can still be too large for
+            # the default 28-digit context to scale and quantize to
+            # per-million quanta (1e30 needs 42 digits; 1e999999 overflows
+            # the multiplication). That is an unpriceable bound, not a
+            # raw decimal crash mid-pricing.
+            raise UnpriceableRoute("priced rate is too large to quantize") from exc
         return prompt / scale, completion / scale
 
     @property
@@ -640,6 +723,11 @@ def fetch_endpoints(base_url: str, model: str, api_key: str) -> list[dict]:
     price refusing the route — is raised anywhere in this module, and it
     never originates here.
     """
+    # #1357: the never-abort contract includes malformed arguments;
+    # a non-str base_url used to raise AttributeError at rstrip before
+    # the try block instead of degrading to unpinned.
+    if not isinstance(base_url, str):
+        return []
     url = f"{base_url.rstrip('/')}/models/{model}/endpoints"
     try:
         req = urllib.request.Request(
@@ -650,8 +738,13 @@ def fetch_endpoints(base_url: str, model: str, api_key: str) -> list[dict]:
         endpoints = data.get("data", {}).get("endpoints", [])
         return endpoints if isinstance(endpoints, list) else []
     except Exception as e:  # noqa: BLE001 — any fetch failure degrades to unpinned
+        # #789: close an HTTPError response body before dropping it.
+        if isinstance(e, urllib.error.HTTPError):
+            e.close()
         logger.warning(
-            "provider catalog fetch failed for %s (%s) — routing unpinned", url, e
+            "provider catalog fetch failed for %s (%s) — routing unpinned",
+            url,
+            log_safe(e),
         )
         return []
 
@@ -685,11 +778,18 @@ def blended_rate(pricing: dict) -> float | None:
     would silently win the min().
     """
     try:
-        p = float(pricing["prompt"])
-        c = float(pricing["completion"])
+        raw_prompt = pricing["prompt"]
+        raw_completion = pricing["completion"]
+        # #177: JSON booleans are ints; float(True) == 1.0 would mint a
+        # fake $1/Mtok price. Negative prices would flow through check_rate
+        # and win cheapest selection. Both are unusable pricing.
+        if isinstance(raw_prompt, bool) or isinstance(raw_completion, bool):
+            return None
+        p = float(raw_prompt)
+        c = float(raw_completion)
     except (KeyError, TypeError, ValueError, OverflowError):
         return None
-    if not (math.isfinite(p) and math.isfinite(c)):
+    if not (math.isfinite(p) and math.isfinite(c)) or p < 0 or c < 0:
         return None
     factor = _discount_factor(pricing)
     if factor is None:
@@ -703,8 +803,12 @@ def _meta_float(value) -> float | None:
 
     Non-finite or negative values are nonsense for a rate/time and are
     treated as absent, so garbage can never win a tie-break it should
-    not even enter.
+    not even enter. Booleans are rejected explicitly (#691/#241):
+    float(True/False) would turn catalog JSON booleans into 1.0/0.0,
+    and 0.0 is the optimum for both latency and throughput tie-breaks.
     """
+    if isinstance(value, bool):
+        return None
     try:
         v = float(value)
     except (TypeError, ValueError, OverflowError):
@@ -849,7 +953,11 @@ def _capacity_fits(endpoint: dict, est_prompt_tokens: int) -> bool:
     capacity = _usable_capacity(endpoint)
     if capacity is None:
         return True
-    return capacity * CAPACITY_MARGIN >= est_prompt_tokens
+    # Compare in integer space (#240): capacity * CAPACITY_MARGIN
+    # converted a huge JSON integer capacity (10**400) to float and
+    # raised OverflowError. CAPACITY_MARGIN is 9/10, so
+    # capacity * 9 >= est_prompt_tokens * 10 is exact and never overflows.
+    return capacity * 9 >= est_prompt_tokens * 10
 
 
 def estimate_prompt_tokens(messages: list[dict]) -> int:
@@ -891,13 +999,19 @@ def estimate_prompt_tokens(messages: list[dict]) -> int:
 
 
 def _check_provider_sequence(value, name: str) -> None:
-    """Reject str/bytes where a sequence of provider slugs is
-    annotated (#865): iterating a string yields its characters,
-    silently degrading an allowlist into a char set (fail-open
-    pin) or a batch pin into single letters. Real sequences
-    (list/tuple/set) and None pass through untouched."""
-    if isinstance(value, (str, bytes)):
+    """Reject str/bytes, mappings, and non-iterables where a sequence of
+    provider slugs is annotated (#865, #2497): iterating a string yields
+    its characters, iterating a dict yields its keys, and a truthy
+    non-iterable crashes raw inside comprehensions. Real iterables
+    (list/tuple/set/generator) and None pass through untouched."""
+    if value is None:
+        return
+    if isinstance(value, (str, bytes, bytearray)):
         raise TypeError(f"{name} must be a sequence of provider slugs, not a string")
+    if isinstance(value, Mapping) or not isinstance(value, Iterable):
+        raise TypeError(
+            f"{name} must be a sequence of provider slugs, got {type(value).__name__}"
+        )
 
 
 def _endpoint_candidates(
@@ -922,11 +1036,15 @@ def _endpoint_candidates(
     best row at that worst rate (fastest wins — ``_speed_key``).
     """
     _check_provider_sequence(allowed_providers, "allowed_providers")
+    raw_allowed = list(allowed_providers) if allowed_providers is not None else []
     approved = None
-    if allowed_providers:
-        approved = {
-            str(p).strip().lower() for p in allowed_providers if str(p or "").strip()
-        } or None
+    if raw_allowed:
+        approved = {str(p).strip().lower() for p in raw_allowed if str(p or "").strip()}
+        if not approved:
+            # #290: a non-empty allowlist naming only blanks restricts to
+            # no provider at all — fail closed instead of becoming None
+            # (unrestricted) and selecting any upstream.
+            return []
     candidates = []
     fitting_slugs: set[str] = set()
     for e in endpoints or []:
@@ -942,13 +1060,14 @@ def _endpoint_candidates(
             continue
         candidates.append((rate, _endpoint_latency(e), _endpoint_throughput(e), slug))
         if est_prompt_tokens is None or _capacity_fits(e, est_prompt_tokens):
-            fitting_slugs.add(slug)
+            fitting_slugs.add(slug.casefold())
     if est_prompt_tokens is not None:
         # #1570: worst-rate pricing must see every priced healthy row of
         # the slug, then drop only slugs with no capacity-fitting row —
         # early filtering let a cheap too-small row price the slug while
-        # its pin could still serve the dearest row.
-        candidates = [c for c in candidates if c[3] in fitting_slugs]
+        # its pin could still serve the dearest row. Slugs compare
+        # case-insensitively (#1541), matching provider_cost_bounds.
+        candidates = [c for c in candidates if c[3].casefold() in fitting_slugs]
     return _worst_rate_per_slug(candidates)
 
 
@@ -963,16 +1082,21 @@ def _worst_rate_per_slug(candidates):
     """
     by_slug: dict[str, tuple[float, float | None, float | None, str]] = {}
     for rate, latency, throughput, slug in candidates:
-        current = by_slug.get(slug)
+        # #1541: group provider identities case-insensitively (every
+        # other identity match — allowlist, provider_cost_bounds,
+        # attestation — folds case). The emitted slug keeps the worst
+        # row's original casing.
+        key = slug.casefold()
+        current = by_slug.get(key)
         if current is None:
-            by_slug[slug] = (rate, latency, throughput, slug)
+            by_slug[key] = (rate, latency, throughput, slug)
             continue
         if rate > current[0]:
-            by_slug[slug] = (rate, latency, throughput, slug)
+            by_slug[key] = (rate, latency, throughput, slug)
         elif rate == current[0] and _speed_key(rate, latency, throughput) < _speed_key(
             current[0], current[1], current[2]
         ):
-            by_slug[slug] = (rate, latency, throughput, slug)
+            by_slug[key] = (rate, latency, throughput, slug)
     return list(by_slug.values())
 
 
@@ -1068,6 +1192,12 @@ def select_target(
     cached answer must never be discarded because today's price is high
     — the cap gates the actual RPC (``check_rate``) in client._call_route.
     """
+    # #1355: a bare-string models argument used to iterate char-by-char
+    # (one catalog fetch per character, then a silent unpinned fallback);
+    # None crashed raw instead of returning the documented None.
+    if models is None:
+        return None
+    _check_provider_sequence(models, "models")
     refs = list(dict.fromkeys(str(m).strip() for m in models if str(m or "").strip()))
     if not refs:
         return None
@@ -1124,6 +1254,22 @@ def provider_pin(
         endpoints, est_prompt_tokens, allowed_providers, max_rate
     )
     if not slug:
+        # #1399: an explicit non-empty allowlist binds the legacy pin.
+        # A readable catalog (endpoints present) whose providers are all
+        # disallowed must refuse rather than return None — None means
+        # "run unpinned", and OpenRouter would then pick an unchosen,
+        # possibly disallowed provider. Blank-only allowlists, an
+        # unavailable/empty catalog, and a slug-less catalog keep the
+        # historical unpinned degradation.
+        approved = (
+            {str(p).strip().lower() for p in allowed_providers if str(p or "").strip()}
+            if allowed_providers
+            else set()
+        )
+        if approved and endpoints:
+            raise UnpriceableRoute(
+                "catalog has no eligible provider matching the route allowlist"
+            )
         return None
     return {"provider": {"only": [slug], "allow_fallbacks": False}}
 
@@ -1170,9 +1316,11 @@ def provider_cost_bounds(
     if not isinstance(provider_slug, str) or not provider_slug.strip():
         raise UnpriceableRoute("route is not pinned to one provider")
     _check_provider_sequence(allowed_providers, "allowed_providers")
-    approved = {
-        str(p).strip().lower() for p in allowed_providers if str(p or "").strip()
-    }
+    raw_allowed = list(allowed_providers) if allowed_providers is not None else []
+    approved = {str(p).strip().lower() for p in raw_allowed if str(p or "").strip()}
+    if raw_allowed and not approved:
+        # #290: blank-only allowlist names no provider — fail closed.
+        raise UnpriceableRoute("route allowlist names no providers")
     if approved and provider_slug.lower() not in approved:
         raise UnpriceableRoute("selected provider violates the route allowlist")
 
@@ -1282,6 +1430,9 @@ def provider_cost_bounds(
         # reporting the dated snapshot, the tier variant, or the requested
         # alias is all attested by the same priced catalog entry.
         served_model_names=tuple(sorted(served_names)),
+        # Selection prices the pinned slug at its worst row (#452), so
+        # the cap recheck must compare that same worst-row blend.
+        worst_row_blended_rate=max((item[0] + item[1]) / 2 for item in possible),
     )
 
 
@@ -1391,9 +1542,21 @@ def direct_cost_bounds(
             # same as direct OpenAI and NIM.
             quantization="not-reported",
         )
-    if provider == "local" and (
-        base_url.startswith("http://localhost:")
-        or base_url.startswith("http://host.docker.internal:")
+    try:
+        parsed_local_url = urlsplit(base_url)
+        local_host = parsed_local_url.hostname
+    except ValueError:
+        parsed_local_url = None
+        local_host = None
+    if (
+        provider == "local"
+        and parsed_local_url is not None
+        and (
+            parsed_local_url.scheme == "http"
+            and parsed_local_url.username is None
+            and parsed_local_url.password is None
+            and local_host in {"localhost", "host.docker.internal", "127.0.0.1", "::1"}
+        )
     ):
         return ProviderCostBounds(
             prompt_rate=Decimal("0"),
@@ -1457,10 +1620,17 @@ def openrouter_inline_spend_facts(response: object, base_url: str) -> dict:
     facts: dict = {}
 
     usage = getattr(response, "usage", None)
-    raw_cost = getattr(usage, "cost", None) if usage is not None else None
-    if raw_cost is None and isinstance(usage, dict):
-        raw_cost = usage.get("cost")
-    if not isinstance(raw_cost, bool) and isinstance(raw_cost, (int, float, str)):
+
+    def _usage_field(name: str):
+        # #283: usage may be an object or a plain dict; read both.
+        if isinstance(usage, dict):
+            return usage.get(name)
+        return getattr(usage, name, None) if usage is not None else None
+
+    raw_cost = _usage_field("cost")
+    if not isinstance(raw_cost, bool) and isinstance(
+        raw_cost, (int, float, str, Decimal)
+    ):
         try:
             amount = Decimal(str(raw_cost))
         except (InvalidOperation, TypeError, ValueError):
@@ -1505,10 +1675,8 @@ def openrouter_inline_spend_facts(response: object, base_url: str) -> dict:
                 if selected is not None:
                     facts["selected_model"] = selected
 
-    prompt_tokens = getattr(usage, "prompt_tokens", None) if usage is not None else None
-    completion_tokens = (
-        getattr(usage, "completion_tokens", None) if usage is not None else None
-    )
+    prompt_tokens = _usage_field("prompt_tokens")
+    completion_tokens = _usage_field("completion_tokens")
     if isinstance(prompt_tokens, int) and not isinstance(prompt_tokens, bool):
         facts["inline_prompt_tokens"] = prompt_tokens
     if isinstance(completion_tokens, int) and not isinstance(completion_tokens, bool):
@@ -1556,6 +1724,7 @@ def get_generation_stats(
                 )
             time.sleep(delay)
             waited += delay
+        attempt_started = time.monotonic()
         try:
             request = urllib.request.Request(
                 f"{base_url.rstrip('/')}/generation?{query}",
@@ -1570,8 +1739,14 @@ def get_generation_stats(
                     parse_float=Decimal,
                 )
         except urllib.error.HTTPError as exc:
+            # #789: close every error response body; code/headers stay
+            # valid on the closed HTTPError for the caller.
+            exc.close()
             if exc.code != 404:
                 raise
+            # Charge the request's own duration against wait_s (#222):
+            # a slow endpoint must not stretch the wait several-fold.
+            waited += max(0.0, time.monotonic() - attempt_started)
             last_404 = exc
             continue
         break
