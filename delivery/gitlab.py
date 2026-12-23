@@ -45,11 +45,12 @@ from engine.safe_repr import log_safe
 from .github import MAX_CONTENT_BYTES, _is_lfs_pointer, _read_bounded
 from .platform import PageBoundExceeded
 from .store import RESERVED_DELIVERY_PREFIXES, DeliveryConflict
-<<<<<<< HEAD
-from .webhook import MAX_BODY_BYTES, clean_header_value
-=======
-from .webhook import MAX_BODY_BYTES, allowed_installations, installation_authorized
->>>>>>> origin/main
+from .webhook import (
+    MAX_BODY_BYTES,
+    allowed_installations,
+    clean_header_value,
+    installation_authorized,
+)
 
 logger = logging.getLogger(__name__)
 
