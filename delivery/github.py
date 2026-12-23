@@ -6,7 +6,9 @@ import base64
 import copy
 import http.client
 import json
+import logging
 import re
+import stat
 import threading
 import time
 import urllib.error
@@ -16,6 +18,9 @@ from pathlib import Path
 from urllib.parse import quote, urlencode
 
 import jwt
+from cryptography.exceptions import UnsupportedAlgorithm
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
 from engine.gate import path_skipped
 from engine.git_path import unquote_git_path
@@ -63,6 +68,9 @@ MAX_CONTENT_BYTES = 65536
 # response. The token fetch uses the same cap (its body is a few
 # hundred bytes; the cap is a transport bound, not a size estimate).
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+# #1499: real RSA/EC private-key PEMs are ~1-3 KiB; cap the startup read
+# so an accidentally huge/wrong file is refused cleanly, never buffered.
+MAX_PRIVATE_KEY_BYTES = 64 * 1024
 
 
 def _read_bounded(
@@ -186,16 +194,57 @@ class GitHubApp:
             raise ValueError("timeout_s must be positive")
         # expanduser (#583): the README suggests saving the key under
         # ~/.config/... — a leading ~/ must resolve, not crash startup.
+        key_path = Path(private_key_path).expanduser()
+        # #1499: bounded read; real PEM keys are a few KiB, so cap the
+        # startup read at MAX_PRIVATE_KEY_BYTES (+1 to detect overflow)
+        # instead of buffering an arbitrarily large file for process life.
         try:
-            key = Path(private_key_path).expanduser().read_bytes()
+            with key_path.open("rb") as key_file:
+                key = key_file.read(MAX_PRIVATE_KEY_BYTES + 1)
         except OSError as exc:
             # #1500: a directory or unreadable key path is a config error;
             # map the OSError to the documented ValueError cleanly.
             raise ValueError(
                 f"GitHub App private key file could not be read: {exc}"
             ) from exc
+        if len(key) > MAX_PRIVATE_KEY_BYTES:
+            raise ValueError(
+                f"GitHub App private key file exceeds {MAX_PRIVATE_KEY_BYTES} byte cap"
+            )
         if not key:
             raise ValueError("GitHub App private key file is empty")
+        # #1503: a group/world-readable signing key is a credential leak
+        # on a shared box. Warn (never refuse: #416 — a 0600 host key is
+        # unreadable by the container uid and GitHub downloads land 0644).
+        try:
+            mode = stat.S_IMODE(key_path.stat().st_mode)
+        except OSError as exc:
+            logging.getLogger(__name__).warning(
+                "Could not stat GitHub App private key %s to verify "
+                "permissions (%s); ensure it is mode 0600",
+                key_path,
+                exc,
+            )
+        else:
+            if mode & 0o077:
+                logging.getLogger(__name__).warning(
+                    "GitHub App private key %s is group/world-accessible "
+                    "(mode %04o); chmod 600 it so other local users cannot "
+                    "read the signing credential",
+                    key_path,
+                    mode,
+                )
+        # #307: parse the key at construction so a garbage, truncated or
+        # public-key file fails fast with a named ValueError instead of
+        # crashing the first token mint with a PyJWT InvalidKeyError.
+        try:
+            parsed_key = load_pem_private_key(key, password=None)
+        except (ValueError, TypeError, UnsupportedAlgorithm) as exc:
+            raise ValueError(
+                "GitHub App private key is not a valid PEM private key"
+            ) from exc
+        if not isinstance(parsed_key, rsa.RSAPrivateKey):
+            raise ValueError("GitHub App private key must be an RSA private key")
         self.app_id = app_id
         self._private_key = key
         self._timeout_s = float(timeout_s)
@@ -322,12 +371,20 @@ class GitHubApp:
         )
         try:
             with self._opener.open(request, timeout=self._timeout_s) as response:
-                payload = json.loads(_read_bounded(response, timeout_s=self._timeout_s))
+                raw = _read_bounded(response, timeout_s=self._timeout_s)
         except urllib.error.HTTPError as exc:
             # #789: open() raises before any with-block; close the error
             # response body, keeping code/headers for the caller.
             exc.close()
             raise
+        try:
+            payload = json.loads(raw)
+        except (ValueError, RecursionError) as exc:
+            # #821: deeply nested JSON raises RecursionError, which
+            # escapes the worker's ValueError terminal/retry split.
+            raise ValueError(
+                "GitHub returned invalid JSON for installation token"
+            ) from exc
         token = payload.get("token") if isinstance(payload, dict) else None
         expires = payload.get("expires_at") if isinstance(payload, dict) else None
         if not isinstance(token, str) or not token:
@@ -508,6 +565,61 @@ class GitHubApp:
                     pairs.append(pair)
         return pairs
 
+    def _evict_token(self, installation_id: int, rejected: str) -> None:
+        """Drop a cached token only if it is still the rejected one (#308).
+
+        Comparing against `rejected` keeps a concurrent fresh mint from
+        being clobbered by the eviction of an older token. The recorded
+        fetch failure is cleared too so the retry actually mints rather
+        than replaying a failure stamped with the current generation.
+        """
+        with self._lock:
+            cached = self._tokens.get(installation_id)
+            if cached is not None and cached[0] == rejected:
+                self._tokens.pop(installation_id, None)
+                self._token_failures.pop(installation_id, None)
+                self._token_generations[installation_id] = (
+                    self._token_generations.get(installation_id, 0) + 1
+                )
+
+    def _send_authorized(
+        self,
+        request: urllib.request.Request,
+        installation_id: int,
+        token: str,
+    ) -> bytes:
+        """Open an authorized request; on a 401 evict the rejected cached
+        token and retry exactly once with a freshly minted one (#308).
+
+        A revoked or permission-changed token that is still time-valid
+        otherwise failed every call until natural expiry (~1h). 401 is
+        rejected before processing, so one retry is safe; a second 401
+        propagates to the caller.
+        """
+        try:
+            with self._opener.open(request, timeout=self._timeout_s) as response:
+                return _read_bounded(response, timeout_s=self._timeout_s)
+        except urllib.error.HTTPError as exc:
+            exc.close()  # #789
+            if exc.code != 401:
+                raise
+        self._evict_token(installation_id, token)
+        fresh = self.installation_token(installation_id)
+        headers = dict(request.header_items())
+        headers["Authorization"] = f"Bearer {fresh}"
+        retry = urllib.request.Request(
+            request.full_url,
+            data=request.data,
+            method=request.get_method(),
+            headers=headers,
+        )
+        try:
+            with self._opener.open(retry, timeout=self._timeout_s) as response:
+                return _read_bounded(response, timeout_s=self._timeout_s)
+        except urllib.error.HTTPError as exc:
+            exc.close()  # #789
+            raise
+
     def _api_json(
         self,
         method: str,
@@ -529,15 +641,13 @@ class GitHubApp:
                 **({"Content-Type": "application/json"} if body is not None else {}),
             },
         )
-        try:
-            with self._opener.open(request, timeout=self._timeout_s) as response:
-                raw = _read_bounded(response, timeout_s=self._timeout_s)
-        except urllib.error.HTTPError as exc:
-            exc.close()  # #789
-            raise
+        raw = self._send_authorized(request, installation_id, token)
         if not raw:
             return None
-        return json.loads(raw)
+        try:
+            return json.loads(raw)
+        except (ValueError, RecursionError) as exc:
+            raise ValueError("GitHub returned invalid JSON") from exc
 
     def _api_text(
         self,
@@ -562,12 +672,7 @@ class GitHubApp:
                 "X-GitHub-Api-Version": GITHUB_API_VERSION,
             },
         )
-        try:
-            with self._opener.open(request, timeout=self._timeout_s) as response:
-                raw = _read_bounded(response, timeout_s=self._timeout_s)
-        except urllib.error.HTTPError as exc:
-            exc.close()  # #789
-            raise
+        raw = self._send_authorized(request, installation_id, token)
         return raw.decode("utf-8")
 
     def _fetch_pull_diff(self, repo: str, number: int, installation_id: int) -> str:
@@ -1299,7 +1404,12 @@ class GitHubApp:
         return comment_id
 
     def list_review_comments(
-        self, repo: str, number: int, installation_id: int
+        self,
+        repo: str,
+        number: int,
+        installation_id: int,
+        *,
+        since: str | None = None,
     ) -> list[dict]:
         """List review (inline) comments, incl. reaction summaries.
 
@@ -1308,13 +1418,23 @@ class GitHubApp:
         31 after 30 full pages so exactly 3000 comments succeeds (#1966):
         only an EMPTY probe page confirms "exactly at the bound"; a
         partial probe page means >3000 comments and raises instead of
-        overshooting (#1806, #2039).
+        overshooting (#1806, #2039). ``since`` (#369) is forwarded to
+        GitHub's own ``since`` filter so feedback polling only fetches
+        comments updated since the stored review instead of the whole
+        history.
         """
         self._validate_pr_number(number)
+        if since is not None:
+            if not isinstance(since, str) or not since.strip():
+                raise ValueError("since must be a non-empty ISO-8601 timestamp")
+            since = since.strip()
         base = f"{self._repo_path(repo)}/pulls/{number}/comments"
 
         def fetch(page: int) -> list[dict]:
-            query = urlencode({"per_page": 100, "page": page})
+            params = {"per_page": 100, "page": page}
+            if since is not None:
+                params["since"] = since
+            query = urlencode(params)
             result = self._api_json("GET", f"{base}?{query}", installation_id)
             if not isinstance(result, list) or any(
                 not isinstance(c, dict) for c in result
@@ -1322,20 +1442,34 @@ class GitHubApp:
                 raise ValueError("GitHub returned invalid review comments")
             return result
 
+        def _normalize(c: dict) -> dict:
+            entry = {
+                **c,
+                # Normalize body to str (#805, the #700 list_reviews
+                # twin): the reaction-feedback poll keys on
+                # (path, line, body), so a raw non-string body (a list
+                # is unhashable) would crash it outside its guard.
+                "body": c.get("body") if isinstance(c.get("body"), str) else "",
+            }
+            # #457: GitHub returns line=null (with original_line set)
+            # for a comment whose diff line went outdated after a later
+            # push. Substitute original_line so the reaction-feedback
+            # poll's (path, line, body) key still matches stored findings.
+            line = c.get("line")
+            if not (isinstance(line, int) and not isinstance(line, bool) and line > 0):
+                original = c.get("original_line")
+                if (
+                    isinstance(original, int)
+                    and not isinstance(original, bool)
+                    and original > 0
+                ):
+                    entry["line"] = original
+            return entry
+
         comments = []
         for page in range(1, _MAX_PAGES + 1):
             result = fetch(page)
-            # Normalize body to str (#805, the #700 list_reviews
-            # twin): the reaction-feedback poll keys on
-            # (path, line, body), so a raw non-string body (a list
-            # is unhashable) would crash it outside its guard.
-            comments.extend(
-                {
-                    **c,
-                    "body": c.get("body") if isinstance(c.get("body"), str) else "",
-                }
-                for c in result
-            )
+            comments.extend(_normalize(c) for c in result)
             if len(result) < 100:
                 return comments
         # Exactly _MAX_PAGES full pages: only an EMPTY probe page
