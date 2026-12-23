@@ -144,6 +144,26 @@ def _env_float(name: str, default: float) -> float:
     raw = os.environ.get(name)
     if raw is None or not raw.strip():
         return default
+    if not (
+        is_strict_decimal(raw)
+        # inf/nan stay accepted here: Settings.__post_init__ refuses
+        # non-finite values with the field-named "must be finite" error.
+        or raw.strip().lower()
+        in (
+            "inf",
+            "+inf",
+            "-inf",
+            "infinity",
+            "+infinity",
+            "-infinity",
+            "nan",
+            "+nan",
+            "-nan",
+        )
+    ):
+        # #1274: strict ASCII decimal spelling only — float() accepts
+        # underscores, "+", padding and non-ASCII digits.
+        raise ValueError(f"{name} must be a number, got {raw!r}")
     try:
         return float(raw)
     except ValueError:
