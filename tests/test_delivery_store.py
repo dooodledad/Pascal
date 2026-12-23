@@ -9001,6 +9001,88 @@ def test_rearm_review_post_rejects_wrong_token_wrong_state_and_expired_lease_434
     )
 
 
+def test_rearm_review_post_rejects_wrong_token_state_and_expired_434(tmp_path):
+    """Regression #434: rearm_review_post must require the owning lease
+    token, a posting result, a processing job, and a live lease."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    store.save_review_result(job.job_id, "marker-1", {"comments": []})
+    claim = store.claim_next(worker_id="worker-a", now=100.0, lease_seconds=10.0)
+    assert claim is not None and claim.job_id == job.job_id
+    assert store.begin_review_post(job.job_id, "marker-1") is True
+    assert store.get_review_result(job.job_id)["state"] == "posting"
+
+    # Wrong lease token: refused, result stays posting.
+    assert (
+        store.rearm_review_post(
+            job.job_id, "marker-1", "WRONG-TOKEN", now=105.0, retry_after_s=5.0
+        )
+        is False
+    )
+    assert store.get_review_result(job.job_id)["state"] == "posting"
+
+    # Correct token but expired lease (lease_until == 110): refused.
+    assert (
+        store.rearm_review_post(
+            job.job_id, "marker-1", claim.lease_token, now=110.0, retry_after_s=5.0
+        )
+        is False
+    )
+    assert store.get_review_result(job.job_id)["state"] == "posting"
+
+    # Not in posting state: a ready result cannot be rearmed.
+    job2 = _enqueue(store, delivery_id="delivery-2", number=18)
+    store.save_review_result(job2.job_id, "marker-2", {"comments": []})
+    claim2 = store.claim_next(worker_id="worker-b", now=100.0, lease_seconds=10.0)
+    assert claim2 is not None and claim2.job_id == job2.job_id
+    assert (
+        store.rearm_review_post(
+            job2.job_id, "marker-2", claim2.lease_token, now=105.0, retry_after_s=5.0
+        )
+        is False
+    )
+
+    # Processing job required: move a posting job out of processing while
+    # keeping the owning token and a live lease; rearm must still refuse.
+    job3 = _enqueue(store, delivery_id="delivery-3", number=19)
+    store.save_review_result(job3.job_id, "marker-3", {"comments": []})
+    claim3 = store.claim_next(worker_id="worker-d", now=100.0, lease_seconds=10.0)
+    assert claim3 is not None and claim3.job_id == job3.job_id
+    assert store.begin_review_post(job3.job_id, "marker-3") is True
+    conn = sqlite3.connect(tmp_path / "delivery.sqlite3")
+    conn.execute(
+        "UPDATE review_jobs SET state = 'complete' WHERE job_id = ?", (job3.job_id,)
+    )
+    conn.commit()
+    conn.close()
+    assert (
+        store.rearm_review_post(
+            job3.job_id, "marker-3", claim3.lease_token, now=105.0, retry_after_s=5.0
+        )
+        is False
+    )
+    assert store.get_review_result(job3.job_id)["state"] == "posting"
+
+    # Control: owning token, posting state, live lease rearms and defers.
+    assert (
+        store.rearm_review_post(
+            job.job_id, "marker-1", claim.lease_token, now=105.0, retry_after_s=10.0
+        )
+        is True
+    )
+    assert store.get_review_result(job.job_id)["state"] == "ready"
+    # The lease moved from the original 110 to 115. Take job2 out of the
+    # running (job3 is already complete) so only this job can be claimed.
+    with sqlite3.connect(tmp_path / "delivery.sqlite3") as conn:
+        conn.execute(
+            "UPDATE review_jobs SET state = 'complete' WHERE job_id = ?",
+            (job2.job_id,),
+        )
+    assert store.claim_next(worker_id="worker-c", now=114.0, lease_seconds=10.0) is None
+    reclaimed = store.claim_next(worker_id="worker-c", now=115.0, lease_seconds=10.0)
+    assert reclaimed is not None and reclaimed.job_id == job.job_id
+
+
 def test_recent_jobs_surfaces_verify_skipped_1775(tmp_path):
     """Regression #1775: mirror of #1677 — the worker records
     verify_skipped, and recent_jobs must surface it to /api/history and
