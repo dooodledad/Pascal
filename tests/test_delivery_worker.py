@@ -6172,6 +6172,44 @@ def _seed_ready_result(store, *, comments, rejected):
     return job
 
 
+def test_worker_live_path_never_approves_reviewer_rejections_845(tmp_path, monkeypatch):
+    """Regression #845: reviewer anchor/gate discards surfaced on the pr
+    as rejected_findings must reach the stored result and suppress the
+    APPROVE the worker posts when comments and rejected_comments are
+    both empty."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    github = StatusGitHub()
+    settle = _fake_review(store)
+
+    def review(pr, settings, *, budget):
+        pr["rejected_findings"] = [
+            {"title": "bad line", "reason": "line_not_added"},
+            {"title": "noise", "reason": "below_confidence"},
+        ]
+        settle(pr, settings, budget=budget)
+        return []
+
+    monkeypatch.setattr("delivery.worker.review_pr", review)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "no_comments"
+    assert github.create_count == 0  # no APPROVE posted
+    stored = store.get_review_result(job.job_id)
+    assert stored["result"]["comments"] == []
+    assert stored["result"]["rejected_comments"] == [
+        {"title": "bad line", "reason": "line_not_added"},
+        {"title": "noise", "reason": "below_confidence"},
+    ]
+
+
 def test_worker_resume_never_approves_when_findings_were_rejected(
     tmp_path, monkeypatch
 ):

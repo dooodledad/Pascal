@@ -18,6 +18,7 @@ from .gate import (
     file_path_key,
     filter_added_line_comments,
     filter_expert_agreement,
+    gate_rejection_reason,
 )
 from .prompt import (
     EXPERT_SYSTEMS,
@@ -422,9 +423,20 @@ def _parse_versioned(kind: str, text: str, pr: dict, files_override=None) -> lis
 
 
 def _review_files_batch(
-    pr: dict, files: list[dict], settings: Settings, *, budget=None
+    pr: dict,
+    files: list[dict],
+    settings: Settings,
+    *,
+    budget=None,
+    rejected_out: list[dict[str, str]] | None = None,
 ) -> list[Comment]:
-    """Review a batch of files in a single call."""
+    """Review a batch of files in a single call.
+
+    ``rejected_out`` collects this batch's discards (#845) instead of
+    mutating ``pr["rejected_findings"]``: batches run concurrently, so the
+    caller owns the shared pr dict and merges each batch's own list in
+    batch order on the main thread.
+    """
     prompt_version = settings.prompt_version
     build, kind = _builder_parser(prompt_version)
     # #1393: if the payload builder drops every file (e.g. non-string
@@ -472,7 +484,7 @@ def _review_files_batch(
         )
         if c is not None
     ]
-    comments, _ = filter_added_line_comments(
+    comments, anchor_rejected = filter_added_line_comments(
         comments,
         [
             f
@@ -482,14 +494,19 @@ def _review_files_batch(
             and f.get("patch")
         ],
     )
-    comments = apply_gate(
+    gated = apply_gate(
         comments,
         settings.min_confidence,
         settings.allow_nits,
         settings.category_thresholds,
         max_comments=getattr(settings, "max_comments", None),
     )
-    return sorted(comments, key=lambda c: c.sort_key())
+    rejected = list(anchor_rejected) + _gate_rejections(comments, settings, gated)
+    if rejected_out is not None:
+        rejected_out.extend(rejected)
+    else:
+        _record_rejections(pr, rejected)
+    return sorted(gated, key=lambda c: c.sort_key())
 
 
 def _dedupe_comments(comments: list[Comment]) -> list[Comment]:
@@ -1152,6 +1169,67 @@ def _maybe_verify(comments, pr, settings, budget):
     return _apply_verification(comments, pr, settings, budget)
 
 
+def _record_rejections(pr: dict, rejected: list[dict[str, str]]) -> None:
+    """Append reviewer discards to ``pr["rejected_findings"]`` (#845).
+
+    The worker's no-APPROVE decision reads this list; without it the
+    reviewer's anchor/gate drops vanished and an all-discarded review
+    looked identical to a genuinely clean one.
+    """
+    if not rejected:
+        return
+    bucket = pr.setdefault("rejected_findings", [])
+    if isinstance(bucket, list):
+        bucket.extend(rejected)
+
+
+def _gate_rejections(
+    comments: list[Comment], settings: Settings, gated: list[Comment]
+) -> list[dict[str, str]]:
+    """Findings in ``comments`` that the gate kept out of ``gated``.
+
+    Includes those cut by ``max_comments``: verification may still drop
+    every survivor, and the result must not look clean then. Duplicates of
+    a kept finding are not rejections (dedupe drops them, and they have no
+    distinct identity to report).
+
+    The set is computed once — ``comments`` minus ``gated`` — and each
+    dropped comment is classified exactly once: ``over_max_comments`` when
+    it survives the uncapped gate, otherwise ``gate_rejection_reason``.
+    Building a cap list and a reason list from two different predicates
+    recorded a finding twice with conflicting reasons.
+    """
+    uncapped = apply_gate(
+        comments,
+        settings.min_confidence,
+        settings.allow_nits,
+        settings.category_thresholds,
+    )
+    kept = {id(c) for c in gated}
+    reported = {id(c) for c in uncapped if id(c) in kept}
+    rejected = []
+    for c in uncapped:
+        if id(c) in kept:
+            continue
+        reported.add(id(c))
+        rejected.append({"title": c.title, "reason": "over_max_comments"})
+    for c in comments:
+        if id(c) in reported:
+            continue
+        # ``gate_rejection_reason`` mirrors the gate on the updated
+        # thresholds (#338), so a comment it flags really was dropped.
+        reason = gate_rejection_reason(
+            c,
+            settings.min_confidence,
+            settings.allow_nits,
+            settings.category_thresholds,
+        )
+        if reason is not None:
+            reported.add(id(c))
+            rejected.append({"title": c.title, "reason": reason})
+    return rejected
+
+
 def review_pr(pr: dict, settings: Settings, *, budget=None) -> list[Comment]:
     """pr: one record from data/prs.jsonl (title, body, files)."""
     pass_mode = getattr(settings, "pass_mode", "single")
@@ -1199,17 +1277,20 @@ def review_pr(pr: dict, settings: Settings, *, budget=None) -> list[Comment]:
         )
     raw_findings = _parse_versioned(kind, text, pr)
     comments = [c for c in (to_comment(d) for d in raw_findings) if c is not None]
-    comments, _ = filter_added_line_comments(comments, pr.get("files") or [])
-    comments = sorted(
-        apply_gate(
-            comments,
-            settings.min_confidence,
-            settings.allow_nits,
-            settings.category_thresholds,
-            max_comments=getattr(settings, "max_comments", None),
-        ),
-        key=lambda c: c.sort_key(),
+    comments, anchor_rejected = filter_added_line_comments(
+        comments, pr.get("files") or []
     )
+    gated = apply_gate(
+        comments,
+        settings.min_confidence,
+        settings.allow_nits,
+        settings.category_thresholds,
+        max_comments=getattr(settings, "max_comments", None),
+    )
+    _record_rejections(
+        pr, list(anchor_rejected) + _gate_rejections(comments, settings, gated)
+    )
+    comments = sorted(gated, key=lambda c: c.sort_key())
     return _maybe_verify(comments, pr, settings, budget)
 
 
@@ -1329,18 +1410,19 @@ def review_pr_experts(pr: dict, settings: Settings, *, budget=None) -> list[Comm
             raise failures[0]
         raise RuntimeError("experts mode needs at least 2 specialist passes")
 
-    comments, _ = filter_added_line_comments(union, files)
-    comments = filter_expert_agreement(comments, min_experts=2)
-    comments = sorted(
-        apply_gate(
-            comments,
-            settings.min_confidence,
-            settings.allow_nits,
-            settings.category_thresholds,
-            max_comments=getattr(settings, "max_comments", None),
-        ),
-        key=lambda c: c.sort_key(),
+    comments, anchor_rejected = filter_added_line_comments(union, files)
+    agreed = filter_expert_agreement(comments, min_experts=2)
+    gated = apply_gate(
+        agreed,
+        settings.min_confidence,
+        settings.allow_nits,
+        settings.category_thresholds,
+        max_comments=getattr(settings, "max_comments", None),
     )
+    _record_rejections(
+        pr, list(anchor_rejected) + _gate_rejections(agreed, settings, gated)
+    )
+    comments = sorted(gated, key=lambda c: c.sort_key())
     return _maybe_verify(comments, pr, settings, verify_budget)
 
 
@@ -1406,9 +1488,10 @@ def review_pr_per_file(pr: dict, settings: Settings, *, budget=None) -> list[Com
         scratch = {
             key: value for key, value in pr.items() if key not in _WALKTHROUGH_KEYS
         }
+        scratch["rejected_findings"] = []
         try:
             comments = _review_files_batch(
-                scratch, batch, settings, budget=batch_budget
+                scratch, batch, settings, budget=batch_budget, rejected_out=None
             )
             return (comments, scratch), None
         except SpendAttemptUnsettled:
@@ -1428,6 +1511,7 @@ def review_pr_per_file(pr: dict, settings: Settings, *, budget=None) -> list[Com
             continue
         batch_comments, scratch = outcome
         all_comments.extend(batch_comments)
+        _record_rejections(pr, scratch["rejected_findings"])
         summary = scratch.get("summary")
         if isinstance(summary, str) and summary.strip():
             summaries.append(summary.strip())

@@ -874,6 +874,25 @@ def _marker_safe(text: str) -> str:
     return text.replace("<!-- pascal:", "<! -- pascal:")
 
 
+def _normalize_rejected_findings(value: object) -> list[dict[str, str]]:
+    """Shape-check reviewer discards for the stored rejected list (#845)."""
+    if not isinstance(value, list):
+        return []
+    out: list[dict[str, str]] = []
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        title = item.get("title")
+        reason = item.get("reason")
+        out.append(
+            {
+                "title": title if isinstance(title, str) else "",
+                "reason": reason if isinstance(reason, str) else "rejected",
+            }
+        )
+    return out
+
+
 # ATX (`#`) headings.
 _MD_HEADING_RE = re.compile(r"(?m)(^|(?<=\r))([ \t]{0,3})#")
 # The `===`/`---` underline that turns the line above it into a setext
@@ -4005,6 +4024,10 @@ class DeliveryWorker:
             else ""
         )
         inline, rejected = build_inline_comments(findings, files)
+        # #845: reviewer anchor/gate discards must reach the stored
+        # result so the no-APPROVE decision sees unpostable findings.
+        added = _normalize_rejected_findings(pr.get("rejected_findings"))
+        rejected = rejected + [r for r in added if (r.get("title") or "").strip()]
         addressed = self._addressed_findings(
             claim, inline, prior_snapshot, update_files
         )

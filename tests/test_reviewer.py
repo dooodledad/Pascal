@@ -864,6 +864,54 @@ def test_parse_review_v15_walkthrough_extras_validated():
     assert extras == {}
 
 
+def test_review_pr_surfaces_anchor_rejection_845(monkeypatch):
+    """Regression #845: an anchored-line discard inside the reviewer was
+    invisible to the worker, which then posted APPROVE."""
+    monkeypatch.setattr(reviewer, "chat", lambda *a, **k: _finding(99, "bad line"))
+    pr = _pr()
+    assert reviewer.review_pr(pr, _settings()) == []
+    assert pr["rejected_findings"] == [
+        {"title": "bad line", "reason": "line_not_added"}
+    ]
+
+
+def test_review_pr_surfaces_gate_rejection_845(monkeypatch):
+    """Regression #845: a low-confidence gate drop was likewise invisible."""
+    monkeypatch.setattr(
+        reviewer, "chat", lambda *a, **k: _finding(10, "low confidence", 0.1)
+    )
+    pr = _pr()
+    assert reviewer.review_pr(pr, _settings()) == []
+    assert pr["rejected_findings"] == [
+        {"title": "low confidence", "reason": "below_confidence"}
+    ]
+
+
+def test_review_pr_clean_output_records_no_rejections_845(monkeypatch):
+    """#845 control: a genuinely clean [] review leaves no rejections."""
+    monkeypatch.setattr(reviewer, "chat", lambda *a, **k: "[]")
+    pr = _pr()
+    assert reviewer.review_pr(pr, _settings()) == []
+    assert not pr.get("rejected_findings")
+
+
+def test_per_file_surfaces_anchor_rejection_845(monkeypatch):
+    """Regression #845: per-file batches must surface their discards too."""
+    monkeypatch.setattr(
+        reviewer,
+        "chat",
+        lambda *a, **k: f'{{"summary": "s", "findings": {_finding(99, "bad line")}}}',
+    )
+    pr = _pr()
+    assert (
+        reviewer.review_pr(pr, _settings(pass_mode="per_file", prompt_version="v15"))
+        == []
+    )
+    assert pr["rejected_findings"] == [
+        {"title": "bad line", "reason": "line_not_added"}
+    ]
+
+
 def test_review_pr_v15_threads_summary_and_findings(monkeypatch):
     payload = (
         '{"summary": "Adds refund flow.", "findings": [{"path": "a.py", "line": 10, '
@@ -3525,6 +3573,21 @@ def test_to_comment_drops_blank_finding_with_whitespace_suggestion_2629():
     )
     assert kept is not None
     assert kept.suggestion == "    return x"
+
+
+def test_findings_cut_by_max_comments_are_recorded_845(monkeypatch):
+    """Verification may drop every kept finding; the cut ones must still
+    show that this review was not clean."""
+    kept, cut = _finding(1, "kept"), _finding(9, "cut", confidence=0.8)
+    text = f"[{kept[1:-1]}, {cut[1:-1]}]"
+    monkeypatch.setattr(reviewer, "chat", lambda *a, **k: text)
+    pr = _pr()
+    pr["files"] = [{"filename": "a.py", "patch": "@@ -0,0 +1,9 @@\n" + "+x\n" * 9}]
+    pr["files"][0]["patch"] = pr["files"][0]["patch"].rstrip("\n")
+    monkeypatch.setattr(reviewer, "_maybe_verify", lambda comments, *a: comments)
+    found = reviewer.review_pr(pr, _settings(max_comments=1, prompt_version="v6"))
+    assert len(found) == 1
+    assert [r["reason"] for r in pr["rejected_findings"]] == ["over_max_comments"]
 
 
 def test_map_parallel_failure_cancels_passes_that_have_not_started_1309():
