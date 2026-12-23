@@ -51,6 +51,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
@@ -218,6 +219,17 @@ def _status_of(status: int, body) -> str | None:
 
 def _claim_path(key: str) -> Path:
     return batch_dir() / f"{key}.json"
+
+
+def _batch_path(batch_id: object) -> str:
+    """URL path for one batch, with the id quoted as a single segment (#282).
+
+    A corrupt or planted claim's ``../../generation?id=...`` must not escape
+    ``/batches/``. Dots are encoded too, so that nothing on the way can
+    collapse a ``..`` segment.
+    """
+    segment = urllib.parse.quote(str(batch_id), safe="")
+    return "/batches/" + segment.replace(".", "%2E")
 
 
 # A claimant creates its file and writes it straight after, so a file that
@@ -852,7 +864,7 @@ def call(
     deadline = time.monotonic() + wait_s
     while True:
         try:
-            status, body = _http("GET", base_url, api_key, f"/batches/{batch_id}")
+            status, body = _http("GET", base_url, api_key, _batch_path(batch_id))
         except _BodyTooLarge as e:
             # #1497: retrying the same oversize body cannot shrink it —
             # fail this route rather than re-downloading for the whole
@@ -1034,7 +1046,7 @@ def reconcile(base_url: str, api_key: str) -> list[str]:
             # produce an answer; skip the poll forever.
             continue
         try:
-            status, body = _http("GET", base_url, api_key, f"/batches/{batch_id}")
+            status, body = _http("GET", base_url, api_key, _batch_path(batch_id))
         except Exception as e:  # noqa: BLE001 — next pass retries
             logger.warning(
                 "batch reconcile poll failed for %s (%s)", batch_id, log_safe(e)
