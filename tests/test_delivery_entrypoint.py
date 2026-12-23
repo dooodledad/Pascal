@@ -820,6 +820,73 @@ def test_entrypoint_midrun_child_sigterm_is_failure_not_graceful(tmp_path):
 
 
 @pytest.mark.parametrize(
+    ("worker_body", "expected_rc"),
+    [
+        ("sleep 2; kill -TERM $$", 143),
+        ("sleep 2; exit 3", 3),
+    ],
+)
+def test_entrypoint_worker_exit_after_health_propagates_439(
+    tmp_path, worker_body, expected_rc
+):
+    """Regression #439: after the worker is spawned post-health, its exit
+    code must propagate (and its sibling be reaped). The old stale issue
+    text described a 143/130->0 mapping, but #999 removed that mapping:
+    a child signalled mid-run is a failure, never a clean exit 0."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    fake_curl = bindir / "curl"
+    fake_curl.write_text("#!/bin/sh\nexit 0\n")
+    fake_curl.chmod(0o755)
+    pidfile = tmp_path / "server.pid"
+    fake_python = bindir / "python"
+    fake_python.write_text(
+        "#!/bin/sh\n"
+        'case "$2" in\n'
+        f"  delivery.server) echo $$ > {pidfile}; "
+        "trap '' TERM; while :; do sleep 1; done ;;\n"
+        f"  delivery.worker) {worker_body} ;;\n"
+        "esac\n"
+    )
+    fake_python.chmod(0o755)
+    env = dict(os.environ)
+    env["PYTHON"] = str(fake_python)
+    env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
+    env["GITHUB_WEBHOOK_PORT"] = str(_free_port())
+    env["TERM_GRACE_S"] = "1"
+
+    proc = subprocess.Popen(
+        ["sh", str(ENTRYPOINT)],
+        cwd=REPO_ROOT,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        try:
+            rc = proc.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            raise AssertionError("entrypoint hung after worker exited") from None
+        assert rc == expected_rc, f"expected {expected_rc}, got {rc}"
+        err = proc.stderr.read()
+        assert f"delivery worker exited mid-run (exit {expected_rc})" in err, (
+            f"missing worker exit diagnostic: {err!r}"
+        )
+        assert pidfile.exists(), "server never recorded its pid"
+        assert _wait_until(
+            lambda: not _pid_alive(int(pidfile.read_text().strip())), timeout_s=5
+        ), "server sibling orphaned after worker exited"
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        proc.wait(timeout=5)
+
+
+@pytest.mark.parametrize(
     ("role", "var"),
     [("delivery.server", "SERVER_PID"), ("delivery.worker", "WORKER_PID")],
 )
