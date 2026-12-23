@@ -69,6 +69,7 @@ def _install_fake_openai(monkeypatch, store):
             store["closed"] = store.get("closed", 0) + 1
 
     fake_openai.OpenAI = _FakeClient
+    fake_openai.DefaultHttpxClient = lambda **kwargs: object()
     monkeypatch.setitem(sys.modules, "openai", fake_openai)
 
 
@@ -170,6 +171,22 @@ def test_timeout_env_override(tmp_path, monkeypatch):
     assert Settings.from_env().timeout_s == 1200.0
 
 
+class _TransientProviderError(RuntimeError):
+    """Fake transient provider failure (upstream 5xx)."""
+
+    status_code = 503
+
+
+class _PermanentProviderError(RuntimeError):
+    """Fake permanent provider refusal (bad request)."""
+
+    default_status_code = 400
+
+    def __init__(self, message, status_code=400):
+        super().__init__(message)
+        self.status_code = status_code
+
+
 class _FailingCompletions:
     """Raises for the first `fail_n` create() calls, then succeeds."""
 
@@ -180,7 +197,7 @@ class _FailingCompletions:
     def create(self, **kwargs):
         self.store["n"] = self.store.get("n", 0) + 1
         if self.store["n"] <= self.fail_n:
-            raise RuntimeError(f"boom {self.store['n']}")
+            raise _TransientProviderError(f"boom {self.store['n']}")
         return types.SimpleNamespace(
             choices=[types.SimpleNamespace(message=types.SimpleNamespace(content="[]"))]
         )
@@ -199,6 +216,7 @@ def _install_failing_openai(monkeypatch, store, fail_n):
             store["closed"] = store.get("closed", 0) + 1
 
     fake_openai.OpenAI = _FakeClient
+    fake_openai.DefaultHttpxClient = lambda **kwargs: object()
     monkeypatch.setitem(sys.modules, "openai", fake_openai)
 
 
@@ -213,6 +231,7 @@ def test_legacy_retry_honors_retry_after_718(tmp_path, monkeypatch):
 
     class RateLimited(RuntimeError):
         def __init__(self):
+            self.status_code = 429
             self.response = types.SimpleNamespace(headers={"Retry-After": "60"})
 
     calls = {"n": 0}
@@ -238,6 +257,7 @@ def test_legacy_retry_honors_retry_after_718(tmp_path, monkeypatch):
             pass
 
     fake_openai.OpenAI = FakeClient
+    fake_openai.DefaultHttpxClient = lambda **kwargs: object()
     monkeypatch.setitem(sys.modules, "openai", fake_openai)
     out = client_mod.chat([{"role": "user", "content": "hi"}], _settings(), "v1")
     assert out == "[]"
@@ -376,6 +396,101 @@ def test_all_routes_failing_raises(tmp_path, monkeypatch):
             [{"role": "user", "content": "hi"}], _settings(routes=routes), "v1"
         )
     assert calls["n"] == 12  # both routes fully retried
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 422])
+def test_legacy_permanent_provider_error_not_retried_176(monkeypatch, status):
+    """Regression #176: a permanent provider refusal (e.g. 400 bad request)
+    must fail the route immediately — one send per route, no MAX_ATTEMPTS
+    retry storm or backoff sleeps. Only 408/429/5xx/timeout are transient."""
+    monkeypatch.setattr(client_mod.time, "sleep", lambda *a, **k: None)
+    monkeypatch.setattr(client_mod, "MAX_ATTEMPTS", 3)
+    calls = {"n": 0}
+
+    class _Completions:
+        def create(self, **kw):
+            calls["n"] += 1
+            raise _PermanentProviderError("bad request", status_code=status)
+
+    class _FakeClient:
+        def __init__(self, **kw):
+            self.chat = types.SimpleNamespace(completions=_Completions())
+
+        def close(self):
+            pass
+
+    fake_openai = types.ModuleType("openai")
+    fake_openai.OpenAI = _FakeClient
+    fake_openai.DefaultHttpxClient = lambda **kwargs: object()
+    monkeypatch.setitem(sys.modules, "openai", fake_openai)
+    routes = (
+        Route(
+            provider="t", base_url="https://a.invalid/v1", api_key="k", models=("m",)
+        ),
+        Route(
+            provider="t", base_url="https://b.invalid/v1", api_key="k", models=("m",)
+        ),
+    )
+    with pytest.raises(_PermanentProviderError, match="bad request"):
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], _settings(routes=routes), "v1"
+        )
+    assert calls["n"] == 2  # one send per route, never retried
+
+
+@pytest.mark.parametrize("status", [408, 429, 500, 502, 503])
+def test_legacy_transient_provider_error_is_retried_176(monkeypatch, status):
+    """Guard: transient statuses and timeouts keep the existing per-route
+    retry budget (#176)."""
+    monkeypatch.setattr(client_mod.time, "sleep", lambda *a, **k: None)
+    monkeypatch.setattr(client_mod, "MAX_ATTEMPTS", 3)
+    calls = {"n": 0}
+
+    class _Completions:
+        def create(self, **kw):
+            calls["n"] += 1
+            raise _PermanentProviderError("try later", status_code=status)
+
+    class _FakeClient:
+        def __init__(self, **kw):
+            self.chat = types.SimpleNamespace(completions=_Completions())
+
+        def close(self):
+            pass
+
+    fake_openai = types.ModuleType("openai")
+    fake_openai.OpenAI = _FakeClient
+    fake_openai.DefaultHttpxClient = lambda **kwargs: object()
+    monkeypatch.setitem(sys.modules, "openai", fake_openai)
+    with pytest.raises(_PermanentProviderError, match="try later"):
+        client_mod.chat([{"role": "user", "content": "hi"}], _settings(), "v1")
+    assert calls["n"] == 3
+
+
+def test_legacy_timeout_error_is_retried_176(monkeypatch):
+    monkeypatch.setattr(client_mod.time, "sleep", lambda *a, **k: None)
+    monkeypatch.setattr(client_mod, "MAX_ATTEMPTS", 3)
+    calls = {"n": 0}
+
+    class _Completions:
+        def create(self, **kw):
+            calls["n"] += 1
+            raise TimeoutError("slow provider")
+
+    class _FakeClient:
+        def __init__(self, **kw):
+            self.chat = types.SimpleNamespace(completions=_Completions())
+
+        def close(self):
+            pass
+
+    fake_openai = types.ModuleType("openai")
+    fake_openai.OpenAI = _FakeClient
+    fake_openai.DefaultHttpxClient = lambda **kwargs: object()
+    monkeypatch.setitem(sys.modules, "openai", fake_openai)
+    with pytest.raises(TimeoutError):
+        client_mod.chat([{"role": "user", "content": "hi"}], _settings(), "v1")
+    assert calls["n"] == 3
 
 
 def test_cached_route_skips_api_without_falling_through(tmp_path, monkeypatch):
@@ -808,6 +923,39 @@ def test_group_on_non_openrouter_never_ranks(tmp_path, monkeypatch):
     assert seen["model"] == "first-model"
 
 
+def test_legacy_empty_choices_response_is_not_retried_332(monkeypatch):
+    """Regression #332: a 200 response with choices=[] raised IndexError
+    inside the legacy retry loop, which caught every Exception and burned
+    MAX_ATTEMPTS billed calls before surfacing the raw IndexError. A
+    malformed-success shape is deterministic: fail the route once with a
+    typed _MalformedResponse."""
+    fake_openai = types.ModuleType("openai")
+    calls = {"n": 0}
+
+    class _Completions:
+        def create(self, **kw):
+            calls["n"] += 1
+            return types.SimpleNamespace(choices=[])
+
+    class _FakeClient:
+        def __init__(self, **kw):
+            self.chat = types.SimpleNamespace(completions=_Completions())
+
+        def close(self):
+            pass
+
+    fake_openai.OpenAI = _FakeClient
+    fake_openai.DefaultHttpxClient = lambda **kwargs: object()
+    monkeypatch.setitem(sys.modules, "openai", fake_openai)
+    monkeypatch.setattr(client_mod.time, "sleep", lambda *a, **k: None)
+    monkeypatch.setattr(client_mod, "MAX_ATTEMPTS", 4)
+    with pytest.raises(RuntimeError, match="malformed completion") as excinfo:
+        client_mod.chat([{"role": "user", "content": "hi"}], _settings(), "v1")
+    assert isinstance(excinfo.value, client_mod._MalformedResponse)
+    assert not isinstance(excinfo.value, IndexError)
+    assert calls["n"] == 1
+
+
 def test_single_model_openrouter_over_cap_raises(tmp_path, monkeypatch):
     """The cap also gates the plain single-model pin path (call time, after
     the cache check)."""
@@ -827,6 +975,41 @@ def test_single_model_openrouter_over_cap_raises(tmp_path, monkeypatch):
             "v1",
         )
     assert calls["n"] == 0
+
+
+def test_write_pin_does_not_reresolve_after_billed_rpc_1371(tmp_path, monkeypatch):
+    """Regression #1371: an unpinned ("") send pin was treated as
+    unresolved after the billed RPC, re-calling _pin_slug; a catalog
+    OverBudgetError there discarded the paid answer, and a flipped pin
+    filed the answer under a pin never sent."""
+    monkeypatch.chdir(tmp_path)
+    calls = {"rpc": 0, "pins": 0}
+    monkeypatch.setattr(
+        client_mod.providers, "select_target", lambda *a, **kw: ("m", "P", 0.000001)
+    )
+
+    def pin_stub(*a, **kw):
+        calls["pins"] += 1
+        if calls["rpc"]:
+            raise client_mod.providers.OverBudgetError("cheapest now over cap")
+        return ""
+
+    monkeypatch.setattr(client_mod.providers, "provider_pin", pin_stub)
+
+    def fake_call_route(*a, **kw):
+        calls["rpc"] += 1
+        return "ANSWER"
+
+    monkeypatch.setattr(client_mod, "_call_route", fake_call_route)
+
+    out = client_mod.chat(
+        [{"role": "user", "content": "hi"}], _settings(routes=_or_route()), "v1"
+    )
+    assert out == "ANSWER"
+    assert calls["rpc"] == 1
+    # No _pin_slug re-resolution after the RPC (before it: at most the
+    # sweep members and the strict send resolve).
+    assert calls["pins"] <= 2
 
 
 def _seed_cache(tmp_path, model, prompt_version, reasoning, messages, content):
@@ -903,6 +1086,56 @@ def test_group_serves_any_members_cached_answer_on_price_flip(tmp_path, monkeypa
     assert seen.get("n", 0) == 0  # $0 reuse — no billed call
 
 
+def test_legacy_allowlist_disallowed_only_catalog_refuses_sync_and_batch_1399(
+    tmp_path, monkeypatch
+):
+    """Regression #1399: with allowed_providers=("Good",) and a readable
+    catalog containing only Bad, the legacy sync and batch paths sent
+    unpinned (no provider pin). Both must refuse with zero SDK calls /
+    zero batch POSTs."""
+    monkeypatch.chdir(tmp_path)
+    calls = {"n": 0}
+    _install_fake_openai(monkeypatch, calls)
+    providers = client_mod.providers
+    endpoints = [
+        {
+            "provider_name": "Bad",
+            "status": 0,
+            "pricing": {"prompt": "0.0000001", "completion": "0.0000001"},
+        }
+    ]
+    monkeypatch.setattr(providers, "fetch_endpoints", lambda *a: endpoints)
+    providers._catalog_cache.clear()
+
+    def settings_for(model):
+        route = Route(
+            provider="openrouter",
+            base_url="https://openrouter.ai/api/v1",
+            api_key="k",
+            models=(model,),
+            allowed_providers=("Good",),
+        )
+        return _settings(routes=(route,))
+
+    messages = [{"role": "user", "content": "hi"}]
+    with pytest.raises(providers.UnpriceableRoute):
+        client_mod.chat(messages, settings_for("m/x"), "v1")
+    assert calls["n"] == 0
+
+    import engine.batch as batch_mod
+
+    batch_calls = []
+
+    def fake_batch_call(**kwargs):
+        batch_calls.append(kwargs)
+        return "[]"
+
+    monkeypatch.setattr(batch_mod, "call", fake_batch_call)
+    with pytest.raises(providers.UnpriceableRoute):
+        client_mod.chat(messages, settings_for("m/x:batch"), "v1")
+    assert batch_calls == []
+
+
 def test_group_cached_member_beats_over_cap_winner(tmp_path, monkeypatch):
     """Round-1 finding 1 (leg b): an over-cap winner must never strand a
     free cached answer behind it — the cached member serves and the route
@@ -960,6 +1193,58 @@ def test_group_survives_raising_catalog_unpinned(tmp_path, monkeypatch):
 
 
 # ── batch winners (engine/batch.py) ───────────────────────────────────
+
+
+def test_single_model_over_cap_flip_serves_cached_answer_1400(tmp_path, monkeypatch):
+    """Regression #1400: on a single-model route, an over-cap price flip
+    made _pin_slug raise during the sweep, erasing the pin to "" so a
+    paid cached answer filed under the priced slug was missed and chat()
+    refused. The cap gates the RPC, not the cache: the cached answer
+    must serve with zero SDK calls; uncached still refuses."""
+    monkeypatch.chdir(tmp_path)
+    seen = {}
+    _install_fake_openai(monkeypatch, seen)
+    providers = client_mod.providers
+    endpoints = [
+        {
+            "provider_name": "Foo",
+            "status": 0,
+            "pricing": {"prompt": "0.000001", "completion": "0.000001"},
+        }
+    ]  # $1.00/Mtok > cap $0.30/Mtok
+    monkeypatch.setattr(providers, "fetch_endpoints", lambda *a: endpoints)
+    providers._catalog_cache.clear()
+    route = Route(
+        provider="openrouter",
+        base_url="https://openrouter.ai/api/v1",
+        api_key="k",
+        models=("m/x",),
+    )
+    msgs = [{"role": "user", "content": "hi"}]
+    key = cache.cache_key(
+        "m/x",
+        "v1",
+        None,
+        msgs,
+        route=client_mod._route_cache_identity(route, "m/x", None),
+        pin="Foo",
+    )
+    d = tmp_path / "data" / "cache"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"{key}.json").write_text(
+        json.dumps({"content": "cached-from-foo"}), encoding="utf-8"
+    )
+    settings = _settings(routes=(route,), max_rate=0.3)
+    out = client_mod.chat(msgs, settings, "v1")
+    assert out == "cached-from-foo"
+    assert seen.get("n", 0) == 0
+
+    # Control: with no cached entry, the over-cap single-model route still
+    # refuses without any SDK send.
+    msgs2 = [{"role": "user", "content": "other"}]
+    with pytest.raises(providers.OverBudgetError):
+        client_mod.chat(msgs2, settings, "v1")
+    assert seen.get("n", 0) == 0
 
 
 def test_batch_winner_goes_through_the_batch_api(tmp_path, monkeypatch):
@@ -1213,6 +1498,7 @@ def test_legacy_chat_refuses_length_truncated_and_never_caches_it(
             pass
 
     fake_openai.OpenAI = _FakeClient
+    fake_openai.DefaultHttpxClient = lambda **kwargs: object()
     monkeypatch.setitem(sys.modules, "openai", fake_openai)
     monkeypatch.setattr(client_mod.time, "sleep", lambda *a, **k: None)
     monkeypatch.setattr(client_mod, "MAX_ATTEMPTS", 2)
@@ -1254,6 +1540,7 @@ def test_legacy_chat_refuses_content_filter_and_never_caches_it_1588(
             pass
 
     fake_openai.OpenAI = _FakeClient
+    fake_openai.DefaultHttpxClient = lambda **kwargs: object()
     monkeypatch.setitem(sys.modules, "openai", fake_openai)
     monkeypatch.setattr(client_mod.time, "sleep", lambda *a, **k: None)
     monkeypatch.setattr(client_mod, "MAX_ATTEMPTS", 2)
@@ -1291,6 +1578,7 @@ def test_legacy_truncation_falls_through_each_route_once_1542(monkeypatch):
             pass
 
     fake_openai.OpenAI = _FakeClient
+    fake_openai.DefaultHttpxClient = lambda **kwargs: object()
     monkeypatch.setitem(sys.modules, "openai", fake_openai)
     monkeypatch.setattr(client_mod.time, "sleep", lambda *a, **k: None)
     monkeypatch.setattr(client_mod, "MAX_ATTEMPTS", 3)
@@ -1336,6 +1624,7 @@ def test_legacy_empty_completion_refusal_is_not_retried_2417(monkeypatch):
             pass
 
     fake_openai.OpenAI = _FakeClient
+    fake_openai.DefaultHttpxClient = lambda **kwargs: object()
     monkeypatch.setitem(sys.modules, "openai", fake_openai)
     monkeypatch.setattr(client_mod.time, "sleep", lambda *a, **k: None)
     monkeypatch.setattr(client_mod, "MAX_ATTEMPTS", 3)
@@ -1385,6 +1674,7 @@ def test_legacy_chat_refuses_empty_completion_and_never_caches_it_1539(
             pass
 
     fake_openai.OpenAI = _FakeClient
+    fake_openai.DefaultHttpxClient = lambda **kwargs: object()
     monkeypatch.setitem(sys.modules, "openai", fake_openai)
     monkeypatch.setattr(client_mod.time, "sleep", lambda *a, **k: None)
     msgs = [{"role": "user", "content": "hi"}]
@@ -1706,6 +1996,7 @@ def test_legacy_malformed_json_response_is_not_retried_1496(monkeypatch):
             pass
 
     fake_openai.OpenAI = _FakeClient
+    fake_openai.DefaultHttpxClient = lambda **kwargs: object()
     monkeypatch.setitem(sys.modules, "openai", fake_openai)
     monkeypatch.setattr(client_mod.time, "sleep", lambda *a, **k: None)
     monkeypatch.setattr(client_mod, "MAX_ATTEMPTS", 4)
@@ -1714,6 +2005,38 @@ def test_legacy_malformed_json_response_is_not_retried_1496(monkeypatch):
     assert isinstance(excinfo.value, client_mod._MalformedResponse)
     assert isinstance(excinfo.value, client_mod._DeterministicRefusal)
     assert calls["n"] == 1
+
+
+def test_legacy_openai_client_disables_redirects_483(tmp_path, monkeypatch):
+    """Regression #483: the legacy (non-budgeted) OpenAI client followed
+    redirects, forwarding the full prompt body to the redirect target.
+    It must pass a DefaultHttpxClient(follow_redirects=False), matching
+    the budgeted path."""
+    monkeypatch.chdir(tmp_path)
+    fake_openai = types.ModuleType("openai")
+    seen = {}
+    sentinel = object()
+
+    def make_http_client(**kwargs):
+        seen["http_client_kwargs"] = kwargs
+        return sentinel
+
+    class _Client:
+        def __init__(self, **kwargs):
+            seen["openai_kwargs"] = kwargs
+            self.chat = types.SimpleNamespace(completions=_FakeCompletions(seen))
+
+        def close(self):
+            pass
+
+    fake_openai.OpenAI = _Client
+    fake_openai.DefaultHttpxClient = make_http_client
+    monkeypatch.setitem(sys.modules, "openai", fake_openai)
+
+    msgs = [{"role": "user", "content": "hi"}]
+    assert client_mod.chat(msgs, _settings(), "v1") == "[]"
+    assert seen["http_client_kwargs"] == {"follow_redirects": False}
+    assert seen["openai_kwargs"]["http_client"] is sentinel
 
 
 def test_legacy_content_parts_are_normalized_and_cached_279(tmp_path, monkeypatch):
@@ -1745,6 +2068,7 @@ def test_legacy_content_parts_are_normalized_and_cached_279(tmp_path, monkeypatc
             pass
 
     fake_openai.OpenAI = _FakeClient
+    fake_openai.DefaultHttpxClient = lambda **kwargs: object()
     monkeypatch.setitem(sys.modules, "openai", fake_openai)
     msgs = [{"role": "user", "content": "hi"}]
     assert client_mod.chat(msgs, _settings(), "v1") == "[]"
@@ -1791,6 +2115,7 @@ def test_legacy_non_text_content_is_deterministic_provider_error_279(
             pass
 
     fake_openai.OpenAI = _FakeClient
+    fake_openai.DefaultHttpxClient = lambda **kwargs: object()
     monkeypatch.setitem(sys.modules, "openai", fake_openai)
     monkeypatch.setattr(client_mod.time, "sleep", lambda *a, **k: None)
     monkeypatch.setattr(client_mod, "MAX_ATTEMPTS", 3)
@@ -1800,6 +2125,28 @@ def test_legacy_non_text_content_is_deterministic_provider_error_279(
     assert isinstance(excinfo.value, client_mod._MalformedResponse)
     assert calls["n"] == 1
     assert list((tmp_path / "data/cache").glob("*.json")) == []
+
+
+def test_legacy_close_failure_does_not_discard_billed_response_422(
+    tmp_path, monkeypatch
+):
+    """Regression #422: a close() error must not replace a successful answer."""
+    monkeypatch.chdir(tmp_path)
+    fake_openai = types.ModuleType("openai")
+
+    class _CloseBoomClient:
+        def __init__(self, **kwargs):
+            self.chat = types.SimpleNamespace(completions=_FakeCompletions({"n": 0}))
+
+        def close(self):
+            raise RuntimeError("close boom")
+
+    fake_openai.OpenAI = _CloseBoomClient
+    fake_openai.DefaultHttpxClient = lambda **kwargs: object()
+    monkeypatch.setitem(sys.modules, "openai", fake_openai)
+    assert (
+        client_mod.chat([{"role": "user", "content": "hi"}], _settings(), "v1") == "[]"
+    )
 
 
 def test_legacy_openai_client_disables_sdk_internal_retries_344(tmp_path, monkeypatch):
@@ -1830,6 +2177,7 @@ def test_legacy_openai_client_disables_sdk_internal_retries_344(tmp_path, monkey
             pass
 
     fake_openai.OpenAI = _FakeClient
+    fake_openai.DefaultHttpxClient = lambda **kwargs: object()
     monkeypatch.setitem(sys.modules, "openai", fake_openai)
     assert (
         client_mod.chat([{"role": "user", "content": "hi"}], _settings(), "v1") == "[]"
