@@ -93,6 +93,8 @@ from decimal import Decimal, InvalidOperation, Overflow, ROUND_CEILING
 from typing import NamedTuple
 from urllib.parse import urlencode, urlsplit
 
+from .safe_repr import log_safe
+
 logger = logging.getLogger(__name__)
 
 # Equal-weight blend — see module docstring for why.
@@ -292,7 +294,9 @@ def canonical_model_slug(base_url: str, model: str, api_key: str) -> str | None:
                 # #789: close an HTTPError response body before dropping it.
                 if isinstance(e, urllib.error.HTTPError):
                     e.close()
-                logger.warning("canonical slug lookup failed for %s (%s)", model, e)
+                logger.warning(
+                    "canonical slug lookup failed for %s (%s)", model, log_safe(e)
+                )
             # Cache both outcomes: success for the full TTL, failure for
             # the short negative window (#2054). Every leader path reaches
             # here, so followers waiting on the Event always re-read a
@@ -727,7 +731,9 @@ def fetch_endpoints(base_url: str, model: str, api_key: str) -> list[dict]:
         if isinstance(e, urllib.error.HTTPError):
             e.close()
         logger.warning(
-            "provider catalog fetch failed for %s (%s) — routing unpinned", url, e
+            "provider catalog fetch failed for %s (%s) — routing unpinned",
+            url,
+            log_safe(e),
         )
         return []
 
@@ -1237,6 +1243,22 @@ def provider_pin(
         endpoints, est_prompt_tokens, allowed_providers, max_rate
     )
     if not slug:
+        # #1399: an explicit non-empty allowlist binds the legacy pin.
+        # A readable catalog (endpoints present) whose providers are all
+        # disallowed must refuse rather than return None — None means
+        # "run unpinned", and OpenRouter would then pick an unchosen,
+        # possibly disallowed provider. Blank-only allowlists, an
+        # unavailable/empty catalog, and a slug-less catalog keep the
+        # historical unpinned degradation.
+        approved = (
+            {str(p).strip().lower() for p in allowed_providers if str(p or "").strip()}
+            if allowed_providers
+            else set()
+        )
+        if approved and endpoints:
+            raise UnpriceableRoute(
+                "catalog has no eligible provider matching the route allowlist"
+            )
         return None
     return {"provider": {"only": [slug], "allow_fallbacks": False}}
 
@@ -1509,9 +1531,21 @@ def direct_cost_bounds(
             # same as direct OpenAI and NIM.
             quantization="not-reported",
         )
-    if provider == "local" and (
-        base_url.startswith("http://localhost:")
-        or base_url.startswith("http://host.docker.internal:")
+    try:
+        parsed_local_url = urlsplit(base_url)
+        local_host = parsed_local_url.hostname
+    except ValueError:
+        parsed_local_url = None
+        local_host = None
+    if (
+        provider == "local"
+        and parsed_local_url is not None
+        and (
+            parsed_local_url.scheme == "http"
+            and parsed_local_url.username is None
+            and parsed_local_url.password is None
+            and local_host in {"localhost", "host.docker.internal", "127.0.0.1", "::1"}
+        )
     ):
         return ProviderCostBounds(
             prompt_rate=Decimal("0"),
