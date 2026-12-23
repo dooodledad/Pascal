@@ -1393,24 +1393,17 @@ def review_pr_per_file(pr: dict, settings: Settings, *, budget=None) -> list[Com
         # #1311: isolate each batch like experts mode (#654) — one
         # batch's provider/transport/parse failure must not discard
         # findings already paid for by sibling batches. Spend-integrity
-<<<<<<< HEAD
         # failures still propagate, and a review where every batch failed
         # propagates the first failure instead of returning a false-clean
         # empty result.
-        try:
-            return _review_files_batch(pr, batch, settings, budget=batch_budget), None
-=======
-        # failures still propagate immediately, and a review where
-        # every batch failed propagates the first failure instead of
-        # returning a false-clean empty result.
         scratch = {
             key: value for key, value in pr.items() if key not in _WALKTHROUGH_KEYS
         }
         try:
-            batch_comments = _review_files_batch(
+            comments = _review_files_batch(
                 scratch, batch, settings, budget=batch_budget
             )
->>>>>>> origin/main
+            return (comments, scratch), None
         except SpendAttemptUnsettled:
             raise
         except Exception as exc:  # noqa: BLE001 — one batch down ≠ review down
@@ -1422,14 +1415,12 @@ def review_pr_per_file(pr: dict, settings: Settings, *, budget=None) -> list[Com
 
     # Batches are independent calls (#1309): run them on a bounded pool
     # and collect in batch order so the union stays deterministic.
-    for batch_comments, exc in _map_parallel(run_batch, batches):
+    for outcome, exc in _map_parallel(run_batch, batches):
         if exc is not None:
             failures.append(exc)
             continue
+        batch_comments, scratch = outcome
         all_comments.extend(batch_comments)
-<<<<<<< HEAD
-    if len(failures) == len(batches) and failures:
-=======
         summary = scratch.get("summary")
         if isinstance(summary, str) and summary.strip():
             summaries.append(summary.strip())
@@ -1443,8 +1434,7 @@ def review_pr_per_file(pr: dict, settings: Settings, *, budget=None) -> list[Com
             value = scratch.get(key)
             if isinstance(value, str) and value.strip() and key not in first_strings:
                 first_strings[key] = value
-    if succeeded == 0 and failures:
->>>>>>> origin/main
+    if len(failures) == len(batches) and failures:
         raise failures[0]
     # One whole-PR walkthrough from every batch: summaries are joined in
     # batch order, effort is the max estimate, merge_risk the highest of
