@@ -1972,30 +1972,6 @@ def test_payload_normal_patch_unchanged_by_char_caps():
     assert out[0]["patch"] == patch
 
 
-def test_cut_paths_reports_files_whose_patch_is_truncated_1220():
-    """Regression #1220: cut_paths names files whose patch the prompt
-    builder shortens (line or char caps), using canonical paths."""
-    from engine.prompt import MAX_PATCH_LINES, cut_paths
-
-    small = [{"filename": "src/small.py", "patch": "@@ -0,0 +1 @@\n+x = 1"}]
-    assert cut_paths(small) == []
-    big_patch = "@@ -0,0 +1,1000 @@\n" + "\n".join(
-        f"+line_{i} = {i}" for i in range(1000)
-    )
-    assert cut_paths(
-        [{"filename": "src/small.py", "patch": little} for little in ("+x",)]
-        + [{"path": "src/big.py", "patch": big_patch}]
-    ) == ["src/big.py"]
-    # A single over-long line is cut by the char cap even under the line cap.
-    long_line = "@@ -0,0 +1 @@\n+" + "x" * 100_000
-    assert cut_paths([{"path": "src/wide.py", "patch": long_line}]) == ["src/wide.py"]
-    # Exactly MAX_PATCH_LINES lines is not cut (no truncation marker).
-    exact = "@@ -0,0 +1,%d @@\n" % MAX_PATCH_LINES + "\n".join(
-        "+x" for _ in range(MAX_PATCH_LINES - 1)
-    )
-    assert cut_paths([{"path": "src/exact.py", "patch": exact}]) == []
-
-
 def test_cap_patch_chars_cuts_over_budget_line_instead_of_dropping():
     """Regression #151 fix round (Pascal inline): _cap_patch_chars
     dropped the first over-budget line entirely whenever an earlier
@@ -2498,7 +2474,30 @@ def test_build_payload_files_non_iterable_container_returns_empty():
     assert build_payload_files("abc") == []
 
 
-<<<<<<< HEAD
+def test_cut_paths_reports_files_whose_patch_is_truncated_1220():
+    """Regression #1220: cut_paths names files whose patch the prompt
+    builder shortens (line or char caps), using canonical paths."""
+    from engine.prompt import MAX_PATCH_LINES, cut_paths
+
+    small = [{"filename": "src/small.py", "patch": "@@ -0,0 +1 @@\n+x = 1"}]
+    assert cut_paths(small) == []
+    big_patch = "@@ -0,0 +1,1000 @@\n" + "\n".join(
+        f"+line_{i} = {i}" for i in range(1000)
+    )
+    assert cut_paths(
+        [{"filename": "src/small.py", "patch": little} for little in ("+x",)]
+        + [{"path": "src/big.py", "patch": big_patch}]
+    ) == ["src/big.py"]
+    # A single over-long line is cut by the char cap even under the line cap.
+    long_line = "@@ -0,0 +1 @@\n+" + "x" * 100_000
+    assert cut_paths([{"path": "src/wide.py", "patch": long_line}]) == ["src/wide.py"]
+    # Exactly MAX_PATCH_LINES lines is not cut (no truncation marker).
+    exact = "@@ -0,0 +1,%d @@\n" % MAX_PATCH_LINES + "\n".join(
+        "+x" for _ in range(MAX_PATCH_LINES - 1)
+    )
+    assert cut_paths([{"path": "src/exact.py", "patch": exact}]) == []
+
+
 def test_cut_paths_reports_files_dropped_from_the_payload_1220(monkeypatch):
     """A file left out of the payload must not shift the comparison."""
     from engine import prompt
@@ -2509,7 +2508,8 @@ def test_cut_paths_reports_files_dropped_from_the_payload_1220(monkeypatch):
         {"path": "b.py", "patch": "@@ -1 +1 @@\n+y"},
     ]
     assert prompt.cut_paths(files) == ["a-very-long-path.py"]
-=======
+
+
 def test_prompt_category_vocabularies_are_one_canonical_set_405():
     """Regression #405: prompt category vocabularies disagreed — V11/V12
     examples emitted 'testing' while their enums offered 'test', V10
@@ -2559,7 +2559,6 @@ def test_prompt_category_vocabularies_are_one_canonical_set_405():
         for value in values:
             if "|" not in value:
                 assert value in categories, (expert, value)
->>>>>>> origin/main
 
 
 def test_source_context_windows_around_changed_hunk_and_marks_truncation_1550():
