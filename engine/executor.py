@@ -36,11 +36,8 @@ import signal
 import subprocess
 import tempfile
 import threading
-<<<<<<< HEAD
-import unicodedata
-=======
 import time
->>>>>>> origin/main
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
