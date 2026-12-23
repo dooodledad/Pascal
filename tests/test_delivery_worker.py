@@ -8690,6 +8690,55 @@ def test_attestation_invalid_with_outstanding_reservation(tmp_path):
     assert worker._attestation(claim)["valid"] is False
 
 
+def test_resume_dry_run_reconciles_already_posted_ready_review_714(
+    tmp_path, monkeypatch
+):
+    """Regression #714: _resume's dry-run guard blocked a ready result
+    BEFORE the remote marker scan, blocking a review already live on the
+    PR and stamping a failure status. It must reconcile to posted first."""
+    store = DeliveryStore(tmp_path / "ready-dry.sqlite3")
+    job = _job(store)
+    marker = f"<!-- pascal:{job.job_id} -->"
+    result = {
+        "repo": "owner/repo",
+        "number": 17,
+        "head_sha": "a" * 40,
+        "prompt_version": PROMPT_VERSION,
+        "summary": "s",
+        "comments": [{"path": "src/a.py", "line": 1, "side": "RIGHT", "body": "b"}],
+        "rejected_comments": [],
+        "attestation": {"valid": True},
+        "outcome": "ready",
+    }
+    store.save_review_result(job.job_id, marker, result, state="ready")
+    github = StatusGitHub()
+    github.reviews.append(
+        {
+            "id": 55,
+            "body": f"body text\n\n{marker}",
+            "commit_id": "a" * 40,
+            "user": {"login": "pascal-review[bot]"},
+            "state": "COMMENTED",
+        }
+    )
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=True,
+        app_slug="pascal-review",
+    )
+    outcome = worker.run_once(worker_id="test", now=time.time())
+    assert outcome is not None
+    assert outcome["status"] == "posted" and outcome["review_id"] == 55
+    stored = store.get_review_result(job.job_id)
+    assert stored["state"] == "posted" and stored["review_id"] == 55
+    assert github.create_count == 0
+    assert not any(state == "failure" for *_, state, _ in github.statuses)
+
+
 def test_deliver_dry_run_blocks_stored_result_before_finishing_job(tmp_path):
     """Regression #1973: the dry_run branch in _deliver finished the job
     blocked while leaving the review_results row in ready, unlike every
