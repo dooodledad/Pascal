@@ -42,7 +42,7 @@ from engine.prompt import PROMPT_VERSION
 from engine.providers import _NoRedirectHandler
 from engine.safe_repr import log_safe
 
-from .github import MAX_CONTENT_BYTES, _read_bounded
+from .github import MAX_CONTENT_BYTES, _is_lfs_pointer, _read_bounded
 from .platform import PageBoundExceeded
 from .store import RESERVED_DELIVERY_PREFIXES, DeliveryConflict
 from .webhook import MAX_BODY_BYTES
@@ -468,6 +468,13 @@ class GitLabClient:
             raise
         if not isinstance(result, dict):
             return None
+        # #459: GitLab reports symlinks with mode 120000; the blob content
+        # is the link target path, not file text.
+        mode = result.get("mode")
+        if mode == "120000" or (
+            isinstance(mode, int) and not isinstance(mode, bool) and mode == 0o120000
+        ):
+            return None
         size = result.get("size")
         if (
             isinstance(size, int)
@@ -491,9 +498,13 @@ class GitLabClient:
         if len(raw) > MAX_CONTENT_BYTES or b"\x00" in raw:
             return None
         try:
-            return raw.decode("utf-8")
+            text = raw.decode("utf-8")
         except UnicodeDecodeError:
             return None
+        # #459: a Git-LFS pointer stub is not the file's content.
+        if _is_lfs_pointer(text):
+            return None
+        return text
 
     def list_directory(
         self, repo: str, path: str, ref: str, installation_id: int
