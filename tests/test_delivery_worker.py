@@ -5742,9 +5742,12 @@ def test_worker_annotates_addressed_prior_findings_in_result(tmp_path, monkeypat
     _seed_stored_review(store, [_stored("src/a.py", 50, "Old bug")])
     job = _job(store)
     monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    github = _UpdateFakeGitHub(
+        update_files=[{"filename": "src/a.py", "patch": "@@ -50 +50 @@\n-old\n+new"}]
+    )
     worker = DeliveryWorker(
         store,
-        cast(GitHubApp, FakeGitHub()),
+        cast(GitHubApp, github),
         _settings(),
         budget_usd="0.01",
         max_completion_tokens=100,
@@ -7950,6 +7953,65 @@ def test_first_round_review_has_no_update_scope(tmp_path, monkeypatch):
     assert seen and "update_diff" not in seen[0]
     stored = store.get_review_result(job.job_id)
     assert "previous_head_sha" not in stored["result"]
+
+
+def _addressed_after_update(tmp_path, monkeypatch, prior, update_files, **github_kw):
+    """Run a re-review of PR 17 and return what it lists as addressed."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _seed_stored_review(store, prior)
+    job = _job(store)
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    github = _UpdateFakeGitHub(update_files=update_files, **github_kw)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    worker.run_once(worker_id="test", now=time.time())
+    return store.get_review_result(job.job_id)["result"]["addressed"]
+
+
+def test_a_finding_that_only_moved_is_not_called_addressed(tmp_path, monkeypatch):
+    patch = "@@ -1,2 +1,72 @@\n a\n" + "+x\n" * 70 + " b"
+    assert (
+        _addressed_after_update(
+            tmp_path,
+            monkeypatch,
+            [_stored("src/a.py", 50, "Greedy pattern")],
+            [{"filename": "src/a.py", "patch": patch}],
+        )
+        == []
+    )
+
+
+def test_a_finding_raised_again_at_its_new_line_is_not_called_addressed(
+    tmp_path, monkeypatch
+):
+    patch = "@@ -1,11 +1,2 @@\n" + "-x\n" * 9 + "-flaw\n+flaw, reworded\n end"
+    assert (
+        _addressed_after_update(
+            tmp_path,
+            monkeypatch,
+            [_stored("src/a.py", 10, "Old wording")],
+            [{"filename": "src/a.py", "patch": patch}],
+        )
+        == []
+    )
+
+
+def test_nothing_is_called_addressed_without_the_update_diff(tmp_path, monkeypatch):
+    assert (
+        _addressed_after_update(
+            tmp_path,
+            monkeypatch,
+            [_stored("src/a.py", 50, "Old bug")],
+            [],
+            compare_error=OSError("compare failed"),
+        )
+        == []
+    )
 
 
 def test_worker_experts_result_records_experts_label_2463(tmp_path, monkeypatch):
@@ -11274,11 +11336,11 @@ def test_addressed_findings_compute_failure_degrades_to_empty_362(
     matching failure aborted the whole review. Any find_addressed failure
     must degrade to no addressed section like the store lookup does."""
     import logging
+    import types
+
+    from delivery.store import JobClaim
 
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
-    _seed_stored_review(store, [_stored("src/a.py", 50, "Old bug")])
-    job = _job(store)
-    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
 
     def broken_addressed(*_args, **_kwargs):
         raise UnicodeEncodeError("utf-8", "\ud800", 0, 1, "surrogates not allowed")
@@ -11291,11 +11353,11 @@ def test_addressed_findings_compute_failure_degrades_to_empty_362(
         budget_usd="0.01",
         max_completion_tokens=100,
     )
+    prior = {"result": {"comments": [_stored("src/a.py", 2, "Old bug")]}}
+    update = [{"filename": "src/a.py", "patch": "@@ -1,3 +1,3 @@\n a\n-b\n+B\n c"}]
+    claim = cast(JobClaim, types.SimpleNamespace(head_sha="b" * 40))
     with caplog.at_level(logging.WARNING, logger="delivery.worker"):
-        result = worker.run_once(worker_id="test", now=time.time())
-    assert result is not None and result["status"] == "dry_run"
-    stored = store.get_review_result(job.job_id)["result"]
-    assert stored["addressed"] == []
+        assert worker._addressed_findings(claim, [], prior, update) == []
     assert "addressed" in caplog.text.lower()
 
 

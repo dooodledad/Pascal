@@ -22,7 +22,7 @@ from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
 from urllib.error import HTTPError
 
-from engine.gate import file_path_key, path_skipped
+from engine.gate import file_path_key, moved_anchor, path_skipped
 from engine.config import (
     is_strict_decimal,
     is_strict_int,
@@ -3910,7 +3910,9 @@ class DeliveryWorker:
             else ""
         )
         inline, rejected = build_inline_comments(findings, files)
-        addressed = self._addressed_findings(claim, inline, prior_snapshot)
+        addressed = self._addressed_findings(
+            claim, inline, prior_snapshot, update_files
+        )
         attestation = self._attestation(claim)
         # Clean PRs use a head-stable LGTM tag as the store marker; it doubles
         # as the atomic idempotency key (queue dedups by head) so a clean PR
@@ -4302,22 +4304,51 @@ class DeliveryWorker:
         return prev_sha, clean
 
     def _addressed_findings(
-        self, claim: JobClaim, inline: list[dict], prior: dict | None = None
+        self,
+        claim: JobClaim,
+        inline: list[dict],
+        prior: dict | None = None,
+        update_files: list[dict] | None = None,
     ) -> list[dict]:
-        """Prior-head findings no longer present in this review (#21).
+        """Prior-head findings that were edited and are not raised again (#21).
+
+        A finding the model merely stopped repeating is not "addressed":
+        only one whose code changed since the last review can be listed,
+        and it is matched at the line it has moved to (#1208). Without
+        the update diff nothing is listed.
 
         Best-effort annotation: any store failure degrades to no
         addressed section rather than blocking the review itself.
         #1610: `prior` is the snapshot fetched once in _review so the
         scope and addressed sections share one prior review.
         """
-        if not prior:
+        if not prior or not update_files:
             return []
         prior_comments = prior["result"].get("comments")
         if not isinstance(prior_comments, list):
             return []
+        patches: dict[str, str] = {}
+        for file in update_files:
+            if not isinstance(file, dict):
+                continue
+            name = file_path_key(file)
+            patch = file.get("patch")
+            if name and isinstance(patch, str):
+                patches[name] = patch
+        edited = []
+        for comment in prior_comments:
+            if not isinstance(comment, dict):
+                continue
+            path, line = comment.get("path"), comment.get("line")
+            if not isinstance(path, str):
+                continue
+            if not isinstance(line, int) or isinstance(line, bool):
+                continue
+            moved = moved_anchor(patches.get(path), line)
+            if moved is not None:
+                edited.append({**comment, "line": moved})
         try:
-            return find_addressed(prior_comments, inline, claim.head_sha)
+            return find_addressed(edited, inline, claim.head_sha)
         except Exception as exc:  # noqa: BLE001 — best-effort annotation
             logger.warning("addressed-findings lookup skipped (%s)", type(exc).__name__)
             return []
