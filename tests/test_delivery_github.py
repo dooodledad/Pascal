@@ -2533,10 +2533,14 @@ def test_list_pull_files_fills_trailing_space_filename_from_diff(tmp_path, monke
     ]
 
 
-def test_list_installation_repos_uses_jwt_and_paginates_1780(tmp_path, monkeypatch):
-    """Regression #1780: repos with zero ledger history need app-JWT
-    discovery — GET /app/installations then each installation's
-    /repositories (paginated 100/page), returning (full_name, id)."""
+def test_list_installation_repos_uses_installation_tokens_and_paginates_1780(
+    tmp_path, monkeypatch
+):
+    """Regression #1780: repos with zero ledger history need discovery —
+    GET /app/installations (app JWT), then GET /installation/repositories
+    with each installation's own token (paginated 100/page), returning
+    (full_name, id). GitHub has no /app/installations/{id}/repositories:
+    calling it 404s and discovery silently never worked."""
     path, _ = _key_file(tmp_path)
     requests = []
 
@@ -2545,37 +2549,40 @@ def test_list_installation_repos_uses_jwt_and_paginates_1780(tmp_path, monkeypat
             requests.append(request)
             url = urlsplit(request.full_url)
             page = int(parse_qs(url.query)["page"][0])
+            auth = request.get_header("Authorization")
             if url.path == "/app/installations":
                 assert page == 1
+                assert auth == "Bearer app-jwt"
                 return _Response([{"id": 7}, {"id": 9}])
-            if url.path == "/app/installations/7/repositories":
+            if url.path == "/installation/repositories":
+                if auth == "Bearer token-9":
+                    return _Response(
+                        {
+                            "total_count": 1,
+                            "repositories": [{"full_name": "other/repo"}],
+                        }
+                    )
+                assert auth == "Bearer token-7"
                 if page == 1:
                     repos = [{"full_name": f"owner/r{i}"} for i in range(100)]
                     return _Response({"total_count": 101, "repositories": repos})
                 return _Response(
                     {"total_count": 101, "repositories": [{"full_name": "owner/last"}]}
                 )
-            if url.path == "/app/installations/9/repositories":
-                return _Response(
-                    {"total_count": 1, "repositories": [{"full_name": "other/repo"}]}
-                )
-            raise AssertionError(url.path)
+            raise github.urllib.error.HTTPError(
+                request.full_url, 404, "Not Found", {}, None
+            )
 
     monkeypatch.setattr(github.urllib.request, "build_opener", lambda *_: FakeOpener())
     app = GitHubApp(app_id="12345", private_key_path=path)
-    # Discovery must use the app JWT, never an installation token.
-    monkeypatch.setattr(
-        app, "installation_token", lambda _id: (_ for _ in ()).throw(AssertionError())
-    )
+    monkeypatch.setattr(app, "_make_jwt", lambda: "app-jwt")
+    monkeypatch.setattr(app, "installation_token", lambda i: f"token-{i}")
     pairs = app.list_installation_repos()
     assert len(pairs) == 102
     assert pairs[0] == ("owner/r0", 7)
     assert pairs[100] == ("owner/last", 7)
     assert pairs[101] == ("other/repo", 9)
-    assert all(
-        r.headers.get("Authorization", "").startswith("Bearer ") for r in requests
-    )
-    assert requests[0].method == "GET"
+    assert all(r.method == "GET" for r in requests)
 
 
 def test_list_installation_repos_rejects_malformed_pages_1780(tmp_path, monkeypatch):
@@ -2602,6 +2609,7 @@ def test_list_installation_repos_rejects_malformed_pages_1780(tmp_path, monkeypa
         github.urllib.request, "build_opener", lambda *_: BadRepoOpener()
     )
     app = GitHubApp(app_id="12345", private_key_path=path)
+    monkeypatch.setattr(app, "installation_token", lambda i: f"token-{i}")
     with pytest.raises(ValueError, match="invalid installation repositories"):
         app.list_installation_repos()
 
@@ -2622,6 +2630,7 @@ def test_list_installation_repos_rejects_malformed_envelope_1780(tmp_path, monke
         github.urllib.request, "build_opener", lambda *_: BadEnvelopeOpener()
     )
     app = GitHubApp(app_id="12345", private_key_path=path)
+    monkeypatch.setattr(app, "installation_token", lambda i: f"token-{i}")
     with pytest.raises(ValueError, match="invalid installation repositories"):
         app.list_installation_repos()
 

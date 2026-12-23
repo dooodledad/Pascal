@@ -191,6 +191,12 @@ def _post_call_sites(tree: ast.AST) -> list[tuple[int, str, str | None]]:
     third tuple element; None for plain posts), so the write-method
     guardrail sees attribute-style writes — the very style this scan
     exists to anticipate — not just literals."""
+    not_urllib: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            not_urllib.add(node.name)
+        elif isinstance(node, ast.ImportFrom) and node.module != "urllib.request":
+            not_urllib.update(alias.asname or alias.name for alias in node.names)
     sites: list[tuple[int, str, str | None]] = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
@@ -215,7 +221,11 @@ def _post_call_sites(tree: ast.AST) -> list[tuple[int, str, str | None]]:
             if isinstance(node.func, ast.Attribute)
             else None
         )
-        is_urllib = func_name in ("Request", "urlopen")
+        # A bare name that this module defines, or imports from elsewhere,
+        # is not urllib's.
+        is_urllib = func_name in ("Request", "urlopen") and not (
+            isinstance(node.func, ast.Name) and func_name in not_urllib
+        )
         post_data = False
         if is_urllib and not any(kw.arg == "method" for kw in node.keywords):
             for kw in node.keywords:
@@ -1226,6 +1236,38 @@ def test_ci_smoke_healthz_curls_are_bounded():
         assert float(match.group(1)) > 0
 
 
+def test_review_md_lint_docs_match_provisioned_tooling_1582():
+    """Regression #1582: REVIEW.md must not claim ruff is absent from the
+    dev venv or name black as a lint tool; ruff from requirements-dev is
+    what CI enforces."""
+    review = (ROOT / "REVIEW.md").read_text(encoding="utf-8")
+    # Negative claims only: the wording of the lint bullet is free to
+    # change, but it must not regress to the stale claims.
+    assert "not installed in this venv" not in review
+    assert "(black/ruff)" not in review.lower()
+    # The provisioned tooling must match CI and requirements-dev (derived
+    # from those files, not from REVIEW.md wording).
+    ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    for command in ("ruff check .", "ruff format --check ."):
+        assert command in ci, f"ci.yml lacks the documented lint command {command!r}"
+    dev = (ROOT / "requirements-dev.txt").read_text(encoding="utf-8")
+    dev_packages = {
+        line.split("#", 1)[0]
+        .strip()
+        .split("=", 1)[0]
+        .split(">", 1)[0]
+        .split("<", 1)[0]
+        .strip()
+        .lower()
+        for line in dev.splitlines()
+    }
+    assert "ruff" in dev_packages
+    # If the doc claims black is not used, requirements-dev must indeed
+    # not provision it.
+    if "black" in review.lower():
+        assert "black" not in dev_packages
+
+
 def test_security_md_lists_redelivery_post():
     """Regression #1449: SECURITY.md's exhaustive POST inventory
     omitted the redelivery POST its own capability allowlist pins
@@ -1257,3 +1299,17 @@ def test_ci_test_job_pins_node_for_index_html_probes_1559():
     assert re.search(r"node-version:\s*['\"]?[\d.]+", test_job), (
         "CI test job must pin a node-version for the index.html probes"
     )
+
+
+def test_post_scan_ignores_request_names_that_are_not_urllibs():
+    """Only urllib's Request/urlopen POST implicitly when given data."""
+    for source in (
+        "from flask import Request\nRequest(u, data=b)",
+        "def urlopen(u, data): ...\nurlopen(u, data=b)",
+    ):
+        assert _post_call_sites(ast.parse(source)) == []
+    for source in (
+        "from urllib.request import Request\nRequest(u, data=b)",
+        "import urllib.request\nurllib.request.urlopen(u, b)",
+    ):
+        assert len(_post_call_sites(ast.parse(source))) == 1
