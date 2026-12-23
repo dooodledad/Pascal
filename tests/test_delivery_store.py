@@ -3183,10 +3183,9 @@ def test_retention_sweep_timestamp_persists_and_never_regresses(tmp_path):
     assert store.retention_last_swept() == 1_700_000_000.0
     store.record_retention_sweep(1_699_999_000.0)
     assert store.retention_last_swept() == 1_700_000_000.0
-    with pytest.raises(ValueError):
-        store.record_retention_sweep(float("nan"))
-    with pytest.raises(ValueError):
-        store.record_retention_sweep(10**400)
+    for bad in (float("nan"), 10**400, True, "x", []):
+        with pytest.raises(ValueError):
+            store.record_retention_sweep(bad)
 
 
 def test_prune_retention_huge_int_age_is_value_error_not_overflow(tmp_path):

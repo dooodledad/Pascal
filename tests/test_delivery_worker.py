@@ -2359,6 +2359,7 @@ def test_retention_due_sweep_waits_after_one_by_another_process_476(tmp_path):
     )
     worker.run_once(worker_id="test", now=t0, monotonic_now=0.0)
     store.record_retention_sweep(t0 + 1800)
+    # Its own deadline is due, but the other sweep was only 1800s ago.
     worker.run_once(worker_id="test", now=t0 + 3600, monotonic_now=3600.0)
     assert len(calls) == 1
     worker.run_once(worker_id="test", now=t0 + 5400, monotonic_now=5400.0)

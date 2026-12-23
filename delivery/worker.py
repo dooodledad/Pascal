@@ -1577,8 +1577,9 @@ class DeliveryWorker:
             return
         mono = time.monotonic() if monotonic_now is None else monotonic_now
         if self._next_retention_at is None or mono >= self._next_retention_at:
-            # #476: when due, first look for a newer sweep by another process
-            # (`worker --once` from cron) and take over its schedule.
+            # #476: before any sweep, look for a newer one by another process
+            # (`worker --once` from cron) and wait an interval from that one.
+            # Polls before the deadline never sweep, so they need no read.
             try:
                 last = self.store.retention_last_swept()
             except Exception as exc:  # noqa: BLE001 — sweep must not block the drain
