@@ -256,7 +256,15 @@ DEFAULT_WEBHOOK_PORT = 8765
 
 
 def _env_port() -> int:
-    port = int(os.environ.get("GITHUB_WEBHOOK_PORT", str(DEFAULT_WEBHOOK_PORT)))
+    raw = os.environ.get("GITHUB_WEBHOOK_PORT", str(DEFAULT_WEBHOOK_PORT))
+    # #1448: strict ASCII-decimal only. int() also accepts surrounding
+    # whitespace, a leading '+', and underscore separators, which the
+    # shell probes (entrypoint.sh / Dockerfile HEALTHCHECK) interpolate
+    # raw into a curl URL and reject — killing a healthy server after
+    # the readiness loop. One contract both sides agree on.
+    if not raw or not raw.isascii() or not raw.isdigit():
+        raise ValueError(f"GITHUB_WEBHOOK_PORT must be a decimal integer, got {raw!r}")
+    port = int(raw)
     # Out-of-range values passed straight to the socket bind: 0 binds
     # an ephemeral port the entrypoint/healthcheck never probes (a
     # healthy-looking process that is permanently "unhealthy"), and
@@ -878,6 +886,13 @@ def create_server(
     if not isinstance(secret, str) or not secret.strip():
         raise ValueError("GitHub webhook secret is required")
     secret = secret.strip()
+    # #1361: normalize + validate the platform like main() does; any
+    # near-miss used to fall through to the GitHub handler silently.
+    if not isinstance(platform, str):
+        raise ValueError("platform must be 'github' or 'gitlab'")
+    platform = platform.strip().lower()
+    if platform not in ("github", "gitlab"):
+        raise ValueError("platform must be 'github' or 'gitlab'")
     # Per-peer auth-failure state shared by all handler threads.
     auth_state: dict[str, dict] = {}
     auth_lock = threading.Lock()

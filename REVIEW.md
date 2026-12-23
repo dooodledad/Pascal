@@ -158,9 +158,11 @@ The shapes that recur here; check every changed surface for each:
   NEW failures against the base commit block a change; prove
   "pre-existing" claims from a worktree at the base commit, never from
   memory of an earlier run.
-- Lint (black/ruff) is not installed in this venv; do not manufacture
-  findings from its absence. Formatting conformance is checked when the
-  tools are available, on added regions only.
+- Lint is `ruff` from `requirements-dev.txt`, installed in the dev venv
+  and enforced in CI (`.github/workflows/ci.yml` runs `ruff check .` and
+  `ruff format --check .`, config in `ruff.toml`); run both before
+  requesting review. `black` is not used or installed. Do not
+  manufacture findings from another linter's absence.
 - Live data: read-only catalog GETs (`GET /models/{id}/endpoints`) are
   free and encouraged where a finding depends on payload shape; chat
   RPCs bill and are never run in a review. Never print or log a key.
