@@ -357,17 +357,12 @@ def run_check(
         # select timeout), then closing the parent ends cannot block on
         # a reader stuck in read() behind the buffer lock.
         stop_readers.set()
-        for reader in readers:
-            reader.join(timeout=2)
-        for stream in (proc.stdout, proc.stderr):
-            with contextlib.suppress(OSError, ValueError):
-                stream.close()
-<<<<<<< HEAD
-=======
         rejoin_deadline = time.monotonic() + 2.0
         for reader in readers:
             reader.join(timeout=max(0.0, rejoin_deadline - time.monotonic()))
->>>>>>> origin/main
+        for stream in (proc.stdout, proc.stderr):
+            with contextlib.suppress(OSError, ValueError):
+                stream.close()
     else:
         # #1492: readers reached EOF; close the parent-side pipes so the
         # ordinary path does not leave two file objects for GC.
