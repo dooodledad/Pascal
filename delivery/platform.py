@@ -18,6 +18,7 @@ summaries are not available in discussion payloads).
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Protocol, runtime_checkable
 
 
@@ -41,11 +42,20 @@ class DeliveryClient(Protocol):
         head {sha}, base {sha, ref}, labels [{name}]."""
         ...
 
-    def list_open_pull_requests(self, repo: str, installation_id: int) -> list[dict]:
+    def list_open_pull_requests(
+        self,
+        repo: str,
+        installation_id: int,
+        *,
+        on_page: Callable[[], None] | None = None,
+    ) -> list[dict]:
         """Open PR/MR heads ({number, draft, head {sha}, ...}) for reconciliation (#1772).
 
         Same normalized shape as get_pull_request. May raise; the
         worker's reconciliation sweep logs and skips a sick repo.
+        ``on_page`` is called before each page fetch so the worker can
+        observe its pass deadline / refresh its heartbeat mid-listing
+        (#1782 review); it may raise to abort the listing.
         """
         ...
 

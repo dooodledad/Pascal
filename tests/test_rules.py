@@ -637,6 +637,93 @@ def test_fetch_repo_rules_marks_truncated_rule_text():
         Rule(source="s", text="t", truncated="yes")
 
 
+def test_fetch_repo_rules_parses_frontmatter_before_budget_slice_408():
+    """Regression #408: a budget slice that cuts before the closing ---
+    must not turn a scoped rule global or leak frontmatter into the body."""
+    a = "x" * 7900
+    b_front = (
+        '---\npaths: ["src/*.py", "lib/**/*.py", "tests/test_*.py", '
+        '"src/nested/deep/**/*.py"]\nseverity: blocker\n---\nBody.\n'
+    )
+    github = FakeRulesGitHub(
+        files={
+            ".pascal/rules/a.md": a,
+            ".pascal/rules/b.md": b_front,
+        },
+        listing=["a.md", "b.md"],
+    )
+    _, rules, _contracts = fetch_repo_rules(github, "owner/repo", BASE_SHA, 3)
+    b_rules = [r for r in rules if r.source.endswith("/b.md")]
+    if b_rules:
+        rule = b_rules[0]
+        assert rule.paths == (
+            "src/*.py",
+            "lib/**/*.py",
+            "tests/test_*.py",
+            "src/nested/deep/**/*.py",
+        )
+        assert rule.severity == "blocker"
+        assert not rule.text.startswith("---")
+        assert rules_for_files([rule], [{"path": "other.py"}]) == []
+    assert all("---" not in r.text for r in rules)
+
+
+def test_fetch_repo_rules_truncates_body_after_parsing_frontmatter_408():
+    """Frontmatter that fits the remaining budget is parsed and kept;
+    only the body is truncated to the remaining room."""
+    a = "x" * 7700
+    body = "B" * 2000
+    b = f"---\npaths: [src/*.py]\nseverity: major\n---\n{body}\n"
+    github = FakeRulesGitHub(
+        files={".pascal/rules/a.md": a, ".pascal/rules/b.md": b},
+        listing=["a.md", "b.md"],
+    )
+    _, rules, _contracts = fetch_repo_rules(github, "owner/repo", BASE_SHA, 3)
+    b_rules = [r for r in rules if r.source.endswith("/b.md")]
+    assert len(b_rules) == 1
+    rule = b_rules[0]
+    assert rule.paths == ("src/*.py",)
+    assert rule.severity == "major"
+    assert rule.text == body[: len(rule.text)]
+    assert 0 < len(rule.text) < len(body)
+    assert rule.truncated is True
+    assert rules_for_files([rule], [{"path": "other.py"}]) == []
+
+
+def test_fetch_repo_rules_charges_serialized_frontmatter_to_budget_408():
+    """Regression #408: machine-readable frontmatter (paths) counts
+    against the total rules budget, so tiny bodies cannot smuggle
+    unbounded path lists into the prompt."""
+    import json
+
+    from engine.prompt import _utf8_len
+
+    globs = ",".join(f'"src/module{i:02d}/xxxxxxxxxxxxxxxx/**/*.py"' for i in range(80))
+    rule_text = f"---\npaths: [{globs}]\nseverity: blocker\n---\nBody\n"
+    github = FakeRulesGitHub(
+        files={
+            ".pascal/rules/a.md": rule_text,
+            ".pascal/rules/b.md": rule_text,
+            ".pascal/rules/c.md": rule_text,
+        },
+        listing=["a.md", "b.md", "c.md"],
+    )
+    _, rules, _contracts = fetch_repo_rules(github, "owner/repo", BASE_SHA, 3)
+    assert 0 < len(rules) < 3
+    charged = sum(
+        _utf8_len(
+            json.dumps(
+                {k: v for k, v in r.as_payload().items() if k != "text"},
+                ensure_ascii=False,
+            )
+        )
+        + _utf8_len(r.text)
+        for r in rules
+    )
+    assert charged <= MAX_RULES_TOTAL_CHARS
+    assert all(r.paths for r in rules)
+
+
 def test_rules_for_untouched_folders_do_not_use_up_the_rule_budget():
     """Regression #1228: a long rule scoped to a folder the PR does not
     touch must not consume the shared rule budget before matching rules
@@ -805,7 +892,11 @@ def test_rule_matching_matches_fnmatch_semantics():
         (("literal.py",), "literal.py", True),
         (("literal.py",), "literal0.py", False),
         (("**/*.py",), "a/b/c.py", True),
-        (("**/*.py",), "c.py", False),  # fnmatch: `**/` needs a `/`
+        # #341: a `**/` segment means zero or more directories (like
+        # gitignore/globset), so `**/*.py` also matches root-level `c.py`
+        # even though bare fnmatch requires the slash. Pinned separately
+        # in test_rule_globstar_matches_zero_directories_341.
+        (("**/*.py",), "c.py", True),
         (("*.py", "*.sql"), "q.sql", True),
         (("*.py", "*.sql"), "q.txt", False),
         (("",), "", True),
@@ -823,13 +914,61 @@ def test_rule_matching_matches_fnmatch_semantics():
     for globs, path, expected in cases:
         rule = Rule(source="r.md", text="t", paths=globs)
         assert matches(rule, path) is expected, (globs, path)
-        # Corpus itself must agree with fnmatch, or the pin is wrong.
-        assert any(fnmatch.fnmatch(path, g) for g in globs) is expected, (globs, path)
+        # Corpus itself must agree with fnmatch (except the #341
+        # zero-directory `**/` extension, which fnmatch lacks), or the
+        # pin is wrong.
+        if not any("**/" in g for g in globs):
+            assert any(fnmatch.fnmatch(path, g) for g in globs) is expected, (
+                globs,
+                path,
+            )
     # #749 review: fnmatch.fnmatch normcases (OS-dependent casing);
     # rule matching must track it on every OS, not just POSIX.
     rule = Rule(source="r.md", text="t", paths=("*.PY",))
     assert matches(rule, "a.py") is fnmatch.fnmatch("a.py", "*.PY")
     assert matches(rule, "A.PY") is fnmatch.fnmatch("A.PY", "*.PY")
+
+
+def test_rule_globstar_matches_zero_directories_341():
+    """Regression #341: fnmatch treats `**/` as needing a slash, so a
+    rule scoped `**/*.py` (the natural way to write it in gitignore/
+    globset dialects) was silently dropped by rules_for_files for
+    root-level files. A whole-segment `**/` must now match zero or more
+    directories: leading, middle, repeated, and combined with other
+    globs, while the fnmatch fallback and literal pre-filter keep
+    working."""
+    import os
+
+    from engine.rules import Rule, rules_for_files
+
+    def matches(paths, path):
+        rule = Rule(source="r.md", text="t", paths=paths)
+        return rule._matches_normcased(os.path.normcase(path))
+
+    assert matches(("**/*.py",), "main.py") is True
+    assert matches(("**/*.py",), "src/main.py") is True
+    assert matches(("**/*.py",), "a/b/c.py") is True
+    assert matches(("**/*.py",), "main.rb") is False
+    assert matches(("src/**/*.py",), "src/main.py") is True
+    assert matches(("src/**/*.py",), "src/a/b/main.py") is True
+    assert matches(("src/**/*.py",), "other/main.py") is False
+    assert matches(("a/**/**/b.py",), "a/b.py") is True
+    assert matches(("a/**/**/b.py",), "a/x/y/b.py") is True
+    assert matches(("*.sql", "**/*.py"), "main.py") is True
+    assert matches(("**/src/*.py",), "src/main.py") is True
+    assert matches(("**/src/*.py",), "lib/src/main.py") is True
+    assert matches(("**/src/*.py",), "lib/main.py") is False
+
+    rules = [
+        Rule(source="py.md", text="t", paths=("**/*.py",)),
+        Rule(source="db.md", text="t", paths=("src/db/**",)),
+    ]
+    assert [r.source for r in rules_for_files(rules, [{"path": "main.py"}])] == [
+        "py.md"
+    ]
+    assert [r.source for r in rules_for_files(rules, [{"path": "src/db/q.sql"}])] == [
+        "db.md"
+    ]
 
 
 def test_rule_equality_hash_repr_ignore_matcher():
@@ -1330,3 +1469,21 @@ def test_bracket_heavy_rule_glob_parses_in_linear_time_1364():
     elapsed = time.perf_counter() - started
     assert rule.paths
     assert elapsed < 1.0
+
+
+def test_globstar_variants_are_bounded_341():
+    """Each `**/` doubles the variants, so a pathological glob must be capped."""
+    from engine.rules import _MAX_GLOBSTAR_SEGMENTS, _globstar_zero_variants
+
+    assert set(_globstar_zero_variants("**/" * 40 + "*.py")) == {"**/*.py", "*.py"}
+    # Only the `**/` goes; the directories around it are still required.
+    assert set(_globstar_zero_variants("a/**/b/**/c.py")) == {
+        "a/**/b/**/c.py",
+        "a/b/**/c.py",
+        "a/**/b/c.py",
+        "a/b/c.py",
+    }
+    many = "".join(f"**/d{i}/" for i in range(40)) + "*.py"
+    assert len(_globstar_zero_variants(many)) == 2
+    ok = "".join(f"**/d{i}/" for i in range(_MAX_GLOBSTAR_SEGMENTS)) + "*.py"
+    assert len(_globstar_zero_variants(ok)) == 2**_MAX_GLOBSTAR_SEGMENTS

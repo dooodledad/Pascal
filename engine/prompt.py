@@ -1205,8 +1205,17 @@ def _memory_payload(memory: list | None) -> list[dict]:
 # the rules.py fetch philosophy: earlier entries keep their text,
 # later entries truncate to the remaining budget and drop once spent.
 MAX_CONTRACT_ENTRY_CHARS = 8000
-MAX_CONTRACTS_TOTAL_CHARS = 12000
+# The worker sends up to 8000 in-repo + 4000 cross-repo characters of text;
+# the extra 1000 covers the sources and framing charged below.
+MAX_CONTRACTS_TOTAL_CHARS = 13000
 MAX_CONTRACT_SOURCE_CHARS = 500
+# Per-entry serialized framing charge (keys, quotes, separators, nested
+# indentation) and a hard entry-count cap (#507): charging only `text`
+# let uncharged 500-char sources and thousands of tiny entries blow the
+# stated total budget many times over. The budget counts the bytes of the
+# content, not of the JSON: escaping quotes and newlines adds to that.
+_CONTRACT_ENTRY_OVERHEAD = 24 + len(', "truncated": true')
+MAX_CONTRACT_ENTRIES = 100
 
 # Prompt-boundary caps for rule paths (#1662): the dict shape bypasses
 # Rule's guarded construction, so a bare-string ``paths`` would iterate
@@ -1251,7 +1260,7 @@ def _contracts_payload(contracts: list | None) -> list[dict]:
     payload = []
     remaining = MAX_CONTRACTS_TOTAL_CHARS
     for entry in contracts:
-        if remaining <= 0:
+        if remaining <= 0 or len(payload) >= MAX_CONTRACT_ENTRIES:
             break
         if not isinstance(entry, dict):
             continue
@@ -1266,12 +1275,21 @@ def _contracts_payload(contracts: list | None) -> list[dict]:
             or not text
         ):
             continue
-        kept = _utf8_prefix(text, min(MAX_CONTRACT_ENTRY_CHARS, remaining))
+        # #507: charge the source and per-entry framing too, not just
+        # text — otherwise sources (up to 500/entry) and thousands of
+        # tiny entries bypass the total cap in the serialized payload.
+        source_prefix = _utf8_prefix(source, MAX_CONTRACT_SOURCE_CHARS)
+        room = remaining - _CONTRACT_ENTRY_OVERHEAD - _utf8_len(source_prefix)
+        if room <= 0:
+            continue
+        kept = _utf8_prefix(text, min(MAX_CONTRACT_ENTRY_CHARS, room))
         if not kept:
             continue
-        remaining -= _utf8_len(kept)
+        remaining -= (
+            _utf8_len(kept) + _utf8_len(source_prefix) + _CONTRACT_ENTRY_OVERHEAD
+        )
         contract: dict[str, str | bool] = {
-            "source": _utf8_prefix(source, MAX_CONTRACT_SOURCE_CHARS),
+            "source": source_prefix,
             "text": kept,
         }
         if _utf8_len(kept) < _utf8_len(text) or entry.get("truncated") is True:
