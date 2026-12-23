@@ -33,6 +33,7 @@ from __future__ import annotations
 from scripts._cli import quiet_broken_pipe
 
 import argparse
+import codecs
 import contextlib
 import errno
 import io
@@ -48,6 +49,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 from engine.config import Settings
@@ -1206,6 +1208,10 @@ def apply_suggestions(
 # bound over the 600s window.
 _CHECK_TAIL_CHARS = 2000
 _CHECK_TIMEOUT_S = 600
+# Shared deadline for joining both output-reader threads after the
+# check exits (#314): previously each reader got its own 5s join, so a
+# setsid escapee holding the pipes stalled up to 10s per check.
+_CHECK_READER_JOIN_S = 5.0
 
 # fetch_diff bound (#567): `git diff` itself never legitimately runs
 # tens of seconds; a stalled external diff/filter driver must fail the
@@ -1213,7 +1219,7 @@ _CHECK_TIMEOUT_S = 600
 _FETCH_DIFF_TIMEOUT_S = 30
 
 
-def _drain_tail(stream, keep: int = _CHECK_TAIL_CHARS) -> str:
+def _drain_tail(stream, keep: int = _CHECK_TAIL_CHARS, publish=None) -> str:
     """Read a pipe to EOF keeping only the bounded tail (#143).
 
     Same bounded-tail contract as engine.executor._drain_stream
@@ -1225,11 +1231,39 @@ def _drain_tail(stream, keep: int = _CHECK_TAIL_CHARS) -> str:
     and runs in an ephemeral workspace; the check here must run in
     the user's tree with their env — so the bounded drain is
     duplicated rather than the execution contract changed.
+
+    ``publish`` gets the whole bounded tail after each read, not the new
+    chunk: the caller keeps the latest value, so a reader abandoned at the
+    join deadline still leaves everything it had captured.
     """
     tail = ""
+    # Prefer the underlying binary stream's read1: it returns whatever
+    # bytes are already available (a TextIOWrapper read(n)/readline(limit)
+    # can block waiting for a newline or n chars), so incremental
+    # publication is observable for a live pipe; fall back to line reads
+    # for text-only streams such as io.StringIO.
+    binary = getattr(stream, "buffer", None)
+
+    def _chunks():
+        if binary is None:
+            yield from iter(lambda: stream.readline(4096), "")
+            return
+        # A character may be split across two reads.
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        while True:
+            data = binary.read1(4096)
+            yield decoder.decode(data, final=not data)
+            if not data:
+                return
+
     try:
-        for chunk in iter(lambda: stream.read(4096), ""):
+        for chunk in _chunks():
             tail = (tail + chunk)[-keep:]
+            # #314: publish incrementally so a descendant that escapes
+            # the process group and keeps the pipe open past our join
+            # deadline cannot discard the parent's already-read output.
+            if publish is not None:
+                publish(tail)
     except (OSError, ValueError):
         pass
     return tail
@@ -1289,15 +1323,16 @@ def _run_check_command(command: str) -> tuple[int, str]:
         return 127, str(exc)
     assert proc.stdout is not None and proc.stderr is not None
     tails: dict[str, str] = {}
+
+    def _reader(key: str, stream) -> None:
+        def publish(value: str) -> None:
+            tails[key] = value
+
+        _drain_tail(stream, publish=publish)
+
     readers = [
-        threading.Thread(
-            target=lambda s=proc.stdout: tails.__setitem__("out", _drain_tail(s)),
-            daemon=True,
-        ),
-        threading.Thread(
-            target=lambda s=proc.stderr: tails.__setitem__("err", _drain_tail(s)),
-            daemon=True,
-        ),
+        threading.Thread(target=_reader, args=("out", proc.stdout), daemon=True),
+        threading.Thread(target=_reader, args=("err", proc.stderr), daemon=True),
     ]
     # POSIX-only primitives (os.killpg/SIGKILL/start_new_session) —
     # same conscious platform commitment as engine.executor (#25);
@@ -1356,8 +1391,11 @@ def _run_check_command(command: str) -> tuple[int, str]:
     # background descendant holding the pipes would block the readers
     # forever (same guard as engine.executor.run_check).
     _kill_group(proc)
+    join_deadline = time.monotonic() + _CHECK_READER_JOIN_S
     for reader in readers:
-        reader.join(timeout=5)
+        remaining = join_deadline - time.monotonic()
+        if remaining > 0:
+            reader.join(timeout=remaining)
     # Close the parent-side pipes once the readers have reached EOF
     # (#2214): the success path otherwise leaves both TextIOWrapper
     # objects to GC, emitting two ResourceWarnings per check. A reader
