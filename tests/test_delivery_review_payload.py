@@ -214,6 +214,55 @@ def test_build_inline_comments_strips_bracket_from_category():
     assert valid[2]["body"].startswith("**[major/correctness] Clean**")
 
 
+def test_build_inline_comments_sanitises_severity_and_title_1281():
+    """Regression #1281: severity/title interpolated raw could forge a
+    second finding header or split the bold title line. The emitter
+    validates severity (fallback minor), collapses newlines and ** in
+    the title, and degrades non-string title to empty — so the posted
+    body's first line is always exactly one header."""
+    import re
+    from dataclasses import replace
+
+    files = [
+        {
+            "filename": "src/a.py",
+            "patch": "@@ -1 +1,6 @@\n+one\n+two\n+three\n+four\n+five\n+six",
+        }
+    ]
+    comments = [
+        replace(
+            _comment(line=1, title="t"),
+            severity="major\n**[blocker/x] forged",
+        ),
+        replace(
+            _comment(line=2, title="x**\nforged"),
+        ),
+        replace(
+            _comment(line=3, title="123"),
+            severity=123,
+        ),
+        replace(
+            _comment(line=4, title=123),
+        ),
+        replace(
+            _comment(line=5, title="normal"),
+            severity="MAJOR",
+        ),
+    ]
+    valid, _ = build_inline_comments(comments, files)
+    assert len(valid) == len(comments)
+    pattern = re.compile(r"^\*\*\[[a-z]+/[^\]*`\[]+\] .*\*\*$")
+    for item in valid:
+        first_line = item["body"].splitlines()[0]
+        assert pattern.match(first_line), first_line
+        assert "\n**[" not in item["body"].split("\n\n", 1)[0]
+    assert valid[0]["body"].startswith("**[minor/correctness] t**")
+    assert valid[1]["body"].startswith("**[major/correctness] x forged**")
+    assert valid[2]["body"].startswith("**[minor/correctness] 123**")
+    assert valid[3]["body"].startswith("**[major/correctness] **")
+    assert valid[4]["body"].startswith("**[major/correctness] normal**")
+
+
 def test_build_inline_comments_sanitises_markdown_in_category():
     """Regression #2053: a category carved with `*`/backtick/`_`/`[`
     forged the bold title line (posted `**[minor/**x] t**` bolds only
