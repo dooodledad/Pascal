@@ -842,9 +842,9 @@ def test_entrypoint_worker_exit_after_health_propagates_439(
     fake_python = bindir / "python"
     fake_python.write_text(
         "#!/bin/sh\n"
-        f"echo $$ > {pidfile}\n"
         'case "$2" in\n'
-        "  delivery.server) trap '' TERM; while :; do sleep 1; done ;;\n"
+        f"  delivery.server) echo $$ > {pidfile}; "
+        "trap '' TERM; while :; do sleep 1; done ;;\n"
         f"  delivery.worker) {worker_body} ;;\n"
         "esac\n"
     )
@@ -874,6 +874,7 @@ def test_entrypoint_worker_exit_after_health_propagates_439(
         assert f"delivery worker exited mid-run (exit {expected_rc})" in err, (
             f"missing worker exit diagnostic: {err!r}"
         )
+        assert pidfile.exists(), "server never recorded its pid"
         assert _wait_until(
             lambda: not _pid_alive(int(pidfile.read_text().strip())), timeout_s=5
         ), "server sibling orphaned after worker exited"
