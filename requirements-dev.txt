@@ -6,9 +6,6 @@ ruff==0.17.8
 # httpx2 at runtime (SDK-3 renamed the transport from classic httpx), so
 # this line is a direct pin for tests, not an exclusive runtime claim
 # (#1656 corrects the old #112 premise).
-httpx2>=2.18.1,<3
-# Test-only HTTP fakes (MockTransport); production uses classic httpx
-# transitively via openai (#112).
 httpx2==2.18.1
 # Tests import cryptography directly for JWT test keys (6 sites, 3
 # files); declare it instead of riding PyJWT[crypto]'s transitive (#1657).
