@@ -917,6 +917,11 @@ def _exec_evidence(pr: dict, settings: Settings) -> str:
         # the gate applies, via file_path_key (#1040).
         path = file_path_key(f)
         context = f.get("context")
+        # #443: the executor contract requires full head content; a file
+        # cut mid-text by the context char budget would fabricate false
+        # check failures, so it is excluded from the workspace.
+        if f.get("context_truncated") is True:
+            continue
         if isinstance(path, str) and path and isinstance(context, str) and context:
             files[path] = context
     if not files:

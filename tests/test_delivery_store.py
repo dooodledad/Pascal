@@ -8345,6 +8345,47 @@ def test_partial_head_index_survives_reinit_and_convergence(tmp_path):
     assert sql and "WHERE received_at IS NULL" in sql[0]
 
 
+def test_recent_jobs_uses_created_at_index_without_temp_sort_518(tmp_path, monkeypatch):
+    """Regression #518: recent_jobs orders the never-pruned review_jobs
+    by (created_at DESC, job_id DESC) with LIMIT; the schema only had the
+    claim index, so every dashboard load full-scanned and temp-sorted.
+    The index must let SQLite satisfy the ORDER BY without a temp B-tree."""
+    import sqlite3
+
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    older = _enqueue(store)
+    newer = _enqueue(store, delivery_id="delivery-2", number=18)
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "UPDATE review_jobs SET created_at = 100 WHERE job_id = ?", (older.job_id,)
+        )
+        conn.execute(
+            "UPDATE review_jobs SET created_at = 200 WHERE job_id = ?", (newer.job_id,)
+        )
+    # Capture the statement recent_jobs really runs, so the plan below
+    # cannot drift from it.
+    statements = []
+    connect = store._connect
+
+    def tracing_connect():
+        conn = connect()
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(store, "_connect", tracing_connect)
+    jobs = store.recent_jobs(limit=5)
+    assert [job["job_id"] for job in jobs] == [newer.job_id, older.job_id]
+    [query] = [s for s in statements if "FROM review_jobs j" in s]
+    with sqlite3.connect(path) as conn:
+        indexes = {row[1] for row in conn.execute("PRAGMA index_list(review_jobs)")}
+        assert "idx_review_jobs_recent" in indexes
+        plan = conn.execute("EXPLAIN QUERY PLAN " + query).fetchall()
+    details = " ".join(str(row[-1]) for row in plan)
+    assert "idx_review_jobs_recent" in details
+    assert "TEMP B-TREE FOR ORDER BY" not in details
+
+
 def test_settled_valid_block_never_ages_into_a_resurrection(tmp_path):
     """#2101 (Pascal review): a settled attempt with a VALID attestation
     means the review was sent and billed; an aged block carrying it must
@@ -8461,6 +8502,42 @@ def test_claim_next_survives_corrupt_repo_column(tmp_path):
     assert claim is not None
     assert isinstance(claim.repo, str) and "\ufffd" in claim.repo
     assert isinstance(claim.job_id, str)
+
+
+def test_feedback_memory_uses_repo_finding_key_index_522(tmp_path):
+    """Regression #522: feedback_memory GROUP BY finding_key scanned all
+    of the repo's comment_feedback rows and temp-sorted because there
+    was no finding_key index. Drop the redundant GROUP BY temp B-tree."""
+    import sqlite3
+
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    store.record_feedback(
+        repo="owner/repo",
+        number=1,
+        comment_id=10,
+        sentiment="positive",
+        reaction_count=1,
+        finding_key="k1",
+        path="a.py",
+        finding_title="t",
+        now=1.0,
+    )
+    with sqlite3.connect(path) as conn:
+        indexes = {
+            row[1] for row in conn.execute("PRAGMA index_list(comment_feedback)")
+        }
+        assert "idx_comment_feedback_repo_finding" in indexes
+        plan = conn.execute(
+            "EXPLAIN QUERY PLAN SELECT finding_key, MAX(path) "
+            "FROM comment_feedback WHERE repo = ? AND finding_key != '' "
+            "GROUP BY finding_key",
+            ("owner/repo",),
+        ).fetchall()
+    details = " ".join(str(row[-1]) for row in plan)
+    assert "idx_comment_feedback_repo_finding" in details
+    assert "TEMP B-TREE FOR GROUP BY" not in details
+    assert store.feedback_memory("owner/repo", min_total=1)
 
 
 def test_save_review_result_idempotency_includes_reason(tmp_path):

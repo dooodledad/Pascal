@@ -130,6 +130,36 @@ class _EmptyCompletion(_DeterministicRefusal):
     """Deterministic empty/whitespace completion refusal (#1539, #2417)."""
 
 
+class _ResponseDecodeError(_DeterministicRefusal):
+    """The provider sent a body that cannot be decoded (#1495).
+
+    Resending the same request gets the same undecodable body, so it is
+    deterministic and never retried.
+    """
+
+
+def _is_response_decode_error(exc: BaseException | None) -> bool:
+    """Whether ``exc`` wraps an HTTP body decoding failure (#1495).
+
+    The OpenAI SDK wraps httpx's DecodingError (lying Content-Encoding:
+    gzip over an identity body) in APIConnectionError, which both the SDK
+    and Pascal historically classified retryable (18 sends). Identify the
+    decode error by class/module without importing httpx (the SDK may use
+    httpx2 or classic httpx).
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        cls = type(current)
+        if cls.__name__ in ("DecodingError", "ContentDecodingError"):
+            top = cls.__module__.split(".", 1)[0]
+            if top in ("httpx", "httpx2", "httpcore"):
+                return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
 class _MalformedResponse(_DeterministicRefusal):
     """Deterministic provider response-decode failure (#1496).
 
@@ -746,6 +776,12 @@ def _call_route(
                     f"provider returned malformed JSON: {e}"
                 ) from e
             except Exception as e:  # noqa: BLE001 — transient provider errors, retried
+                if _is_response_decode_error(e):
+                    # #1495: the body is undecodable as delivered —
+                    # retrying the same request cannot fix it.
+                    raise _ResponseDecodeError(
+                        f"provider response could not be decoded: {e}"
+                    ) from e
                 # #176: only retry transient failures (408/429/5xx/timeout/
                 # connection); a permanent error fails this route at once.
                 if not _is_transient_legacy_error(e):
@@ -1273,8 +1309,36 @@ def _call_budgeted_route(
 
     try:
         response = client.chat.completions.create(**kwargs, timeout=settings.timeout_s)
-        choice = response.choices[0]
-        content = _normalize_message_content(choice.message.content)
+        try:
+            choice = response.choices[0]
+            raw_content = choice.message.content
+        except (IndexError, KeyError, TypeError, AttributeError) as exc:
+            # #278: a malformed 200 shape used to escape before
+            # record_response and fall into the generic "may be billed"
+            # handler, retaining a reservation with no recoverable response
+            # identity. The request was billed, so settle at the reservation
+            # bound with an invalid attestation. The amount settled is
+            # maximum_charge, what this attempt reserved; cost_basis only
+            # names how that amount was arrived at.
+            unsettled_details = {
+                "requested_model": model,
+                "requested_provider": slug,
+                "route_index": route_index,
+                "base_url": route.base_url,
+                "request_fingerprint": request_fingerprint,
+                "error": _safe_provider_error_context(exc),
+                "cost_basis": RESERVATION_MAXIMUM_COST_BASIS,
+                "actual_cost_usd": str(maximum_charge),
+                "attestation_valid": False,
+                "usage_error": "malformed provider response shape",
+            }
+            budget.settle(attempt_id, maximum_charge, details=unsettled_details)
+            raise SpendAttemptUnsettled(
+                "provider response has a malformed shape; spend settled at the "
+                "reservation bound and the review is refused",
+                recoverable=False,
+            ) from None
+        content = _normalize_message_content(raw_content)
         if content is None:
             # #279: a non-text message shape is a provider error. The
             # request may have been billed, so settle at the reservation
