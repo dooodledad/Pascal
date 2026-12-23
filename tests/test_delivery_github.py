@@ -393,6 +393,26 @@ def test_app_id_must_be_positive(tmp_path):
         GitHubApp(app_id="0", private_key_path=path)
 
 
+def test_github_app_rejects_non_finite_bool_or_non_positive_timeout_252(tmp_path):
+    """Regression #252: NaN passed `timeout_s <= 0`, inf meant no timeout,
+    and bool is int. All non-finite/bool/non-positive values must raise
+    the constructor's named ValueError."""
+    path, _ = _key_file(tmp_path)
+    for bad in (
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        True,
+        False,
+        0,
+        -5.0,
+        None,
+        "10",
+    ):
+        with pytest.raises(ValueError, match="timeout_s"):
+            GitHubApp(app_id="12345", private_key_path=path, timeout_s=bad)
+
+
 def test_installation_token_is_cached_and_scoped_to_minimum_permissions(
     tmp_path, monkeypatch
 ):

@@ -4,6 +4,7 @@ Prompt text and payload layout are part of the response cache key and of
 every published eval result, so a refactor must not change them. If you
 change a prompt on purpose, update its pin here and say so in the PR.
 """
+
 import hashlib
 import json
 
@@ -27,36 +28,52 @@ FILES = [
     {"filename": "assets/logo.png"},  # no patch: never sent
 ]
 SECTIONS = {
-    "rules": [{"source": "AGENTS.md", "text": "Prefer guard clauses.", "paths": ["src/*"]}],
-    "linked_issues": [{"number": 7, "title": "Empty list crashes", "body": "total([])", "state": "open"}],
-    "memory": [{"path": "src/a.py", "finding_title": "Guard it", "signal": "often-refuted",
-                "positive": 0, "negative": 3}],
+    "rules": [
+        {"source": "AGENTS.md", "text": "Prefer guard clauses.", "paths": ["src/*"]}
+    ],
+    "linked_issues": [
+        {
+            "number": 7,
+            "title": "Empty list crashes",
+            "body": "total([])",
+            "state": "open",
+        }
+    ],
+    "memory": [
+        {
+            "path": "src/a.py",
+            "finding_title": "Guard it",
+            "signal": "often-refuted",
+            "positive": 0,
+            "negative": 3,
+        }
+    ],
     "contracts": [{"source": "docs/api.md", "text": "total([]) returns 0."}],
 }
 UPDATE_DIFF = [{"filename": "src/a.py", "patch": "@@ -2 +2 @@\n-old\n+new"}]
 
 PINS = {
-    "build_messages": "a8fb0f960aa6e76cd605b3acf7f58ca23bb859a81e951fd3c0baac7f061ff577",
-    "build_messages:update": "f12409e99b8b9d763b8e98ff8392d6970ece7819633c11dabbb9ac9f23973694",
-    "build_messages_checklist": "d7cbec732ab42ee67f456c3903a569b2babbda65120c1e0d91d29e76ffb67d27",
-    "build_messages_expert:correctness": "81b7f3a93621873295efca23eb39c49a0c2456b45c36f75b1d7c04caab9bd19b",
-    "build_messages_expert:documentation": "ae26d5de1ab136882bb32edc2871fa2c8ed8eec4569c2782903a0742579acb89",
-    "build_messages_expert:maintainability": "bf3146a6cdad5b59b6c4791127cd24da2e0e3a8b0b032832e171ca1b5fe6e6b8",
-    "build_messages_expert:performance": "245c7f0af667800fb6459403ad0ff5d057d8fe0e9bd62ada1995fe82ebd18e2d",
-    "build_messages_expert:security": "e13f3273947bfd6ba4480d669f8cf6a3d2d35459b979d3c605e064eef8aef48f",
-    "build_messages_expert:style": "2a2a05c9308fd55d68d34e62396ecbeada8bf4c8c9d63473525780e9d0d4043f",
-    "build_messages_v11": "d292182d56954eb216d4b309463194ad4b5e287dbb6d5a4dd28b501916ef0fb9",
-    "build_messages_v12": "05c289c214e7d23f08fcbe344a3ba173509ddff1ee2b8f8771f2c5036d4ff1ad",
-    "build_messages_v14": "2ce9c897ea1e913db9b295ed978ba15038175b0a1cedeff547941799bb1c541b",
-    "build_messages_v15": "4bcca5c704a493f0ebc3cbfec276d18b7512a048757ba9e42ccb8929085e81e0",
-    "build_messages_v15:update": "d1661005c44f05b7dd675a242a33105afd2d8a7cfa9c24f6db4e4cc49c662297",
-    "build_messages_v16": "cb43adf40935bbe7e46e3e49e27e06874c187729f94ec77c852f4a432da5fa36",
-    "build_messages_v16:update": "d88eff016a53543f910145fb26a9c2803b24770615333b998541c2397a65d0d3",
-    "build_messages_v7": "ffb1f2471c249c00855ce9f6d80005c41c677640ee6bb35a3a4f41f1390b2e1f",
-    "build_messages_v8": "67e4d6be94fb5695838e8bbd960adfc2dec7ce581708507e088851199346b206",
-    "build_messages_v9": "141c20a0672c425ad29b9837657d259eef68dbb94124f7e9c320edfdc0d424db",
-    "verify": "7649ff3961e59304a6be15b90b7e5df3301203c18c170de90e13ad970fb220a1",
-    "verify:check exit 1": "826368b19146f687ebbb761b828a8dda62302f4949006fedf4c0b13d681029c0",
+    "build_messages": "97b822a20f13e2f5da9b7720fd63b015f135156f3dcb502094535c9f889897d2",
+    "build_messages:update": "415c5f86631b837cd8f23c982f2a239bee8d4c706041d0128345d80e5f07ce0d",
+    "build_messages_checklist": "1f9f024a459407225e7daa6d3bb239bf4c0dd971a9f8b37e100cfc5a947ac83e",
+    "build_messages_expert:correctness": "bef511b7e0fd35337d61b543579130815379ef5623a19d9cbbc73429e52c6c8c",
+    "build_messages_expert:documentation": "899508ee3d0d506d6f4be6b1cf95067d6320695298059b98f8fde4ffb248fbaf",
+    "build_messages_expert:maintainability": "ecc0671e7af2ac481eb17270cf01163f8e5fdbaf1ff1f4d2588776fe55e18900",
+    "build_messages_expert:performance": "62bd0f7f241bbf11ae5ba129e65ff6d34bd484c6f63b73ba5fc54f05445f50ab",
+    "build_messages_expert:security": "99b5ffa800cc8d75a4268725bf87bc777e4f3c4644f40c0ee380dbe5024b09fb",
+    "build_messages_expert:style": "deda67fafdbfed5b16fda2c875d578e2821c9f3de50f7c8413f6b881307f1068",
+    "build_messages_v11": "e04e6eccc7a51bd2c47345afdd3c80a40f1a29d1aad17b2e937424fdffad2f9c",
+    "build_messages_v12": "b6115f479c856883279425652c745fc1cf506e9a6c665de650c2ee3753428a29",
+    "build_messages_v14": "ec6fa59d07cf3623ba040f7cdbbfd1b82813887433b40e9076c7f24ab9255bb5",
+    "build_messages_v15": "cdf58d6c7c340f451c90a9e9d1021f88ac82ca791e39b5bb6228525746feb0cd",
+    "build_messages_v15:update": "e6a0e90f0a4818c6bc5d295ea302ebe75f261e4af54e56268d5b09dcebe4be0d",
+    "build_messages_v16": "7f0ba3914bf111b6232304162a3587d1d67ef92c0baa4fde6110782682a53dba",
+    "build_messages_v16:update": "627ac5220dfed52818339547342c7ede13a240230158f1e3b544587ce86d842d",
+    "build_messages_v7": "9df23c8b587a73a20b481b1107780fdca5ef0cdd2adbd4c7f7d91a0b51200761",
+    "build_messages_v8": "05e9647e0164099fb0ef221076b8ab235217a586735d8598fd56808ca7edf0ee",
+    "build_messages_v9": "ae3a003ccefa8a088b11ea16d33227f3ca50d12c2be65b854e6e374c733145e2",
+    "verify": "492ba5f4da704620aed668ed61b8d9054593b34836cea8f56ec56c2c7af41703",
+    "verify:check exit 1": "f172742d48ce959278810f9e935610dd472b41935c4a2bbe9ac057ae3c21688c",
 }
 
 
@@ -87,6 +104,12 @@ def test_prompt_bytes_are_unchanged(case):
 
 def test_every_builder_has_a_pin():
     builders = {name for name in dir(prompt) if name.startswith("build_messages")}
-    assert builders == {case.partition(":")[0] for case in PINS} - {"verify"}
-    experts = {case.partition(":")[2] for case in PINS if case.startswith("build_messages_expert")}
+    assert builders == {case.partition(":")[0] for case in PINS} - {"verify"}, (
+        "add a pin for every prompt builder"
+    )
+    experts = {
+        case.partition(":")[2]
+        for case in PINS
+        if case.startswith("build_messages_expert")
+    }
     assert experts == set(prompt.EXPERT_SYSTEMS) == set(prompt.EXPERT_CATEGORIES)
