@@ -619,6 +619,51 @@ def test_per_file_v15_envelope_threads_summary(monkeypatch):
     assert pr["summary"] == "Batch summary."
 
 
+@pytest.mark.parametrize("version", ["v15", "v16"])
+def test_per_file_forwards_update_diff_scoped_to_batch_830(monkeypatch, version):
+    """Regression #830: per_file mode dropped update_diff entirely, so the
+    follow-up scope and intent instruction never reached v15/v16 batches.
+    Each batch must receive only the update_diff entries for its own files."""
+    seen = []
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        payload = json.loads(messages[1]["content"].split("\n", 1)[1])
+        seen.append((payload.get("update_diff"), messages[0]["content"]))
+        return '{"summary": "s", "findings": []}'
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    pr = {
+        "number": 39,
+        "title": "t",
+        "body": "",
+        "files": [
+            {"path": "a.py", "patch": "@@ -1 +1 @@\n+a"},
+            {"path": "b.py", "patch": "@@ -1 +1 @@\n+b"},
+            {"path": "c.py", "patch": "@@ -1 +1 @@\n+c"},
+        ],
+        "update_diff": [
+            {"filename": "a.py", "patch": "@@ -1 +1 @@\n+a"},
+            {"filename": "c.py", "patch": "@@ -1 +1 @@\n+c"},
+        ],
+    }
+    reviewer.review_pr(pr, _settings(prompt_version=version, pass_mode="per_file"))
+    assert len(seen) == 2
+    assert [f["path"] for f in seen[0][0]] == ["a.py"]
+    assert [f["path"] for f in seen[1][0]] == ["c.py"]
+    assert "follow-up" in seen[0][1].lower()
+    assert "follow-up" in seen[1][1].lower()
+
+    # A batch with no changed files carries no update_diff (and no
+    # follow-up instruction); the matching batch still gets its own.
+    seen.clear()
+    pr["update_diff"] = [{"filename": "c.py", "patch": "@@ -1 +1 @@\n+c"}]
+    reviewer.review_pr(pr, _settings(prompt_version=version, pass_mode="per_file"))
+    assert len(seen) == 2
+    assert seen[0][0] is None
+    assert "follow-up" not in seen[0][1].lower()
+    assert [f["path"] for f in seen[1][0]] == ["c.py"]
+
+
 def test_verify_failure_warns_flags_and_returns_unverified(monkeypatch, caplog):
     """Regression #69: verify failure is logged + flagged, not silent."""
     import logging
@@ -2387,6 +2432,56 @@ def test_per_file_verify_splits_budget_equally_with_batches(monkeypatch):
         pr, _settings(verify=False, pass_mode="per_file"), budget=FakeBudget()
     )
     assert shares[0] == 2
+
+
+def test_per_file_v15_walkthrough_aggregates_all_batches_340(monkeypatch):
+    """Regression #340: _parse_versioned wrote summary/effort/merge_risk
+    onto the shared pr dict with first-wins semantics, so in per-file
+    mode batch 1's envelope permanently won and the worker posted a
+    subset summary/effort/risk as the whole-PR walkthrough. Batch extras
+    must now be parsed against a scratch copy and aggregated across all
+    batches (summaries joined, effort maxed, merge_risk highest)."""
+    responses = iter(
+        [
+            json.dumps(
+                {
+                    "summary": "Only explains batch 1 files.",
+                    "effort": 1,
+                    "merge_risk": "low",
+                    "findings": [],
+                }
+            ),
+            json.dumps(
+                {
+                    "summary": "Batch 2 adds the parser.",
+                    "effort": 3,
+                    "merge_risk": "high",
+                    "findings": [],
+                }
+            ),
+        ]
+    )
+    calls = {"n": 0}
+
+    def fake_chat(*a, **k):
+        calls["n"] += 1
+        return next(responses)
+
+    monkeypatch.setattr(
+        reviewer, "_group_files_for_review", lambda files: [[files[0]], [files[1]]]
+    )
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    pr = _pr()
+    pr["files"] = [
+        {"path": "a.py", "patch": "@@ -9 +10 @@\n+x"},
+        {"path": "b.py", "patch": "@@ -9 +10 @@\n+y"},
+    ]
+    reviewer.review_pr(pr, _settings(prompt_version="v15", pass_mode="per_file"))
+    assert calls["n"] == 2
+    assert "Only explains batch 1 files." in pr["summary"]
+    assert "Batch 2 adds the parser." in pr["summary"]
+    assert pr["effort"] == 3
+    assert pr["merge_risk"] == "high"
 
 
 @pytest.mark.parametrize("confidence", [5, "9", 1.01, -0.01, "-1", 10])
