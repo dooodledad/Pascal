@@ -6756,6 +6756,93 @@ def test_legacy_duplicate_marker_prefers_already_posted_row_over_newer_in_flight
     assert newer["reason"] == "duplicate legacy review marker"
 
 
+def test_legacy_narrow_checks_open_with_pending_rescue_and_marker_dedupe_2201(
+    tmp_path,
+):
+    """Regression #2201: the #1637 CHECK-widening rebuild ran after
+    _rescue_indexed_columns and _dedupe_review_result_markers, so legacy
+    narrow CHECKs rejected the 'breach'/'blocked' startup repairs with raw
+    IntegrityError and every boot failed. Both shapes must open."""
+
+    # 1) legacy spend_attempts CHECK lacks 'breach': a reserved row with
+    # actual_usd > reserved_usd is repaired to 'breach' at startup.
+    path = tmp_path / "spend.sqlite3"
+    store = DeliveryStore(path)
+    job = _enqueue(store)
+    store.set_review_budget(job.job_id, "0.50")
+    store.reserve_attempt(job.job_id, "attempt-1", "0.10")
+    conn = sqlite3.connect(path)
+    conn.execute("PRAGMA foreign_keys=OFF")
+    conn.executescript(
+        "CREATE TABLE spend_attempts_legacy ("
+        "job_id TEXT NOT NULL REFERENCES review_jobs(job_id), "
+        "attempt_id TEXT NOT NULL, reserved_usd TEXT NOT NULL, "
+        "actual_usd TEXT, "
+        "state TEXT NOT NULL CHECK (state IN ('reserved', 'settled', 'not_sent')), "
+        "details_json TEXT NOT NULL, created_at REAL NOT NULL, settled_at REAL, "
+        "PRIMARY KEY (job_id, attempt_id));"
+        "INSERT INTO spend_attempts_legacy SELECT job_id, attempt_id, "
+        "reserved_usd, '0.50', 'reserved', details_json, created_at, settled_at "
+        "FROM spend_attempts;"
+        "DROP TABLE spend_attempts;"
+        "ALTER TABLE spend_attempts_legacy RENAME TO spend_attempts;"
+    )
+    conn.commit()
+    conn.close()
+    reopened = DeliveryStore(path)
+    conn = sqlite3.connect(path)
+    state = conn.execute(
+        "SELECT state FROM spend_attempts WHERE attempt_id = 'attempt-1'"
+    ).fetchone()
+    conn.close()
+    assert state == ("breach",)
+    assert reopened is not None
+
+    # 2) legacy review_results CHECK lacks 'blocked': two duplicate-marker
+    # ready rows force the marker dedupe to write state='blocked' at startup.
+    path2 = tmp_path / "results.sqlite3"
+    store2 = DeliveryStore(path2)
+    first = _enqueue(store2)
+    second = _enqueue(
+        store2, delivery_id="delivery-2", digest="b" * 64, head_sha="b" * 40
+    )
+    conn = sqlite3.connect(path2)
+    conn.execute("PRAGMA foreign_keys=OFF")
+    conn.executescript(
+        "CREATE TABLE review_results_legacy ("
+        "job_id TEXT PRIMARY KEY REFERENCES review_jobs(job_id), "
+        "marker TEXT NOT NULL, "
+        "result_json TEXT NOT NULL, "
+        "state TEXT NOT NULL CHECK (state IN ('dry_run', 'ready', 'posted')), "
+        "review_id INTEGER, reason TEXT, "
+        "created_at REAL NOT NULL, updated_at REAL NOT NULL);"
+        "DROP TABLE review_results;"
+        "ALTER TABLE review_results_legacy RENAME TO review_results;"
+    )
+    conn.execute(
+        "INSERT INTO review_results (job_id, marker, result_json, state, "
+        "reason, created_at, updated_at) VALUES (?, 'm1', '{}', 'ready', NULL, 1, 1)",
+        (first.job_id,),
+    )
+    conn.execute(
+        "INSERT INTO review_results (job_id, marker, result_json, state, "
+        "reason, created_at, updated_at) VALUES (?, 'm1', '{}', 'ready', NULL, 1, 1)",
+        (second.job_id,),
+    )
+    conn.commit()
+    conn.close()
+    reopened2 = DeliveryStore(path2)
+    conn = sqlite3.connect(path2)
+    rows = conn.execute(
+        "SELECT job_id, marker, state FROM review_results ORDER BY job_id"
+    ).fetchall()
+    conn.close()
+    assert len(rows) == 2
+    assert len({r[1] for r in rows}) == 2, rows
+    assert any(r[2] == "blocked" for r in rows), rows
+    assert reopened2 is not None
+
+
 def test_legacy_duplicate_blob_review_markers_converge_on_init(tmp_path):
     """Regression #2125: a legacy ledger holding two rows with the same
     BLOB marker reached _dedupe_review_result_markers with bytes and
