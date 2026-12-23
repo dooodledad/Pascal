@@ -97,6 +97,12 @@ _EARLY_DRAIN_DEADLINE_S = 0.5
 # mid-request; main() joins tracked handlers up to this fixed deadline
 # so in-flight writes finish without hanging shutdown on a slow client.
 _HANDLER_DRAIN_TIMEOUT_S = 2.0
+# Bounded receive drain for a shed connection (#650): the client has
+# usually already written its request head/body into our receive queue,
+# and closing with unread data makes the kernel answer with an RST that
+# races the 503 we just wrote. Drain what is already queued (bounded in
+# bytes) so real senders parse the 503 instead of ECONNRESET.
+_SHED_DRAIN_MAX_BYTES = 1 << 20
 # Dashboard auth throttling (#1594): the X-Pascal-Secret header is the
 # only gate for /api/* and the backup-model POST, and it doubles as the
 # webhook HMAC key. Unlimited wrong guesses could dictionary-attack a
@@ -129,6 +135,16 @@ class _DeliveryHTTPServer(ThreadingHTTPServer):
 
     def process_request(self, request, client_address):
         if not self._request_slots.acquire(blocking=False):
+            # #650: shedding must be observable — return a minimal 503
+            # so senders can retry-classify the overload, and log the
+            # drop so operators can see intake shedding happening.
+            logger.warning(
+                "request shed: all %d handler slots busy (peer %s)",
+                _MAX_ACTIVE_REQUESTS,
+                client_address,
+            )
+            self._send_overloaded(request)
+            self._drain_shed_request(request)
             self.shutdown_request(request)
             return
         # #1665 review: register the thread BEFORE start() so a
@@ -149,6 +165,46 @@ class _DeliveryHTTPServer(ThreadingHTTPServer):
                 self._handler_threads.discard(thread)
             self._request_slots.release()
             raise
+
+    @staticmethod
+    def _send_overloaded(request) -> None:
+        """Best-effort minimal 503 for a shed connection (#650)."""
+        body = b'{"status": "overloaded"}'
+        response = (
+            b"HTTP/1.0 503 Service Unavailable\r\n"
+            b"Content-Type: application/json\r\n"
+            b"Retry-After: 1\r\n"
+            b"Content-Length: " + str(len(body)).encode("ascii") + b"\r\n"
+            b"Connection: close\r\n"
+            b"\r\n" + body
+        )
+        try:
+            request.sendall(response)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _drain_shed_request(request) -> None:
+        """Half-close and discard already-received bytes before closing (#650).
+
+        Closing a socket that still has unread data in its receive queue
+        makes the kernel emit an RST, which can beat the 503 to the client
+        and surface as ECONNRESET/EPIPE instead of the status. Shut down
+        our write half (the peer sees EOF after the 503) and discard what
+        the client already sent. This runs on the accept thread, so it
+        never waits for more: a slow peer must not stall intake.
+        """
+        try:
+            request.shutdown(socket.SHUT_WR)
+            request.setblocking(False)
+            drained = 0
+            while drained < _SHED_DRAIN_MAX_BYTES:
+                chunk = request.recv(65536)
+                if not chunk:
+                    break
+                drained += len(chunk)
+        except OSError:
+            pass  # nothing left to read (BlockingIOError) or the peer is gone
 
     def process_request_thread(self, request, client_address):
         thread = threading.current_thread()
@@ -712,10 +768,12 @@ tr:hover td{background:rgba(34,211,238,.05)}
     return table;
   }
   var loadSeq = 0;
+  var loadsInFlight = 0;
   function load() {
     // Sequence guard (#996): a slow first load must not overwrite a
     // second load's fresher snapshot when responses reorder.
     var seq = ++loadSeq;
+    loadsInFlight += 1;
     document.getElementById('error').textContent = '';
     api('/api/status').then(function (status) {
       if (seq !== loadSeq) return null;
@@ -794,6 +852,8 @@ tr:hover td{background:rgba(34,211,238,.05)}
     }).catch(function (err) {
       if (seq !== loadSeq) return;
       document.getElementById('error').textContent = 'Failed to load: ' + err.message;
+    }).finally(function () {
+      loadsInFlight -= 1;
     });
   }
   document.getElementById('reload').addEventListener('click', load);
@@ -851,6 +911,15 @@ tr:hover td{background:rgba(34,211,238,.05)}
     });
   });
   if (secretInput.value) load();
+  // Auto-refresh (#1322): poll while the tab is visible so queue and
+  // liveness changes appear without clicking Load. Skip the tick while a
+  // load is still in flight (Pascal review): a load slower than the
+  // interval would always be superseded by the next tick's loadSeq and
+  // every response would be discarded, piling fetches onto a hung server.
+  setInterval(function () {
+    if (document.visibilityState === 'visible' && secretInput.value &&
+        loadsInFlight === 0) load();
+  }, 20000);
 })();
 </script>
 </body>
@@ -890,6 +959,13 @@ def create_server(
     if not isinstance(secret, str) or not secret.strip():
         raise ValueError("GitHub webhook secret is required")
     secret = secret.strip()
+    # #1361: normalize + validate the platform like main() does; any
+    # near-miss used to fall through to the GitHub handler silently.
+    if not isinstance(platform, str):
+        raise ValueError("platform must be 'github' or 'gitlab'")
+    platform = platform.strip().lower()
+    if platform not in ("github", "gitlab"):
+        raise ValueError("platform must be 'github' or 'gitlab'")
     # Per-peer auth-failure state shared by all handler threads.
     auth_state: dict[str, dict] = {}
     auth_lock = threading.Lock()
@@ -1063,8 +1139,12 @@ def create_server(
                 self.end_headers()
                 if not head_only:
                     self.wfile.write(raw)
-            except ConnectionError:
-                pass  # peer gone (#987): nothing to report to
+            except (ConnectionError, TimeoutError):
+                # #1383: peer gone (#987) OR a write timeout on a
+                # stalled peer. Narrow on purpose (Pascal review): other
+                # OSErrors (EBADF/EINVAL from a misused wfile, etc.)
+                # are genuine server bugs and must surface.
+                pass
 
         def _send_html(self, status: int, html: str) -> None:
             raw = html.encode("utf-8")
@@ -1080,8 +1160,8 @@ def create_server(
                 self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(raw)
-            except ConnectionError:
-                pass  # peer gone (#987)
+            except (ConnectionError, TimeoutError):
+                pass  # #1383: peer gone or write timeout; other OSErrors surface
 
         def _peer_ip(self) -> str:
             try:
