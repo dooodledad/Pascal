@@ -52,6 +52,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 
 try:
@@ -225,7 +226,9 @@ def _clear_torn_claim(path: Path) -> None:
 
     It names no batch, so keeping it would make every call for the key
     stand down forever. A fresh one is left alone: its owner may be between
-    the O_EXCL create and the write.
+    the O_EXCL create and the write. An mtime can only be compared with the
+    wall clock; that write takes milliseconds, so the clock would have to
+    jump ten minutes within them to mislead this.
     """
     try:
         if time.time() - path.stat().st_mtime >= _TORN_CLAIM_AGE_S:
@@ -233,6 +236,53 @@ def _clear_torn_claim(path: Path) -> None:
             logger.warning("batch claim %s was torn — cleared it", path.name)
     except OSError:
         pass
+
+
+def _owner_path(key: str) -> Path:
+    return batch_dir() / "owners" / f"{key}.owner"
+
+
+def _record_cached_owner(key: str, owner: str) -> None:
+    """Remember which (base_url, pin) produced a cached batch answer (#1540).
+
+    The batch key is pin-independent so a pin flip cannot double-bill,
+    but the cached answer still belongs to the provider that ran it. The
+    claim is cleared once the answer is filed, so this sidecar keeps the
+    ownership check available to later sweeps."""
+    path = _owner_path(key)
+    # Unique per writer: a reconcile sweep and a call() may record the same
+    # key at once.
+    tmp = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            tmp.write_text(owner, encoding="utf-8")
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+    except OSError as e:
+        logger.warning("batch owner record failed for %s (%s)", key, e)
+
+
+def _read_cached_owner(key: str) -> str | None:
+    try:
+        return _owner_path(key).read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+
+def cached_owner_allows(key: str, base_url: str, provider_only) -> bool:
+    """True when the cached batch answer at `key` may serve this caller (#1540).
+
+    A pin flip keeps the pin-independent key, so without this gate the
+    member sweep would hand a caller pinned to provider B an answer that
+    provider A produced (bypassing the #983 cross-pin refusal). Entries
+    with no owner record are treated as unpinned-only."""
+    recorded = _read_cached_owner(key)
+    expected = _owner_identity(base_url, provider_only)
+    if recorded is None:
+        return expected.endswith("|")
+    return recorded == expected
 
 
 def _read_claim(key: str) -> dict | None:
@@ -586,6 +636,30 @@ def _extract(body, batch_id: str, custom_id: str) -> str:
     raise BatchError(f"completed batch {batch_label} has no result for {custom_label}")
 
 
+def _owned_cached(custom_id: str, owner: str) -> str | None:
+    """Cached answer for `custom_id`, refusing one owned by another pin (#1540)."""
+    cached = cache.read(custom_id)
+    if cached is None:
+        return None
+    recorded = _read_cached_owner(custom_id)
+    if recorded is not None:
+        if recorded != owner:
+            raise BatchError(
+                f"batch answer for {custom_id} belongs to {_describe(recorded)}, "
+                f"not {_describe(owner)} — refusing cross-pin reuse; delete "
+                f"{_owner_path(custom_id)} and {_claim_path(custom_id)} to reset "
+                "if intended"
+            )
+        return cached
+    if owner.endswith("|"):
+        return cached
+    raise BatchError(
+        f"batch answer for {custom_id} has no recorded provider owner, not "
+        f"{_describe(owner)} — refusing cross-pin reuse; delete "
+        f"{_claim_path(custom_id)} to reset if intended"
+    )
+
+
 def call(
     base_url: str,
     api_key: str,
@@ -624,7 +698,7 @@ def call(
         if any(not isinstance(p, str) for p in provider_only):
             raise TypeError("provider_only elements must be strings")
     owner = _owner_identity(base_url, provider_only)
-    cached = cache.read(custom_id)
+    cached = _owned_cached(custom_id, owner)
     if cached is not None:
         return cached
     claim = _read_claim(custom_id)
@@ -677,7 +751,7 @@ def call(
         except (TypeError, ValueError, RecursionError) as e:
             raise BatchError(f"invalid batch request payload: {e}") from e
         if not _create_claim(custom_id, owner):
-            cached = cache.read(custom_id)
+            cached = _owned_cached(custom_id, owner)
             if cached is not None:
                 return cached
             raise BatchError(
@@ -685,7 +759,7 @@ def call(
             )
         # Another caller may have finished and filed this request after our
         # initial cache read but before we acquired the now-cleared claim.
-        cached = cache.read(custom_id)
+        cached = _owned_cached(custom_id, owner)
         if cached is not None:
             _clear(custom_id)
             return cached
@@ -814,6 +888,7 @@ def call(
                 )
                 return content
             if written:
+                _record_cached_owner(custom_id, owner)
                 _clear(custom_id, batch_id)
             else:
                 logger.warning(
@@ -995,6 +1070,8 @@ def reconcile(base_url: str, api_key: str) -> list[str]:
                 key,
             )
             continue
+        if isinstance(owner, str):
+            _record_cached_owner(key, owner)
         _clear(key, batch_id)
         filed.append(key)
         logger.info(
