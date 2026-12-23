@@ -2876,6 +2876,32 @@ def test_main_out_of_range_port_keeps_accurate_message_1310(tmp_path, monkeypatc
     assert str(excinfo.value) == "GITHUB_WEBHOOK_PORT must be an integer"
 
 
+def test_webhook_port_rejects_loose_int_spellings_probe_cannot_use_1448(monkeypatch):
+    """Regression #1448: int() accepted whitespace/'+'/'_'/unicode-digit
+    spellings that the shell health probe interpolates raw and fails on,
+    so the server exited healthy-looking then got killed. Strict ASCII
+    decimal is the one contract both sides share."""
+    import pytest
+
+    from delivery.server import _env_port
+
+    for bad in (
+        " 8765",
+        "8765 ",
+        "+8765",
+        "8_765",
+        "8765\n",
+        "\u0668\u0667\u0666\u0665",
+    ):
+        monkeypatch.setenv("GITHUB_WEBHOOK_PORT", bad)
+        with pytest.raises(ValueError, match="decimal integer"):
+            _env_port()
+    monkeypatch.setenv("GITHUB_WEBHOOK_PORT", "08765")
+    assert _env_port() == 8765
+    monkeypatch.setenv("GITHUB_WEBHOOK_PORT", "8765")
+    assert _env_port() == 8765
+
+
 def test_do_get_malformed_absolute_form_target_returns_400_555(tmp_path):
     """Regression #555: a malformed absolute-form request-target makes
     urlparse raise Invalid IPv6 URL before dispatch; do_GET must answer a
