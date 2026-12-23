@@ -2982,7 +2982,6 @@ def test_main_out_of_range_port_keeps_accurate_message_1310(tmp_path, monkeypatc
     assert str(excinfo.value) == "GITHUB_WEBHOOK_PORT must be an integer"
 
 
-<<<<<<< HEAD
 def test_main_corrupt_ledger_exits_cleanly_not_sqlite_traceback(tmp_path, monkeypatch):
     """Regression #1514: a corrupt delivery DB must map to server
     main()'s clean SystemExit naming the store."""
@@ -2999,7 +2998,8 @@ def test_main_corrupt_ledger_exits_cleanly_not_sqlite_traceback(tmp_path, monkey
     monkeypatch.setattr(server_module, "configure_logging", lambda log_to=None: None)
     with pytest.raises(SystemExit, match="delivery store"):
         server_module.main()
-=======
+
+
 def test_webhook_port_rejects_loose_int_spellings_probe_cannot_use_1448(monkeypatch):
     """Regression #1448: int() accepted whitespace/'+'/'_'/unicode-digit
     spellings that the shell health probe interpolates raw and fails on,
@@ -3024,7 +3024,6 @@ def test_webhook_port_rejects_loose_int_spellings_probe_cannot_use_1448(monkeypa
     assert _env_port() == 8765
     monkeypatch.setenv("GITHUB_WEBHOOK_PORT", "8765")
     assert _env_port() == 8765
->>>>>>> origin/main
 
 
 def test_do_get_malformed_absolute_form_target_returns_400_555(tmp_path):
