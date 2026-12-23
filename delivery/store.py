@@ -38,6 +38,16 @@ _MAX_REVIEW_MARKER_CHARS = 2048
 # rounding. Validated in claim_next/renew_lease and the worker ctor.
 MAX_LEASE_SECONDS = 86400.0
 
+
+class StoreCorruptionError(sqlite3.DatabaseError):
+    """The ledger file failed SQLite's integrity check at startup (#1515).
+
+    A DatabaseError subclass so callers that already handle SQLite
+    failures still catch it; writable construction fails fast with this
+    named error instead of letting corruption surface mid-operation.
+    """
+
+
 # Terminal review-job states: once here a job is never claimed again,
 # so its dedupe row is the only ledger row that becomes safe to
 # prune once it is also older than the retention window (#455).
@@ -804,6 +814,13 @@ CREATE TABLE IF NOT EXISTS worker_heartbeats (
     worker_id TEXT PRIMARY KEY,
     last_seen REAL NOT NULL
 );
+-- #2448: once-per-job marker that the "review in progress" commit
+-- status was actually posted. Lets a retry after an attempt-1 crash
+-- before the status POST publish it, while #2205 retries stay quiet.
+CREATE TABLE IF NOT EXISTS review_job_pending_status (
+    job_id    TEXT PRIMARY KEY,
+    posted_at REAL NOT NULL
+);
 """
 
 
@@ -916,6 +933,24 @@ def _set_wal_mode(conn: sqlite3.Connection, *, timeout_s: float = 10.0) -> None:
             if "locked" not in str(exc).lower() or time.monotonic() >= deadline:
                 raise
             time.sleep(0.01)
+
+
+def _verify_store_integrity(conn: sqlite3.Connection) -> None:
+    """Fail writable construction on file/page corruption (#1515).
+
+    ``PRAGMA quick_check`` scans every b-tree and index page; without it
+    a corrupt leaf/index passed construction and later raised raw
+    DatabaseError from unrelated reads while enqueues kept succeeding.
+    """
+    try:
+        rows = [row[0] for row in conn.execute("PRAGMA quick_check").fetchall()]
+    except sqlite3.DatabaseError as exc:
+        raise StoreCorruptionError(
+            f"delivery store failed integrity check: {exc}"
+        ) from exc
+    if rows != ["ok"]:
+        detail = rows[0] if rows else "no result"
+        raise StoreCorruptionError(f"delivery store failed integrity check: {detail}")
 
 
 def _rescue_indexed_columns(conn: sqlite3.Connection) -> None:
@@ -1425,8 +1460,8 @@ class DeliveryStore:
         # SystemExit mirroring their config handling.
         try:
             self._initialize(path, read_only=read_only)
-        except WALHeaderInvalidError:
-            raise  # already named and explained (#1516)
+        except (StoreCorruptionError, WALHeaderInvalidError):
+            raise  # already named and explained (#1515, #1516)
         except sqlite3.Error as exc:
             raise StoreOpenError(
                 f"cannot open delivery store {Path(path).expanduser()}: {exc}"
@@ -1487,6 +1522,7 @@ class DeliveryStore:
         # IntegrityError in the first transaction and every boot fails.
         with closing(self._connect()) as conn:
             _set_wal_mode(conn)
+            _verify_store_integrity(conn)
             conn.execute("PRAGMA foreign_keys=OFF")
             try:
                 _begin_write(conn, total_s=_INIT_LOCK_TIMEOUT_S)
@@ -6472,6 +6508,36 @@ class DeliveryStore:
                 "AND last_seen > excluded.last_seen "
                 "THEN last_seen ELSE excluded.last_seen END",
                 (normalized, current),
+            )
+            conn.commit()
+
+    def pending_status_posted(self, job_id: str) -> bool:
+        """True when this job's pending commit status was recorded posted (#2448)."""
+        if not isinstance(job_id, str) or not job_id:
+            return False
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT 1 FROM review_job_pending_status WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+        return row is not None
+
+    def record_pending_status_posted(
+        self, job_id: str, *, now: float | None = None
+    ) -> None:
+        """Record that this job's pending commit status was posted (#2448)."""
+        self._ensure_writable()
+        if not isinstance(job_id, str) or not job_id:
+            raise ValueError("job_id is required")
+        current = time.time() if now is None else _to_float(now)
+        if not _is_finite(current):
+            raise ValueError("status time must be finite")
+        with closing(self._connect()) as conn:
+            conn.execute(
+                "INSERT INTO review_job_pending_status (job_id, posted_at) "
+                "VALUES (?, ?) ON CONFLICT(job_id) DO UPDATE SET "
+                "posted_at = excluded.posted_at",
+                (job_id, current),
             )
             conn.commit()
 
