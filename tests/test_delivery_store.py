@@ -2548,6 +2548,46 @@ def test_existing_spend_caps_migrate_to_open_status(tmp_path):
     assert store.register_spend_cap("legacy", "1.00") is False
 
 
+def test_ledger_and_side_files_private_permissions_484(tmp_path):
+    """Regression #484: the ledger SQLite (and its WAL/SHM) was created
+    world-readable (0644) and its new parent directory 0755 under a
+    typical umask, exposing result_json/spend details locally. The won't
+    regress: parent 0700 on creation, db and side files 0600, including
+    a pre-existing world-readable ledger tightened on open."""
+    import os
+    import stat
+
+    old_umask = os.umask(0o022)
+    try:
+        ledger_dir = tmp_path / "fresh" / "nested"
+        path = ledger_dir / "delivery.sqlite3"
+        DeliveryStore(path)
+        assert stat.S_IMODE(ledger_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        for side in (
+            path.with_name(path.name + "-wal"),
+            path.with_name(path.name + "-shm"),
+        ):
+            if side.exists():
+                assert stat.S_IMODE(side.stat().st_mode) == 0o600, side
+
+        # A pre-existing ledger created 0644 is tightened on next open.
+        legacy = tmp_path / "legacy" / "delivery.sqlite3"
+        legacy.parent.mkdir(parents=True)
+        import sqlite3
+
+        conn = sqlite3.connect(legacy)
+        conn.execute("CREATE TABLE t(x)")
+        conn.commit()
+        conn.close()
+        os.chmod(legacy, 0o644)
+        assert stat.S_IMODE(legacy.stat().st_mode) == 0o644
+        DeliveryStore(legacy)
+        assert stat.S_IMODE(legacy.stat().st_mode) == 0o600
+    finally:
+        os.umask(old_umask)
+
+
 def test_spend_cap_null_status_backfilled_to_open(tmp_path):
     """Regression #1642: a pre-existing nullable status column can
     hold NULL rows (legacy/hand-migrated shape). Init only ALTERs
@@ -8402,6 +8442,49 @@ def test_reconcile_replay_with_pruned_job_row_does_not_crash(tmp_path):
     conn.close()
     res = _reconcile_enqueue(store)
     assert res.duplicate_delivery is True
+
+
+def test_polled_review_comments_include_earlier_rounds_1306(tmp_path):
+    """Regression #1306: reaction polling read only the newest posted
+    review; a later clean APPROVE (comments: []) shadowed earlier
+    findings. polled_review_comments must return the earlier rounds'
+    comments while latest_review_comments stays newest-only (explain)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    round1 = _enqueue(store, delivery_id="r1", digest="b" * 64, head_sha="b" * 40)
+    comments = [{"path": "src/a.py", "line": 1, "body": "**[major] Bug**"}]
+    _save_posted(store, round1, "marker-1", {"comments": comments})
+    round2 = _enqueue(store, delivery_id="r2", digest="c" * 64, head_sha="c" * 40)
+    _save_posted(store, round2, "marker-2", {"comments": []})
+
+    assert store.latest_review_comments("owner/repo", 17) == []
+    assert store.polled_review_comments("owner/repo", 17) == comments
+    assert store.polled_review_comments("owner/repo", 99) == []
+
+
+def test_polled_review_comments_dedupes_across_rounds_2714(tmp_path):
+    """Regression #2714 review: a finding repeated across rounds was
+    returned once per round; polled_review_comments must return each
+    comment once (newest copy wins), while keeping distinct findings."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    shared = {"path": "src/a.py", "line": 1, "body": "**[major] Bug**"}
+    only_old = {"path": "src/b.py", "line": 5, "body": "**[minor] Old**"}
+    round1 = _enqueue(store, delivery_id="r1", digest="b" * 64, head_sha="b" * 40)
+    _save_posted(store, round1, "marker-1", {"comments": [only_old, shared]})
+    round2 = _enqueue(store, delivery_id="r2", digest="c" * 64, head_sha="c" * 40)
+    _save_posted(store, round2, "marker-2", {"comments": [shared]})
+
+    got = store.polled_review_comments("owner/repo", 17)
+    assert got == [shared, only_old]
+    # The poll's `since` anchor must reach back to the older round.
+    with sqlite3.connect(tmp_path / "delivery.sqlite3") as conn:
+        for marker, at in (("marker-1", 100.0), ("marker-2", 200.0)):
+            conn.execute(
+                "UPDATE review_results SET created_at = ?, updated_at = ? "
+                "WHERE marker = ?",
+                (at, at, marker),
+            )
+    assert store.polled_reviews_posted_at("owner/repo", 17) == 100.0
+    assert store.polled_reviews_posted_at("owner/repo", 99) is None
 
 
 def test_fresh_store_schema_skips_2101_rebuild_2272(tmp_path, monkeypatch):

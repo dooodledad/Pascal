@@ -2474,7 +2474,6 @@ def test_build_payload_files_non_iterable_container_returns_empty():
     assert build_payload_files("abc") == []
 
 
-<<<<<<< HEAD
 def test_source_context_windows_around_changed_hunk_and_marks_truncation_1550():
     """Regression #1550: source_context was sliced from line 0 with no
     marker, cutting the changed hunk out of the window. It must center
@@ -2603,7 +2602,8 @@ def test_deletion_only_combined_diff_anchors_on_new_side_1550():
 
     assert _context_anchor_line("@@@ -10,2 -20,2 +30,1 @@@ f(1+2)\n--gone") == 30
     assert _context_anchor_line("@@ -5 +7 @@\n-gone") == 7
-=======
+
+
 def test_contracts_payload_bounds_sources_and_entry_count_507():
     """Regression #507: _contracts_payload charged only text, so 500-char
     sources and thousands of tiny entries bypassed the total cap in the
@@ -2627,4 +2627,3 @@ def test_contracts_payload_bounds_sources_and_entry_count_507():
     )
     assert len(tiny) <= 100
     assert len(json.dumps(tiny)) < 2 * MAX_CONTRACTS_TOTAL_CHARS
->>>>>>> origin/main

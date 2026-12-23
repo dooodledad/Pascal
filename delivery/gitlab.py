@@ -29,6 +29,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import re
 import sqlite3
 import urllib.error
@@ -99,6 +100,16 @@ class GitLabClient:
         # #2233: validation stripped surrounding whitespace but the raw
         # token was stored, sending `PRIVATE-TOKEN: <tok>\n` in the
         # request headers (InvalidHeader / 401). Store the trimmed form.
+        if (
+            isinstance(timeout_s, bool)
+            or not isinstance(timeout_s, (int, float))
+            or not math.isfinite(timeout_s)
+            or timeout_s <= 0
+        ):
+            # #252: GitLabClient stored float(timeout_s) unchecked —
+            # NaN/inf/negative/zero and None/str (raw TypeError) all
+            # escaped the constructor; mirror GitHubApp's guard.
+            raise ValueError("timeout_s must be a finite positive number")
         trimmed = token.strip()
         # #1360: interior whitespace/control chars, non-latin-1 chars
         # (e.g. lone surrogates) and NULs poison every request with a
