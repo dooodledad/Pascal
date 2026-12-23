@@ -22,11 +22,8 @@ import os
 import sys
 import time
 import urllib.request
-<<<<<<< HEAD
 from datetime import datetime, timezone
-=======
 from urllib.parse import quote
->>>>>>> origin/main
 
 from delivery.github import (
     GITHUB_API,
@@ -38,7 +35,10 @@ from engine.config import load_dotenv
 
 logger = logging.getLogger(__name__)
 _MAX_LISTING_BYTES = 4 * 1024 * 1024
-<<<<<<< HEAD
+_LISTING_TIMEOUT_S = 30.0
+# Hard bound on followed Link pages (x100 deliveries/page): a broken or
+# hostile Link header cannot loop the cron forever (#1530).
+_MAX_LISTING_PAGES = 100
 _MAX_DELIVERY_AGE_S = 3 * 24 * 60 * 60  # GitHub redelivers for 3 days
 
 
@@ -70,11 +70,6 @@ def _delivery_is_redeliverable(delivery: dict, now: float) -> bool:
             if now - stamp.timestamp() > _MAX_DELIVERY_AGE_S:
                 return False
     return True
-=======
-# Hard bound on followed Link pages (x100 deliveries/page): a broken or
-# hostile Link header cannot loop the cron forever (#1530).
-_MAX_LISTING_PAGES = 100
->>>>>>> origin/main
 
 
 class ListingError(Exception):
@@ -130,10 +125,21 @@ def redeliver_failed(
             },
         )
         with app._opener.open(request, timeout=30) as response:
-            body = _read_bounded(response, cap=_MAX_LISTING_BYTES)
+            # #1313: total read deadline (not just per-recv socket
+            # timeout) so a slow-drip body cannot hold the cron forever.
+            body = _read_bounded(
+                response, cap=_MAX_LISTING_BYTES, timeout_s=_LISTING_TIMEOUT_S
+            )
             headers = getattr(response, "headers", None)
             link = headers.get("Link") if headers is not None else None
-        return (json.loads(body) if body else None), link
+        if not body:
+            return None, link
+        try:
+            return json.loads(body), link
+        except (ValueError, RecursionError) as exc:
+            # #1313: deep/huge-int JSON is a clean listing/delivery
+            # failure, never a raw RecursionError/ValueError traceback.
+            raise ListingError("delivery response has invalid JSON") from exc
 
     # Follow every Link: rel="next" page, not just the newest 100
     # deliveries (#1530): older failed deliveries in the same cron
@@ -186,22 +192,9 @@ def redeliver_failed(
     rows = [
         d
         for d in deliveries
-<<<<<<< HEAD
-        if isinstance(d, dict) and d.get("status") == "OK"
-    }
-    now = time.time()
-    failed = {
-        d["guid"]: d["id"]
-        for d in reversed(deliveries)
-=======
->>>>>>> origin/main
         if isinstance(d, dict)
         and isinstance(d.get("guid"), str)
         and d.get("guid")
-<<<<<<< HEAD
-        and d.get("id") is not None
-        and _delivery_is_redeliverable(d, now)
-=======
         and isinstance(d.get("id"), int)
         and not isinstance(d.get("id"), bool)
         and d.get("id") > 0
@@ -218,9 +211,13 @@ def redeliver_failed(
         and isinstance(d.get("guid"), str)
         and d.get("guid")
         and d.get("status") == "OK"
->>>>>>> origin/main
     }
-    failed = {d["guid"]: d["id"] for d in reversed(rows) if d["guid"] not in done}
+    now = time.time()
+    failed = {
+        d["guid"]: d["id"]
+        for d in reversed(rows)
+        if d["guid"] not in done and _delivery_is_redeliverable(d, now)
+    }
     sent = 0
     for delivery_id in failed.values():
         try:

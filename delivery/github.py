@@ -57,6 +57,15 @@ _MAX_PAGES = 30
 # Max bytes of one file's contents fetched for review source context; the
 # prompt truncates context lines anyway, this bounds the GitHub fetch.
 MAX_CONTENT_BYTES = 65536
+# Git-LFS pointer stubs start with this invariant header; the blob is a
+# pointer, not the file's content (#459). Both adapters treat it as unusable.
+LFS_POINTER_HEADER = "version https://git-lfs.github.com/spec/v1"
+
+
+def _is_lfs_pointer(text: str) -> bool:
+    return text.startswith(LFS_POINTER_HEADER)
+
+
 # Hard cap on one API response body (#144). Sizes are driven by
 # PR/MR-controlled data — list_pull_files paginates 100 files/page
 # (each with a patch), notes/discussions carry history, file contents
@@ -1109,9 +1118,13 @@ class GitHubApp:
         if len(raw) > MAX_CONTENT_BYTES or b"\x00" in raw:
             return None
         try:
-            return raw.decode("utf-8")
+            text = raw.decode("utf-8")
         except UnicodeDecodeError:
             return None
+        # #459: a Git-LFS pointer stub is not the file's content.
+        if _is_lfs_pointer(text):
+            return None
+        return text
 
     def list_directory(
         self, repo: str, path: str, ref: str, installation_id: int

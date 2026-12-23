@@ -79,6 +79,37 @@ def test_redeliver_listing_http_error_and_deep_json_return_zero_1276():
     assert redeliver_failed(FakeApp(None, listing_body=b"[" * 5000 + b"]" * 5000)) == 0
 
 
+def test_redeliver_bounded_read_has_total_deadline_1313(monkeypatch):
+    """Regression #1313: the listing read was capped but had no total
+    deadline (socket timeout is per-recv only), so a slow-drip body
+    could hold the cron forever. _read_bounded must receive timeout_s."""
+    seen = {}
+    real = redeliver_module._read_bounded
+
+    def spy(response, *, cap=None, timeout_s=None):
+        seen["cap"] = cap
+        seen["timeout_s"] = timeout_s
+        return real(response, cap=cap, timeout_s=timeout_s)
+
+    monkeypatch.setattr(redeliver_module, "_read_bounded", spy)
+    app = FakeApp([{"id": 1, "guid": "a", "status": "failed"}])
+    assert redeliver_failed(app) == 1
+    assert seen["timeout_s"] is not None and seen["timeout_s"] > 0
+    assert seen["cap"] == redeliver_module._MAX_LISTING_BYTES
+
+
+def test_redeliver_deep_or_huge_json_is_clean_listing_error_1313():
+    """Regression #1313: deeply nested or huge-int JSON must surface as
+    the module's clean ListingError, not a raw parse exception."""
+    import pytest
+
+    deep = b"[" * 5000 + b"]" * 5000
+    huge_int = b'{"id": ' + b"9" * 5000 + b"}"
+    for body in (deep, huge_int):
+        with pytest.raises(redeliver_module.ListingError, match="invalid JSON"):
+            redeliver_failed(FakeApp(None, listing_body=body), strict_listing=True)
+
+
 def test_redeliver_failed_post_continues_remaining_1276():
     """Regression #1276: one failed POST must not skip later deliveries;
     only successful resends are counted."""
@@ -211,19 +242,6 @@ def _rsa_pem() -> bytes:
     )
 
 
-def test_main_returns_0_when_all_resends_succeed_2461(monkeypatch, capsys, tmp_path):
-    key = tmp_path / "key.pem"
-    key.write_bytes(_rsa_pem())
-    app = FakeApp([{"id": 1, "guid": "a", "status": "failed"}])
-    monkeypatch.setenv("GITHUB_APP_ID", "12345")
-    monkeypatch.setenv("GITHUB_APP_PRIVATE_KEY_PATH", str(key))
-    monkeypatch.setattr(redeliver_module, "load_dotenv", lambda: None)
-    monkeypatch.setattr(redeliver_module, "GitHubApp", lambda **kwargs: app)
-    assert main() == 0
-    assert "resend 1" in capsys.readouterr().out
-
-
-<<<<<<< HEAD
 def test_redeliver_skips_permanent_4xx_and_old_deliveries_1305():
     """Regression #1305: deliveries rejected with 4xx (401/403/400/409)
     were resent on every cron run, and entries older than GitHub's
@@ -327,7 +345,20 @@ def test_redeliver_partial_rows_age_applies_but_missing_code_resends_2713():
     )
     assert redeliver_failed(app) == 2
     assert app.posted == ["3", "1"]
-=======
+
+
+def test_main_returns_0_when_all_resends_succeed_2461(monkeypatch, capsys, tmp_path):
+    key = tmp_path / "key.pem"
+    key.write_bytes(_rsa_pem())
+    app = FakeApp([{"id": 1, "guid": "a", "status": "failed"}])
+    monkeypatch.setenv("GITHUB_APP_ID", "12345")
+    monkeypatch.setenv("GITHUB_APP_PRIVATE_KEY_PATH", str(key))
+    monkeypatch.setattr(redeliver_module, "load_dotenv", lambda: None)
+    monkeypatch.setattr(redeliver_module, "GitHubApp", lambda **kwargs: app)
+    assert main() == 0
+    assert "resend 1" in capsys.readouterr().out
+
+
 def test_redeliver_skips_wrong_typed_rows_and_traversal_ids_1433():
     """Regression #1433: an unhashable guid crashed the set build before
     transport, and string/traversal ids were interpolated raw into the
@@ -483,4 +514,3 @@ def test_redeliver_keeps_fetched_deliveries_when_later_page_fails_1530():
     app = SecondPageFailsApp()
     assert redeliver_failed(app) == 1
     assert app.posted == ["5"]
->>>>>>> origin/main
