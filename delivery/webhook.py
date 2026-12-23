@@ -201,7 +201,7 @@ def _response(status: int, value: str) -> tuple[int, dict[str, str]]:
     return status, {"status": value}
 
 
-def clean_header_value(value: str) -> str | None:
+def clean_header_value(value: object) -> str | None:
     """Trim legal surrounding OWS from a presented header value (#1412).
 
     RFC 9110 §5.5 allows leading/trailing SP/HTAB around a field value
@@ -211,9 +211,10 @@ def clean_header_value(value: str) -> str | None:
     CR/LF (obs-fold or injected line break), which is never legal in
     HTTP/1.1 field values and must be rejected as 400.
     """
-    if "\r" in value or "\n" in value:
+    text = str(value)
+    if "\r" in text or "\n" in text:
         return None
-    return value.strip(" \t")
+    return text.strip(" \t")
 
 
 _SINGLETON_HEADERS = frozenset(
@@ -589,6 +590,12 @@ def _handle_comment_event(
     installation = payload.get("installation")
     repo_name = repository.get("full_name") if isinstance(repository, dict) else None
     installation_id = installation.get("id") if isinstance(installation, dict) else None
+    # #517: source_comment_id is the command's exactly-once dedupe key;
+    # an invalid id must be rejected (400), not silently nulled — a NULL
+    # id disables record_command's ON CONFLICT dedupe, so a redelivery
+    # after a crash-before-response would queue and execute the same
+    # command twice.
+    source_comment_id = comment.get("id")
     if (
         not isinstance(repo_name, str)
         or isinstance(number, bool)
@@ -597,6 +604,9 @@ def _handle_comment_event(
         or isinstance(installation_id, bool)
         or not isinstance(installation_id, int)
         or installation_id <= 0
+        or isinstance(source_comment_id, bool)
+        or not isinstance(source_comment_id, int)
+        or source_comment_id <= 0
     ):
         logger.warning(
             "webhook %s rejected: invalid_payload (comment command)",
@@ -605,7 +615,6 @@ def _handle_comment_event(
         return _response(400, "invalid_payload")
 
     actor = login.strip()
-    source_comment_id = comment.get("id")
     try:
         command_id = store.record_command(
             repo=repo_name,
@@ -614,12 +623,9 @@ def _handle_comment_event(
             command=verb,
             argument=argument[:50] if argument else None,
             actor=_actor_login(actor),
+            # #1446: an id beyond SQLite int64 is stored as NULL.
             source_comment_id=(
-                source_comment_id
-                if isinstance(source_comment_id, int)
-                and not isinstance(source_comment_id, bool)
-                and 0 < source_comment_id <= 2**63 - 1
-                else None
+                source_comment_id if source_comment_id <= 2**63 - 1 else None
             ),
             # #346: GitHub allocates issue-comment and review-comment ids
             # from separate sequences, so the numeric id alone cannot

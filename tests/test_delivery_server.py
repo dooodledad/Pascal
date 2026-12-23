@@ -566,11 +566,122 @@ def test_server_bounds_active_handler_threads(monkeypatch):
         assert started.wait(1)
         server.process_request(second, ("local", 2))
         second_peer.settimeout(1)
-        assert second_peer.recv(1) == b""
+        # #650: a shed connection gets a minimal 503 instead of a bare
+        # TCP reset with no response.
+        chunks = []
+        while True:
+            chunk = second_peer.recv(4096)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        raw = b"".join(chunks)
+        assert raw.startswith(b"HTTP/1.0 503 Service Unavailable\r\n")
+        assert raw.endswith(b'{"status": "overloaded"}')
+        assert b"Content-Length: 24\r\n" in raw
         assert state == {"active": 1, "maximum": 1}
 
         release.set()
         assert finished.wait(1)
+    finally:
+        release.set()
+        server.server_close()
+        first_peer.close()
+        second_peer.close()
+
+
+def test_shed_drains_unread_request_before_closing_650(monkeypatch):
+    """#650 review: the shed path wrote the 503 and closed without reading
+    the request the client had already sent, so a real sender got a RST
+    (ECONNRESET/EPIPE) racing the 503. The unread request bytes must be
+    drained from the receive queue before the close."""
+
+    class RecordingSocket:
+        def __init__(self, sock):
+            self._sock = sock
+            self.drained = b""
+            self.recv_calls = 0
+
+        def recv(self, n):
+            self.recv_calls += 1
+            data = self._sock.recv(n)
+            self.drained += data
+            return data
+
+        def __getattr__(self, name):
+            return getattr(self._sock, name)
+
+    monkeypatch.setattr(server_module, "_MAX_ACTIVE_REQUESTS", 1, raising=False)
+    release = threading.Event()
+    started = threading.Event()
+
+    class BlockingServer(server_module._DeliveryHTTPServer):
+        def finish_request(self, request, client_address):
+            started.set()
+            release.wait(2)
+
+    server = BlockingServer(("127.0.0.1", 0), server_module.BaseHTTPRequestHandler)
+    first, first_peer = socket.socketpair()
+    second, second_peer = socket.socketpair()
+    recording = RecordingSocket(second)
+    try:
+        server.process_request(first, ("local", 1))
+        assert started.wait(1)
+        # The shedding client has already transmitted its request.
+        request_bytes = (
+            b"POST /github/webhook HTTP/1.1\r\n"
+            b"Host: localhost\r\n"
+            b"Content-Length: 2\r\n\r\n{}"
+        )
+        second_peer.sendall(request_bytes)
+        server.process_request(recording, ("local", 2))
+        second_peer.settimeout(1)
+        raw = b""
+        while True:
+            chunk = second_peer.recv(4096)
+            if not chunk:
+                break
+            raw += chunk
+        assert raw.startswith(b"HTTP/1.0 503 Service Unavailable\r\n")
+        assert recording.drained == request_bytes
+    finally:
+        release.set()
+        server.server_close()
+        first_peer.close()
+        second_peer.close()
+
+
+def test_saturated_request_logs_the_shed_650(monkeypatch, caplog):
+    """Regression #650: when all request slots are busy the server used
+    to close the socket with no response and no log line. It must warn
+    about the shed and answer 503."""
+    import logging
+
+    monkeypatch.setattr(server_module, "_MAX_ACTIVE_REQUESTS", 1, raising=False)
+    release = threading.Event()
+    started = threading.Event()
+
+    class BlockingServer(server_module._DeliveryHTTPServer):
+        def finish_request(self, request, client_address):
+            started.set()
+            release.wait(2)
+
+    server = BlockingServer(("127.0.0.1", 0), server_module.BaseHTTPRequestHandler)
+    first, first_peer = socket.socketpair()
+    second, second_peer = socket.socketpair()
+    try:
+        with caplog.at_level(logging.WARNING, logger=server_module.__name__):
+            server.process_request(first, ("local", 1))
+            assert started.wait(1)
+            server.process_request(second, ("local", 2))
+        second_peer.settimeout(1)
+        raw = b""
+        while True:
+            chunk = second_peer.recv(4096)
+            if not chunk:
+                break
+            raw += chunk
+        assert raw.startswith(b"HTTP/1.0 503 Service Unavailable\r\n")
+        assert any("request shed" in rec.getMessage() for rec in caplog.records)
     finally:
         release.set()
         server.server_close()
@@ -736,6 +847,33 @@ def test_dashboard_load_has_sequence_guard(tmp_path):
         html = body.decode() if isinstance(body, (bytes, bytearray)) else str(body)
         assert "loadSeq" in html
         assert "seq !== loadSeq" in html or "seq!==loadSeq" in html.replace(" ", "")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_dashboard_auto_refreshes_while_visible_1322(tmp_path):
+    """Regression #1322: the dashboard only fetched on manual Load, so
+    an operator watching an incident saw a stale queue. It must poll
+    periodically while the tab is visible (reusing the loadSeq guard)
+    and keep the manual Load button."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+        _response, body = _get(server, "/")
+        html = body.decode() if isinstance(body, (bytes, bytearray)) else str(body)
+        assert "setInterval(function () {" in html
+        assert "document.visibilityState === 'visible'" in html
+        assert "}, 20000);" in html
+        # Pascal review: the tick must skip while a load is still in
+        # flight, or a load slower than 20s is always superseded by the
+        # next tick and its response discarded.
+        assert "loadsInFlight === 0" in html
+        assert "loadsInFlight += 1;" in html
+        assert "loadsInFlight -= 1;" in html
+        assert (
+            "document.getElementById('reload').addEventListener('click', load);" in html
+        )
     finally:
         server.shutdown()
         server.server_close()
@@ -1815,6 +1953,56 @@ def test_server_level_gitlab_dispatch_on_shared_webhook_path_324(tmp_path):
     assert "/gitlab/webhook" in section
 
 
+def test_create_server_normalizes_and_validates_platform_1361(tmp_path):
+    """Regression #1361: create_server(platform=...) silently routed any
+    non-exact-'gitlab' value (e.g. 'GitLab', ' gitlab ') to the GitHub
+    handler. Normalize str values like main() and reject anything not
+    github/gitlab with ValueError."""
+    import pytest
+
+    from delivery.server import create_server
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    for bad in ("bitbucket", "", "  ", None, 3):
+        with pytest.raises(ValueError, match="platform"):
+            create_server(store=store, secret=SECRET, port=0, platform=bad)
+
+    server, _thread = _serve(store, SECRET, platform=" GitLab ")
+    try:
+        payload = {
+            "object_kind": "merge_request",
+            "project": {"id": 42, "path_with_namespace": "group/proj"},
+            "object_attributes": {
+                "iid": 7,
+                "action": "open",
+                "draft": False,
+                "diff_refs": {"head_sha": "a" * 40, "base_sha": "b" * 40},
+            },
+        }
+        body = json.dumps(payload).encode()
+        request = (
+            "POST /github/webhook HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            "X-Gitlab-Token: webhook-secret-for-tests\r\n"
+            "X-Gitlab-Event-UUID: evt-1361\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+        ).encode() + body
+        with socket.create_connection(("127.0.0.1", server.server_port)) as sock:
+            sock.settimeout(5)
+            sock.sendall(request)
+            sock.shutdown(socket.SHUT_WR)
+            data = b""
+            while chunk := sock.recv(4096):
+                data += chunk
+        head, _, resp_body = data.partition(b"\r\n\r\n")
+        assert b" 202 " in head
+        assert json.loads(resp_body) == {"status": "queued"}
+    finally:
+        server.server_close()
+
+
 def test_watchdog_killed_connection_logs_one_line_no_traceback(
     tmp_path, monkeypatch, capsys
 ):
@@ -2757,6 +2945,50 @@ def test_dashboard_authorized_non_latin1_header_returns_false_1410(tmp_path):
         server.server_close()
 
 
+def test_send_handlers_swallow_write_timeout_error_1383(tmp_path):
+    """Regression #1383: _send/_send_html caught only ConnectionError,
+    so a socket-write TimeoutError (OSError sibling, not a
+    ConnectionError subclass) on a stalled peer escaped raw."""
+    from types import SimpleNamespace
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+        handler_cls = server.RequestHandlerClass
+        for method, args in (
+            ("_send", (200, {"status": "ok"})),
+            ("_send_html", (200, "<html></html>")),
+        ):
+            # Instance-level stubs only (Pascal review): never mutate the
+            # shared RequestHandlerClass here.
+            handler = object.__new__(handler_cls)
+
+            def raise_timeout(*_a, **_k):
+                raise TimeoutError("write timed out")
+
+            handler.send_response = raise_timeout
+            handler.send_header = lambda *a, **k: None
+            handler.end_headers = lambda *a, **k: None
+            handler.wfile = SimpleNamespace(write=raise_timeout)
+            getattr(handler, method)(*args)  # must not raise
+
+            # A non-peer OSError is a server bug and must propagate
+            # instead of being swallowed (#1383 Pascal review).
+            handler2 = object.__new__(handler_cls)
+
+            def raise_badfd(*_a, **_k):
+                raise OSError("bad file descriptor")
+
+            handler2.send_response = lambda *a, **k: None
+            handler2.send_header = lambda *a, **k: None
+            handler2.end_headers = lambda *a, **k: None
+            handler2.wfile = SimpleNamespace(write=raise_badfd)
+            with pytest.raises(OSError, match="bad file descriptor"):
+                getattr(handler2, method)(*args)
+    finally:
+        server.server_close()
+
+
 def test_dashboard_status_filters_unsavable_models_1646(tmp_path):
     """Regression #1646: the dashboard picker was built from every
     routes[].models entry, including models the token writer can never
@@ -2916,6 +3148,32 @@ def test_main_out_of_range_port_keeps_accurate_message_1310(tmp_path, monkeypatc
     with pytest.raises(SystemExit) as excinfo:
         server_module.main()
     assert str(excinfo.value) == "GITHUB_WEBHOOK_PORT must be an integer"
+
+
+def test_webhook_port_rejects_loose_int_spellings_probe_cannot_use_1448(monkeypatch):
+    """Regression #1448: int() accepted whitespace/'+'/'_'/unicode-digit
+    spellings that the shell health probe interpolates raw and fails on,
+    so the server exited healthy-looking then got killed. Strict ASCII
+    decimal is the one contract both sides share."""
+    import pytest
+
+    from delivery.server import _env_port
+
+    for bad in (
+        " 8765",
+        "8765 ",
+        "+8765",
+        "8_765",
+        "8765\n",
+        "\u0668\u0667\u0666\u0665",
+    ):
+        monkeypatch.setenv("GITHUB_WEBHOOK_PORT", bad)
+        with pytest.raises(ValueError, match="decimal integer"):
+            _env_port()
+    monkeypatch.setenv("GITHUB_WEBHOOK_PORT", "08765")
+    assert _env_port() == 8765
+    monkeypatch.setenv("GITHUB_WEBHOOK_PORT", "8765")
+    assert _env_port() == 8765
 
 
 def test_do_get_malformed_absolute_form_target_returns_400_555(tmp_path):
