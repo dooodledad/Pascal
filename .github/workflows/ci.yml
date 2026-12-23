@@ -138,6 +138,7 @@ jobs:
         # #1319: report coverage for engine + delivery (dashboard JS and
         # entrypoint shell measure 0% by construction, so they are out
         # of scope); report-only — no threshold gate yet.
+<<<<<<< HEAD
         run: python -m pytest -q --cov=engine --cov=delivery --cov-report=term-missing
 
   # The Docker image ships a newer interpreter than the 3.12 jobs above
@@ -165,3 +166,25 @@ jobs:
         run: ruff format --check .
       - name: Run tests
         run: python -m pytest -q
+=======
+        # Tee the output so the --durations table can be summarized below.
+        # pipefail: the default `bash -e` shell would report tee's exit code,
+        # so a failing suite would pass.
+        run: |
+          set -o pipefail
+          python -m pytest -q --cov=engine --cov=delivery --cov-report=term-missing | tee pytest-output.txt
+      - name: Summarize slowest tests
+        # #1318: record the slowest-test durations in the job summary on
+        # every run so suite wall-clock regressions are visible in CI.
+        if: always()
+        run: |
+          {
+            echo "### Slowest tests"
+            echo '```'
+            # No output file if a step before the tests failed.
+            if [ -f pytest-output.txt ]; then
+              sed -n '/slowest .* durations/,$p' pytest-output.txt | head -40
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+>>>>>>> origin/main
