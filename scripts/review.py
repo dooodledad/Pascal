@@ -515,25 +515,6 @@ def fetch_diff(
     return _run_git_diff(args, cwd=cwd, runner=runner)
 
 
-<<<<<<< HEAD
-def _repo_root(runner=subprocess.run) -> Path:
-    """Resolve the repository toplevel for --fix (#199).
-
-    ``git diff`` emits repo-root-relative paths even from a subdirectory
-    while ``apply_suggestions`` resolves paths against its ``root``.
-    Use the toplevel as both the diff cwd and the apply root so `--fix`
-    works from anywhere in the worktree. Outside a git repository (or if
-    the probe fails) fall back to the process cwd.
-    """
-    try:
-        out = _run_git_diff(
-            ["git", "rev-parse", "--show-toplevel"], cwd=None, runner=runner
-        )
-    except RuntimeError:
-        return Path.cwd()
-    top = out.strip()
-    return Path(top) if top else Path.cwd()
-=======
 def untracked_files(*, cwd: str | None = None, runner=subprocess.run) -> list[str]:
     """List untracked, non-ignored files (#559). Best-effort: [] on failure."""
     try:
@@ -568,7 +549,6 @@ def _print_untracked_notice() -> None:
         print(f"  {path}", file=sys.stderr)
     if len(paths) > 50:
         print(f"  ... and {len(paths) - 50} more", file=sys.stderr)
->>>>>>> origin/main
 
 
 def _bounded_number(value):
@@ -632,8 +612,6 @@ HARD_MAX_FIX_ITERATIONS = 5
 MAX_FIX_FILE_BYTES = 4 * 1024 * 1024
 
 
-<<<<<<< HEAD
-=======
 def _repo_root(runner=subprocess.run, cwd: str | Path | None = None) -> Path | None:
     """Git worktree root for --fix path resolution (#693).
 
@@ -664,7 +642,6 @@ def _repo_root(runner=subprocess.run, cwd: str | Path | None = None) -> Path | N
     return Path(raw) if raw else None
 
 
->>>>>>> origin/main
 def _snapshot_working_tree(
     paths, *, root: str | Path | None = None
 ) -> dict[str, list[str]]:
@@ -1486,22 +1463,17 @@ def _run_fix_loop(args) -> int:
     last_check_returncode: int | None = None
     last_check_output = ""
     comments: list[Comment] = []
-<<<<<<< HEAD
-    # #199: resolve the toplevel once; git diff paths are relative to it.
-    root = _repo_root()
-=======
     # #693: git diff filenames are repo-root-relative; resolve the
     # toplevel once so snapshot and apply never root at a subdirectory
     # (where a colliding relative path would overwrite the wrong file).
     repo_root = _repo_root() or Path.cwd()
->>>>>>> origin/main
     # Settings resolve lazily on the first non-empty diff: an empty
     # tree must not require model keys to report "no changes".
     settings = None
     check_preflighted = False
     for iteration in range(args.max_fix_iterations + 1):
         try:
-            diff = fetch_diff(cwd=str(root))
+            diff = fetch_diff()
         except (RuntimeError, OSError) as exc:
             print(f"Error running git diff: {exc}", file=sys.stderr)
             return 1
@@ -1531,11 +1503,7 @@ def _run_fix_loop(args) -> int:
         # authored against; a concurrent edit during the call makes the
         # target line text differ, so apply_suggestions skips it.
         try:
-<<<<<<< HEAD
-            reviewed_snapshot = _snapshot_working_tree(allowed_paths, root=root)
-=======
             reviewed_snapshot = _snapshot_working_tree(allowed_paths, root=repo_root)
->>>>>>> origin/main
         except Exception:  # noqa: BLE001 — fail closed to no snapshot
             reviewed_snapshot = {}
         try:
@@ -1548,14 +1516,6 @@ def _run_fix_loop(args) -> int:
             return 1
         if iteration >= args.max_fix_iterations:
             break
-<<<<<<< HEAD
-        applied = apply_suggestions(
-            comments,
-            root,
-            allowed_paths=allowed_paths,
-            reviewed_snapshot=reviewed_snapshot,
-        )
-=======
         try:
             applied = apply_suggestions(
                 comments,
@@ -1571,7 +1531,6 @@ def _run_fix_loop(args) -> int:
             # apply_suggestions' own pinned raise is unchanged.
             print(f"Error applying suggestions: {exc}", file=sys.stderr)
             return 1
->>>>>>> origin/main
         if not applied:
             break
         applied_total += len(applied)

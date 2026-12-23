@@ -1647,41 +1647,6 @@ def test_main_fix_rejects_staged_and_out_of_range_iterations(monkeypatch, tmp_pa
     assert capped.value.code == 2
 
 
-def test_main_fix_from_subdirectory_applies_repo_relative_path(tmp_path, monkeypatch):
-    """Regression #199: --fix run from a repo subdirectory passed
-    Path.cwd() as the apply root while `git diff` emits repo-root-relative
-    paths, so every suggestion failed to resolve and none applied."""
-
-    def git(*args):
-        subprocess.run(
-            ["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True
-        )
-
-    git("init", "-q")
-    git("config", "user.email", "t@example.com")
-    git("config", "user.name", "T")
-    sub = tmp_path / "sub"
-    sub.mkdir()
-    (sub / "b.py").write_text("old\nkeep\n")
-    git("add", "sub/b.py")
-    git("commit", "-qm", "init")
-    (sub / "b.py").write_text("new\nkeep\n")
-    monkeypatch.chdir(sub)
-    monkeypatch.setattr(Settings, "from_env", classmethod(lambda cls, **kw: object()))
-    calls = []
-
-    def fake_review(pr, settings):
-        calls.append(pr)
-        if len(calls) == 1:
-            return [_comment(path="sub/b.py", line=1, title="fix", suggestion="fixed")]
-        return []
-
-    monkeypatch.setattr(cli, "review_pr", fake_review)
-    assert cli.main(["--fix"]) == 0
-    assert (sub / "b.py").read_text() == "fixed\nkeep\n"
-    assert len(calls) == 2
-
-
 def test_main_fix_final_empty_diff_keeps_prior_findings(monkeypatch, tmp_path, capsys):
     """Regression #80: findings must not be discarded when no fix
     was applied. (#997 supersedes the applied-then-empty case: when

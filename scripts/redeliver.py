@@ -33,6 +33,7 @@ from engine.config import load_dotenv
 
 logger = logging.getLogger(__name__)
 _MAX_LISTING_BYTES = 4 * 1024 * 1024
+_LISTING_TIMEOUT_S = 30.0
 # Hard bound on followed Link pages (x100 deliveries/page): a broken or
 # hostile Link header cannot loop the cron forever (#1530).
 _MAX_LISTING_PAGES = 100
@@ -91,10 +92,21 @@ def redeliver_failed(
             },
         )
         with app._opener.open(request, timeout=30) as response:
-            body = _read_bounded(response, cap=_MAX_LISTING_BYTES)
+            # #1313: total read deadline (not just per-recv socket
+            # timeout) so a slow-drip body cannot hold the cron forever.
+            body = _read_bounded(
+                response, cap=_MAX_LISTING_BYTES, timeout_s=_LISTING_TIMEOUT_S
+            )
             headers = getattr(response, "headers", None)
             link = headers.get("Link") if headers is not None else None
-        return (json.loads(body) if body else None), link
+        if not body:
+            return None, link
+        try:
+            return json.loads(body), link
+        except (ValueError, RecursionError) as exc:
+            # #1313: deep/huge-int JSON is a clean listing/delivery
+            # failure, never a raw RecursionError/ValueError traceback.
+            raise ListingError("delivery response has invalid JSON") from exc
 
     # Follow every Link: rel="next" page, not just the newest 100
     # deliveries (#1530): older failed deliveries in the same cron

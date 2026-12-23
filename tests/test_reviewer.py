@@ -619,6 +619,51 @@ def test_per_file_v15_envelope_threads_summary(monkeypatch):
     assert pr["summary"] == "Batch summary."
 
 
+@pytest.mark.parametrize("version", ["v15", "v16"])
+def test_per_file_forwards_update_diff_scoped_to_batch_830(monkeypatch, version):
+    """Regression #830: per_file mode dropped update_diff entirely, so the
+    follow-up scope and intent instruction never reached v15/v16 batches.
+    Each batch must receive only the update_diff entries for its own files."""
+    seen = []
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        payload = json.loads(messages[1]["content"].split("\n", 1)[1])
+        seen.append((payload.get("update_diff"), messages[0]["content"]))
+        return '{"summary": "s", "findings": []}'
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    pr = {
+        "number": 39,
+        "title": "t",
+        "body": "",
+        "files": [
+            {"path": "a.py", "patch": "@@ -1 +1 @@\n+a"},
+            {"path": "b.py", "patch": "@@ -1 +1 @@\n+b"},
+            {"path": "c.py", "patch": "@@ -1 +1 @@\n+c"},
+        ],
+        "update_diff": [
+            {"filename": "a.py", "patch": "@@ -1 +1 @@\n+a"},
+            {"filename": "c.py", "patch": "@@ -1 +1 @@\n+c"},
+        ],
+    }
+    reviewer.review_pr(pr, _settings(prompt_version=version, pass_mode="per_file"))
+    assert len(seen) == 2
+    assert [f["path"] for f in seen[0][0]] == ["a.py"]
+    assert [f["path"] for f in seen[1][0]] == ["c.py"]
+    assert "follow-up" in seen[0][1].lower()
+    assert "follow-up" in seen[1][1].lower()
+
+    # A batch with no changed files carries no update_diff (and no
+    # follow-up instruction); the matching batch still gets its own.
+    seen.clear()
+    pr["update_diff"] = [{"filename": "c.py", "patch": "@@ -1 +1 @@\n+c"}]
+    reviewer.review_pr(pr, _settings(prompt_version=version, pass_mode="per_file"))
+    assert len(seen) == 2
+    assert seen[0][0] is None
+    assert "follow-up" not in seen[0][1].lower()
+    assert [f["path"] for f in seen[1][0]] == ["c.py"]
+
+
 def test_verify_failure_warns_flags_and_returns_unverified(monkeypatch, caplog):
     """Regression #69: verify failure is logged + flagged, not silent."""
     import logging
