@@ -1048,6 +1048,12 @@ class DeliveryWorker:
         # so a timed-out join cannot let an in-flight renewal overwrite it
         # (#2228).
         self._lease_write_lock = threading.Lock()
+        # #673: count of observable review-pipeline progress steps. The lease-renewal thread only refreshes the worker
+        # heartbeat when this count changes, so a main/review thread
+        # wedged in a slow-drip call cannot keep liveness fresh merely
+        # because the renewal wait loop is still running.
+        self._progress_lock = threading.Lock()
+        self._progress_count = 0
         # #187: set per tick; True when run_once sampled its own live
         # clock (production), False when a caller injected a fixed `now`
         # (tests). In live mode _finish judges against a finish-time clock.
@@ -1107,6 +1113,7 @@ class DeliveryWorker:
             if not math.isfinite(current):
                 raise ValueError("now must be a finite epoch timestamp")
         self._record_heartbeat(worker_id, current)
+        self._mark_progress()
         self._maybe_prune_retention(current)
         # #1609: retry terminal commit statuses whose original best-effort
         # POST was lost (crash or transient GitHub failure) so a terminal
@@ -1482,6 +1489,18 @@ class DeliveryWorker:
                 self._follow_up.remove(mark)
             ready.update(queued)
         return ready
+
+    def _mark_progress(self) -> None:
+        """Record observable review-pipeline progress (#673).
+
+        Called at tick entry and at meaningful pipeline boundaries (PR
+        fetched, model pass returned, result stored, review POST
+        completed). The renewal thread consults this count before
+        refreshing the heartbeat, so liveness tracks real work instead
+        of the renewal thread's own wait loop.
+        """
+        with self._progress_lock:
+            self._progress_count += 1
 
     def _record_heartbeat(self, worker_id: str, now: float) -> None:
         """Refresh this worker's liveness row (#568).
@@ -2014,6 +2033,12 @@ class DeliveryWorker:
         healthy worker. The refresh runs on its own short slice
         (_HEARTBEAT_REFRESH_S) inside the renewal wait, so lease
         renewal keeps its lease_seconds/3 cadence unchanged.
+
+        The heartbeat is refreshed only when the pipeline recorded
+        observable progress since the previous slice (#673): the
+        renewal thread previously ticked its own liveness, masking a
+        main/review thread wedged in a slow-drip call until the full
+        renewal deadline instead of the staleness threshold.
         """
         interval = max(0.05, self.lease_seconds / 3)
         # Never sleep past a renewal: slice at the heartbeat cadence,
@@ -2022,13 +2047,18 @@ class DeliveryWorker:
         deadline = time.monotonic() + max(4 * self.lease_seconds, _MAX_TOTAL_LEASE_S)
         next_renewal = time.monotonic() + interval
         consecutive_failures = 0
+        last_progress = 0
         while not stop.is_set():
             # Refresh the heartbeat in short slices so a long job stays
             # visibly alive; stop.wait returns True promptly on shutdown.
             # Lease renewal itself keeps the interval cadence above.
             if stop.wait(slice_s):
                 return
-            self._record_heartbeat(worker_id, time.time())
+            with self._progress_lock:
+                progress = self._progress_count
+            if progress != last_progress:
+                last_progress = progress
+                self._record_heartbeat(worker_id, time.time())
             if time.monotonic() < next_renewal:
                 continue
             if time.monotonic() >= deadline:
@@ -3346,6 +3376,7 @@ class DeliveryWorker:
                 "status": "blocked",
                 "reason": "PR head changed or no longer open",
             }
+        self._mark_progress()
         # #1794: dedupe a clean-PR approval BEFORE the billed model call.
         # When the ledger was reset/restored behind GitHub state, a head
         # that already carries the head-stable LGTM marker would otherwise
@@ -3781,6 +3812,7 @@ class DeliveryWorker:
         if update_files:
             pr["update_diff"] = update_files
             pr["previous_head_sha"] = previous_head_sha
+        self._mark_progress()
         # #247: fetches above (rules, context, file list, cross-repo)
         # can span a push, and review_pr is the billed call. Revalidate
         # the queued head right before spending; a drifted head is a
@@ -3833,6 +3865,7 @@ class DeliveryWorker:
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             self._retry_free_unparseable(claim, reason)
             return {"job_id": claim.job_id, "status": "blocked", "reason": reason}
+        self._mark_progress()
         summary = pr.get("summary")
         summary = (
             summary.strip()[:_SUMMARY_MAX_CHARS] if isinstance(summary, str) else ""
@@ -3935,6 +3968,7 @@ class DeliveryWorker:
                     "status": "posted",
                     "review_id": shared_id,
                 }
+        self._mark_progress()
         if state == "blocked":
             if not self._finish(claim, now=now, state="blocked"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
@@ -4980,6 +5014,7 @@ class DeliveryWorker:
                 comments=comments,
                 event=event,
             )
+            self._mark_progress()
         except HTTPError as exc:
             # Definite rejections (#603 + #698): a received 4xx
             # answer says no review was created and the stored
