@@ -1118,12 +1118,8 @@ class DeliveryWorker:
             if not math.isfinite(current):
                 raise ValueError("now must be a finite epoch timestamp")
         self._record_heartbeat(worker_id, current)
-<<<<<<< HEAD
-        self._maybe_prune_retention(current, monotonic_now)
-=======
         self._mark_progress()
-        self._maybe_prune_retention(current)
->>>>>>> origin/main
+        self._maybe_prune_retention(current, monotonic_now)
         # #1609: retry terminal commit statuses whose original best-effort
         # POST was lost (crash or transient GitHub failure) so a terminal
         # job never leaves the PR stuck at pending forever.
