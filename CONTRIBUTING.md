@@ -18,7 +18,7 @@ webhook server + worker.
 
 ## Code Style
 
-- Python 3.12+
+- Python 3.12 (tested in CI; newer 3.x is not covered)
 - Type hints on public functions are encouraged (not currently CI-enforced)
 - Ruff (`ruff check .` and `ruff format --check .`, config in
   `ruff.toml`) runs in CI — keep both clean; run

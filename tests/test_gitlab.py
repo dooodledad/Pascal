@@ -927,6 +927,41 @@ def test_gitlab_webhook_non_scalar_action_is_ignored_not_500(tmp_path):
     assert store.claim_next(worker_id="w") is None
 
 
+def test_gitlab_list_review_comments_since_filters_updated_notes_369():
+    """Regression #369: GitLab discussions have no server-side since
+    filter, so the optional `since` keyword filters notes by updated_at
+    client-side (notes missing/unparseable updated_at are kept to stay
+    fail-open); without `since` every positioned note is returned."""
+    pos = {"new_path": "a.py", "new_line": 3}
+    discussions = [
+        {
+            "notes": [
+                {
+                    "id": 1,
+                    "body": "old",
+                    "position": pos,
+                    "updated_at": "2025-01-01T00:00:00.000Z",
+                },
+                {
+                    "id": 2,
+                    "body": "new",
+                    "position": pos,
+                    "updated_at": "2026-01-02T03:04:05.123Z",
+                },
+                {"id": 3, "body": "no-ts", "position": pos},
+            ]
+        }
+    ]
+    client = _client([("merge_requests/7/discussions", discussions)])
+    out = client.list_review_comments("o/r", 7, 1, since="2026-01-02T03:04:05Z")
+    assert [c["id"] for c in out] == [2, 3]
+    # Without since, nothing is filtered.
+    out = client.list_review_comments("o/r", 7, 1)
+    assert [c["id"] for c in out] == [1, 2, 3]
+    with pytest.raises(ValueError, match="since"):
+        client.list_review_comments("o/r", 7, 1, since="not-a-timestamp")
+
+
 def test_gitlab_webhook_update_same_head_dedups_new_head_enqueues(tmp_path):
     """Metadata-only updates (same head) dedup in the store; pushes queue."""
     store = DeliveryStore(tmp_path / "s.sqlite3")
@@ -1194,6 +1229,37 @@ def test_compare_pull_files_refuses_too_large_diff():
     )
     with pytest.raises(ValueError, match="diff incomplete"):
         client.compare_pull_files("g/p", 7, 1, "b" * 40, "a" * 40)
+
+
+def test_gitlab_rejects_non_positive_note_ids_304():
+    """Regression #304: create_review/create_issue_comment accepted a
+    note id <= 0 (or bool/str/None), which the worker then passed to
+    store.mark_review_posted outside its try — ValueError killed the
+    run loop with the job stuck in posting. list_reviews must filter
+    the same non-positive ids out."""
+    for bad in (0, -3, True, "5", None):
+        client = _client([("merge_requests/7/notes", {"id": bad})])
+        with pytest.raises(ValueError, match="no valid id"):
+            client.create_review(
+                "g/p",
+                7,
+                1,
+                commit_id="a" * 40,
+                body="b",
+                comments=[],
+            )
+        client = _client([("merge_requests/7/notes", {"id": bad})])
+        with pytest.raises(ValueError, match="no valid id"):
+            client.create_issue_comment("g/p", 7, 1, "hello")
+    notes = [
+        {"id": 0, "body": "zero"},
+        {"id": -3, "body": "negative"},
+        {"id": 5, "body": "ok"},
+    ]
+    client = _client([("merge_requests/7/notes", notes)])
+    assert [(r["id"], r["body"]) for r in client.list_reviews("g/p", 7, 1)] == [
+        (5, "ok")
+    ]
 
 
 def test_list_reviews_normalizes_nonstring_bodies():
@@ -1681,6 +1747,36 @@ def test_create_review_rejects_blank_inline_comment_bodies(blank_body):
     assert seen == []  # nothing posted: no marker note, no discussions
 
 
+def test_create_status_rejects_empty_or_non_string_context_551():
+    """Regression #551: empty/non-string `context` must fail pre-flight
+    with the same ValueError the GitHub twin raises, never posting a
+    malformed statuses payload with a blank/wrong-typed name."""
+    import pytest
+
+    seen = []
+
+    def record(request):
+        seen.append(json.loads(request.data))
+        return {}
+
+    client = _client([("/statuses/", record)])
+    for bad_context in ("", None, 123, ["x"]):
+        with pytest.raises(ValueError, match="status context is required"):
+            client.create_status(
+                "g/p", "a" * 40, 1, "success", "d", context=bad_context
+            )
+    assert seen == []  # nothing was posted
+    client.create_status("g/p", "a" * 40, 1, "success", "d", context="pascal/review")
+    assert seen == [
+        {
+            "state": "success",
+            "name": "pascal/review",
+            "context": "pascal/review",
+            "description": "d",
+        }
+    ]
+
+
 def test_list_open_pull_requests_maps_opened_mrs():
     """Regression #1772: GitLab adapter lists opened MRs in the
     protocol shape (state=open, draft bool, head sha) for the
@@ -1922,6 +2018,59 @@ def test_gitlab_webhook_whitespace_secret_rejected_and_padded_stripped_1363(tmp_
         202,
         {"status": "queued"},
     )
+
+
+def test_list_pull_files_keeps_octopus_combined_diff_hunks_1490():
+    """Regression #1490: octopus (3+-parent) combined hunks begin with
+    @@@@; the adapter only matched '@@ '/'@@@ ', erasing the patch."""
+    octopus = (
+        "diff --cc a.py\nindex 1,2,3..4\n--- a/a.py\n+++ b/a.py\n"
+        "@@@@ -1,3 -1,3 -1,3 +1,3 @@@@\n+++x\n +++x\n  y\n"
+    )
+    client = _client(
+        [
+            (
+                "/diffs",
+                [
+                    {"new_path": "a.py", "old_path": "a.py", "diff": octopus},
+                ],
+            )
+        ]
+    )
+    files = client.list_pull_files("g/p", 7, 1)
+    expected_patch = "@@@@ -1,3 -1,3 -1,3 +1,3 @@@@\n+++x\n +++x\n  y\n"
+    assert files == [{"filename": "a.py", "patch": expected_patch}]
+
+
+def test_list_pull_files_keeps_hunk_headers_with_section_headings_2458():
+    """Pascal review of #2458: git appends the enclosing function/section
+    after the closing @@ marker (and CRLF lines carry a trailing \\r).
+    Matching endswith("@@") erased those patches; the header must allow a
+    trailing section heading for both ordinary and octopus hunks."""
+    patch = (
+        "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n"
+        "@@ -1,3 +1,3 @@ def foo():\n-x\n+y\n"
+        "@@@@ -2,3 -2,3 -2,3 +2,3 @@@@ def bar():\n--z\n++w\n"
+    )
+    crlf = (
+        "diff --git a/b.py b/b.py\r\n--- a/b.py\r\n+++ b/b.py\r\n"
+        "@@ -1 +1 @@ class C:\r\n-x\r\n+y\r\n"
+    )
+    client = _client(
+        [
+            (
+                "/diffs",
+                [
+                    {"new_path": "a.py", "old_path": "a.py", "diff": patch},
+                    {"new_path": "b.py", "old_path": "b.py", "diff": crlf},
+                ],
+            )
+        ]
+    )
+    files = client.list_pull_files("g/p", 7, 1)
+    assert files[0]["patch"].startswith("@@ -1,3 +1,3 @@ def foo():\n")
+    assert files[0]["patch"] == "\n".join(patch.split("\n")[3:])
+    assert files[1]["patch"] == ("@@ -1 +1 @@ class C:\n-x\n+y\n")
 
 
 def test_gitlab_webhook_accepts_subgroup_project_195(tmp_path):
