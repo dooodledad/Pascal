@@ -821,8 +821,12 @@ def test_coverage_tooling_and_ci_report_1319():
     reqs = (ROOT / "requirements-dev.txt").read_text(encoding="utf-8")
     assert "pytest-cov" in reqs
     ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-    # The first run is the main test job; shipped-python repeats the suite.
-    pytest_run, *_ = [line for line in ci.splitlines() if "python -m pytest" in line]
+    # Only the main test job measures coverage; shipped-python repeats the suite.
+    test_job = re.split(r"^  (?=[\w-]+:$)", ci, flags=re.MULTILINE)
+    (test_job,) = [job for job in test_job if job.startswith("test:")]
+    (pytest_run,) = [
+        line for line in test_job.splitlines() if "python -m pytest" in line
+    ]
     assert "--cov=engine" in pytest_run
     assert "--cov=delivery" in pytest_run
 
