@@ -1,0 +1,7 @@
+# Review routing for surfaces on the capability boundary (#1323).
+# Keep this minimal: the full protocol lives in CONTRIBUTING.md.
+/engine/prompt.py    @dooodledad
+/engine/executor.py  @dooodledad
+/engine/config.py    @dooodledad
+/delivery/github.py  @dooodledad
+/delivery/gitlab.py  @dooodledad

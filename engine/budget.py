@@ -69,9 +69,13 @@ class SpendAttemptUnsettled(RuntimeError):
         status_code: int | None = None,
         not_sent_proof: str | None = None,
         retry_after_s: float | None = None,
+        free_resend: bool = False,
     ):
         super().__init__(message)
         self.recoverable = recoverable
+        # An unusable answer from a $0-bound send: it was settled and
+        # discarded, and sending the same request again costs nothing.
+        self.free_resend = free_resend
         self.status_code = status_code
         self.not_sent_proof = not_sent_proof
         # #718: provider Retry-After hint (seconds), surfaced so the

@@ -39,7 +39,7 @@ def test_to_comment_clamps_and_defaults():
         {
             "path": "a.py",
             "line": "-5",
-            "confidence": "9",
+            "confidence": "0.9",
             "severity": "CRITICAL",
             "title": " T ",
             "body": " b ",
@@ -48,7 +48,7 @@ def test_to_comment_clamps_and_defaults():
     assert c is not None
     assert (c.line, c.confidence, c.severity, c.title, c.body) == (
         0,
-        1.0,
+        0.9,
         "minor",
         "T",
         "b",
@@ -1845,6 +1845,35 @@ def test_parse_review_v15_keeps_walkthrough_when_findings_missing_or_nonlist():
         assert extras == expected_extras, variant
 
 
+def test_parse_review_v15_tolerates_surrounding_braced_prose_721():
+    """Regression #721: parse_review_v15 sliced from the first '{' to
+    the last '}', so a brace in trailing (or leading) prose broke the
+    decode and silently dropped summary/effort/merge_risk/intent/proof
+    while keeping the findings via the v8 fallback. Candidate-brace
+    raw decoding must find the real envelope instead."""
+    env = json.dumps(
+        {
+            "summary": "MY SUMMARY",
+            "findings": [{"path": "a.py", "line": 1, "confidence": 0.9}],
+            "effort": 4,
+            "merge_risk": "high",
+        }
+    )
+    expected_findings = [{"path": "a.py", "line": 1, "confidence": 0.9}]
+    for text in (
+        env + " hope {this helps}",
+        "Note {draft}: " + env,
+        "Draft {1}: " + env + " {end}",
+        # A valid unrelated JSON object in leading prose must not shadow
+        # the envelope that actually carries findings/summary.
+        '{"draft": 1}: ' + env,
+    ):
+        summary, raw, extras = reviewer.parse_review_v15(text, _pr())
+        assert summary == "MY SUMMARY", text
+        assert raw == expected_findings, text
+        assert extras == {"effort": 4, "merge_risk": "high"}, text
+
+
 def _one_finding_verify(monkeypatch, verdicts_json):
     payload = json.dumps(
         [
@@ -2144,6 +2173,43 @@ class _TmpWs:
         self._td.cleanup()
 
 
+def test_verify_pass_propagates_spend_attempt_unsettled_337(monkeypatch):
+    """Regression #337: _apply_verification caught bare Exception around
+    the verify chat() call, so a SpendAttemptUnsettled (request possibly
+    accepted/billed) silently degraded to fail-open unverified findings
+    and bypassed the worker's retry_later/blocked spend-integrity
+    handling. Experts mode propagates the same error; verify must too."""
+    from engine.budget import SpendAttemptUnsettled
+
+    payload = json.dumps(
+        [
+            {
+                "path": "a.py",
+                "line": 10,
+                "severity": "major",
+                "category": "correctness",
+                "title": "Bug",
+                "body": "b",
+                "confidence": 0.9,
+            }
+        ]
+    )
+    calls = {"n": 0}
+
+    def fake_chat(*a, **k):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return payload
+        raise SpendAttemptUnsettled("request may have been accepted")
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    pr = _pr()
+    with pytest.raises(SpendAttemptUnsettled, match="may have been accepted"):
+        reviewer.review_pr(pr, _settings(verify=True), budget=object())
+    assert calls["n"] == 2
+    assert not pr.get("verify_failed")
+
+
 def test_to_comment_normalizes_severity_and_category_case_and_padding():
     """Regression #155: severity/category are lowercased+stripped
     before validation. "BLOCKER" used to degrade to "minor" (wrong
@@ -2321,6 +2387,29 @@ def test_per_file_verify_splits_budget_equally_with_batches(monkeypatch):
         pr, _settings(verify=False, pass_mode="per_file"), budget=FakeBudget()
     )
     assert shares[0] == 2
+
+
+@pytest.mark.parametrize("confidence", [5, "9", 1.01, -0.01, "-1", 10])
+def test_to_comment_rejects_out_of_range_confidence_509(confidence):
+    """Regression #509: confidence > 1 was clamped UP to 1.0 (a 0-10
+    scale value 5 passed every nit/style gate as manufactured
+    certainty). Anything outside [0, 1] is rejected like non-finite
+    values."""
+    assert (
+        reviewer.to_comment(
+            {
+                "path": "a.py",
+                "line": 1,
+                "severity": "nit",
+                "category": "style",
+                "title": "t",
+                "body": "b",
+                "confidence": confidence,
+                "suggestion": "x",
+            }
+        )
+        is None
+    )
 
 
 def test_to_comment_drops_contentless_finding_with_whitespace_suggestion_2629():
@@ -2722,6 +2811,83 @@ def test_group_files_docstring_threshold_1817():
     assert "patch > max_tokens_per_call" not in doc
     assert "max_tokens_per_call - PROMPT_OVERHEAD_TOKENS" in " ".join(doc.split())
     assert "patch + context" in " ".join(doc.split())
+
+
+def _four_file_pr():
+    pr = _pr()
+    pr["files"] = [
+        {"path": "a.py", "patch": "@@ -9 +10 @@\n+x"},
+        {"path": "b.py", "patch": "@@ -19 +20 @@\n+y"},
+        {"path": "c.py", "patch": "@@ -29 +30 @@\n+z"},
+        {"path": "d.py", "patch": "@@ -39 +40 @@\n+w"},
+    ]
+    return pr
+
+
+def test_per_file_one_batch_failure_keeps_earlier_findings_1311(monkeypatch, caplog):
+    """Regression #1311: one batch's provider failure propagated and
+    discarded findings from batches that had already succeeded. The
+    surviving findings must be returned and the failed batch logged."""
+    calls = {"n": 0}
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return json.dumps(
+                [
+                    {
+                        "path": "b.py",
+                        "line": 20,
+                        "severity": "major",
+                        "category": "correctness",
+                        "title": "B-found",
+                        "body": "b",
+                        "confidence": 0.9,
+                    }
+                ]
+            )
+        raise RuntimeError("provider down")
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    pr = _four_file_pr()
+    assert len(reviewer._group_files_for_review(pr["files"])) == 2
+    out = reviewer.review_pr(pr, _settings(pass_mode="per_file"))
+    assert calls["n"] == 2
+    assert [c.title for c in out] == ["B-found"]
+    assert "per-file batch failed" in caplog.text
+    assert "RuntimeError" in caplog.text
+
+
+def test_per_file_all_batches_failed_propagates_first_failure_1311(monkeypatch):
+    """All batches failing must propagate the first failure — never a
+    false-clean empty review."""
+    calls = {"n": 0}
+
+    def fake_chat(*a, **k):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("first down")
+        raise ValueError("second down")
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    with pytest.raises(RuntimeError, match="first down"):
+        reviewer.review_pr(_four_file_pr(), _settings(pass_mode="per_file"))
+    assert calls["n"] == 2
+
+
+def test_per_file_spend_unsettled_propagates_immediately_1311(monkeypatch):
+    """Spend-integrity failures must not be swallowed by batch isolation
+    nor allow later batches to spend."""
+    calls = {"n": 0}
+
+    def fake_chat(*a, **k):
+        calls["n"] += 1
+        raise reviewer.SpendAttemptUnsettled("uncertain spend")
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    with pytest.raises(reviewer.SpendAttemptUnsettled, match="uncertain spend"):
+        reviewer.review_pr(_four_file_pr(), _settings(pass_mode="per_file"))
+    assert calls["n"] == 1
 
 
 def test_parse_versioned_v15_fallback_scopes_v8_to_batch(monkeypatch):
