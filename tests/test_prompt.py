@@ -2498,7 +2498,6 @@ def test_build_payload_files_non_iterable_container_returns_empty():
     assert build_payload_files("abc") == []
 
 
-<<<<<<< HEAD
 def test_cut_paths_reports_files_dropped_from_the_payload_1220(monkeypatch):
     """A file left out of the payload must not shift the comparison."""
     from engine import prompt
@@ -2509,7 +2508,8 @@ def test_cut_paths_reports_files_dropped_from_the_payload_1220(monkeypatch):
         {"path": "b.py", "patch": "@@ -1 +1 @@\n+y"},
     ]
     assert prompt.cut_paths(files) == ["a-very-long-path.py"]
-=======
+
+
 def test_contracts_payload_bounds_sources_and_entry_count_507():
     """Regression #507: _contracts_payload charged only text, so 500-char
     sources and thousands of tiny entries bypassed the total cap in the
@@ -2533,4 +2533,3 @@ def test_contracts_payload_bounds_sources_and_entry_count_507():
     )
     assert len(tiny) <= 100
     assert len(json.dumps(tiny)) < 2 * MAX_CONTRACTS_TOTAL_CHARS
->>>>>>> origin/main

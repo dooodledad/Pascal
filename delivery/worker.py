@@ -37,7 +37,7 @@ from engine.prompt import EXPERTS_PROMPT_VERSION, PROMPT_VERSION, _utf8_len
 from engine.safe_repr import log_safe
 from engine.reviewer import UnparseableReviewError, review_pr
 from .finding_text import parse_finding_header, strip_finding_header
-from engine.linked_issues import fetch_linked_issues, parse_linked_issue_numbers
+from engine.linked_issues import fetch_linked_issues, parse_linked_issue_refs
 from engine.rules import (
     effective_settings,
     fetch_repo_config,
@@ -4162,12 +4162,12 @@ class DeliveryWorker:
         """
         title = pull.get("title") if isinstance(pull.get("title"), str) else ""
         body = pull.get("body") if isinstance(pull.get("body"), str) else ""
-        numbers = parse_linked_issue_numbers(f"{title}\n{body}")
-        if not numbers:
+        refs = parse_linked_issue_refs(f"{title}\n{body}")
+        if not refs:
             return []
         try:
             return fetch_linked_issues(
-                self.github, claim.repo, numbers, claim.installation_id
+                self.github, claim.repo, refs, claim.installation_id
             )
         except Exception:  # noqa: BLE001 — linked context is best-effort
             logger.debug(

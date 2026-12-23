@@ -1037,6 +1037,13 @@ def _linked_issues_payload(linked_issues: list | None) -> list[dict]:
             remaining -= _utf8_len(kept_state)
             if kept_state:
                 entry["state"] = kept_state
+        repo = issue.get("repo")
+        if isinstance(repo, str) and repo and remaining > 0:
+            # #366: qualified cross-repo linked issues carry their repo.
+            kept_repo = _utf8_prefix(repo, min(200, remaining))
+            remaining -= _utf8_len(kept_repo)
+            if kept_repo:
+                entry["repo"] = kept_repo
         payload.append(entry)
     return payload
 

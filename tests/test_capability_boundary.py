@@ -176,8 +176,8 @@ def _normalize_placeholders(s: str) -> str:
     return re.sub(r"\{[^}]*\}", "{}", s)
 
 
-def _post_call_sites(tree: ast.AST) -> list[tuple[int, str]]:
-    """(lineno, url-head) for every POST call site in the tree.
+def _post_call_sites(tree: ast.AST) -> list[tuple[int, str, str | None]]:
+    """(lineno, url-head, write-method-or-None) for every POST call site in the tree.
 
     Structural, not textual: a Call with a "POST" literal argument
     (the codebase's `_api_json("POST", url)` / `_http("POST", ...)`
@@ -187,10 +187,19 @@ def _post_call_sites(tree: ast.AST) -> list[tuple[int, str]]:
     neither false-alarm nor hide a real site.
 
     Write sites (`_WRITE_METHODS` literals + `.put/.patch/.delete`
-    attribute calls) are reported too, tagged with their method, so
-    the write-method guardrail sees attribute-style writes — the
-    very style this scan exists to anticipate — not just literals."""
-    sites: list[tuple[int, str]] = []
+    attribute calls) are reported too, tagged with their method (the
+    third tuple element; None for plain posts), so the write-method
+    guardrail sees attribute-style writes — the very style this scan
+    exists to anticipate — not just literals."""
+    # Names this module binds to something other than urllib's own Request
+    # and urlopen, such as flask's Request or a local helper.
+    not_urllib: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            not_urllib.add(node.name)
+        elif isinstance(node, ast.ImportFrom) and node.module != "urllib.request":
+            not_urllib.update(alias.asname or alias.name for alias in node.names)
+    sites: list[tuple[int, str, str | None]] = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
@@ -199,6 +208,37 @@ def _post_call_sites(tree: ast.AST) -> list[tuple[int, str]]:
             for a in list(node.args) + [kw.value for kw in node.keywords]
         )
         is_post_attr = isinstance(node.func, ast.Attribute) and node.func.attr == "post"
+        # urllib implicit POST (#1654): Request(url, data=...) and
+        # urlopen(url, data=...) with NO explicit `method=` default to
+        # POST whenever data is not None, with no "POST" literal to
+        # match. A call that passes `method=` (literal or the dynamic
+        # method of an `_api_json(method, ...)` wrapper) is classified
+        # by that method: literal POST is caught by is_post_literal
+        # above, literal GET is a read, and dynamic method wrappers
+        # expose their literal method at the caller.
+        func_name = (
+            node.func.id
+            if isinstance(node.func, ast.Name)
+            else node.func.attr
+            if isinstance(node.func, ast.Attribute)
+            else None
+        )
+        # A bare name that this module defines, or imports from elsewhere,
+        # is not urllib's.
+        is_urllib = func_name in ("Request", "urlopen") and not (
+            isinstance(node.func, ast.Name) and func_name in not_urllib
+        )
+        post_data = False
+        if is_urllib and not any(kw.arg == "method" for kw in node.keywords):
+            for kw in node.keywords:
+                if kw.arg == "data" and not (
+                    isinstance(kw.value, ast.Constant) and kw.value.value is None
+                ):
+                    post_data = True
+            if len(node.args) >= 2 and not (
+                isinstance(node.args[1], ast.Constant) and node.args[1].value is None
+            ):
+                post_data = True
         # Sibling write shapes: .put/.patch/.delete attribute calls
         # carry no method literal, so without this they would pass
         # every guardrail (contents write, session.delete, ...).
@@ -208,14 +248,14 @@ def _post_call_sites(tree: ast.AST) -> list[tuple[int, str]]:
             and node.func.attr.upper() in _WRITE_METHODS
         ):
             write_attr = node.func.attr.upper()
-        if not (is_post_literal or is_post_attr or write_attr):
+        if not (is_post_literal or is_post_attr or write_attr or post_data):
             continue
         # The URL argument: for the method-literal shape it is the
         # first string-ish arg after the "POST" literal; for .post()
         # it is the first arg. Fail closed ("<<dynamic>>") when the
         # URL is built dynamically — an unallowlisted surprise.
         url = "<<dynamic>>"
-        if (is_post_attr or write_attr) and node.args:
+        if (is_post_attr or write_attr or post_data) and node.args:
             head = _literal_head(node.args[0])
             if head is not None:
                 url = head.split("?")[0]
@@ -1109,6 +1149,53 @@ client.chat.completions.create(model="m")
     assert _sdk_create_sites(tree) == [8]
 
 
+def test_post_scanner_catches_urllib_implicit_posts_1654():
+    """Regression #1654: Request(url, data=...) and urlopen(url, data=...)
+    default to POST with no "POST" literal; the scanner missed both."""
+    import ast as _ast
+
+    caught = _ast.parse(
+        """
+import urllib.request
+urllib.request.Request("https://x.test/items", data=b"x")
+urllib.request.Request("https://x.test/items", b"x")
+urllib.request.urlopen("https://x.test/items", data=b"x")
+Request("/a", data=b"y")
+urlopen("/b", b"y")
+"""
+    )
+    sites = _post_call_sites(caught)
+    assert len(sites) == 5, sites
+    assert all(
+        url.startswith(("https://x.test/items", "/a", "/b")) for _, url, _ in sites
+    )
+
+    # GET controls stay out of the POST set.
+    get_only = _ast.parse(
+        """
+import urllib.request
+urllib.request.Request("https://x.test/items")
+urllib.request.Request("https://x.test/items", data=None)
+urllib.request.Request("https://x.test/items", data=None, b=None)
+urllib.request.Request("https://x.test/items", data=b"x", method="GET")
+urllib.request.urlopen("https://x.test/items")
+"""
+    )
+    assert _post_call_sites(get_only) == []
+
+    # An explicit literal POST method is still caught (already by the
+    # "POST" literal arm) and dynamic-method wrappers are caller-checked.
+    with_method = _ast.parse(
+        """
+import urllib.request
+urllib.request.Request("https://x.test/items", data=b"x", method="POST")
+urllib.request.Request("/dynamic", data=payload, method=method)
+"""
+    )
+    sites2 = _post_call_sites(with_method)
+    assert [u for _, u, _ in sites2] == ["https://x.test/items"], sites2
+
+
 def test_security_md_lists_sdk_chat_completions_post():
     """SECURITY.md's POST inventory must name the SDK
     chat-completions POST to the configured route endpoint — the
@@ -1265,3 +1352,17 @@ def test_ci_test_job_pins_node_for_index_html_probes_1559():
     assert re.search(r"node-version:\s*['\"]?[\d.]+", test_job), (
         "CI test job must pin a node-version for the index.html probes"
     )
+
+
+def test_post_scan_ignores_request_names_that_are_not_urllibs():
+    """Only urllib's Request/urlopen POST implicitly when given data."""
+    for source in (
+        "from flask import Request\nRequest(u, data=b)",
+        "def urlopen(u, data): ...\nurlopen(u, data=b)",
+    ):
+        assert _post_call_sites(ast.parse(source)) == []
+    for source in (
+        "from urllib.request import Request\nRequest(u, data=b)",
+        "import urllib.request\nurllib.request.urlopen(u, b)",
+    ):
+        assert len(_post_call_sites(ast.parse(source))) == 1

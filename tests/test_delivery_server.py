@@ -1648,6 +1648,22 @@ def test_dashboard_maps_settings_unavailable_to_human_message_465(tmp_path):
     assert "Model routes unavailable — configure a provider key first." in html
 
 
+def test_dashboard_discloses_truncated_history_comments_468(tmp_path):
+    """Regression #468: /api/history caps comments at 10 while the summary
+    shows the full comments_count; the UI must disclose the truncation."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+        _response, body = _get(server, "/")
+        html = body.decode() if isinstance(body, (bytes, bytearray)) else str(body)
+    finally:
+        server.server_close()
+    # The browser renders the notice, so check the script the page carries.
+    assert "job.comments_count > job.comments.length" in html
+    assert "Showing first ' + job.comments.length" in html
+    assert "' of ' + job.comments_count + ' comments.'" in html
+
+
 def test_backup_model_malformed_json_depth_and_bigint_return_400_272(tmp_path):
     """Regression #272: deeply nested JSON and >4300-digit ints raise
     RecursionError/ValueError out of json.loads and escaped the route,
@@ -1803,6 +1819,51 @@ def test_slow_drip_headers_are_closed_at_total_deadline(tmp_path, monkeypatch):
         server.server_close()
 
 
+def test_get_routing_rejects_lenient_wire_paths_1413(tmp_path):
+    """Regression #1413: GET routing via urlparse accepted `;params`,
+    `#fragment` and stdlib-collapsed `//` paths for the same endpoint. Non-canonical wire paths
+    must 404; canonical ones (with a query string) still work."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+
+        def raw_get(target, path="/api/status"):
+            lines = [
+                f"GET {target} HTTP/1.1",
+                "Host: 127.0.0.1",
+                f"X-Pascal-Secret: {SECRET}",
+                "Connection: close",
+                "",
+                "",
+            ]
+            with socket.create_connection(("127.0.0.1", server.server_port)) as sock:
+                sock.sendall("\r\n".join(lines).encode())
+                response = b""
+                while chunk := sock.recv(4096):
+                    response += chunk
+            head, _, body = response.partition(b"\r\n\r\n")
+            return head.split(b" ", 2)[1], body
+
+        for target in (
+            "/api/status;.js",
+            "/api/status#frag",
+            "//api/status",
+            "/healthz;foo",
+        ):
+            status, _body = raw_get(target)
+            assert status == b"404", (target, status)
+        status, body = raw_get("/api/status")
+        assert status == b"200" and b"routes" in body
+        status, body = raw_get("/api/history?limit=1")
+        assert status == b"200" and b"jobs" in body
+        absolute = f"http://127.0.0.1:{server.server_port}/api/status"
+        assert raw_get(absolute)[0] == b"200"  # valid, proxy-emitted (#1512)
+        status, _body = raw_get("/healthz?probe=1")
+        assert status == b"200"
+    finally:
+        server.server_close()
+
+
 def test_slow_drip_bodies_are_closed_at_total_deadline(tmp_path, monkeypatch):
     """Regression #1933: the per-recv socket timeout is reset by every
     body byte, so a slow-drip POST body held one of the 32 slots (and
@@ -1882,6 +1943,128 @@ def test_slow_drip_bodies_are_closed_at_total_deadline(tmp_path, monkeypatch):
         drip("/api/backup-model", [("X-Pascal-Secret", SECRET)], 65536)
         assert env_path.read_text() == "REVIEW_MODEL=model-a\n"
         assert store.claim_next(worker_id="w") is None
+    finally:
+        server.server_close()
+
+
+def _raw_post_734(server, lines, body=b""):
+    request = ("\r\n".join(lines) + "\r\n\r\n").encode() + body
+    with socket.create_connection(("127.0.0.1", server.server_port)) as sock:
+        sock.sendall(request)
+        sock.shutdown(socket.SHUT_WR)
+        response = b""
+        while chunk := sock.recv(4096):
+            response += chunk
+    head, _, payload = response.partition(b"\r\n\r\n")
+    return head, json.loads(payload)
+
+
+def test_content_length_tolerates_trailing_ows_734(tmp_path):
+    """Regression #734: trailing optional whitespace on Content-Length
+    is legal (RFC 9110 OWS around field value) and must be stripped
+    before isdecimal(), on both the backup and webhook routes."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    env_path = tmp_path / ".env"
+    env_path.write_text("REVIEW_MODEL=model-a\n")
+    server, _thread = _serve(
+        store, SECRET, settings=_dashboard_settings(), env_path=env_path
+    )
+    try:
+        body = json.dumps({"model": "model-b"}).encode()
+        head, payload = _raw_post_734(
+            server,
+            [
+                "POST /api/backup-model HTTP/1.1",
+                "Host: 127.0.0.1",
+                f"X-Pascal-Secret: {SECRET}",
+                "Content-Type: application/json",
+                f"Content-Length: {len(body)} \t ",
+                "Connection: close",
+            ],
+            body,
+        )
+        assert b" 200 " in head, head
+        assert payload == {"status": "ok", "model": "model-b", "restart_required": True}
+        assert env_path.read_text() == "REVIEW_MODEL=model-b\n"
+
+        headers, webhook_body = _request()
+        lines = [
+            "POST /github/webhook HTTP/1.1",
+            "Host: 127.0.0.1",
+            f"Content-Length: {len(webhook_body)}   ",
+            "Connection: close",
+        ] + [f"{k}: {v}" for k, v in headers.items()]
+        head, payload = _raw_post_734(server, lines, webhook_body)
+        assert b" 202 " in head, head
+        assert payload == {"status": "queued"}
+    finally:
+        server.server_close()
+
+
+def test_duplicate_content_length_headers_rejected_734(tmp_path):
+    """Regression #734: duplicate Content-Length headers were silently
+    first-wins (smuggling-adjacent). Any duplicate must be rejected as
+    ambiguous framing with the connection closed, on both routes, even
+    when the two values agree."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    env_path = tmp_path / ".env"
+    env_path.write_text("REVIEW_MODEL=model-a\n")
+    server, _thread = _serve(
+        store, SECRET, settings=_dashboard_settings(), env_path=env_path
+    )
+    try:
+        body = json.dumps({"model": "model-b"}).encode()
+        for lengths in (
+            [len(body), len(body)],
+            [len(body), len(body) + 5],
+        ):
+            lines = (
+                [
+                    "POST /api/backup-model HTTP/1.1",
+                    "Host: 127.0.0.1",
+                    f"X-Pascal-Secret: {SECRET}",
+                    "Content-Type: application/json",
+                ]
+                + [f"Content-Length: {n}" for n in lengths]
+                + ["Connection: close"]
+            )
+            head, payload = _raw_post_734(server, lines, body)
+            assert b" 400 " in head, head
+            assert payload == {"status": "ambiguous_framing"}
+            assert env_path.read_text() == "REVIEW_MODEL=model-a\n"
+
+        headers, webhook_body = _request()
+        for lengths in (
+            [len(webhook_body), len(webhook_body)],
+            [len(webhook_body), len(webhook_body) + 5],
+        ):
+            lines = (
+                [
+                    "POST /github/webhook HTTP/1.1",
+                    "Host: 127.0.0.1",
+                ]
+                + [f"Content-Length: {n}" for n in lengths]
+                + ["Connection: close"]
+                + [f"{k}: {v}" for k, v in headers.items()]
+            )
+            head, payload = _raw_post_734(server, lines, webhook_body)
+            assert b" 400 " in head, head
+            assert payload == {"status": "ambiguous_framing"}
+        # #734 review: the single-header comma-list form (`Content-Length:
+        # N, N`) is the same duplicate-value ambiguity per RFC 7230 §3.3.2
+        # and must take the ambiguous_framing close path, not just fail
+        # isdecimal() on a keep-alive connection.
+        n = len(webhook_body)
+        lines = [
+            "POST /github/webhook HTTP/1.1",
+            "Host: 127.0.0.1",
+            f"Content-Length: {n}, {n}",
+            "Connection: keep-alive",
+        ] + [f"{k}: {v}" for k, v in headers.items()]
+        head, payload = _raw_post_734(server, lines, webhook_body)
+        assert b" 400 " in head, head
+        assert payload == {"status": "ambiguous_framing"}
+        assert store.recent_jobs(limit=5) == []
     finally:
         server.server_close()
 

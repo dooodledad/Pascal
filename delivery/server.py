@@ -862,6 +862,10 @@ tr:hover td{background:rgba(34,211,238,.05)}
             '\\n' + (comment.body || ''));
           details.appendChild(pre);
         });
+        if (job.comments_count > job.comments.length) {
+          details.appendChild(el('p', 'Showing first ' + job.comments.length +
+            ' of ' + job.comments_count + ' comments.'));
+        }
         history.appendChild(details);
       });
     }).catch(function (err) {
@@ -1313,6 +1317,20 @@ def create_server(
             else:
                 self._send(404, {"status": "not_found"}, head_only=True)
 
+        def _strict_get_path(self, parsed: ParseResult) -> str:
+            """The path GET routes on; "" (answered 404) if not canonical (#1413).
+
+            ``urlparse`` drops ``;params`` and ``#fragment``, and stdlib
+            ``parse_request`` collapses a leading ``//``, so one endpoint
+            answered under several wire paths. Absolute-form targets are
+            legitimate (#1512) and keep their path.
+            """
+            parts = self.requestline.split()
+            target = parts[1] if len(parts) >= 2 else ""
+            if target.startswith("//") or parsed.params or "#" in target:
+                return ""
+            return parsed.path
+
         def do_GET(self) -> None:
             parsed = self._parsed_target()
             if parsed is None:
@@ -1320,11 +1338,12 @@ def create_server(
                 # bad-input paths.
                 self._send(400, {"status": "invalid_path"})
                 return
-            if parsed.path == "/healthz":
+            strict_path = self._strict_get_path(parsed)
+            if strict_path == "/healthz":
                 self._send(200, self._healthz_payload())
-            elif parsed.path == "/":
+            elif strict_path == "/":
                 self._send_html(200, DASHBOARD_HTML)
-            elif parsed.path in ("/api/status", "/api/history"):
+            elif strict_path in ("/api/status", "/api/history"):
                 if not self._authorized():
                     self._reject_unauthorized()
                     return
@@ -1372,6 +1391,10 @@ def create_server(
             if raw_length is None:
                 self._send_early(411, {"status": "content_length_required"})
                 return
+            # #734: RFC 9110 §8.6 permits OWS around the field value;
+            # strip it the way http.client strips leading OWS so a
+            # padded legal value is not a 400.
+            raw_length = raw_length.strip(" \t")
             if not raw_length.isdecimal():
                 self._send_early(400, {"status": "invalid_content_length"})
                 return
@@ -1448,9 +1471,15 @@ def create_server(
             #1510: an intermediary honoring TE and this origin honoring CL
             disagree on the body boundary (request-smuggling desync).
             """
+            # #734: duplicate Content-Length headers are equally
+            # ambiguous (first-wins lets two recipients disagree on the
+            # body boundary, even when the values currently agree).
+            # Transfer-Encoding on its own is refused later, with 411.
+            content_lengths = self.headers.get_all("Content-Length") or []
             if (
-                self.headers.get("Transfer-Encoding") is not None
-                and self.headers.get("Content-Length") is not None
+                (self.headers.get("Transfer-Encoding") is not None and content_lengths)
+                or len(content_lengths) > 1
+                or any("," in v for v in content_lengths)
             ):
                 self.close_connection = True
                 self._send(400, {"status": "ambiguous_framing"})
@@ -1479,6 +1508,8 @@ def create_server(
             if raw_length is None:
                 self._send_early(411, {"status": "content_length_required"})
                 return
+            # #734: strip legal trailing OWS before validation.
+            raw_length = raw_length.strip(" \t")
             if not raw_length.isdecimal():
                 self._send_early(400, {"status": "invalid_content_length"})
                 return
