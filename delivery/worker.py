@@ -1056,19 +1056,16 @@ class DeliveryWorker:
         # so a timed-out join cannot let an in-flight renewal overwrite it
         # (#2228).
         self._lease_write_lock = threading.Lock()
-<<<<<<< HEAD
         # #1304: leases whose job was blocked because the PR is closed/draft;
         # they must not post a failure commit status. Keyed by lease token,
         # so an entry can never affect a later claim of the same job.
         self._silent_block_leases: set[str] = set()
-=======
         # #673: count of observable review-pipeline progress steps. The lease-renewal thread only refreshes the worker
         # heartbeat when this count changes, so a main/review thread
         # wedged in a slow-drip call cannot keep liveness fresh merely
         # because the renewal wait loop is still running.
         self._progress_lock = threading.Lock()
         self._progress_count = 0
->>>>>>> origin/main
         # #187: set per tick; True when run_once sampled its own live
         # clock (production), False when a caller injected a fixed `now`
         # (tests). In live mode _finish judges against a finish-time clock.
