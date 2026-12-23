@@ -570,9 +570,10 @@ class GitHubApp:
                     core = self._tokens.get(installation_id)
                 entry = core if core is not None and core[0] == token else None
             else:
-                # Read both clocks after the fetch, as the base token does
-                # (#797): GitHub's expiry is a wall time.
-                entry = (token, expiry, time.monotonic() + (expiry - time.time()))
+                # Wall clock first, then monotonic, both after the fetch, as the
+                # base token does (#797).
+                fetched_at = time.time()
+                entry = (token, expiry, time.monotonic() + (expiry - fetched_at))
             with self._lock:
                 if _cached_token_valid(entry, time.time(), time.monotonic()):
                     existing = self._scoped_tokens.get(key)
