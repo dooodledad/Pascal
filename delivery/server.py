@@ -649,7 +649,19 @@ tr:hover td{background:rgba(34,211,238,.05)}
 <script>
 (function () {
   var secretInput = document.getElementById('secret');
-  secretInput.value = sessionStorage.getItem('pascal-secret') || '';
+  // #530: sessionStorage access throws SecurityError where site data is
+  // blocked (sandboxed/third-party contexts). Storage is a convenience
+  // only, so every access is best-effort with an in-memory fallback —
+  // a throw here must never abort the IIFE and leave Load/Save inert.
+  var storedSecret = null;
+  function readSecret() {
+    try { return sessionStorage.getItem('pascal-secret'); } catch (e) { return storedSecret; }
+  }
+  function writeSecret(value) {
+    storedSecret = value;
+    try { sessionStorage.setItem('pascal-secret', value); } catch (e) {}
+  }
+  secretInput.value = readSecret() || '';
   function el(tag, text) {
     var node = document.createElement(tag);
     if (text !== undefined) node.textContent = text;
