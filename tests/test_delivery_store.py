@@ -2549,6 +2549,56 @@ def test_concurrent_attempt_reservations_cannot_overlap_one_review(tmp_path):
     assert store.spend_state(job.job_id)["reserved_usd"] == "0.30"
 
 
+def test_cap_totals_sql_aggregate_exact_and_corrupt_fail_closed_188(tmp_path):
+    """Regression #188: shared-cap totals are computed by one SQL
+    aggregate (no per-attempt fetchall/Python scan under BEGIN
+    IMMEDIATE), stay exact across many rows, preserve Decimal scale in
+    spend_cap_state, and fail closed on corrupt stored money text."""
+    from decimal import Decimal
+    from delivery.store import SpendError
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    store.register_spend_cap("campaign", "30.00")
+    job = _enqueue(store)
+    store.set_review_budget(job.job_id, "100.00", spend_cap_id="campaign")
+    for i in range(100):
+        a1, a2 = f"a{i}", f"b{i}"
+        assert store.reserve_attempt(job.job_id, a1, "0.10") is True
+        assert store.settle_attempt(job.job_id, a1, "0.10", details={}) is True
+        assert store.reserve_attempt(job.job_id, a2, "0.20") is True
+        assert store.settle_attempt(job.job_id, a2, "0.20", details={}) is True
+
+    conn = store._connect()
+    try:
+        totals = store._cap_totals(conn, "campaign")
+    finally:
+        conn.close()
+    # 100 * (0.10 + 0.20) = 30.00 exactly, scale preserved.
+    assert totals == (Decimal("30.00"), Decimal("0"))
+    assert str(totals[0]) == "30.00"
+    state = store.spend_cap_state("campaign")
+    assert state["charged_usd"] == "30.00"
+    assert state["blocked"] is True
+    # Cap is exactly exhausted: any further reservation is refused.
+    with pytest.raises(BudgetExceeded, match="shared spend cap"):
+        store.reserve_attempt(job.job_id, "over", "0.01")
+
+    # A corrupt bound amount must fail closed in both spend_cap_state and
+    # the reserve gate rather than silently aggregating to a number.
+    conn = sqlite3.connect(store.path)
+    conn.execute(
+        "UPDATE spend_attempts SET actual_usd = 'NaN' "
+        "WHERE job_id = ? AND attempt_id = 'a0'",
+        (job.job_id,),
+    )
+    conn.commit()
+    conn.close()
+    with pytest.raises(SpendError):
+        store.spend_cap_state("campaign")
+    with pytest.raises(SpendError):
+        store.reserve_attempt(job.job_id, "after-corrupt", "0.01")
+
+
 def test_concurrent_review_jobs_share_one_durable_spend_cap(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     store.register_spend_cap("week35", "0.001")

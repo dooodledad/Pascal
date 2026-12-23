@@ -4011,30 +4011,6 @@ class DeliveryStore:
             return None
         return row[0] if row is not None else None
 
-    @staticmethod
-    def _cap_attempt_rows(conn: sqlite3.Connection, cap_id: str):
-        """Spend attempts governed by a shared cap (#182).
-
-        Includes jobs bound directly through review_spend_caps and jobs
-        bound only through a benchmark experiment mapped to the cap. A job
-        carrying both bindings to the same cap is counted once.
-        """
-        rows = conn.execute(_CAP_JOINED_ATTEMPTS_SQL, (cap_id,)).fetchall()
-        try:
-            extra = conn.execute(
-                "SELECT a.state, a.reserved_usd, a.actual_usd "
-                "FROM spend_attempts a "
-                "JOIN review_budgets r ON r.job_id = a.job_id "
-                "JOIN benchmark_spend_experiment_caps b "
-                "ON b.experiment_id = r.benchmark_experiment_id "
-                "WHERE b.spend_cap_id = ? AND r.job_id NOT IN "
-                "(SELECT job_id FROM review_spend_caps WHERE cap_id = ?)",
-                (cap_id, cap_id),
-            ).fetchall()
-        except sqlite3.OperationalError:
-            extra = []
-        return rows + extra
-
     def set_review_budget(
         self,
         job_id: str,
@@ -4169,6 +4145,49 @@ class DeliveryStore:
             raise
         finally:
             conn.close()
+
+    @staticmethod
+    def _cap_totals(conn: sqlite3.Connection, cap_id: str) -> tuple[Decimal, Decimal]:
+        """(charged, reserved) of every attempt under a shared cap (#188).
+
+        Fetching each attempt into Python under BEGIN IMMEDIATE stalled
+        enqueue_review behind the write lock, so SQLite groups equal
+        amounts and only the distinct ones are parsed. The sum itself stays
+        in Decimal: a REAL sum would round money. Corrupt stored text still
+        fails closed in _finite_money_text.
+        """
+        columns = "a.state AS state, a.reserved_usd AS reserved_usd, "
+        columns += "a.actual_usd AS actual_usd"
+        direct = (
+            f"SELECT {columns} FROM spend_attempts a JOIN review_spend_caps j "
+            "ON j.job_id = a.job_id WHERE j.cap_id = ?"
+        )
+        # Jobs bound only through a benchmark experiment mapped to the cap
+        # count too; a job carrying both bindings is counted once (#182).
+        benchmark = (
+            f"SELECT {columns} FROM spend_attempts a "
+            "JOIN review_budgets r ON r.job_id = a.job_id "
+            "JOIN benchmark_spend_experiment_caps b "
+            "ON b.experiment_id = r.benchmark_experiment_id "
+            "WHERE b.spend_cap_id = ? AND r.job_id NOT IN "
+            "(SELECT job_id FROM review_spend_caps WHERE cap_id = ?)"
+        )
+        source, params = f"{direct} UNION ALL {benchmark}", (cap_id,) * 3
+        try:
+            conn.execute(f"{source} LIMIT 0", params)
+        except sqlite3.OperationalError:
+            source, params = direct, (cap_id,)
+        totals = {"charged": Decimal("0"), "reserved": Decimal("0")}
+        for state, amount, count in conn.execute(
+            "SELECT a.state, CASE WHEN a.state = 'reserved' THEN a.reserved_usd "
+            f"ELSE a.actual_usd END AS amount, COUNT(*) FROM ({source}) a "
+            "WHERE a.state IN ('reserved', 'settled', 'breach') "
+            "GROUP BY a.state, amount",
+            params,
+        ):
+            bucket = "reserved" if state == "reserved" else "charged"
+            totals[bucket] += _finite_money_text(amount) * count
+        return totals["charged"], totals["reserved"]
 
     def reserve_attempt(
         self,
@@ -4336,20 +4355,13 @@ class DeliveryStore:
             for cap in caps:
                 if cap[2] != "open":
                     raise BudgetExceeded("shared spend cap is closed")
-                cap_rows = self._cap_attempt_rows(conn, cap[0])
                 # #398: one job's per-attempt overrun (breach) is that
                 # job's problem — it stays blocked on its own next
                 # reserve above. For the shared cap the breach actual is
                 # simply part of what was charged, so the cap blocks only
                 # when its own limit is exhausted.
-                cap_used = sum(
-                    (
-                        _finite_money_text(reserved if state == "reserved" else actual)
-                        for state, reserved, actual in cap_rows
-                        if state in {"reserved", "settled", "breach"}
-                    ),
-                    Decimal("0"),
-                )
+                charged, reserved = self._cap_totals(conn, cap[0])
+                cap_used = charged + reserved
                 if cap_used + amount > _finite_money_text(cap[1]):
                     raise BudgetExceeded(
                         "attempt reservation exceeds remaining shared spend cap"
@@ -4720,27 +4732,11 @@ class DeliveryStore:
                 ).fetchone()
                 if cap is None:
                     raise KeyError(f"unknown shared spend cap {cap_id!r}")
-                rows = self._cap_attempt_rows(conn, cap_id)
+                charged, reserved = self._cap_totals(conn, cap_id)
             finally:
                 conn.rollback()  # read-only: just end the snapshot
         finally:
             conn.close()
-        charged = sum(
-            (
-                _finite_money_text(actual)
-                for state, _, actual in rows
-                if state in {"settled", "breach"} and actual is not None
-            ),
-            Decimal("0"),
-        )
-        reserved = sum(
-            (
-                _finite_money_text(amount)
-                for state, amount, _ in rows
-                if state == "reserved"
-            ),
-            Decimal("0"),
-        )
         limit = _finite_money_text(cap[0])
         return {
             "limit_usd": cap[0],
