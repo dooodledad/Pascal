@@ -712,10 +712,12 @@ tr:hover td{background:rgba(34,211,238,.05)}
     return table;
   }
   var loadSeq = 0;
+  var loadsInFlight = 0;
   function load() {
     // Sequence guard (#996): a slow first load must not overwrite a
     // second load's fresher snapshot when responses reorder.
     var seq = ++loadSeq;
+    loadsInFlight += 1;
     document.getElementById('error').textContent = '';
     api('/api/status').then(function (status) {
       if (seq !== loadSeq) return null;
@@ -790,6 +792,8 @@ tr:hover td{background:rgba(34,211,238,.05)}
     }).catch(function (err) {
       if (seq !== loadSeq) return;
       document.getElementById('error').textContent = 'Failed to load: ' + err.message;
+    }).finally(function () {
+      loadsInFlight -= 1;
     });
   }
   document.getElementById('reload').addEventListener('click', load);
@@ -847,6 +851,15 @@ tr:hover td{background:rgba(34,211,238,.05)}
     });
   });
   if (secretInput.value) load();
+  // Auto-refresh (#1322): poll while the tab is visible so queue and
+  // liveness changes appear without clicking Load. Skip the tick while a
+  // load is still in flight (Pascal review): a load slower than the
+  // interval would always be superseded by the next tick's loadSeq and
+  // every response would be discarded, piling fetches onto a hung server.
+  setInterval(function () {
+    if (document.visibilityState === 'visible' && secretInput.value &&
+        loadsInFlight === 0) load();
+  }, 20000);
 })();
 </script>
 </body>

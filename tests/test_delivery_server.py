@@ -684,6 +684,33 @@ def test_dashboard_load_has_sequence_guard(tmp_path):
         server.server_close()
 
 
+def test_dashboard_auto_refreshes_while_visible_1322(tmp_path):
+    """Regression #1322: the dashboard only fetched on manual Load, so
+    an operator watching an incident saw a stale queue. It must poll
+    periodically while the tab is visible (reusing the loadSeq guard)
+    and keep the manual Load button."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+        _response, body = _get(server, "/")
+        html = body.decode() if isinstance(body, (bytes, bytearray)) else str(body)
+        assert "setInterval(function () {" in html
+        assert "document.visibilityState === 'visible'" in html
+        assert "}, 20000);" in html
+        # Pascal review: the tick must skip while a load is still in
+        # flight, or a load slower than 20s is always superseded by the
+        # next tick and its response discarded.
+        assert "loadsInFlight === 0" in html
+        assert "loadsInFlight += 1;" in html
+        assert "loadsInFlight -= 1;" in html
+        assert (
+            "document.getElementById('reload').addEventListener('click', load);" in html
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_dashboard_api_handles_non_json_error_responses(tmp_path):
     """Regression #2241: api() called r.json() unconditionally, so a
     non-JSON proxy/server error (502 HTML, plain-text 404) surfaced a
