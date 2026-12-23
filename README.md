@@ -18,7 +18,7 @@
 
 | Feature | Pascal |
 |---------|--------|
-| **Local-first** | Run on your GPU via `http://localhost:8080/v1` — zero API costs, zero data leaves your machine |
+| **Local-first** | Run on your GPU via `http://localhost:8080/v1` — zero API costs. Local is primary when pinned (`REVIEW_MODEL=auto` or your local model id); the keyless Kilo route and any configured cloud fallbacks stay in the chain and receive the diff if the local route fails. For strict no-egress, pin the single-route `REVIEW_BASE_URL` hatch (see Local Model Setup) |
 | **BYOK** | Bring your own keys: OpenRouter, OpenAI, Anthropic, NVIDIA, Nous, Google |
 | **GitHub native** | Real GitHub App — posts inline comments, respects your repo permissions |
 | **Precision gates** | Confidence thresholds, category-aware filtering, spend caps per review |
@@ -28,7 +28,7 @@
 ## Quick Start
 
 ### 1. Prerequisites
-- Python 3.12+
+- Python 3.12 (tested in CI; newer 3.x is not covered)
 - A GitHub App with **Pull requests: Read & Write**, **Contents: Read**, **Commit statuses: Read & Write**, **Issues: Read & Write**, **Webhooks: Active**
 - A local model server (Ollama, vLLM, llama.cpp) on `http://localhost:8080/v1` **or** an API key for a remote provider
 
@@ -58,7 +58,7 @@ REVIEW_MODEL=auto          # or pin a specific model id
 OPENROUTER_API_KEY=sk-or-...
 CROWLLM_API_KEY=...
 # NVIDIA_API_KEY=...  (route commented out)
-NOUS_API_KEY=...
+# NOUS_API_KEY=...  (route commented out)
 ```
 
 ### 4. Run the Webhook Server
@@ -72,13 +72,20 @@ python -m delivery.server
 ```bash
 unset PYTHONPATH
 python -m delivery.worker --once   # process one job and exit
-# or omit --once to poll continuously
+# or omit --once to poll continuously; run N review jobs in parallel with:
+python -m delivery.worker --concurrency 4
+# or set REVIEW_WORKER_CONCURRENCY=4 in .env
 ```
 
 ### 6. Deploy with Docker (one command)
 ```bash
 docker build -t pascal .
 docker run -d --restart unless-stopped \
+  --cap-drop=ALL \
+  --security-opt=no-new-privileges \
+  --read-only \
+  --tmpfs /tmp \
+  --add-host=host.docker.internal:host-gateway \
   -e GITHUB_APP_ID=123456 \
   -e GITHUB_APP_PRIVATE_KEY_PATH=/app/private-key.pem \
   -e GITHUB_WEBHOOK_SECRET=your-webhook-secret \
@@ -93,7 +100,17 @@ docker run -d --restart unless-stopped \
   pascal
 ```
 
-The port is published to host loopback only, matching the co-located
+`--add-host=host.docker.internal:host-gateway` maps `host.docker.internal`
+to the host on Linux Docker Engine, where that hostname does not resolve
+by default (Docker Desktop on macOS/Windows resolves it automatically,
+so the flag is harmless there). Without it a Linux container cannot
+reach the host model via `REVIEW_LOCAL_BASE_URL=http://host.docker.internal:8080/v1`.
+
+The example also applies standard container hardening: it drops all
+Linux capabilities (`--cap-drop=ALL`), blocks privilege escalation
+(`--security-opt=no-new-privileges`), runs a read-only root filesystem
+with only `data/` (the volume) and `/tmp` writable, and publishes the
+port to host loopback only, matching the co-located
 TLS reverse-proxy topology documented below; widen to `-p 8765:8765`
 only when the proxy is not co-located.
 
@@ -188,6 +205,11 @@ close that gap:
   `worker_last_seen_at`. A heartbeat older than 60s reads
   `worker_alive: false` — alert on that. An idle live worker keeps
   ticking, so there is no false positive on an empty queue.
+- **Concurrency:** one worker process can run several review jobs in
+  parallel via `REVIEW_WORKER_CONCURRENCY=N` (or `--concurrency N`,
+  1–64). Each slot is an independent worker loop claiming atomic jobs
+  from the shared ledger; use enough slots to cover upstream latency
+  and your provider's rate limits.
 - **Supervision (act on death):**
   - *Container:* the entrypoint now supervises **both** children — whichever
     exits first tears the container down with that child's exit code, so
@@ -291,18 +313,21 @@ Pascal uses a **route chain** — each entry in `engine/config.py:ROUTES` define
 | `NVIDIA_API_KEY` | — | Key for the NVIDIA route (`z-ai/glm-5.3-flash`) — route commented out in `engine/config.py:ROUTES` |
 | `LOCAL_API_KEY` | — | Any non-empty string enabling the local route (see Local Model Setup) |
 | `REVIEW_LOCAL_BASE_URL` | http://localhost:8080/v1 | Local route endpoint (Ollama/vLLM/llama.cpp) |
+| `REVIEW_LOCAL_FALLBACK` | 1 | Keep the local route as a trailing fallback after the cloud chain; `0`/`false`/`off`/`no` disables it (local then only via an explicit pin) |
 | `REVIEW_LOCAL_RETRY` | 1 | Enable exponential retry on the local route (0/false/off/no sends once) |
 | `REVIEW_LOCAL_RETRY_ATTEMPTS` | 5 | Attempt count for local route retries (1–20) |
 | `REVIEW_VERIFY` | false | Adversarial verification pass over findings (separate model call per review) |
 | `REVIEW_VERIFY_EXEC_CMD` | — | Optional operator check command run in an ephemeral workspace during verification; output is evidence only, never auto-approval. NOT a security sandbox (runs with worker UID + network) — enable only for trusted repos (env-only, never repo config) |
+| `REVIEW_PROMPT_VERSION` | v6 (engine); v16 (worker/CLI) | Prompt version to run (`v6`, `v7`, `v8`, `v9`, `v10`, `v11`, `v12`, `v14`, `v15`, `v16`); the worker stamps the queued job's version and the local CLI defaults to the worker prompt |
 | `REVIEW_PASS_MODE` | single | `single` \| `per_file` \| `checklist` \| `experts` (specialist deep mode: correctness/security/performance passes, findings must be agreed by ≥2 specialists) |
-| `REVIEW_EXPERT_CATEGORIES` | correctness,security,performance | Specialists for `experts` mode (subset of correctness/security/performance/style/documentation/maintainability) |
+| `REVIEW_EXPERT_CATEGORIES` | correctness,security,performance | Specialists for `experts` mode (comma list of known specialists: correctness/security/performance/style/documentation/maintainability). Unknown or duplicate entries are dropped; fewer than two valid entries falls back to the default correctness,security,performance trio because the agreement gate needs at least two specialists to pass a finding |
 | `REVIEW_MAX_BLENDED_RATE` | 0.3 | $/Mtok cap (OpenRouter only) |
 | `REVIEW_BATCH_WAIT_S` | 1800 | Batch timeout seconds |
 | `REVIEW_TIMEOUT_S` | 1200 | Per-request timeout in seconds (maximum 86400) |
 | `REVIEW_REASONING` | — | Reasoning effort forwarded to providers that accept it (`low` \| `medium` \| `high` \| `none`; unset = provider default) |
 | `REVIEW_MAX_REVIEW_COST_USD` | — | Hard cap per review (worker) |
 | `REVIEW_MAX_COMPLETION_TOKENS` | — | Max output tokens (worker) |
+| `REVIEW_WORKER_CONCURRENCY` | 1 | Parallel review jobs per worker process (1–64); each worker claims an independent job, primary runs reconcile sweep |
 | `GITHUB_WEBHOOK_HOST` | 127.0.0.1 | Webhook bind address |
 | `GITHUB_WEBHOOK_PORT` | 8765 | Webhook port |
 | `REVIEW_DELIVERY_DB` | data/delivery.sqlite3 | SQLite ledger path |
@@ -323,6 +348,7 @@ Pascal uses a **route chain** — each entry in `engine/config.py:ROUTES` define
 | `REVIEW_REVIEW_BODY` | Pascal approves this change 🐶 | Message on the APPROVE (LGTM) review Pascal posts when a PR has no findings |
 | `REVIEW_COMMENT_BODY` | Pascal at your service 🐶 | Message on COMMENT reviews Pascal posts when it finds issues |
 | `REVIEW_RETENTION_DAYS` | — | Ledger retention age in days for the hourly sweep; unset or non-positive disables, invalid or non-finite values abort at worker start |
+| `REVIEW_RECONCILE_INTERVAL_S` | 300 | Seconds between missed-webhook reconciliation sweeps; `0` disables the sweep (strict webhook-only behavior), negative/invalid/non-finite values abort at worker start |
 
 ### Dashboard UI
 
@@ -330,7 +356,7 @@ The delivery server serves a small dashboard at `http://127.0.0.1:8765/` showing
 
 ### GitLab mode (experimental)
 
-Set `PASCAL_PLATFORM=gitlab` on both the server and the worker to run the same pipeline against GitLab instead of GitHub: merge-request webhook intake (`X-Gitlab-Token` must equal `GITHUB_WEBHOOK_SECRET`), MR diffs as changed files, discussions as inline comments, commit statuses via the GitLab statuses API. Auth is a single API token (`GITLAB_TOKEN`, `PRIVATE-TOKEN` header) against `GITLAB_API_URL` (default `https://gitlab.com/api/v4`). v1 limits: `@pascal` comment commands and reaction-feedback polling are not yet wired for GitLab events, and review posting is marker-note-first then best-effort discussions (a failed discussion is logged and skipped; the marker note drives crash recovery).
+Set `PASCAL_PLATFORM=gitlab` on both the server and the worker to run the same pipeline against GitLab instead of GitHub: merge-request webhook intake, MR diffs as changed files, discussions as inline comments, commit statuses via the GitLab statuses API. Configure the GitLab project webhook with the same URL path as GitHub — `https://<your-domain>/github/webhook` (there is no `/gitlab/webhook`; that path returns 404, the server dispatches GitLab payloads on `/github/webhook` when `PASCAL_PLATFORM=gitlab`) — and set the webhook's secret token equal to `GITHUB_WEBHOOK_SECRET` (sent as `X-Gitlab-Token` and verified on every request). Auth is a single API token (`GITLAB_TOKEN`, `PRIVATE-TOKEN` header) against `GITLAB_API_URL` (default `https://gitlab.com/api/v4`). v1 limits: `@pascal` comment commands and reaction-feedback polling are not yet wired for GitLab events, and review posting is marker-note-first then best-effort discussions (a failed discussion is logged and skipped; the marker note drives crash recovery).
 
 ### Per-repo config & rules (`.pascal/`)
 
@@ -366,6 +392,8 @@ When a PR title/body references an issue (`Closes #123`, `Fixes #1, #2`, `Refs #
 
 👍/👎 reactions on posted findings are recorded per finding (path + title) and aggregated per repo: findings reviewers repeatedly confirm or refute (≥3 reactions) re-enter later prompts as a capped feedback-memory window (`confirmed-useful` / `often-refuted`). Memory is prompt calibration only — it never changes model routing, budgets, or the precision gate. On re-review (each push), prior findings that no longer appear in the new review are listed as "Addressed in <sha>" in the review body, so fixed findings get a visible close-out signal (full GraphQL thread resolution is a follow-on).
 
+**Reaction feedback is untrusted, adversarial input.** GitHub's aggregate reaction counts include every account able to react — on a public repo that includes the PR author and any sockpuppet accounts — and the finding title is model-generated. A motivated actor can therefore plant reactions on one PR to steer the prompt memory on later PRs (prompt-integrity/calibration poisoning). Treat feedback memory strictly as best-effort calibration, never as a trusted or security-relevant signal; public-repo operators who consider this surface unacceptable should restrict Pascal to trusted/private repos (the polling is best-effort and never required for a review to run).
+
 ### Local CLI (pre-push review)
 
 Review a git diff before opening a PR — same engine/gate as the worker, against your env-configured model (local models included):
@@ -389,7 +417,9 @@ Any OpenAI-compatible server on `http://localhost:8080/v1` works:
 - **vLLM**: `vllm serve <model> --port 8080`
 - **llama.cpp**: `./server -m model.gguf --port 8080`
 
-Set `LOCAL_API_KEY` in `.env` (any non-empty string) and `REVIEW_MODEL=auto`. In Docker, use `REVIEW_LOCAL_BASE_URL=http://host.docker.internal:8080/v1` (with `LOCAL_API_KEY` + `REVIEW_MODEL=auto`) to reach the host model; `REVIEW_BASE_URL` is the separate experiment hatch and never sends `LOCAL_API_KEY`.
+Set `LOCAL_API_KEY` in `.env` (any non-empty string) and `REVIEW_MODEL=auto`. In Docker, use `REVIEW_LOCAL_BASE_URL=http://host.docker.internal:8080/v1` (with `LOCAL_API_KEY` + `REVIEW_MODEL=auto`) to reach the host model — on Linux Docker Engine, also pass `--add-host=host.docker.internal:host-gateway` so that hostname resolves (see Step 6); `REVIEW_BASE_URL` is the separate experiment hatch and never sends `LOCAL_API_KEY`.
+
+Pinning `REVIEW_MODEL=auto` makes the local route primary, but the keyless Kilo route (and any other configured cloud routes) remain fallbacks and receive the diff if the local model errors. Unpinned (`LOCAL_API_KEY` without `REVIEW_MODEL`), the chain puts keyed routes and keyless Kilo before local, so code can leave the machine on the first attempt. For strict no-egress, use `REVIEW_BASE_URL` to pin a single route to your local server (e.g. `REVIEW_BASE_URL=http://localhost:8080/v1`, `REVIEW_API_KEY=local`, `REVIEW_MODEL=<served model>`): the hatch disables the fallback chain entirely.
 
 ## Development
 
