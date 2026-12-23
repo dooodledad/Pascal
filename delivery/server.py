@@ -256,7 +256,15 @@ DEFAULT_WEBHOOK_PORT = 8765
 
 
 def _env_port() -> int:
-    port = int(os.environ.get("GITHUB_WEBHOOK_PORT", str(DEFAULT_WEBHOOK_PORT)))
+    raw = os.environ.get("GITHUB_WEBHOOK_PORT", str(DEFAULT_WEBHOOK_PORT))
+    # #1448: strict ASCII-decimal only. int() also accepts surrounding
+    # whitespace, a leading '+', and underscore separators, which the
+    # shell probes (entrypoint.sh / Dockerfile HEALTHCHECK) interpolate
+    # raw into a curl URL and reject — killing a healthy server after
+    # the readiness loop. One contract both sides agree on.
+    if not raw or not raw.isascii() or not raw.isdigit():
+        raise ValueError(f"GITHUB_WEBHOOK_PORT must be a decimal integer, got {raw!r}")
+    port = int(raw)
     # Out-of-range values passed straight to the socket bind: 0 binds
     # an ephemeral port the entrypoint/healthcheck never probes (a
     # healthy-looking process that is permanently "unhealthy"), and
@@ -1206,43 +1214,31 @@ def create_server(
             else:
                 self._send(404, {"status": "not_found"}, head_only=True)
 
-        def _strict_request_path(self) -> str:
-            """Raw request-target path before '?' — strict GET routing (#1413).
+        def _strict_get_path(self, parsed: ParseResult) -> str:
+            """The path GET routes on; "" (answered 404) if not canonical (#1413).
 
-            ``urlparse`` silently drops ``;params``/``#fragment`` and
-            accepts absolute-form targets, and stdlib ``parse_request``
-            collapses a leading ``//`` — so the same GET endpoint was
-            reachable under several distinct wire paths while POST
-            compared the raw target. Anything that is not a plain
-            origin-form path normalises to "" (answered 404).
+            ``urlparse`` drops ``;params`` and ``#fragment``, and stdlib
+            ``parse_request`` collapses a leading ``//``, so one endpoint
+            answered under several wire paths. Absolute-form targets are
+            legitimate (#1512) and keep their path.
             """
             parts = self.requestline.split()
             target = parts[1] if len(parts) >= 2 else ""
-            if not target.startswith("/") or target.startswith("//"):
+            if target.startswith("//") or parsed.params or "#" in target:
                 return ""
-            path = target.split("?", 1)[0]
-            if ";" in path or "#" in path:
-                return ""
-            return path
+            return parsed.path
 
         def do_GET(self) -> None:
-<<<<<<< HEAD
-            parsed = urlparse(self.path)
-            strict_path = self._strict_request_path()
-            if strict_path == "/healthz":
-                self._send(200, {"status": "ok"})
-            elif strict_path == "/":
-=======
             parsed = self._parsed_target()
             if parsed is None:
                 # #555: GET answers the same structured 400 as the other
                 # bad-input paths.
                 self._send(400, {"status": "invalid_path"})
                 return
-            if parsed.path == "/healthz":
+            strict_path = self._strict_get_path(parsed)
+            if strict_path == "/healthz":
                 self._send(200, self._healthz_payload())
-            elif parsed.path == "/":
->>>>>>> origin/main
+            elif strict_path == "/":
                 self._send_html(200, DASHBOARD_HTML)
             elif strict_path in ("/api/status", "/api/history"):
                 if not self._authorized():

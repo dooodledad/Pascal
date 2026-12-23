@@ -1611,6 +1611,51 @@ def test_slow_drip_headers_are_closed_at_total_deadline(tmp_path, monkeypatch):
         server.server_close()
 
 
+def test_get_routing_rejects_lenient_wire_paths_1413(tmp_path):
+    """Regression #1413: GET routing via urlparse accepted `;params`,
+    `#fragment` and stdlib-collapsed `//` paths for the same endpoint. Non-canonical wire paths
+    must 404; canonical ones (with a query string) still work."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+
+        def raw_get(target, path="/api/status"):
+            lines = [
+                f"GET {target} HTTP/1.1",
+                "Host: 127.0.0.1",
+                f"X-Pascal-Secret: {SECRET}",
+                "Connection: close",
+                "",
+                "",
+            ]
+            with socket.create_connection(("127.0.0.1", server.server_port)) as sock:
+                sock.sendall("\r\n".join(lines).encode())
+                response = b""
+                while chunk := sock.recv(4096):
+                    response += chunk
+            head, _, body = response.partition(b"\r\n\r\n")
+            return head.split(b" ", 2)[1], body
+
+        for target in (
+            "/api/status;.js",
+            "/api/status#frag",
+            "//api/status",
+            "/healthz;foo",
+        ):
+            status, _body = raw_get(target)
+            assert status == b"404", (target, status)
+        status, body = raw_get("/api/status")
+        assert status == b"200" and b"routes" in body
+        status, body = raw_get("/api/history?limit=1")
+        assert status == b"200" and b"jobs" in body
+        absolute = f"http://127.0.0.1:{server.server_port}/api/status"
+        assert raw_get(absolute)[0] == b"200"  # valid, proxy-emitted (#1512)
+        status, _body = raw_get("/healthz?probe=1")
+        assert status == b"200"
+    finally:
+        server.server_close()
+
+
 def test_slow_drip_bodies_are_closed_at_total_deadline(tmp_path, monkeypatch):
     """Regression #1933: the per-recv socket timeout is reset by every
     body byte, so a slow-drip POST body held one of the 32 slots (and
@@ -2627,51 +2672,6 @@ def test_post_transfer_encoding_with_content_length_rejected_1510(tmp_path):
         server.server_close()
 
 
-<<<<<<< HEAD
-def test_get_routing_rejects_lenient_wire_paths_1413(tmp_path):
-    """Regression #1413: GET routing via urlparse accepted `;params`,
-    `#fragment`, absolute-form, and stdlib-collapsed `//` paths for the
-    same endpoint (POST already 404s those). Non-canonical wire paths
-    must 404; canonical ones (with a query string) still work."""
-    store = DeliveryStore(tmp_path / "delivery.sqlite3")
-    server, _thread = _serve(store, SECRET)
-    try:
-
-        def raw_get(target, path="/api/status"):
-            lines = [
-                f"GET {target} HTTP/1.1",
-                "Host: 127.0.0.1",
-                f"X-Pascal-Secret: {SECRET}",
-                "Connection: close",
-                "",
-                "",
-            ]
-            with socket.create_connection(("127.0.0.1", server.server_port)) as sock:
-                sock.sendall("\r\n".join(lines).encode())
-                response = b""
-                while chunk := sock.recv(4096):
-                    response += chunk
-            head, _, body = response.partition(b"\r\n\r\n")
-            return head.split(b" ", 2)[1], body
-
-        for target in (
-            "/api/status;.js",
-            "/api/status#frag",
-            "//api/status",
-            f"http://127.0.0.1:{server.server_port}/api/status",
-            "/healthz;foo",
-        ):
-            status, _body = raw_get(target)
-            assert status == b"404", (target, status)
-        status, body = raw_get("/api/status")
-        assert status == b"200" and b"routes" in body
-        status, body = raw_get("/api/history?limit=1")
-        assert status == b"200" and b"jobs" in body
-        status, _body = raw_get("/healthz?probe=1")
-        assert status == b"200"
-    finally:
-        server.server_close()
-=======
 def _raw_request_1511(port, data):
     with socket.create_connection(("127.0.0.1", port)) as sock:
         sock.sendall(data)
@@ -2906,6 +2906,32 @@ def test_main_out_of_range_port_keeps_accurate_message_1310(tmp_path, monkeypatc
     assert str(excinfo.value) == "GITHUB_WEBHOOK_PORT must be an integer"
 
 
+def test_webhook_port_rejects_loose_int_spellings_probe_cannot_use_1448(monkeypatch):
+    """Regression #1448: int() accepted whitespace/'+'/'_'/unicode-digit
+    spellings that the shell health probe interpolates raw and fails on,
+    so the server exited healthy-looking then got killed. Strict ASCII
+    decimal is the one contract both sides share."""
+    import pytest
+
+    from delivery.server import _env_port
+
+    for bad in (
+        " 8765",
+        "8765 ",
+        "+8765",
+        "8_765",
+        "8765\n",
+        "\u0668\u0667\u0666\u0665",
+    ):
+        monkeypatch.setenv("GITHUB_WEBHOOK_PORT", bad)
+        with pytest.raises(ValueError, match="decimal integer"):
+            _env_port()
+    monkeypatch.setenv("GITHUB_WEBHOOK_PORT", "08765")
+    assert _env_port() == 8765
+    monkeypatch.setenv("GITHUB_WEBHOOK_PORT", "8765")
+    assert _env_port() == 8765
+
+
 def test_do_get_malformed_absolute_form_target_returns_400_555(tmp_path):
     """Regression #555: a malformed absolute-form request-target makes
     urlparse raise Invalid IPv6 URL before dispatch; do_GET must answer a
@@ -2939,4 +2965,3 @@ def test_do_get_malformed_absolute_form_target_returns_400_555(tmp_path):
     finally:
         server.shutdown()
         server.server_close()
->>>>>>> origin/main
