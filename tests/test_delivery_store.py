@@ -7835,6 +7835,62 @@ def test_recent_jobs_rejects_nonstandard_result_json_constants_1392(tmp_path, li
     assert store.get_review_result(job.job_id)["result"] is None
 
 
+def test_shared_cap_binding_lookups_use_indexes_739(tmp_path):
+    """Regression #739: reverse cap_id lookups full-scanned the binding
+    tables on every RPC (reserve_attempt's cap JOIN, spend_cap_state, and
+    the benchmark route probe). Both need covering indexes, including on
+    ledgers created before the indexes existed (IF NOT EXISTS migration)."""
+    path = tmp_path / "delivery.sqlite3"
+    DeliveryStore(path)
+    conn = sqlite3.connect(path)
+    try:
+        # Simulate an existing ledger that predates the indexes.
+        conn.execute("DROP INDEX idx_review_spend_caps_cap")
+        conn.execute("DROP INDEX idx_benchmark_spend_experiment_caps_spend_cap")
+        conn.commit()
+    finally:
+        conn.close()
+    # Re-opening the store must migrate the missing indexes back in.
+    store = DeliveryStore(path)
+    conn = store._connect()
+    try:
+        names = {
+            row[1]
+            for row in conn.execute(
+                "SELECT type, name FROM sqlite_master WHERE type = 'index'"
+            )
+        }
+        assert "idx_review_spend_caps_cap" in names
+        assert "idx_benchmark_spend_experiment_caps_spend_cap" in names
+        # #739 review: run EXPLAIN on the exact production SQL (shared
+        # constant used by reserve_attempt/spend_cap_state), not a
+        # hand-written look-alike that could drift from the real query.
+        cap_join = "\n".join(
+            r[-1]
+            for r in conn.execute(
+                "EXPLAIN QUERY PLAN " + _store_module._CAP_JOINED_ATTEMPTS_SQL,
+                ("cap-1",),
+            )
+        )
+        assert "SCAN review_spend_caps" not in cap_join
+        assert "USING COVERING INDEX idx_review_spend_caps_cap" in cap_join
+        route_probe = "\n".join(
+            r[-1]
+            for r in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT 1 FROM benchmark_spend_experiment_caps "
+                "WHERE spend_cap_id = ? LIMIT 1",
+                ("cap-1",),
+            )
+        )
+        assert "SCAN benchmark_spend_experiment_caps" not in route_probe
+        assert (
+            "USING COVERING INDEX idx_benchmark_spend_experiment_caps_spend_cap"
+            in route_probe
+        )
+    finally:
+        conn.close()
+
+
 def test_known_repos_dedupes_across_tables_and_orders_by_newest_activity(tmp_path):
     """Regression #1810: known_repos promises distinct (repo,
     installation_id) pairs, most-recently-active first. Pin both: a pair

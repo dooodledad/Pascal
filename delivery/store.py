@@ -600,6 +600,17 @@ def _normalize_detail_keys(details: dict) -> dict:
 _SQLITE_INT64_MAX = 2**63 - 1
 
 
+# The shared-cap attempt rollup query (reserve_attempt and
+# spend_cap_state). Hoisted to a module constant so the covering-index
+# regression test (#739) runs EXPLAIN QUERY PLAN on the exact production
+# SQL instead of a hand-written look-alike.
+_CAP_JOINED_ATTEMPTS_SQL = (
+    "SELECT a.state, a.reserved_usd, a.actual_usd "
+    "FROM spend_attempts a JOIN review_spend_caps j "
+    "ON j.job_id = a.job_id WHERE j.cap_id = ?"
+)
+
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS review_jobs (
     job_id          TEXT PRIMARY KEY,
@@ -683,6 +694,11 @@ CREATE TABLE IF NOT EXISTS review_spend_caps (
     job_id      TEXT PRIMARY KEY REFERENCES review_budgets(job_id),
     cap_id      TEXT NOT NULL REFERENCES spend_caps(cap_id)
 );
+-- #739: reverse cap_id lookups (reserve_attempt's cap JOIN and
+-- spend_cap_state) full-scanned every binding on each RPC otherwise;
+-- spend bindings are never pruned, so the scan grew without bound.
+CREATE INDEX IF NOT EXISTS idx_review_spend_caps_cap
+    ON review_spend_caps(cap_id, job_id);
 CREATE TABLE IF NOT EXISTS spend_attempts (
     job_id       TEXT NOT NULL REFERENCES review_jobs(job_id),
     attempt_id   TEXT NOT NULL,
@@ -725,6 +741,9 @@ CREATE TABLE IF NOT EXISTS benchmark_spend_experiment_caps (
     experiment_id TEXT PRIMARY KEY REFERENCES benchmark_spend_experiments(experiment_id),
     spend_cap_id  TEXT NOT NULL REFERENCES spend_caps(cap_id)
 );
+-- #739: reserve_attempt probes this table by spend_cap_id.
+CREATE INDEX IF NOT EXISTS idx_benchmark_spend_experiment_caps_spend_cap
+    ON benchmark_spend_experiment_caps(spend_cap_id, experiment_id);
 CREATE TABLE IF NOT EXISTS pascal_commands (
     command_id       TEXT PRIMARY KEY,
     repo             TEXT NOT NULL,
@@ -3780,12 +3799,7 @@ class DeliveryStore:
         bound only through a benchmark experiment mapped to the cap. A job
         carrying both bindings to the same cap is counted once.
         """
-        rows = conn.execute(
-            "SELECT a.state, a.reserved_usd, a.actual_usd "
-            "FROM spend_attempts a JOIN review_spend_caps j "
-            "ON j.job_id = a.job_id WHERE j.cap_id = ?",
-            (cap_id,),
-        ).fetchall()
+        rows = conn.execute(_CAP_JOINED_ATTEMPTS_SQL, (cap_id,)).fetchall()
         try:
             extra = conn.execute(
                 "SELECT a.state, a.reserved_usd, a.actual_usd "
