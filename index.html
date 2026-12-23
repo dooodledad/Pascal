@@ -31,7 +31,7 @@
 /* Theme tokens, taken from assets/pascal-hero.png */
 :root{
   --bg:#f4f8fa; --surface:#ffffff; --line:#d3dee6; --ink:#0a1624; --muted:#4a5c6c;
-  --accent:#0e7490; --accent2:#059669; --accent-ink:#ffffff; --add:#e3f6ec; --del:#fdecea; --code:#eaf1f5;
+  --accent:#0e7490; --accent2:#047857; --accent-ink:#ffffff; --add:#e3f6ec; --del:#fdecea; --code:#eaf1f5;
   --sans:"IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif;
   --mono:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,monospace;
   color-scheme:light;
@@ -216,7 +216,7 @@ footer a:hover{color:var(--ink)}
 
     <section id="start" tabindex="-1">
       <h2>Quick start</h2>
-      <p class="sub">You need Python 3.12+ and a GitHub App with Pull requests: Read &amp; Write, Contents: Read, Commit statuses: Read &amp; Write, Issues: Read &amp; Write, and Webhooks: Active.</p>
+      <p class="sub">You need Python 3.12 (tested; newer 3.x is not covered by CI) and a GitHub App with Pull requests: Read &amp; Write, Contents: Read, Commit statuses: Read &amp; Write, Issues: Read &amp; Write, and Webhooks: Active.</p>
       <div class="term">
         <button class="copy" type="button" data-copy>Copy</button>
 <span id="copy-status" class="sr-only" role="status" aria-live="polite"></span>
@@ -225,9 +225,10 @@ cd Pascal
 python -m venv .venv &amp;&amp; source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env
+# edit .env and set GITHUB_WEBHOOK_SECRET (required at startup)
 python -m delivery.server</code></pre>
       </div>
-      <p class="next">Then run <code>python -m delivery.worker</code> in a second terminal. The README covers <a href="https://github.com/dooodledad/Pascal#github-app-setup-detailed">GitHub App setup</a>, model routing and Docker deployment.</p>
+      <p class="next">Then run <code>python -m delivery.worker</code> in a second terminal. The README covers <a href="https://github.com/dooodledad/Pascal#github-app-setup-detailed">GitHub App setup</a> (app id, private key, and the rest of <code>.env</code>), model routing and Docker deployment.</p>
     </section>
   </main>
 

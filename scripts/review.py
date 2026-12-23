@@ -35,11 +35,13 @@ from scripts._cli import quiet_broken_pipe
 import argparse
 import contextlib
 import errno
+import io
 import json
 import math
 import os
 import re
 import shlex
+import shutil
 import signal
 import stat
 import subprocess
@@ -449,12 +451,23 @@ def fetch_diff(
     `diff.relative=true` emits cwd-relative paths when run from a
     subdirectory, so `allowed_paths` would be cwd-relative while
     `--fix` applies at the worktree toplevel — writing the wrong file.
+
+    Output format is pinned too (#556): local gitconfig `color.ui=always`
+    or `diff.mnemonicPrefix` otherwise color the output or rewrite the
+    `a/`/`b/` prefixes, which the parser cannot handle (false-clean exit
+    0, or findings anchored to `w/a.py`).
     """
     # #420: an explicit empty/blank base must not silently fall back to the
     # working-tree surface (git diff HEAD).
     if base is not None and not base.strip():
         raise ValueError("base must not be empty")
     if base:
+        if base.startswith("-"):
+            # #570: a leading-dash base is parsed by git as an option
+            # (e.g. --output=FILE diverts the diff and the CLI sees an
+            # empty stdout, reporting a false-clean "No changes to
+            # review." exit 0). Refuse it before spawning git.
+            raise RuntimeError(f"invalid diff base {base!r}: must not start with '-'")
         args = [
             "git",
             "diff",
@@ -462,6 +475,9 @@ def fetch_diff(
             "--no-ext-diff",
             "--no-textconv",
             "--no-relative",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             f"{base}...HEAD",
         ]
     elif staged:
@@ -472,6 +488,9 @@ def fetch_diff(
             "--no-ext-diff",
             "--no-textconv",
             "--no-relative",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             "--staged",
         ]
     else:
@@ -488,9 +507,48 @@ def fetch_diff(
             "--no-ext-diff",
             "--no-textconv",
             "--no-relative",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             target,
         ]
     return _run_git_diff(args, cwd=cwd, runner=runner)
+
+
+def untracked_files(*, cwd: str | None = None, runner=subprocess.run) -> list[str]:
+    """List untracked, non-ignored files (#559). Best-effort: [] on failure."""
+    try:
+        result = runner(
+            ["git", "ls-files", "--others", "--exclude-standard", "-z"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            cwd=cwd,
+            check=False,
+            timeout=_FETCH_DIFF_TIMEOUT_S,
+            stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if result.returncode != 0 or not result.stdout:
+        return []
+    return sorted(p for p in result.stdout.split("\0") if p)
+
+
+def _print_untracked_notice() -> None:
+    """Tell the operator when an empty diff hides untracked files (#559)."""
+    paths = untracked_files()
+    if not paths:
+        return
+    print(
+        "Note: untracked files are not reviewed (stage them with `git add`):",
+        file=sys.stderr,
+    )
+    for path in paths[:50]:
+        print(f"  {path}", file=sys.stderr)
+    if len(paths) > 50:
+        print(f"  ... and {len(paths) - 50} more", file=sys.stderr)
 
 
 def _bounded_number(value):
@@ -842,6 +900,15 @@ def apply_suggestions(
         target, lines, real_line_count, _ = loaded
         if not 1 <= comment.line <= real_line_count:
             continue
+        # #692: lines are split on LF only, so a CR-only file is one
+        # "line" and VT/FF can sit inside a segment. Replacing such a
+        # target line with a single-line suggestion would overwrite
+        # content beyond the boundary the prompt/gate numbers against
+        # (or drop following segments), so refuse interior line breaks.
+        target_line = lines[comment.line - 1]
+        target_core = target_line[:-1] if target_line.endswith("\r") else target_line
+        if any(ch in target_core for ch in ("\r", "\x0b", "\x0c")):
+            continue
         if reviewed_snapshot is not None:
             # #1618: the suggestion was authored against the reviewed
             # snapshot. If the file changed during the billed review
@@ -988,6 +1055,29 @@ def _drain_tail(stream, keep: int = _CHECK_TAIL_CHARS) -> str:
     except (OSError, ValueError):
         pass
     return tail
+
+
+def _preflight_check_command(command: str) -> str | None:
+    """Return an error message when the check command cannot be spawned (#464).
+
+    A typo'd or missing executable used to surface only after a billed
+    model round and applied edits, as a generic "Check command failed
+    (exit 127)". Validate the command line up front (once a non-empty
+    diff is confirmed) so the loop aborts immediately and names the
+    missing command.
+    """
+    try:
+        argv = shlex.split(command)
+    except ValueError as exc:
+        return f"invalid check command: {exc}"
+    if not argv:
+        return "empty check command"
+    if shutil.which(argv[0]) is None:
+        return (
+            f"check command not found or not executable: {argv[0]!r} "
+            "— fix --check-command or omit it"
+        )
+    return None
 
 
 def _run_check_command(command: str) -> tuple[int, str]:
@@ -1183,8 +1273,61 @@ def _meets_fail_threshold(comments: list[Comment], fail_on: str | None) -> bool:
     )
 
 
+def _print_findings(text: str) -> None:
+    """Print findings without ever raising UnicodeEncodeError (#1486).
+
+    ``main`` reconfigures stdout to utf-8 first; whatever it could not
+    reconfigure (custom/captured streams in embedded runs) keeps its
+    original codec. Encode the payload up front and, when it does not
+    fit, write raw utf-8 bytes to the underlying binary buffer so a
+    valid Unicode finding never turns the billed review into a
+    traceback at print time.
+    """
+    stream = sys.stdout
+    encoding = getattr(stream, "encoding", None) or "utf-8"
+    errors = getattr(stream, "errors", None) or "strict"
+    try:
+        text.encode(encoding, errors)
+    except (UnicodeEncodeError, LookupError):
+        payload = (text + "\n").encode("utf-8", "backslashreplace")
+        buffer = getattr(stream, "buffer", None)
+        if buffer is not None:
+            stream.flush()
+            buffer.write(payload)
+            buffer.flush()
+            return
+        # No binary escape hatch: print the text escaped against the
+        # stream's own codec rather than crashing (the CLI still reports
+        # its findings and exit code). Round-tripping through utf-8 and
+        # then ascii (as the byte payload above does) cannot work here:
+        # decode("ascii") raises UnicodeDecodeError on the non-ASCII
+        # utf-8 bytes, and the stream would still refuse them. encode()
+        # itself raises LookupError for an unknown codec name, so that
+        # too must be escaped: this helper never raises (Pascal review).
+        try:
+            text = text.encode(encoding, "backslashreplace").decode(encoding, "replace")
+        except LookupError:
+            text = text.encode("ascii", "backslashreplace").decode("ascii")
+    print(text, file=stream)
+
+
 @quiet_broken_pipe
 def main(argv: list[str] | None = None) -> int:
+    # #1486: valid Unicode findings must not crash under an ascii stdout
+    # locale (cron/CI with LANG=C) after the billed review has already
+    # run. Guarded because pytest capsys and embedded runs may replace
+    # sys.stdout with a stream that has no reconfigure() (or one that
+    # refuses it, e.g. io.UnsupportedOperation) — _print_findings then
+    # keeps the output encodable, and the warning makes that path
+    # diagnosable instead of silent.
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except (AttributeError, ValueError, OSError, io.UnsupportedOperation):
+        print(
+            "Warning: could not set stdout encoding to utf-8; "
+            "using encoding-safe output.",
+            file=sys.stderr,
+        )
     parser = argparse.ArgumentParser(
         prog="review",
         description="Review a git diff locally with Pascal before pushing.",
@@ -1230,6 +1373,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.base is not None and not args.base.strip():
         parser.error("--base requires a non-empty ref")
 
+    if args.base is not None and args.base.startswith("-"):
+        # #570: reject a leading-dash --base up front rather than letting
+        # git parse it as an option (see fetch_diff).
+        parser.error("--base must not start with '-'")
     if args.fix and (args.staged or args.base):
         parser.error(
             "--fix requires the default working-tree diff (cannot combine with --staged/--base)"
@@ -1267,6 +1414,9 @@ def main(argv: list[str] | None = None) -> int:
 
     pr = build_pr_from_diff(diff, title=args.title)
     if not any(f["patch"] for f in pr["files"]):
+        # An empty diff with only untracked new code used to look like a
+        # clean pass (#559); point at the files `git diff` cannot see.
+        _print_untracked_notice()
         print("[]" if args.prompt_only else "No changes to review.")
         return 0
 
@@ -1283,7 +1433,7 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:  # noqa: BLE001 — same clean-error boundary (#1738)
         print(f"Error reviewing diff: {exc}", file=sys.stderr)
         return 1
-    print(output)
+    _print_findings(output)
     return 1 if _meets_fail_threshold(comments, args.fail_on) else 0
 
 
@@ -1320,6 +1470,7 @@ def _run_fix_loop(args) -> int:
     # Settings resolve lazily on the first non-empty diff: an empty
     # tree must not require model keys to report "no changes".
     settings = None
+    check_preflighted = False
     for iteration in range(args.max_fix_iterations + 1):
         try:
             diff = fetch_diff()
@@ -1337,7 +1488,15 @@ def _run_fix_loop(args) -> int:
             # reverts the tree to HEAD).
             if applied_total > 0:
                 comments = []
+            elif iteration == 0:
+                _print_untracked_notice()
             break
+        if args.check_command and not check_preflighted:
+            check_preflighted = True
+            problem = _preflight_check_command(args.check_command)
+            if problem is not None:
+                print(problem, file=sys.stderr)
+                return 1
         allowed_paths = {f["filename"] for f in pr["files"] if f.get("patch")}
         # Snapshot BEFORE the (billed, multi-second) review call (#1618):
         # the working tree the model reviews is what suggestions are
@@ -1395,7 +1554,7 @@ def _run_fix_loop(args) -> int:
     except Exception as exc:  # noqa: BLE001 — same clean-error boundary (#1738)
         print(f"Error reviewing diff: {exc}", file=sys.stderr)
         return 1
-    print(output)
+    _print_findings(output)
     if last_check_returncode not in (None, 0):
         print(
             f"Check command failed (exit {last_check_returncode}):\n{last_check_output}",
