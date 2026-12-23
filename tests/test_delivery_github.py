@@ -455,6 +455,107 @@ def test_installation_token_is_cached_and_scoped_to_minimum_permissions(
     assert len(requests) == 2
 
 
+def test_status_and_issue_use_scoped_tokens_with_422_fallback_198(
+    tmp_path, monkeypatch
+):
+    """Regression #198: the base installation token only grants
+    contents:read + pull_requests:write, so commit status POSTs and
+    issues GETs need their own scoped tokens; a 422 mint (app lacks the
+    requested permission) falls back to the base token instead of
+    failing the call."""
+    import urllib.error
+
+    path, _ = _key_file(tmp_path)
+    clock = {"now": 1_800_000_000}
+    monkeypatch.setattr(github.time, "time", lambda: clock["now"])
+    mints = []
+    api = []
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            url = request.full_url
+            if "/access_tokens" in url:
+                perms = json.loads(request.data)["permissions"]
+                mints.append(perms)
+                token = "tok:" + ",".join(f"{k}={v}" for k, v in sorted(perms.items()))
+                return _Response(
+                    {
+                        "token": token,
+                        "expires_at": datetime.fromtimestamp(
+                            clock["now"] + 3600, timezone.utc
+                        ).isoformat(),
+                    }
+                )
+            api.append((request.get_method(), url, request.get_header("Authorization")))
+            if "/issues/42" in url:
+                return _Response({"number": 42})
+            return _Response({})
+
+    monkeypatch.setattr(github.urllib.request, "build_opener", lambda *_: FakeOpener())
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    app.create_status("owner/repo", "a" * 40, 3, "pending", "d")
+    app.create_status("owner/repo", "a" * 40, 3, "success", "d")
+    assert app.get_issue("owner/repo", 42, 3) == {"number": 42}
+    app.get_issue("owner/repo", 42, 3)
+
+    base = {"contents": "read", "pull_requests": "write"}
+    status_perm = {**base, "statuses": "write"}
+    issue_perm = {**base, "issues": "read"}
+    assert mints.count(status_perm) == 1
+    assert mints.count(issue_perm) == 1
+    status_auth = [a for m, u, a in api if "/statuses/" in u]
+    assert status_auth
+    assert all(
+        a == "Bearer tok:contents=read,pull_requests=write,statuses=write"
+        for a in status_auth
+    )
+    issue_auth = [a for m, u, a in api if "/issues/42" in u]
+    assert issue_auth
+    assert all(
+        a == "Bearer tok:contents=read,issues=read,pull_requests=write"
+        for a in issue_auth
+    )
+
+    # 422 fallback: the app is not granted statuses:write. The scoped
+    # mint is rejected, the base token is used, and the fallback is
+    # cached (second status POST does not retry the rejected mint).
+    mints.clear()
+    api.clear()
+    rejected = []
+
+    class FallbackOpener:
+        def open(self, request, timeout):
+            url = request.full_url
+            if "/access_tokens" in url:
+                perms = json.loads(request.data)["permissions"]
+                if "statuses" in perms:
+                    rejected.append(perms)
+                    raise urllib.error.HTTPError(
+                        url, 422, "Unprocessable Entity", None, None
+                    )
+                mints.append(perms)
+                return _Response(
+                    {
+                        "token": "base-token",
+                        "expires_at": datetime.fromtimestamp(
+                            clock["now"] + 3600, timezone.utc
+                        ).isoformat(),
+                    }
+                )
+            api.append((request.get_method(), url, request.get_header("Authorization")))
+            return _Response({})
+
+    monkeypatch.setattr(
+        github.urllib.request, "build_opener", lambda *_: FallbackOpener()
+    )
+    app2 = GitHubApp(app_id="12345", private_key_path=path)
+    app2.create_status("owner/repo", "a" * 40, 3, "pending", "d")
+    app2.create_status("owner/repo", "a" * 40, 3, "success", "d")
+    assert len(rejected) == 1
+    assert mints == [{"contents": "read", "pull_requests": "write"}]
+    assert api and all(a == "Bearer base-token" for m, u, a in api)
+
+
 def test_installation_token_fetch_does_not_block_other_installation(
     tmp_path, monkeypatch
 ):
@@ -541,11 +642,15 @@ def test_installation_token_concurrent_same_id_fetches_once(tmp_path, monkeypatc
     assert len(calls) == 1
 
 
-def test_installation_token_follower_rechecks_with_fresh_now_797(tmp_path, monkeypatch):
+@pytest.mark.parametrize("clock_name", ["time", "monotonic"])
+def test_installation_token_follower_rechecks_with_fresh_now_797(
+    tmp_path, monkeypatch, clock_name
+):
     """Regression #797: a follower sampled `now` before waiting on the
     per-installation lock and reused it for the inner cache recheck, so a
     leader fetch that advanced the wall clock could hand it a token inside
-    the final skew window. The inner recheck must refresh time.time()."""
+    the final skew window. The inner recheck must refresh time.time(), and
+    time.monotonic() for a wall clock that stepped back meanwhile."""
     import threading
 
     path, _ = _key_file(tmp_path)
@@ -565,7 +670,10 @@ def test_installation_token_follower_rechecks_with_fresh_now_797(tmp_path, monke
             return base
         return clock["now"]
 
-    monkeypatch.setattr(github.time, "time", fake_time)
+    for name in ("time", "monotonic"):
+        monkeypatch.setattr(
+            github.time, name, fake_time if name == clock_name else lambda: base
+        )
     calls = []
     started = threading.Event()
     release = threading.Event()
@@ -3309,3 +3417,38 @@ def test_list_pull_files_invalid_filename_on_counted_change_is_omitted_1359(
         ],
     )
     assert app.list_pull_files("owner/repo", 17, 3) == [{"filename": "", "patch": ""}]
+
+
+def test_scoped_token_eviction_keeps_a_lock_in_use_198(tmp_path, monkeypatch):
+    """Dropping a lock that a thread holds or waits for would let two threads
+    mint for the same key. Idle locks still go, oldest first."""
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    monkeypatch.setattr(github, "_MAX_TOKEN_LOCKS", 2)
+    seen_while_minting = {}
+
+    def mint(installation_id, permissions):
+        if installation_id == 1:
+            # Installation 1 is being minted: 2 and 3 fill the registry.
+            for other in (2, 3):
+                app._scoped_installation_token(other, "issues", {})
+            seen_while_minting["locks"] = list(app._scoped_locks)
+            seen_while_minting["tokens"] = list(app._scoped_tokens)
+        return f"tok-{installation_id}", github.time.time() + 3600
+
+    monkeypatch.setattr(app, "_mint_installation_token", mint)
+    assert app._scoped_installation_token(1, "issues", {}) == "tok-1"
+    assert seen_while_minting == {
+        "locks": [(1, "issues"), (3, "issues")],
+        "tokens": [(3, "issues")],
+    }
+    # Nobody is left holding or waiting, also after a failed mint.
+    assert app._scoped_lock_refs == {}
+
+    def fail(installation_id, permissions):
+        raise OSError("network down")
+
+    monkeypatch.setattr(app, "_mint_installation_token", fail)
+    with pytest.raises(OSError):
+        app._scoped_installation_token(4, "issues", {})
+    assert app._scoped_lock_refs == {}

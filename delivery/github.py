@@ -99,6 +99,15 @@ _SEARCH_QUALIFIER_RE = re.compile(
 # so an accidentally huge/wrong file is refused cleanly, never buffered.
 MAX_PRIVATE_KEY_BYTES = 64 * 1024
 
+# Installation-token permission sets (#198). The base token covers the
+# review path only; commit statuses and linked-issue reads need their
+# own permission and a GitHub App without that permission 422s the
+# whole mint, so those operations ask for a scoped token and fall back
+# to the base token on 422.
+_BASE_TOKEN_PERMISSIONS = {"contents": "read", "pull_requests": "write"}
+_STATUS_TOKEN_PERMISSIONS = {**_BASE_TOKEN_PERMISSIONS, "statuses": "write"}
+_ISSUE_TOKEN_PERMISSIONS = {**_BASE_TOKEN_PERMISSIONS, "issues": "read"}
+
 
 def _read_bounded(
     response, *, cap: int = MAX_RESPONSE_BYTES, timeout_s: float | None = None
@@ -286,6 +295,13 @@ class GitHubApp:
         self._timeout_s = float(timeout_s)
         self._opener = urllib.request.build_opener(_NoRedirectHandler())
         self._tokens: dict[int, tuple[str, float]] = {}
+        # Per-operation scoped tokens (#198), keyed by
+        # (installation_id, scope name) with their own per-key locks.
+        self._scoped_tokens: dict[tuple[int, str], tuple[str, float]] = {}
+        self._scoped_locks: dict[tuple[int, str], threading.Lock] = {}
+        # Callers holding or waiting for each scoped lock; only idle locks
+        # may be evicted.
+        self._scoped_lock_refs: dict[tuple[int, str], int] = {}
         self._lock = threading.Lock()
         # Per-installation fetch locks (#59): refreshing one
         # installation's token must never stall another's API calls
@@ -370,6 +386,9 @@ class GitHubApp:
                 # recheck so a token that has entered its final skew window
                 # during the wait is not handed out.
                 now = time.time()
+                # The monotonic clock too: after a backward wall step during the
+                # wait it is the only one that shows the expiry (#492).
+                monotonic_now = time.monotonic()
                 waited = False
                 with self._lock:
                     cached = self._tokens.get(installation_id)
@@ -411,17 +430,16 @@ class GitHubApp:
                 else:
                     self._token_lock_refs.pop(installation_id, None)
 
-    def _fetch_installation_token(self, installation_id: int, now: float) -> str:
+    def _mint_installation_token(
+        self, installation_id: int, permissions: dict[str, str]
+    ) -> tuple[str, float]:
+        """Mint one installation token with the given permissions.
+
+        The caller decides how to cache the returned (token, expiry).
+        """
         request = urllib.request.Request(
             f"{GITHUB_API}/app/installations/{installation_id}/access_tokens",
-            data=json.dumps(
-                {
-                    "permissions": {
-                        "contents": "read",
-                        "pull_requests": "write",
-                    }
-                }
-            ).encode("utf-8"),
+            data=json.dumps({"permissions": dict(permissions)}).encode("utf-8"),
             method="POST",
             headers={
                 "Accept": "application/vnd.github+json",
@@ -459,6 +477,12 @@ class GitHubApp:
             expiry = expiry_dt.timestamp()
         except (ValueError, OverflowError) as exc:
             raise ValueError("GitHub returned an invalid token expiry") from exc
+        return token, expiry
+
+    def _fetch_installation_token(self, installation_id: int, now: float) -> str:
+        token, expiry = self._mint_installation_token(
+            installation_id, _BASE_TOKEN_PERMISSIONS
+        )
         # #797: refresh the clock after the HTTP fetch so a slow fetch
         # cannot cache a token that is already inside the skew window.
         now = time.time()
@@ -498,6 +522,103 @@ class GitHubApp:
                             self._tokens.pop(next(iter(self._tokens)))
                     self._tokens[installation_id] = (token, expiry, monotonic_deadline)
         return token
+
+    def _evict_idle_scoped_lock_locked(self) -> None:
+        """Drop the oldest idle scoped-token lock and its token (#198).
+
+        Caller holds ``self._lock``. Same rule as
+        ``_evict_idle_token_lock_locked``: a lock with holders or waiters
+        stays, even if the registry then briefly exceeds the cap.
+        """
+        for candidate in list(self._scoped_locks):
+            if self._scoped_lock_refs.get(candidate, 0) == 0:
+                del self._scoped_locks[candidate]
+                self._scoped_tokens.pop(candidate, None)
+                return
+
+    def _scoped_installation_token(
+        self, installation_id: int, scope: str, permissions: dict[str, str]
+    ) -> str:
+        """Token with extra operation permissions, cached per scope (#198).
+
+        A GitHub App that was not granted the extra permission rejects
+        the whole mint with 422 ("permissions are too large"); fall back
+        to the base token (so the operation degrades exactly as before
+        instead of failing every call) and cache that fallback until the
+        base token expires.
+        """
+        if (
+            isinstance(installation_id, bool)
+            or not isinstance(installation_id, int)
+            or installation_id <= 0
+        ):
+            raise ValueError("installation_id must be a positive integer")
+        key = (installation_id, scope)
+        with self._lock:
+            cached = self._scoped_tokens.get(key)
+            if _cached_token_valid(cached, time.time(), time.monotonic()):
+                return cached[0]
+            scope_lock = self._scoped_locks.get(key)
+            if scope_lock is None:
+                if len(self._scoped_locks) >= _MAX_TOKEN_LOCKS:
+                    self._evict_idle_scoped_lock_locked()
+                scope_lock = threading.Lock()
+                self._scoped_locks[key] = scope_lock
+            self._scoped_lock_refs[key] = self._scoped_lock_refs.get(key, 0) + 1
+        try:
+            with scope_lock:
+                with self._lock:
+                    cached = self._scoped_tokens.get(key)
+                    if _cached_token_valid(cached, time.time(), time.monotonic()):
+                        return cached[0]
+                try:
+                    token, expiry = self._mint_installation_token(
+                        installation_id, permissions
+                    )
+                except urllib.error.HTTPError as exc:
+                    if exc.code != 422:
+                        raise
+                    # Not granted: use the base token. installation_token caches it
+                    # unless it is already about to expire, and then this must
+                    # not cache it either.
+                    token = self.installation_token(installation_id)
+                    with self._lock:
+                        core = self._tokens.get(installation_id)
+                    entry = core if core is not None and core[0] == token else None
+                else:
+                    # Wall clock first, then monotonic, both after the fetch, as the
+                    # base token does (#797).
+                    fetched_at = time.time()
+                    entry = (token, expiry, time.monotonic() + (expiry - fetched_at))
+                with self._lock:
+                    if _cached_token_valid(entry, time.time(), time.monotonic()):
+                        existing = self._scoped_tokens.get(key)
+                        if existing is None or entry[1] > existing[1]:
+                            self._scoped_tokens[key] = entry
+                return token
+        finally:
+            with self._lock:
+                remaining = self._scoped_lock_refs.get(key, 0) - 1
+                if remaining > 0:
+                    self._scoped_lock_refs[key] = remaining
+                else:
+                    self._scoped_lock_refs.pop(key, None)
+
+    def _request_token(self, method: str, path: str, installation_id: int) -> str:
+        """Pick the least-privileged token for this API operation (#198)."""
+        if method == "POST" and re.fullmatch(
+            r"/repos/[^/]+/[^/]+/statuses/[0-9a-fA-F]{40,64}", path
+        ):
+            return self._scoped_installation_token(
+                installation_id, "statuses", _STATUS_TOKEN_PERMISSIONS
+            )
+        if method == "GET" and re.fullmatch(
+            r"/repos/[^/]+/[^/]+/issues/[1-9][0-9]*", path
+        ):
+            return self._scoped_installation_token(
+                installation_id, "issues", _ISSUE_TOKEN_PERMISSIONS
+            )
+        return self.installation_token(installation_id)
 
     @staticmethod
     def _repo_path(repo: str) -> str:
@@ -704,7 +825,7 @@ class GitHubApp:
         payload: dict | None = None,
         accept: str = "application/vnd.github+json",
     ):
-        token = self.installation_token(installation_id)
+        token = self._request_token(method, path, installation_id)
         body = json.dumps(payload).encode("utf-8") if payload is not None else None
         request = urllib.request.Request(
             f"{GITHUB_API}{path}",
