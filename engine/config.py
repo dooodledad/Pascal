@@ -10,8 +10,10 @@ from __future__ import annotations
 import json
 import logging
 import logging.handlers
+import ipaddress
 import math
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
@@ -19,6 +21,27 @@ from urllib.parse import urlsplit
 
 from .providers import normalize_base_url
 from .safe_repr import bounded_repr
+
+_STRICT_DECIMAL_RE = re.compile(
+    r"^-?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE]-?[0-9]+)?\Z"
+)
+_STRICT_INT_RE = re.compile(r"^-?[0-9]+\Z")
+
+
+def is_strict_decimal(raw: object) -> bool:
+    """True when raw is a plain ASCII decimal spelling (#1278).
+
+    Accepts an optional leading "-", ASCII digits with an optional
+    decimal point, and an optional exponent (no "+" sign). Rejects
+    underscores, surrounding whitespace, "+", and non-ASCII digits, so
+    the enforced value matches what an operator reads in .env/query
+    strings."""
+    return isinstance(raw, str) and bool(_STRICT_DECIMAL_RE.match(raw))
+
+
+def is_strict_int(raw: object) -> bool:
+    """True when raw is a plain ASCII integer spelling (#1278)."""
+    return isinstance(raw, str) and bool(_STRICT_INT_RE.match(raw))
 
 
 class _ObjectPairs(list):
@@ -111,9 +134,15 @@ KNOWN_PROMPT_VERSIONS = frozenset(
 
 
 def _env_float(name: str, default: float) -> float:
-    """Float env var with the variable NAMED in the error (#93)."""
+    """Float env var with the variable NAMED in the error (#93).
+
+    A blank-but-set value (``REVIEW_TIMEOUT_S=``) is treated as unset and
+    falls back to the default (#576), matching every other knob
+    (string knobs use ``or``, booleans/containers treat blank as unset).
+    Non-blank garbage still raises the named ValueError.
+    """
     raw = os.environ.get(name)
-    if raw is None:
+    if raw is None or not raw.strip():
         return default
     try:
         return float(raw)
@@ -174,6 +203,9 @@ class RouteSpec(NamedTuple):
 # defined to optimize over.
 ROUTES: list[RouteSpec] = [
     # RouteSpec(provider, base_url, model(s), key_env, allowed_providers=())
+    # NOTE: the nous and nvidia entries below are disabled — their keys are
+    # NOT active provider keys; do not advertise them as usable in docs
+    # (.env.example / README) until the RouteSpec is re-enabled (#466).
     # RouteSpec(
     #     "nous",
     #     "https://inference-api.nousresearch.com/v1",
@@ -265,6 +297,29 @@ def _env_switch(name: str, default: bool) -> bool:
     return raw.strip().lower() not in _LOCAL_FALLBACK_DISABLED
 
 
+_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+_FALSE_VALUES = frozenset({"0", "false", "no", "off"})
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    """Strict boolean env var with the variable NAMED in the error (#288).
+
+    Whitespace-padded values (' true') used to compare unequal and silently
+    disable features, and typos/unrecognised spellings were silently False.
+    Strip and accept the common true/false spellings; anything else raises
+    a named ValueError so misconfiguration fails loudly at startup.
+    """
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    value = raw.strip().lower()
+    if value in _TRUE_VALUES:
+        return True
+    if value in _FALSE_VALUES:
+        return False
+    raise ValueError(f"{name} must be a boolean (true/false), got {raw!r}")
+
+
 def _env_positive_int(name: str, default: int) -> int:
     """Positive integer env var with the variable NAMED in the error."""
     raw = os.environ.get(name)
@@ -322,7 +377,29 @@ def _validate_base_url(value: str, env_name: str) -> str:
         raise ValueError(
             f"{env_name} must be an http(s) URL with a host, got {value!r}"
         )
+    # #1502: plain http to a non-loopback host sends the API key and the
+    # prompt in cleartext on the legacy SDK path. The budgeted path already
+    # refuses such routes; refuse them here too, allowing loopback and the
+    # documented Docker host gateway (host.docker.internal).
+    if parts.scheme == "http" and not _is_loopback_host(parts.hostname):
+        raise ValueError(
+            f"{env_name} must use https for non-loopback hosts "
+            f"(plain http leaks the API key and prompt), got {value!r}"
+        )
     return value
+
+
+def _is_loopback_host(hostname: str | None) -> bool:
+    """True for localhost/loopback and the documented Docker host gateway."""
+    if not hostname:
+        return False
+    host = hostname.lower()
+    if host in ("localhost", "host.docker.internal"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 # Cost guardrail: a route whose known cheapest blended rate exceeds this is
@@ -511,14 +588,15 @@ def _resolve_routes(
 
     if base_url:
         _validate_base_url(base_url, "REVIEW_BASE_URL")
-        # Explicit single-route override; the key may come from REVIEW_API_KEY
-        # or fall back to the per-route env var already resolved.
+        # Explicit single-route override. The key comes from REVIEW_API_KEY
+        # or from a keyed route serving this exact endpoint; never from a
+        # different route (#174) — presenting NVIDIA/OpenRouter/first-keyed
+        # credentials to an operator-typed host leaks the key on a typo or
+        # hostile URL.
         key = (api_key or "").strip()
-        if not key and keyed:
-            match = next((r for r in keyed if r.base_url == base_url), None)
-            key = match.api_key if match else keyed[0].api_key
         if not key:
-            key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+            match = next((r for r in keyed if r.base_url == base_url), None)
+            key = match.api_key if match else ""
         # #728: never return an explicit route with an empty key — the
         # client substitutes "missing-key" and sends a doomed
         # unauthenticated RPC, surfacing a provider 401 instead of a
@@ -676,6 +754,43 @@ def _install_dotenv_path() -> Path:
     return Path(__file__).resolve().parent.parent / ".env"
 
 
+def _dotenv_unescape_double_quoted(value: str) -> str:
+    """Decode the backslash escapes dotenv allows in double-quoted values."""
+    escapes = {
+        "n": "\n",
+        "t": "\t",
+        "r": "\r",
+        "\\": "\\",
+        '"': '"',
+        "'": "'",
+    }
+    out: list[str] = []
+    i = 0
+    while i < len(value):
+        ch = value[i]
+        if ch == "\\" and i + 1 < len(value) and value[i + 1] in escapes:
+            out.append(escapes[value[i + 1]])
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _dotenv_ends_with_quote(text: str, quote: str) -> bool:
+    """True when `text` ends with an unescaped closing `quote`."""
+    if not text.endswith(quote):
+        return False
+    if quote != '"':
+        return True
+    backslashes = 0
+    i = len(text) - 2
+    while i >= 0 and text[i] == "\\":
+        backslashes += 1
+        i -= 1
+    return backslashes % 2 == 0
+
+
 def load_dotenv(path: str | Path = ".env", *, install_dir: bool = False) -> None:
     """Load KEY=VALUE lines from .env into os.environ.
 
@@ -721,19 +836,45 @@ def load_dotenv(path: str | Path = ".env", *, install_dir: bool = False) -> None
     # replaced (#727 review). utf-8-sig strips a leading BOM (#345) from
     # the first line.
     normalized = raw_bytes.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    decoded_lines: list[tuple[int, str | None]] = []
+    # Keys that came from the real process environment before this file
+    # (or an earlier load) was read: those keep precedence (#50). For
+    # every other key, the LAST definition inside the file wins (#578):
+    # appending a corrected line at the bottom of .env is the natural
+    # operator edit, and shell sourcing / python-dotenv both use
+    # last-wins within one file. setdefault for every line silently kept
+    # the stale first value for the whole process lifetime.
+    inherited = set(os.environ)
     for lineno, raw_line in enumerate(normalized.split(b"\n"), start=1):
         try:
-            raw = raw_line.decode("utf-8-sig" if lineno == 1 else "utf-8")
+            decoded_lines.append(
+                (lineno, raw_line.decode("utf-8-sig" if lineno == 1 else "utf-8"))
+            )
         except UnicodeDecodeError:
             logging.getLogger(__name__).warning(
                 "could not read .env line %d at %s; skipping it", lineno, p
             )
+            decoded_lines.append((lineno, None))
+    idx = 0
+    while idx < len(decoded_lines):
+        lineno, raw = decoded_lines[idx]
+        idx += 1
+        if raw is None:
             continue
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
+        # #1350: accept the common shell spelling `export KEY=value` —
+        # the parser used to store it under the literal key
+        # "export KEY", silently ignoring the operator's setting. Only
+        # the `export` keyword followed by whitespace is stripped.
+        if line.startswith("export ") or line.startswith("export\t"):
+            line = line[len("export") :].lstrip()
         key, _, value = line.partition("=")
         key = key.strip()
+        # #181: accept shell-style `export KEY=VALUE` lines.
+        if key.startswith("export") and len(key) > 6 and key[6].isspace():
+            key = key[6:].strip()
         if not key:
             # Empty-key junk (`=orphan`): same class as the blank/
             # comment lines skipped above. setdefault("", ...) would
@@ -741,11 +882,77 @@ def load_dotenv(path: str | Path = ".env", *, install_dir: bool = False) -> None
             # file (#451).
             continue
         value = value.strip()
+        # #181: strip an inline ` # comment` from unquoted values (the
+        # comment marker must follow whitespace, so a URL fragment or
+        # value like `a#b` is untouched). Quoted values keep their
+        # content and may also carry a trailing comment.
+        quoted = False
+        if value[:1] in ('"', "'"):
+            quote_char = value[0]
+            close = value.find(quote_char, 1)
+            if close != -1:
+                rest = value[close + 1 :].strip()
+                if rest == "" or rest.startswith("#"):
+                    value = value[1:close]
+                    quoted = True
+        if not quoted:
+            comment = re.search(r"\s+#", value)
+            if comment is not None:
+                value = value[: comment.start()].rstrip()
         # Strip only a matched pair of surrounding quotes (#984):
         # .strip('"').strip("'") independently ate trailing/leading
         # quotes of partially-quoted values like
         # REVIEW_VERIFY_EXEC_CMD="pytest -k 'slow'" -> unbalanced.
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        # An opening quote with no closing quote on the same line starts
+        # a multiline quoted value (#1533): keep consuming lines until the
+        # matching close, joining with newlines instead of silently
+        # truncating at the first newline and keeping the stray quote.
+        if (
+            not quoted
+            and value[:1] in ('"', "'")
+            and not (len(value) >= 2 and value[-1] == value[0])
+        ):
+            quote = value[0]
+            extra: list[str] = []
+            closed = False
+            # Rewind point (#1533 Pascal review): an unterminated quoted
+            # value must only skip its opening line, not swallow every
+            # later KEY=VALUE line in the file.
+            resume = idx
+            while idx < len(decoded_lines):
+                _, next_raw = decoded_lines[idx]
+                idx += 1
+                if next_raw is None:
+                    continue
+                next_stripped = next_raw.strip()
+                if _dotenv_ends_with_quote(next_stripped, quote):
+                    # Keep leading indentation on the closing line;
+                    # only trailing whitespace and the quote go.
+                    extra.append(next_raw.rstrip()[:-1])
+                    closed = True
+                    break
+                extra.append(next_raw)
+            if not closed:
+                idx = resume
+                logging.getLogger(__name__).warning(
+                    "unterminated quoted .env value for %s at line %d; skipping it",
+                    key,
+                    lineno,
+                )
+                continue
+            inner = "\n".join([value[1:]] + extra)
+            value = _dotenv_unescape_double_quoted(inner) if quote == '"' else inner
+        elif (
+            not quoted
+            and len(value) >= 2
+            and value[0] == value[-1]
+            and value[0] in "\"'"
+        ):
+            # #181: skip when the outer quotes were already removed above,
+            # so KEY="'abc'" keeps its inner quotes.
+            # Single-line values keep their historical semantics: no
+            # backslash unescaping, so KEY="C:\\new" stays literal
+            # (#1533 Pascal review). Unescaping is multiline-only.
             value = value[1:-1]
         if "\x00" in key or "\x00" in value:
             # os.environ cannot hold NUL (#727): skip the corrupt line
@@ -755,7 +962,10 @@ def load_dotenv(path: str | Path = ".env", *, install_dir: bool = False) -> None
                 "could not read .env line %d at %s; skipping it", lineno, p
             )
             continue
-        os.environ.setdefault(key, value)
+        if key in inherited:
+            os.environ.setdefault(key, value)
+        else:
+            os.environ[key] = value
 
 
 @dataclass(frozen=True)
@@ -876,7 +1086,8 @@ class Settings:
                 if not finite or not 0.0 <= thresh <= 1.0:
                     raise ValueError(
                         f"category_thresholds[{bounded_repr(cat)}] must be a finite "
-                        f"number in [0, 1], got {thresh!r}"
+                        f"number in [0, 1], got "
+                        f"{bounded_repr(thresh, limit=40, fallback='<unrepresentable value>')}"
                     )
                 try:
                     key = str(cat).strip().lower()
@@ -1033,7 +1244,7 @@ class Settings:
             allow_nits=(
                 allow_nits
                 if allow_nits is not None
-                else os.environ.get("REVIEW_ALLOW_NITS", "false").lower() == "true"
+                else _env_bool("REVIEW_ALLOW_NITS", False)
             ),
             reasoning=(
                 reasoning.strip()
@@ -1058,9 +1269,8 @@ class Settings:
                 if batch_wait_s is not None
                 else _env_float("REVIEW_BATCH_WAIT_S", 1800.0)
             ),
-            repo_context=os.environ.get("REVIEW_REPO_CONTEXT", "false").lower()
-            == "true",
-            verify=os.environ.get("REVIEW_VERIFY", "false").lower() == "true",
+            repo_context=_env_bool("REVIEW_REPO_CONTEXT", False),
+            verify=_env_bool("REVIEW_VERIFY", False),
             verify_exec_cmd=(
                 os.environ.get("REVIEW_VERIFY_EXEC_CMD", "").strip() or None
             ),

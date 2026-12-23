@@ -408,6 +408,29 @@ def test_numeric_env_vars_name_the_variable_on_parse_error(tmp_path, monkeypatch
         Settings.from_env()
 
 
+@pytest.mark.parametrize(
+    "var,attr,default",
+    [
+        ("REVIEW_MIN_CONFIDENCE", "min_confidence", 0.7),
+        ("REVIEW_TIMEOUT_S", "timeout_s", 1200.0),
+        ("REVIEW_MAX_BLENDED_RATE", "max_blended_rate", 0.3),
+        ("REVIEW_BATCH_WAIT_S", "batch_wait_s", 1800.0),
+    ],
+)
+def test_blank_numeric_env_vars_fall_back_to_default(
+    tmp_path, monkeypatch, var, attr, default
+):
+    """Regression #576: a blank-but-set numeric env var (templated .env
+    line like the *_API_KEY= entries) must default like every other knob,
+    not abort Settings.from_env with 'must be a number, got '' '."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("NVIDIA_API_KEY", "nv")
+    monkeypatch.setenv(var, "")
+    settings = Settings.from_env()
+    assert getattr(settings, attr) == default
+
+
 def test_default_chain_is_the_keyed_hermes_routes_in_order(tmp_path, monkeypatch):
     """No pin: every keyed Hermes route, config order, first is primary."""
     _clear_route_env(monkeypatch)
@@ -541,6 +564,34 @@ def test_explicit_base_url_keyless_refuses_instead_of_empty_key(tmp_path, monkey
     monkeypatch.setenv("REVIEW_BASE_URL", "https://ai-gateway.kilo.ai/api/v1")
     s = Settings.from_env()
     assert s.routes[0].api_key == ""
+
+
+def test_explicit_base_url_never_borrows_another_routes_key_174(tmp_path, monkeypatch):
+    """Regression #174: an explicit REVIEW_BASE_URL with no REVIEW_API_KEY
+    must not present another provider's key to the operator-typed host.
+    Only an exact same-endpoint keyed route's key may be used; with none,
+    #728 refuses the keyless route instead (never NVIDIA/OpenRouter/first)."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.setenv("NVIDIA_API_KEY", "nv-secret-123")
+    monkeypatch.setenv("REVIEW_BASE_URL", "https://example.com/v1")
+    with pytest.raises(ValueError, match="REVIEW_API_KEY") as excinfo:
+        Settings.from_env()
+    assert "nv-secret-123" not in str(excinfo.value)
+
+    # The OpenRouter key is likewise never handed to an unrelated host...
+    _clear_route_env(monkeypatch)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-secret")
+    monkeypatch.setenv("REVIEW_BASE_URL", "https://example.com/v1")
+    with pytest.raises(ValueError, match="REVIEW_API_KEY") as excinfo:
+        Settings.from_env()
+    assert "or-secret" not in str(excinfo.value)
+
+    # ...while the same endpoint's own keyed route is still matched.
+    monkeypatch.setenv("REVIEW_BASE_URL", "https://openrouter.ai/api/v1")
+    s = Settings.from_env()
+    assert s.routes[0].api_key == "or-secret"
 
 
 def test_explicit_hatch_without_model_defaults_to_endpoint_routestable_model(
@@ -892,6 +943,28 @@ def test_batch_wait_s_default_env_and_arg(tmp_path, monkeypatch):
     assert Settings.from_env(batch_wait_s=5).batch_wait_s == 5.0  # arg wins
 
 
+def test_load_dotenv_reads_export_prefixed_lines_1350(tmp_path, monkeypatch):
+    """Regression #1350: `export KEY=value` lines were stored under the
+    literal key "export KEY", silently ignoring the real setting."""
+    monkeypatch.chdir(tmp_path)
+    for var in ("PROBE_EXPORT_A", "PROBE_EXPORT_B", "export PROBE_EXPORT_A"):
+        monkeypatch.delenv(var, raising=False)
+    (tmp_path / ".env").write_text(
+        "export PROBE_EXPORT_A=some-model\n"
+        "export\tPROBE_EXPORT_B='quoted'\n"
+        "exportish=keep\n"
+    )
+    monkeypatch.delenv("exportish", raising=False)
+    load_dotenv()
+    assert os.environ["PROBE_EXPORT_A"] == "some-model"
+    assert os.environ["PROBE_EXPORT_B"] == "quoted"
+    assert os.environ["exportish"] == "keep"
+    assert "export PROBE_EXPORT_A" not in os.environ
+    monkeypatch.delenv("PROBE_EXPORT_A", raising=False)
+    monkeypatch.delenv("PROBE_EXPORT_B", raising=False)
+    monkeypatch.delenv("exportish", raising=False)
+
+
 @pytest.mark.parametrize(
     "field", ["min_confidence", "timeout_s", "max_blended_rate", "batch_wait_s"]
 )
@@ -963,6 +1036,59 @@ def test_security_and_review_docs_describe_direct_budgeted_bounds_321():
         assert "requires a pinned OpenRouter provider" not in text, name
         assert "direct_cost_bounds" in text, name
         assert "direct" in text.lower(), name
+
+
+def test_readme_documents_expert_categories_fallback_327(monkeypatch):
+    """Regression #327: README described REVIEW_EXPERT_CATEGORIES as a
+    "subset" of the six specialists, but unknown/duplicate entries are
+    dropped and fewer than two valid entries falls back to the core
+    correctness/security/performance trio (the agreement gate needs >=2
+    specialists to pass). Document that behavior like .env.example does."""
+    from pathlib import Path
+
+    from engine.config import _parse_expert_categories
+
+    root = Path(__file__).resolve().parent.parent
+    readme = (root / "README.md").read_text()
+    row = next(
+        line
+        for line in readme.splitlines()
+        if line.startswith("| `REVIEW_EXPERT_CATEGORIES` |")
+    )
+    assert "fewer than two" in row.lower()
+    assert "fall" in row.lower()
+
+    monkeypatch.setenv("REVIEW_EXPERT_CATEGORIES", "security")
+    assert _parse_expert_categories() == (
+        "correctness",
+        "security",
+        "performance",
+    )
+    monkeypatch.setenv("REVIEW_EXPERT_CATEGORIES", "bogus,security")
+    assert _parse_expert_categories() == (
+        "correctness",
+        "security",
+        "performance",
+    )
+    monkeypatch.setenv("REVIEW_EXPERT_CATEGORIES", "security,performance,bogus")
+    assert _parse_expert_categories() == ("security", "performance")
+
+
+def test_docs_do_not_promise_untested_python_versions_329():
+    """Regression #329: README/CONTRIBUTING/index.html promised
+    "Python 3.12+", but every CI job pins python-version 3.12 only
+    (SECURITY.md says 3.12 pinned). Docs must claim 3.12 tested instead
+    of an untested 3.13+ range."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    for name in ("README.md", "CONTRIBUTING.md", "index.html"):
+        text = (root / name).read_text()
+        assert "3.12+" not in text, name
+    assert "Python 3.12" in (root / "README.md").read_text()
+    assert "Python 3.12" in (root / "CONTRIBUTING.md").read_text()
+    ci = (root / ".github/workflows/ci.yml").read_text()
+    assert ci.count('python-version: "3.12"') == 2
 
 
 def test_env_example_model_examples_name_served_models():
@@ -1125,6 +1251,23 @@ def test_readme_docker_example_has_restart_policy_1555():
     assert "docker run -d --restart unless-stopped" in text
 
 
+def test_readme_docker_example_hardens_container_1327():
+    """Regression #1327: the documented docker run example omitted the
+    standard isolation flags — drop all caps, no-new-privileges, and a
+    read-only rootfs with only data/ and /tmp writable."""
+    from pathlib import Path
+
+    text = (Path(__file__).resolve().parent.parent / "README.md").read_text()
+    block = text.split("docker run -d --restart unless-stopped", 1)[1].split("```", 1)[
+        0
+    ]
+    assert "--cap-drop=ALL" in block
+    assert "--security-opt=no-new-privileges" in block
+    assert "--read-only" in block
+    assert "--tmpfs /tmp" in block
+    assert "-v pascal-data:/app/data" in block
+
+
 def test_readme_docker_example_publishes_webhook_to_loopback_only_1556():
     """Regression #1556: the docker example published 8765 on all host
     interfaces, contradicting the documented co-located TLS proxy
@@ -1159,6 +1302,31 @@ def test_readme_config_table_lists_local_fallback_1424():
     cells = [cell.strip() for cell in row.split("|")]
     assert cells[2] == "1"
     assert "`0`/`false`/`off`/`no` disables it" in row
+
+
+def test_docs_no_false_type_hint_claim_and_document_prompt_version_226():
+    """Regression #226: CONTRIBUTING claimed type hints are 'checked by
+    tests' (no such test exists), and the README config table omitted
+    REVIEW_PROMPT_VERSION (and previously checklist / category
+    thresholds)."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    contributing = (root / "CONTRIBUTING.md").read_text()
+    assert "checked by tests" not in contributing
+    assert "Type hints on public functions" in contributing
+    readme = (root / "README.md").read_text()
+    row = next(
+        line
+        for line in readme.splitlines()
+        if line.startswith("| `REVIEW_PROMPT_VERSION`")
+    )
+    assert "v16" in row and "v6" in row
+    pass_row = next(
+        line for line in readme.splitlines() if line.startswith("| `REVIEW_PASS_MODE`")
+    )
+    assert "checklist" in pass_row
+    assert "| `REVIEW_CATEGORY_THRESHOLDS` |" in readme
 
 
 def test_readme_config_table_lists_live_delivery_vars():
@@ -1223,6 +1391,55 @@ def test_install_dir_dotenv_anchors_load(tmp_path, monkeypatch):
         os.environ.update(saved_env)
 
 
+def test_install_dir_dotenv_anchor_loads_install_value_824(tmp_path, monkeypatch):
+    """Regression #824: positive assertion of the install-.env anchor
+    depth. The .env beside the engine package (the Pascal install root)
+    must actually be read — its value loads — while the cwd tree .env
+    is ignored. Mutation-verified: changing parent.parent to parent in
+    _install_dotenv_path loads engine/.env and loses the planted
+    install marker.
+
+    The anchor is exercised against a fake install tree by pointing
+    ``config.__file__`` at ``tmp_path/install/engine/config.py`` so the
+    real repo-root .env is never written or overwritten (#824 review)."""
+    import engine.config as config_mod
+
+    install_root = tmp_path / "install"
+    engine_dir = install_root / "engine"
+    engine_dir.mkdir(parents=True)
+    fake_config_file = engine_dir / "config.py"
+    fake_config_file.write_text("")
+    monkeypatch.setattr(config_mod, "__file__", str(fake_config_file))
+
+    # The fake install: the anchor is the parent of the engine package.
+    install_env = install_root / ".env"
+    install_env.write_text(
+        "REVIEW_BASE_URL=https://install-marker.example/v1\nPASCAL_TEST_824=loaded\n"
+    )
+    # A .env one level too deep (inside engine/) must NOT be loaded; it
+    # carries a distinct marker so a wrong anchor is visible.
+    (engine_dir / ".env").write_text("PASCAL_TEST_824=wrong-anchor\n")
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    (tree / ".env").write_text("REVIEW_BASE_URL=https://from-tree.example/v1\n")
+    saved_env = dict(os.environ)
+    try:
+        monkeypatch.chdir(tree)
+        for var in (
+            "REVIEW_BASE_URL",
+            "REVIEW_MODEL",
+            "REVIEW_API_KEY",
+            "PASCAL_TEST_824",
+        ):
+            os.environ.pop(var, None)
+        load_dotenv(install_dir=True)
+        assert os.environ.get("REVIEW_BASE_URL") == "https://install-marker.example/v1"
+        assert os.environ.get("PASCAL_TEST_824") == "loaded"
+    finally:
+        os.environ.clear()
+        os.environ.update(saved_env)
+
+
 def test_local_route_trails_cloud_chain_as_last_fallback(tmp_path, monkeypatch):
     """With LOCAL_API_KEY set, the local route is appended AFTER the
     keyed cloud chain (OpenRouter -> CrowLLM -> local), reached only
@@ -1271,6 +1488,27 @@ def test_local_fallback_opt_out_removes_trailing_local_route(tmp_path, monkeypat
     monkeypatch.setenv("REVIEW_MODEL", "auto")
     s = Settings.from_env()
     assert s.routes[0].provider == "local"
+
+
+def test_nous_key_not_advertised_as_active_while_route_disabled_466():
+    """Regression #466: NOUS_API_KEY was listed as a live provider key in
+    .env.example and README while the Nous RouteSpec is commented out, so
+    a Nous-only config failed startup with a message omitting that key.
+    While the route is disabled, docs must not show it active."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    active_keys = {spec.key_env for spec in config.ROUTES if spec.key_env}
+    if "NOUS_API_KEY" in active_keys:
+        return
+    env_example = (root / ".env.example").read_text().splitlines()
+    assert not any(line.strip().startswith("NOUS_API_KEY=") for line in env_example), (
+        ".env.example shows NOUS_API_KEY= as an active route key"
+    )
+    readme = (root / "README.md").read_text().splitlines()
+    assert not any(line.strip().startswith("NOUS_API_KEY=") for line in readme), (
+        "README setup snippet shows NOUS_API_KEY= as an active route key"
+    )
 
 
 def test_local_fallback_absent_without_local_key(tmp_path, monkeypatch):
@@ -1360,6 +1598,41 @@ def test_readme_prerequisites_list_all_required_permissions():
         assert permission in prereq, permission
 
 
+def test_env_example_and_landing_page_list_all_app_permissions():
+    """Regression #765: the .env.example GitHub App credentials comment and
+    the landing page quick-start line only mentioned Pull requests and
+    Contents, omitting Commit statuses (pascal/review status) and Issues
+    (@pascal replies) that the README's permission list requires. An
+    operator following either list creates an under-permissioned App."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    env_lines = (root / ".env.example").read_text().splitlines()
+    start = next(
+        i for i, line in enumerate(env_lines) if "GitHub App credentials" in line
+    )
+    env_block = "\n".join(env_lines[start : start + 6])
+    for permission in (
+        "Pull requests",
+        "Contents",
+        "Commit statuses",
+        "Issues",
+        "Webhooks",
+    ):
+        assert permission in env_block, permission
+
+    landing = (root / "index.html").read_text()
+    line = next(line for line in landing.splitlines() if "GitHub App with" in line)
+    for permission in (
+        "Pull requests",
+        "Contents",
+        "Commit statuses",
+        "Issues",
+        "Webhooks",
+    ):
+        assert permission in line, permission
+
+
 def test_readme_local_model_prerequisite_uses_model_port_not_webhook_port():
     """Regression #2061: the Quick Start Prerequisites line told
     operators to run the local model on localhost:8765 — the webhook
@@ -1408,6 +1681,47 @@ def test_index_html_does_not_claim_dry_run_default_197():
     assert "start in dry-run mode" not in text
     assert "dry-run by default" not in text
     assert "REVIEW_DRY_RUN=true" in text
+
+
+def test_load_dotenv_export_prefix_and_inline_comments_181(tmp_path, monkeypatch):
+    """Regression #181: shell-style `export KEY=VALUE` and unquoted
+    inline ` # comment` suffixes must load cleanly; quoted values keep
+    inner # and a URL fragment's # is not a comment."""
+    monkeypatch.chdir(tmp_path)
+    for var in (
+        "FUZZ_EXPORT_MODEL",
+        "FUZZ_EXPORT_TAB",
+        "FUZZ_KEY",
+        "FUZZ_PLAIN",
+        "FUZZ_URL",
+        "FUZZ_QUOTED",
+        "FUZZ_QUOTED_COMMENT",
+        "FUZZ_NESTED_DOUBLE",
+        "FUZZ_NESTED_SINGLE",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    (tmp_path / ".env").write_text(
+        "export FUZZ_EXPORT_MODEL=export-model # laptop\n"
+        "export\tFUZZ_EXPORT_TAB=t\n"
+        "FUZZ_KEY=abc123 # laptop key\n"
+        "FUZZ_PLAIN=value#notcomment\n"
+        "FUZZ_URL=https://x.test/#frag\n"
+        'FUZZ_QUOTED="has # inside"\n'
+        "FUZZ_QUOTED_COMMENT='q' # trailing\n"
+        "FUZZ_NESTED_DOUBLE=\"'abc'\"\n"
+        "FUZZ_NESTED_SINGLE='\"abc\"'\n"
+    )
+    load_dotenv()
+    assert os.environ["FUZZ_EXPORT_MODEL"] == "export-model"
+    assert os.environ["FUZZ_EXPORT_TAB"] == "t"
+    assert os.environ["FUZZ_KEY"] == "abc123"
+    assert os.environ["FUZZ_PLAIN"] == "value#notcomment"
+    assert os.environ["FUZZ_URL"] == "https://x.test/#frag"
+    assert os.environ["FUZZ_QUOTED"] == "has # inside"
+    assert os.environ["FUZZ_QUOTED_COMMENT"] == "q"
+    # #2658 review: only the outer quote layer is removed.
+    assert os.environ["FUZZ_NESTED_DOUBLE"] == "'abc'"
+    assert os.environ["FUZZ_NESTED_SINGLE"] == '"abc"'
 
 
 def test_readme_webhook_table_lists_comment_created_and_edited():
@@ -2115,6 +2429,54 @@ def test_readme_and_env_example_document_engine_worker_knobs_2189():
     assert any(line.strip() == "# REVIEW_RETENTION_DAYS=" for line in env.splitlines())
 
 
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "http://203.0.113.10/v1",
+        "http://example.com/v1",
+        "http://10.0.0.5:8080/v1",
+        "http://0.0.0.0:8080/v1",
+    ],
+)
+def test_review_base_url_refuses_non_loopback_http(tmp_path, monkeypatch, bad_url):
+    """Regression #1502: http:// to a non-loopback host sent the API key
+    and prompt in plaintext on the legacy SDK path; validation now
+    refuses it naming the variable while keeping loopback and
+    host.docker.internal usable over http."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("REVIEW_BASE_URL", bad_url)
+    monkeypatch.setenv("REVIEW_API_KEY", "k")
+    with pytest.raises(ValueError, match=r"REVIEW_BASE_URL must use https"):
+        Settings.from_env()
+
+    monkeypatch.delenv("REVIEW_BASE_URL", raising=False)
+    monkeypatch.delenv("REVIEW_API_KEY", raising=False)
+    monkeypatch.setenv("LOCAL_API_KEY", "local-key")
+    monkeypatch.setenv("REVIEW_MODEL", "auto")
+    monkeypatch.setenv("REVIEW_LOCAL_BASE_URL", bad_url)
+    with pytest.raises(ValueError, match=r"REVIEW_LOCAL_BASE_URL must use https"):
+        Settings.from_env()
+
+
+def test_loopback_http_base_urls_still_resolve(tmp_path, monkeypatch):
+    """Guards for #1502: loopback and the documented Docker gateway stay
+    valid over http, and https stays valid anywhere."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    for good in (
+        "http://localhost:8080/v1",
+        "http://127.0.0.1:8080/v1",
+        "http://[::1]:8080/v1",
+        "http://host.docker.internal:8080/v1",
+        "https://example.invalid/v1",
+    ):
+        monkeypatch.setenv("REVIEW_BASE_URL", good)
+        monkeypatch.setenv("REVIEW_API_KEY", "k")
+        s = Settings.from_env(model="m")
+        assert s.base_url == good
+
+
 def test_python_entrypoint_var_documented_as_process_env_only_1581():
     """Regression #1581: the entrypoint reads PYTHON (used to launch
     both server and worker) but it was missing from both .env.example
@@ -2131,6 +2493,95 @@ def test_python_entrypoint_var_documented_as_process_env_only_1581():
     assert "PYTHON" in env_block
     assert "Process-env only" in env_block
     assert "docker run -e PYTHON" in env_block
+
+
+def test_docker_local_model_docs_include_linux_add_host_1425():
+    """Regression #1425: the docs prescribed host.docker.internal as the
+    Docker local-model host but never mentioned
+    --add-host=host.docker.internal:host-gateway, which Linux Docker
+    Engine needs for that hostname to resolve."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    readme = (root / "README.md").read_text()
+    env_example = (root / ".env.example").read_text()
+    flag = "--add-host=host.docker.internal:host-gateway"
+    block = readme.split("docker run -d --restart unless-stopped", 1)[1].split(
+        "```", 1
+    )[0]
+    assert flag in block
+    # Both the quick-start note and the Docker topology paragraph call it out.
+    assert readme.count(flag) >= 3
+    assert flag in env_example
+
+
+def test_load_dotenv_multiline_quoted_values_1533(tmp_path, monkeypatch):
+    """Regression #1533: multiline quoted .env values must be joined
+    through the closing quote (with escapes decoded for double quotes)
+    instead of silently truncating at the first newline and keeping the
+    stray opening quote."""
+    monkeypatch.chdir(tmp_path)
+    names = [
+        "M1533_CMD",
+        "M1533_JSON",
+        "M1533_ESC",
+        "M1533_SINGLE",
+        "M1533_AFTER",
+    ]
+    for name in names:
+        monkeypatch.delenv(name, raising=False)
+    (tmp_path / ".env").write_text(
+        'M1533_CMD="pytest -q\n'
+        '--maxfail=1"\n'
+        'M1533_JSON="{\n'
+        '  \\"style\\": 0.3\n'
+        '}"\n'
+        'M1533_ESC="line1\\nline2\\tend\n'
+        'end3"\n'
+        "M1533_SINGLE='line1\\nline2'\n"
+        "M1533_AFTER=still-loaded\n"
+    )
+    load_dotenv()
+    assert os.environ["M1533_CMD"] == "pytest -q\n--maxfail=1"
+    assert os.environ["M1533_JSON"] == '{\n  "style": 0.3\n}'
+    assert os.environ["M1533_ESC"] == "line1\nline2\tend\nend3"
+    assert os.environ["M1533_SINGLE"] == "line1\\nline2"
+    assert os.environ["M1533_AFTER"] == "still-loaded"
+
+
+def test_category_thresholds_env_parsing_reaches_settings_432(tmp_path, monkeypatch):
+    """Regression #432: nothing pinned the valid-value path of
+    REVIEW_CATEGORY_THRESHOLDS from env to Settings. Making
+    _parse_category_thresholds return None unconditionally left the whole
+    suite green. Settings.from_env must surface the parsed mapping."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("REVIEW_CATEGORY_THRESHOLDS", raising=False)
+    assert Settings.from_env().category_thresholds is None
+
+    monkeypatch.setenv("REVIEW_CATEGORY_THRESHOLDS", '{"correctness": 0.99}')
+    assert Settings.from_env().category_thresholds == {"correctness": 0.99}
+
+
+def test_load_dotenv_multiline_review_findings_1533(tmp_path, monkeypatch):
+    """Regression #1533 (Pascal review): multiline closing-line
+    indentation is preserved, an unterminated quote skips only its own
+    line, and single-line double-quoted backslashes stay literal."""
+    monkeypatch.chdir(tmp_path)
+    for name in ("M1533B_INDENT", "M1533B_AFTER", "M1533B_LITERAL"):
+        monkeypatch.delenv(name, raising=False)
+    (tmp_path / ".env").write_text(
+        'M1533B_INDENT="first\n'
+        "    indented\n"
+        '    "\n'
+        'M1533B_LITERAL="C:\\new"\n'
+        'M1533B_BROKEN="abc\n'
+        "M1533B_AFTER=value\n"
+    )
+    load_dotenv()
+    assert os.environ["M1533B_INDENT"] == "first\n    indented\n    "
+    assert os.environ["M1533B_LITERAL"] == "C:\\new"
+    assert os.environ["M1533B_AFTER"] == "value"
 
 
 def test_malformed_category_thresholds_json_warns_1532(monkeypatch, caplog):
@@ -2195,6 +2646,29 @@ def test_settings_str_and_bool_fields_are_typed_and_stripped_1472(
     assert kilo.api_key == ""
 
 
+def test_category_thresholds_huge_int_value_named_error_1489(tmp_path, monkeypatch):
+    """Regression #1489: a huge-int threshold must raise the documented
+    category_thresholds message, not a raw 4300-digit ValueError from
+    repr() inside the handler."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    route = Settings.from_env().routes[0]
+    base = dict(
+        base_url=route.base_url,
+        api_key=route.api_key,
+        model=route.model,
+        min_confidence=0.7,
+        allow_nits=False,
+        routes=(route,),
+    )
+    with pytest.raises(ValueError, match="category_thresholds") as excinfo:
+        Settings(**base, category_thresholds={"style": 10**5000})
+    msg = str(excinfo.value)
+    assert "finite number in [0, 1]" in msg
+    assert "Exceeds the limit" not in msg
+    assert len(msg) < 300
+
+
 def test_category_thresholds_exact_duplicate_key_uses_higher_threshold_2514(
     monkeypatch,
 ):
@@ -2236,6 +2710,33 @@ def test_category_thresholds_empty_json_array_warns_non_object_2518(
         assert caplog.records == []
 
 
+def test_load_dotenv_duplicate_keys_last_wins_within_file_578(tmp_path, monkeypatch):
+    """Regression #578: within one .env the LAST definition of a key must
+    win (shell sourcing / python-dotenv semantics), so appending a
+    corrected line at the bottom actually takes effect. Real process
+    environment still wins over the file (#50)."""
+    monkeypatch.chdir(tmp_path)
+    # setenv before delenv so teardown also removes what load_dotenv sets.
+    for name in ("REVIEW_MODEL", "REVIEW_TIMEOUT_S"):
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+    (tmp_path / ".env").write_text(
+        "REVIEW_MODEL=old-model\n"
+        "REVIEW_TIMEOUT_S=10\n"
+        "REVIEW_MODEL=new-model\n"
+        "REVIEW_TIMEOUT_S=99\n",
+        encoding="utf-8",
+    )
+    load_dotenv()
+    assert os.environ["REVIEW_MODEL"] == "new-model"
+    assert os.environ["REVIEW_TIMEOUT_S"] == "99"
+
+    # Real environment keeps precedence over every duplicate in the file.
+    monkeypatch.setenv("REVIEW_MODEL", "from-real-env")
+    load_dotenv()
+    assert os.environ["REVIEW_MODEL"] == "from-real-env"
+
+
 def test_env_positive_int_rejects_over_digit_limit_with_named_error(monkeypatch):
     """Regression #2504: >4300-digit decimal strings must raise the named
     env-var ValueError rather than CPython's raw digit-limit message."""
@@ -2244,3 +2745,65 @@ def test_env_positive_int_rejects_over_digit_limit_with_named_error(monkeypatch)
     monkeypatch.setenv("X_LIMIT", "9" * 4301)
     with pytest.raises(ValueError, match=r"^X_LIMIT must be a positive integer, got "):
         _env_positive_int("X_LIMIT", 5)
+
+
+@pytest.mark.parametrize(
+    ("name", "field"),
+    [
+        ("REVIEW_ALLOW_NITS", "allow_nits"),
+        ("REVIEW_REPO_CONTEXT", "repo_context"),
+        ("REVIEW_VERIFY", "verify"),
+    ],
+)
+def test_bool_env_switches_strip_and_reject_unrecognised_288(
+    tmp_path, monkeypatch, name, field
+):
+    """Regression #288: padded boolean env values (' true') silently
+    disabled features because the raw value was compared without stripping,
+    and unrecognised spellings were silently False. Accept the common
+    true/false spellings stripped/case-insensitively and fail loudly on
+    anything else."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    for raw in (" true ", "TRUE", "1", "yes", "on"):
+        monkeypatch.setenv(name, raw)
+        assert getattr(Settings.from_env(), field) is True, raw
+    for raw in (" false ", "FALSE", "0", "no", "off", ""):
+        monkeypatch.setenv(name, raw)
+        assert getattr(Settings.from_env(), field) is False, raw
+    monkeypatch.setenv(name, "tru")
+    with pytest.raises(ValueError, match=name):
+        Settings.from_env()
+
+
+def test_review_category_thresholds_env_reaches_settings_and_gate_432(monkeypatch):
+    """Regression #432: pin REVIEW_CATEGORY_THRESHOLDS parsing through
+    Settings.from_env into the gate so a raised per-category bar applies."""
+    from engine.gate import passes_gate
+    from engine.schema import Comment
+
+    monkeypatch.setenv("REVIEW_CATEGORY_THRESHOLDS", '{"correctness": 0.99}')
+    settings = Settings.from_env()
+    assert settings.category_thresholds == {"correctness": 0.99}
+
+    comment = Comment(
+        path="a.py",
+        line=1,
+        severity="major",
+        category="correctness",
+        title="t",
+        body="b",
+        confidence=0.8,
+    )
+    assert (
+        passes_gate(
+            comment,
+            min_confidence=0.1,
+            allow_nits=True,
+            category_thresholds=settings.category_thresholds,
+        )
+        is False
+    )
+    # Without the env var no category bar is configured.
+    monkeypatch.delenv("REVIEW_CATEGORY_THRESHOLDS", raising=False)
+    assert Settings.from_env().category_thresholds is None

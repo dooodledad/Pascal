@@ -271,6 +271,38 @@ def test_parse_rule_file_reads_block_list_paths():
     assert rule.severity == "blocker"
 
 
+def test_parse_rule_file_strips_comments_and_supports_multiline_flow_lists_230():
+    """Regression #230: trailing YAML comments broke inline lists and
+    severity scalars, and a flow list spanning lines emitted "[" as a
+    path glob (silently unscoping the rule)."""
+    rule = parse_rule_file(
+        "r.md",
+        "---\npaths: [a.py] # only a\nseverity: major # urgent\n---\nBody.\n",
+    )
+    assert rule.paths == ("a.py",)
+    assert rule.severity == "major"
+
+    multiline = parse_rule_file(
+        "r.md",
+        '---\npaths: [ # start\n  a.py,\n  "b # c.py",\n  d#e.py\n] # end\n'
+        "severity: minor # note\n---\nBody.\n",
+    )
+    assert multiline.paths == ("a.py", "b # c.py", "d#e.py")
+    assert multiline.severity == "minor"
+
+    # Unterminated flow list is rejected, not turned into a "[" glob.
+    unterminated = parse_rule_file(
+        "r.md", "---\npaths: [\n  a.py,\n  b.py\n---\nBody.\n"
+    )
+    assert unterminated.paths == ()
+
+    # Block-list items also drop trailing comments.
+    block = parse_rule_file(
+        "r.md", "---\npaths:\n  - a.py # comment\n  - b.py\n---\nBody.\n"
+    )
+    assert block.paths == ("a.py", "b.py")
+
+
 def test_parse_rule_file_drops_invalid_severity_and_unterminated_frontmatter():
     bad = parse_rule_file("r.md", "---\nseverity: CRITICAL\n---\nBody.\n")
     assert bad.severity is None
@@ -408,9 +440,11 @@ class FakeRulesGitHub:
         self.listing = listing or []
         self.fail_paths = set(fail_paths)
         self.refs = []
+        self.paths = []
 
     def get_file_contents(self, repo, path, ref, installation_id):
         self.refs.append(ref)
+        self.paths.append(path)
         if path in self.fail_paths:
             raise RuntimeError("boom")
         return self.files.get(path)
@@ -419,6 +453,22 @@ class FakeRulesGitHub:
         self.refs.append(ref)
         assert path == ".pascal/rules"
         return self.listing
+
+
+def test_duplicate_paths_frontmatter_key_last_wins_consistently_508():
+    """Regression #508: a repeated paths: key merged in block form but
+    overwrote in inline form. Both syntaxes must agree: the last key
+    replaces the earlier scope."""
+    from engine.rules import parse_rule_file
+
+    cases = [
+        ("---\npaths:\n  - a.py\npaths:\n  - b.py\n---\nbody", ("b.py",)),
+        ("---\npaths: [a.py]\npaths:\n  - b.py\n---\nbody", ("b.py",)),
+        ("---\npaths: [a.py]\npaths: [b.py]\n---\nbody", ("b.py",)),
+        ("---\npaths:\n  - a.py\npaths: [b.py]\n---\nbody", ("b.py",)),
+    ]
+    for text, expected in cases:
+        assert parse_rule_file("r.md", text).paths == expected, text
 
 
 def test_fetch_repo_rules_reads_config_rules_and_auto_detected_files():
@@ -520,6 +570,34 @@ def test_fetch_repo_rules_marks_truncated_rule_text():
         Rule(source="s", text="t", truncated="yes")
 
 
+def test_rules_for_untouched_folders_do_not_use_up_the_rule_budget():
+    """Regression #1228: a long rule scoped to a folder the PR does not
+    touch must not consume the shared rule budget before matching rules
+    are considered."""
+    repo_files = {
+        ".pascal/rules/a-frontend.md": "---\npaths: [frontend/**]\n---\n"
+        + "Use design tokens. " * 500,
+        ".pascal/rules/b-backend.md": "---\npaths: [backend/**]\n"
+        "severity: blocker\n---\nEvery SQL query must use parameters.",
+    }
+
+    class Repo:
+        def get_file_contents(self, repo, path, ref, installation_id):
+            return repo_files.get(path)
+
+        def list_directory(self, repo, path, ref, installation_id):
+            return ["a-frontend.md", "b-backend.md"]
+
+    _, rules, _ = fetch_repo_rules(
+        Repo(), "owner/repo", "a" * 40, 1, files=[{"filename": "backend/db.py"}]
+    )
+    assert [r.text for r in rules] == ["Every SQL query must use parameters."]
+    # Without files the path-scoped rules are still fetched (unchanged
+    # behavior: the first long rule consumes the shared budget).
+    _, all_rules, _ = fetch_repo_rules(Repo(), "owner/repo", "a" * 40, 1)
+    assert all_rules[0].source.endswith("a-frontend.md")
+
+
 def test_parse_rule_file_capitalized_keys_scope_identically():
     """Regression #579: frontmatter keys dispatched by exact lowercase
     match, so Paths:/Severity: were ignored as unknown keys and the
@@ -545,6 +623,53 @@ def test_parse_repo_config_caps_skip_paths_at_limit():
     assert len(config.skip_paths) == 100
     assert config.skip_paths[0] == "p0/**"
     assert config.skip_paths[-1] == "p99/**"
+
+
+def test_parse_rule_file_frontmatter_delimiter_trailing_comment_447():
+    """Regression #447: YAML document markers with a trailing comment must
+    still delimit frontmatter so path scoping holds and frontmatter never
+    leaks into the rule body."""
+    opened = parse_rule_file(
+        "r.md",
+        '--- # rules\npaths: ["src/**"]\nseverity: major\n---\nBody.\n',
+    )
+    assert opened.paths == ("src/**",)
+    assert opened.severity == "major"
+    assert opened.text == "Body."
+    # The delimiter is recognized as a marker: the scoped rule applies to
+    # src/ files and not to unrelated paths (no test-only wrapper API).
+    assert [
+        r.source for r in rules_for_files([opened], [{"filename": "src/a.py"}])
+    ] == ["r.md"]
+    assert rules_for_files([opened], [{"filename": "other.py"}]) == []
+
+    closed = parse_rule_file(
+        "r.md",
+        '---\npaths: ["src/**"]\nseverity: major\n--- # end\nBody.\n',
+    )
+    assert closed.paths == ("src/**",)
+    assert closed.severity == "major"
+    assert closed.text == "Body."
+    assert rules_for_files([closed], [{"filename": "other.py"}]) == []
+
+    # A non-delimiter line starting with dashes is not a marker.
+    plain = parse_rule_file("r.md", "----\nBody.\n")
+    assert plain.paths == ()
+    assert plain.text == "----\nBody."
+
+
+def test_parse_repo_config_strips_leading_bom_299():
+    """Regression #299: tomllib rejects a leading U+FEFF, so a BOM-saved
+    review.toml was discarded entirely (min_confidence/max_comments/
+    skip_paths silently not applied). Strip the BOM before parsing."""
+    bom = "\ufeff"
+    cfg = parse_repo_config(bom + "min_confidence = 0.9\nmax_comments = 4\n")
+    assert cfg.min_confidence == 0.9
+    assert cfg.max_comments == 4
+    cfg2 = parse_repo_config(bom + 'skip_paths = ["docs/**"]\n')
+    assert cfg2.skip_paths == ("docs/**",)
+    # Without a BOM behavior is unchanged.
+    assert parse_repo_config("min_confidence = 0.9\n").min_confidence == 0.9
 
 
 def test_parse_repo_config_caps_labels_at_limit():
@@ -1086,3 +1211,55 @@ def test_parse_rule_file_inline_paths_respect_quotes_with_commas_367():
     # Unterminated quote does not crash or drop the tail.
     rule = parse_rule_file("r.md", '---\npaths: ["a,b.py]\n---\nbody')
     assert rule.paths == ("a,b.py",)
+
+
+def test_fetch_repo_rules_stops_fetching_after_budget_exhausted_295():
+    """Regression #295: add(source, fetch(path)) evaluated fetch() before
+    add checked the budget, so once the 8000-char rule budget was spent
+    every remaining rule/auto file was still downloaded and discarded.
+    The budget must be checked before fetching (like contracts)."""
+    from engine.rules import AUTO_RULE_FILES, RULES_DIR
+
+    big = "x" * (MAX_RULES_TOTAL_CHARS + 5000)
+    github = FakeRulesGitHub(
+        files={
+            f"{RULES_DIR}/a.md": big,
+            f"{RULES_DIR}/b.md": "second rule",
+            f"{RULES_DIR}/c.md": "third rule",
+            "AGENTS.md": "agent rule",
+            "CLAUDE.md": "claude rule",
+            ".cursorrules": "cursor rule",
+        },
+        listing=["a.md", "b.md", "c.md"],
+    )
+    _config, rules, _contracts = fetch_repo_rules(
+        github, "owner/repo", BASE_SHA, 3, config=RepoConfig()
+    )
+    assert [r.source for r in rules] == [f"{RULES_DIR}/a.md"]
+    assert github.paths == [f"{RULES_DIR}/a.md"]
+    assert not any(auto in github.paths for auto in AUTO_RULE_FILES)
+
+
+def test_bracket_heavy_rule_glob_parses_in_linear_time_1364():
+    """Regression #1364: a bracket-heavy paths glob stalled
+    parse_rule_file super-quadratically (the suffix scan called
+    _class_start for every trailing "]"). A 1000-char glob now parses
+    in well under the old >8s."""
+    import time
+
+    from engine.rules import _glob_literal_runs, parse_rule_file
+
+    for depth in (100, 250, 500):
+        glob = "[" * depth + "]" * depth
+        # Semantics preserved: the leading `[` opens a complete class
+        # (scanning to the first `]`), so the prefix stops there, while
+        # the last `]]` are literals (no `[` can close at the very end).
+        prefix, suffix = _glob_literal_runs(glob)
+        assert prefix == ""  # starts with a class
+        assert suffix == "]" * (depth - 2)
+    started = time.perf_counter()
+    rule_text = "---\npaths: [" + "[" * 1000 + "]" * 1000 + "]\n---\nbody\n"
+    rule = parse_rule_file("s", rule_text)
+    elapsed = time.perf_counter() - started
+    assert rule.paths
+    assert elapsed < 1.0

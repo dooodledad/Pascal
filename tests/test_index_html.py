@@ -246,6 +246,68 @@ def test_quick_start_copy_fallback_textarea_is_readonly_and_cleaned_up() -> None
     assert data["afterLabel"] == "Copied"
 
 
+def test_copy_handler_ignores_stale_completion_after_newer_click_1451() -> None:
+    """Regression #1451: click #1's late rejection overwrote click #2's
+    "Copied" label and forcibly re-selected. A sequence guard must make
+    stale then/catch completions inert."""
+    script = _script()
+    probe = """
+const listeners = {};
+const button = { textContent: 'Copy', addEventListener: (ev, fn) => { listeners[ev] = fn; } };
+const code = { innerText: 'cmd-text' };
+global.document = {
+  querySelector: () => button,
+  getElementById: (id) => (id === 'cmd' ? code : null),
+  createElement: (tag) => ({ tagName: tag, value: '', style: {}, select: function() {}, focus: function() {} }),
+  createRange: () => ({ selectNodeContents: function(n) { this.node = n; } }),
+  body: { appendChild: function() {}, removeChild: function() {} } };
+let reject1 = null, resolve2 = null, n = 0, selected = false;
+Object.defineProperty(globalThis, 'navigator', { value: { clipboard: { writeText: (t) => {
+  n += 1;
+  if (n === 1) return new Promise((res, rej) => { reject1 = rej; });
+  return new Promise((res) => { resolve2 = res; });
+} } }, configurable: true });
+global.window = { getSelection: () => { selected = true; return { removeAllRanges: function() {}, addRange: function() {} }; } };
+__SCRIPT__
+listeners['click']({ currentTarget: button });
+listeners['click']({ currentTarget: button });
+setTimeout(() => {
+  resolve2();
+  setTimeout(() => {
+    reject1(new Error('late failure from click 1'));
+    setTimeout(() => {
+      console.log(JSON.stringify({ text: button.textContent, selected }));
+      process.exit(0);
+    }, 20);
+  }, 10);
+}, 10);
+"""
+    out = _run_node(probe.replace("__SCRIPT__", script))
+    data = json.loads(out)
+    assert data["text"] == "Copied"
+    assert data["selected"] is False
+
+
+def test_landing_page_fonts_non_blocking_and_hero_decodes_async_1320():
+    """Regression #1320: the Google Fonts stylesheet was a plain
+    render-blocking stylesheet (first paint waited on a third-party
+    round-trip) and the hero image (the LCP element) lacked an explicit
+    decoding hint. The CSS must load via preload + onload swap with a
+    noscript fallback, and the hero img must decode synchronously
+    (decoding="sync") so it is painted in the frame it arrives."""
+    html = PAGE.read_text(encoding="utf-8")
+    font = "https://fonts.googleapis.com/css2?family=JetBrains+Mono"
+    assert (
+        f'<link rel="preload" as="style" href="{font}' in html
+        and "onload=\"this.onload=null;this.rel='stylesheet'\"" in html
+    )
+    assert f'<noscript><link href="{font}' in html
+    assert f'<link href="{font}' not in html.split("<noscript>")[0]
+    img = re.search(r'<img src="assets/pascal-hero\.png"[^>]*>', html)
+    assert img is not None
+    assert 'decoding="sync"' in img.group(0)
+
+
 def test_quick_start_copy_range_selection_shows_ctrl_c_hint():
     """Primary fallback path: Range selection succeeds, so the hint
     must appear (and the textarea legacy path must not run)."""
@@ -253,6 +315,71 @@ def test_quick_start_copy_range_selection_shows_ctrl_c_hint():
     assert data["text"] == "Press Ctrl+C/Cmd+C"
     assert data["rangeOnCode"] is True
     assert data["appended"] is False  # primary path; no textarea created
+
+
+def test_in_page_nav_section_targets_are_focusable_1669() -> None:
+    """Regression #1669: in-page nav links target plain <section>s with
+    no tabindex, so WebKit leaves sequential focus on the nav link after
+    activation. Each destination must be focusable and suppress the
+    whole-section focus ring."""
+    html = PAGE.read_text(encoding="utf-8")
+    for sid in ("why", "how", "start"):
+        assert f'<section id="{sid}" tabindex="-1">' in html, sid
+    assert "section:focus{outline:none}" in html
+
+
+def test_landing_page_a11y_skip_link_live_region_and_focusable_pre_681():
+    """Regression #681: three WCAG gaps — no skip link past the nav
+    (2.4.1), copy feedback never announced (4.1.3), and scrollable
+    diff/terminal <pre> regions not keyboard-focusable (2.1.1)."""
+    html = PAGE.read_text(encoding="utf-8")
+    # Skip link targets <main id="main"> and is the FIRST focusable element.
+    # tabindex="-1" makes the target programmatically focusable so activating
+    # the link actually moves keyboard focus past the header (#681 review).
+    assert '<main id="main" tabindex="-1">' in html
+    assert re.search(r'<a class="skip" href="#main">', html)
+    body = html.split("<body>", 1)[1]
+    # First focusable element in the document (before header/nav/links).
+    assert body.lstrip().startswith('<a class="skip" href="#main">')
+    assert ".skip:focus{" in html
+    # Live region for copy status, wired to the button and updated by reset().
+    status = re.search(
+        r'<span id="copy-status"[^>]*aria-live="polite"[^>]*></span>', html
+    )
+    assert status is not None
+    # Both scrollable pre regions are keyboard-focusable.
+    assert re.search(r'<pre class="diff" tabindex="0">', html)
+    assert re.search(r"<pre tabindex=\"0\"><code id=\"cmd\">", html)
+
+
+def test_copy_status_live_region_announces_result_681():
+    """#681: reset() must write the copy label into the aria-live status
+    span so assistive tech hears Copied / Press Ctrl+C."""
+    script = _script()
+    probe = """
+const listeners = {};
+const code = { innerText: 'cmd-text' };
+const status = { textContent: '' };
+const button = { textContent: 'Copy', addEventListener: (ev, fn) => { listeners[ev] = fn; } };
+global.document = {
+  querySelector: () => button,
+  getElementById: (id) => (id === 'cmd' ? code : (id === 'copy-status' ? status : null)),
+  createRange: () => ({ selectNodeContents: function(n) { this.node = n; } }),
+  body: { appendChild: function() {}, removeChild: function() {} },
+};
+Object.defineProperty(globalThis, 'navigator', { value: { clipboard: { writeText: (t) => Promise.resolve() } }, configurable: true });
+global.window = { getSelection: () => ({ removeAllRanges: function() {}, addRange: function() {} }) };
+__SCRIPT__
+listeners['click']({ currentTarget: button });
+setTimeout(() => {
+  console.log(JSON.stringify({ text: button.textContent, status: status.textContent }));
+  process.exit(0);
+}, 10);
+"""
+    out = _run_node(probe.replace("__SCRIPT__", script))
+    data = json.loads(out)
+    assert data["text"] == "Copied"
+    assert data["status"] == "Copied"
 
 
 def test_mobile_nav_links_stay_visible_at_small_widths() -> None:
@@ -279,6 +406,27 @@ def test_mobile_nav_links_stay_visible_at_small_widths() -> None:
         assert anchor in html
     for target in ('id="why"', 'id="how"', 'id="start"', 'id="top"'):
         assert target in html
+
+
+def test_quick_start_sets_webhook_secret_before_starting_server_328() -> None:
+    """Regression #328: the landing-page quick-start copied .env.example
+    to .env and immediately ran delivery.server, which exits 1 with
+    'GITHUB_WEBHOOK_SECRET is required' because .env.example ships the
+    secret empty. The block must include a fill-in step between the copy
+    and the server start."""
+    html = PAGE.read_text(encoding="utf-8")
+    match = re.search(r'<code id="cmd">(.*?)</code>', html, re.S)
+    assert match is not None
+    code = match.group(1)
+    lines = [line.strip() for line in code.splitlines() if line.strip()]
+    copy_at = lines.index("cp .env.example .env")
+    start_at = lines.index("python -m delivery.server")
+    between = lines[copy_at + 1 : start_at]
+    assert between, "no step between copying .env.example and starting the server"
+    assert any("GITHUB_WEBHOOK_SECRET" in line for line in between), between
+    assert any(
+        word in " ".join(between).lower() for word in ("edit", "set", "fill", "replace")
+    ), between
 
 
 def test_copy_fallback_failure_shows_failure_label() -> None:
@@ -395,3 +543,69 @@ def test_hero_ships_responsive_webp_variants_with_png_fallback():
         'property="og:image" content="https://pascal.alexyy.com/assets/pascal-hero.png"'
         in html
     )
+
+
+def _relative_luminance(hex_color: str) -> float:
+    value = hex_color.lstrip("#")
+    channels = [int(value[i : i + 2], 16) / 255 for i in (0, 2, 4)]
+
+    def linear(c: float) -> float:
+        return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+
+    r, g, b = (linear(c) for c in channels)
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def _contrast_ratio(a: str, b: str) -> float:
+    la, lb = _relative_luminance(a), _relative_luminance(b)
+    hi, lo = max(la, lb), min(la, lb)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def test_light_mode_step_counter_contrast_meets_wcag_aa_575():
+    """Regression #575: the light-scheme --accent2 (#059669) used for the
+    "How a review happens" step counters on the light --bg (#f4f8fa) was
+    3.53:1 — below the 4.5:1 AA floor for 13px text. The light token must
+    clear 4.5:1; the dark-scheme pairing is unchanged."""
+    html = PAGE.read_text(encoding="utf-8")
+    light = re.search(r"--accent2:(#[0-9a-fA-F]{6});", html)
+    assert light is not None
+    assert _contrast_ratio(light.group(1), "#f4f8fa") >= 4.5
+    # The step counters still use the token (the fix is the token, not
+    # dropping the colour).
+    assert (
+        ".flow li::before{content:counter(s);display:block;font:500 13px var(--mono);color:var(--accent2)"
+        in html
+    )
+
+
+def test_social_share_meta_declares_image_details_and_twitter_fields():
+    """Regression #1670: og:image carried no alt/dimensions/type and only
+    twitter:card existed, so shared links had no alt text and crawlers got
+    no declared image size."""
+    html = PAGE.read_text(encoding="utf-8")
+    head = html.split("</head>", 1)[0]
+    for prop in (
+        'property="og:image:type" content="image/png"',
+        'property="og:image:width" content="1200"',
+        'property="og:image:height" content="600"',
+        'property="og:image:alt" content="Pascal, the project’s hero image featuring a dog"',
+        'name="twitter:card" content="summary_large_image"',
+        'name="twitter:title" content="Pascal – Precision-first AI code review"',
+        'name="twitter:image" content="https://pascal.alexyy.com/assets/pascal-hero.png"',
+        'name="twitter:image:alt" content="Pascal, the project’s hero image featuring a dog"',
+    ):
+        assert prop in head, prop
+    # Descriptions must carry real text, and the image alts must match
+    # the on-page hero alt rather than merely declaring the tag.
+    for name in ("og:description", "twitter:description"):
+        meta = (
+            re.search(rf'<meta property="{name}" content="([^"]*)"', head)
+            if name.startswith("og:")
+            else re.search(rf'<meta name="{name}" content="([^"]*)"', head)
+        )
+        assert meta and meta.group(1).strip(), name
+    hero = re.search(r'<img [^>]*src="assets/pascal-hero\.png"[^>]*alt="([^"]*)"', html)
+    assert hero, "hero image alt missing"
+    assert f'property="og:image:alt" content="{hero.group(1)}"' in head
+    assert f'name="twitter:image:alt" content="{hero.group(1)}"' in head

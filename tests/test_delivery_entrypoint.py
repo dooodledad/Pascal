@@ -42,12 +42,24 @@ def _free_port() -> int:
     return port
 
 
+def _rsa_pem() -> bytes:
+    """A real key: GitHubApp parses it at construction (#307)."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    return rsa.generate_private_key(public_exponent=65537, key_size=2048).private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+
+
 @pytest.fixture()
 def _boot_env(tmp_path):
     """Scratch ledger + test webhook secret + a real (nonempty) GitHub App
     private key so the worker can start and loop on an empty queue."""
     key_file = tmp_path / "app.pem"
-    key_file.write_text("not-a-real-key-but-nonempty\n")
+    key_file.write_bytes(_rsa_pem())
     port = _free_port()
     env = dict(os.environ)
     env.update(
@@ -222,6 +234,51 @@ def _child_with(parent: int, needle: str) -> int | None:
         if needle in out:
             return pid
     return None
+
+
+def test_entrypoint_reads_webhook_host_from_dotenv_526(_boot_env, tmp_path):
+    """Regression #526: a GITHUB_WEBHOOK_HOST set only in .env must not be
+    overridden by the entrypoint's container default (0.0.0.0). The
+    effective host is exported to the server child and drives the
+    readiness probe's address derivation (::1 probes [::1])."""
+    env, port = _boot_env
+    env.pop("GITHUB_WEBHOOK_HOST", None)
+    env["GITHUB_WEBHOOK_PORT"] = str(port)
+    env["HEALTH_WAIT_TRIES"] = "1"
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    probe_log = tmp_path / "probes.log"
+    fake_curl = bindir / "curl"
+    fake_curl.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{probe_log}"\nexit 0\n')
+    fake_curl.chmod(0o755)
+    env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
+    (tmp_path / ".env").write_text("GITHUB_WEBHOOK_HOST=::1\n")
+    # #319: the script runs from its own repo root, so install a copy under
+    # tmp_path to make that directory (and its .env) the root.
+    copy = tmp_path / "delivery" / "entrypoint.sh"
+    copy.parent.mkdir()
+    copy.write_text(ENTRYPOINT.read_text())
+    proc = subprocess.Popen(
+        ["sh", str(copy)],
+        cwd=tmp_path,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert _wait_until(
+            lambda: (
+                probe_log.exists() and f"[::1]:{port}/healthz" in probe_log.read_text()
+            )
+        ), (
+            "entrypoint probed the container default 127.0.0.1 instead of the "
+            f".env host: {probe_log.read_text() if probe_log.exists() else ''}"
+        )
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
 
 
 def test_entrypoint_exits_when_server_dies_mid_run(_boot_env):
@@ -481,6 +538,119 @@ def test_entrypoint_health_wait_bypasses_proxy(tmp_path):
                 proc.wait()
 
 
+def test_entrypoint_health_wait_curl_has_timeouts(tmp_path):
+    """Regression #201: the readiness curl had no connect/max timeout, so
+    a server that accepts connections but never answers blocked curl
+    forever and the HEALTH_WAIT_TRIES cap never fired."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    args_log = tmp_path / "curl-args.txt"
+    fake_curl = bin_dir / "curl"
+    fake_curl.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" > {args_log}\nexit 0\n')
+    fake_curl.chmod(0o755)
+    fake_python = tmp_path / "python"
+    fake_python.write_text("#!/bin/sh\nexit 0\n")
+    fake_python.chmod(0o755)
+    env = dict(os.environ)
+    env.update(
+        {
+            "PATH": str(bin_dir) + os.pathsep + env.get("PATH", ""),
+            "PYTHON": str(fake_python),
+            "GITHUB_WEBHOOK_PORT": str(_free_port()),
+            "HEALTH_WAIT_TRIES": "2",
+        }
+    )
+    proc = subprocess.run(
+        ["sh", str(ENTRYPOINT)],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert proc.returncode == 0, proc.stderr
+    args = args_log.read_text()
+    assert "--connect-timeout 2" in args
+    assert "--max-time 3" in args
+    assert "--noproxy *" in args
+
+
+def test_entrypoint_shutdown_waits_for_children_termed_grace_before_exit_318(tmp_path):
+    """Regression #318: _shutdown sent TERM then exited 0 immediately.
+    As PID 1 that SIGKILLs the namespace before children can flush WAL
+    or finish cleanup. The trap must TERM both, wait a bounded grace
+    (shared), escalate to KILL for survivors, then exit 0."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    fake_curl = bindir / "curl"
+    fake_curl.write_text("#!/bin/sh\nexit 0\n")
+    fake_curl.chmod(0o755)
+    server_marker = tmp_path / "server-cleaned"
+    worker_pidfile = tmp_path / "worker.pid"
+    fake_python = bindir / "python"
+    fake_python.write_text(
+        "#!/bin/sh\n"
+        'case "$2" in\n'
+        "  delivery.server)\n"
+        f"    trap 'sleep 1; echo done > \"{server_marker}\"; exit 0' TERM\n"
+        "    while :; do sleep 0.1; done ;;\n"
+        "  delivery.worker)\n"
+        f'    echo $$ > "{worker_pidfile}"\n'
+        "    trap '' TERM\n"
+        "    while :; do sleep 1; done ;;\n"
+        "esac\n"
+    )
+    fake_python.chmod(0o755)
+    env = dict(os.environ)
+    env["PYTHON"] = str(fake_python)
+    env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
+    env["GITHUB_WEBHOOK_PORT"] = str(_free_port())
+    env["TERM_GRACE_S"] = "2"
+
+    proc = subprocess.Popen(
+        ["sh", str(ENTRYPOINT)],
+        cwd=REPO_ROOT,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        assert _wait_until(
+            lambda: (
+                worker_pidfile.exists() and worker_pidfile.read_text().strip().isdigit()
+            ),
+            timeout_s=10,
+        ), "worker did not start"
+        worker_pid = int(worker_pidfile.read_text().strip())
+        started = time.time()
+        proc.send_signal(signal.SIGTERM)
+        try:
+            rc = proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            raise AssertionError("entrypoint hung waiting for children") from None
+        elapsed = time.time() - started
+        assert rc == 0, f"entrypoint exited {rc}, want 0"
+        # The graceful server must have finished its TERM cleanup BEFORE
+        # the entrypoint returned (PID 1 exit would SIGKILL it).
+        assert server_marker.exists(), (
+            "entrypoint exited before its TERM'd child finished cleanup"
+        )
+        assert elapsed >= 0.8, f"shutdown returned too early: {elapsed:.2f}s"
+        assert elapsed < 6, f"shutdown ignored bounded grace: {elapsed:.2f}s"
+        # TERM-ignoring worker still got KILL escalation and was reaped.
+        assert _wait_until(lambda: not _pid_alive(worker_pid), timeout_s=3), (
+            "TERM-ignoring child survived entrypoint shutdown"
+        )
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        proc.wait(timeout=5)
+
+
 def test_entrypoint_health_timeout_reaps_term_ignoring_server(tmp_path):
     """Regression #1000: the health-wait timeout path TERM-killed the
     server and exited immediately — no wait, no grace/KILL escalation —
@@ -550,6 +720,52 @@ def test_entrypoint_health_timeout_reaps_term_ignoring_server(tmp_path):
         except (ProcessLookupError, PermissionError):
             pass
         proc.wait(timeout=5)
+
+
+def test_entrypoint_runs_from_any_cwd_and_dockerfile_is_absolute_319(tmp_path):
+    """Regression #319: the entrypoint shell script assumed cwd == repo
+    root (`python -m delivery.*`), and the Dockerfile used a relative
+    ENTRYPOINT path. The script must cd to the repo root derived from
+    its own location, and the Dockerfile must invoke the absolute path."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    fake_curl = bindir / "curl"
+    fake_curl.write_text("#!/bin/sh\nexit 0\n")
+    fake_curl.chmod(0o755)
+    pwd_log = tmp_path / "pwd.log"
+    fake_python = bindir / "python"
+    fake_python.write_text(
+        "#!/bin/sh\n"
+        f'pwd >> "{pwd_log}"\n'
+        'case "$2" in\n'
+        "  delivery.server) sleep 0.2; exit 42 ;;\n"
+        "  delivery.worker) exit 0 ;;\n"
+        "esac\n"
+    )
+    fake_python.chmod(0o755)
+    env = dict(os.environ)
+    env["PYTHON"] = str(fake_python)
+    env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
+    env["GITHUB_WEBHOOK_PORT"] = str(_free_port())
+    env["TERM_GRACE_S"] = "1"
+
+    proc = subprocess.run(
+        ["sh", str(ENTRYPOINT)],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 42, proc.stderr
+    logged = pwd_log.read_text().splitlines()
+    assert logged, "entrypoint never spawned its children"
+    assert all(
+        os.path.realpath(line) == os.path.realpath(REPO_ROOT) for line in logged
+    ), logged
+
+    dockerfile = (REPO_ROOT / "Dockerfile").read_text()
+    assert 'ENTRYPOINT ["sh", "/app/delivery/entrypoint.sh"]' in dockerfile
 
 
 def test_entrypoint_midrun_child_sigterm_is_failure_not_graceful(tmp_path):
@@ -707,7 +923,8 @@ def test_entrypoint_huge_term_grace_falls_back_to_default(tmp_path, grace):
     sleep_log = tmp_path / "reap-sleeps.log"
     source = ENTRYPOINT.read_text()
     loop = "        sleep 1\n        _i=$((_i + 1))"
-    assert source.count(loop) == 1, "expected the _reap grace loop exactly once"
+    # The _reap loop and the signal handler's shared grace loop (#318).
+    assert source.count(loop) == 2, "expected the two grace loops"
     source = source.replace(
         loop, f"        echo 1 >> {shlex.quote(str(sleep_log))}\n        _i=$((_i + 1))"
     )
@@ -912,8 +1129,13 @@ def test_entrypoint_reads_webhook_port_from_dotenv_415(_boot_env, tmp_path):
     fake_curl.chmod(0o755)
     env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
     (tmp_path / ".env").write_text(f"GITHUB_WEBHOOK_PORT={port}\n")
+    # #319: the script runs from its own repo root, so install a copy under
+    # tmp_path to make that directory (and its .env) the root.
+    copy = tmp_path / "delivery" / "entrypoint.sh"
+    copy.parent.mkdir()
+    copy.write_text(ENTRYPOINT.read_text())
     proc = subprocess.Popen(
-        ["sh", str(ENTRYPOINT)],
+        ["sh", str(copy)],
         cwd=tmp_path,
         env=env,
         stdout=subprocess.PIPE,

@@ -112,7 +112,7 @@ def test_dockerfile_runs_nonroot_with_deps_split():
     lines = [line.strip() for line in dockerfile.splitlines()]
     assert "USER pascal" in lines
     assert lines.index("USER pascal") < lines.index(
-        'ENTRYPOINT ["sh", "delivery/entrypoint.sh"]'
+        'ENTRYPOINT ["sh", "/app/delivery/entrypoint.sh"]'
     )
     assert "pytest" not in (REPO_ROOT / "requirements.txt").read_text()
     assert "pytest" in (REPO_ROOT / "requirements-dev.txt").read_text()
@@ -150,18 +150,19 @@ def test_dockerfile_runs_nonroot_with_deps_split():
     for line in req_lines:
         parts = _specifier_parts(line)
         assert parts, f"unparseable runtime requirement: {line}"
+        # An exact pin (#203) bounds the major as tightly as `<N` does.
         assert any(
-            part.startswith("<") and not part.startswith("<=") for part in parts[1:]
+            part.startswith("==")
+            or (part.startswith("<") and not part.startswith("<="))
+            for part in parts[1:]
         ), f"runtime dependency lacks an upper bound: {line}"
     openai_specs = [
         _specifier_parts(line) for line in req_lines if line.startswith("openai")
     ]
     assert len(openai_specs) == 1
     assert openai_specs[0][0] == "openai"
-    assert (
-        any(part.startswith(">=") for part in openai_specs[0][1:])
-        and "<4" in openai_specs[0][1:]
-    )
+    # openai stays on major 3, the SDK generation the image is built for.
+    assert any(part.startswith("==3.") for part in openai_specs[0][1:])
 
 
 def test_dockerfile_app_root_dir_is_pascal_writable_419():
@@ -178,6 +179,27 @@ def test_dockerfile_app_root_dir_is_pascal_writable_419():
     assert dockerfile.index("chown pascal:pascal /app") < dockerfile.index(
         "USER pascal"
     )
+
+
+def test_runtime_requirements_are_exact_pinned_203():
+    """Regression #203: runtime deps were range-pinned (>=/,<), so a
+    Docker rebuild could resolve a brand-new upstream release with no
+    repo change while SECURITY.md claims pinned versions."""
+    raw = (REPO_ROOT / "requirements.txt").read_text()
+    lines = [
+        line.split("#", 1)[0].strip()
+        for line in raw.splitlines()
+        if line.split("#", 1)[0].strip()
+    ]
+    assert lines
+    for line in lines:
+        assert line.count("==") == 1, f"runtime dep not exact-pinned: {line!r}"
+        name, version = line.split("==", 1)
+        assert name and name.strip() == name
+        assert version and not any(
+            operator in name + version
+            for operator in ("<", ">", "~", "!", "*", ",", " ")
+        ), f"runtime dep not exact-pinned: {line!r}"
 
 
 def _dockerignore_ignored(path: str, patterns: list[str]) -> bool:
@@ -282,8 +304,8 @@ def test_both_loopback_curls_bypass_proxy():
     assert "effective_webhook_port" in dockerfile
     entrypoint = (REPO_ROOT / "delivery/entrypoint.sh").read_text()
     assert (
-        'curl -fsS --noproxy "*" "http://${_PROBE_HOST}:${GITHUB_WEBHOOK_PORT:-8765}/healthz"'
-        in entrypoint
+        'curl -fsS --noproxy "*" --connect-timeout 2 --max-time 3 '
+        '"http://${_PROBE_HOST}:${GITHUB_WEBHOOK_PORT:-8765}/healthz"' in entrypoint
     )
 
 

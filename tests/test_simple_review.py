@@ -217,6 +217,29 @@ def test_load_pr_still_accepts_an_object_record(tmp_path):
     assert simple_review._load_pr(pr_file) == {"title": "t", "files": []}
 
 
+def test_serialize_comments_handles_lone_surrogates_1367():
+    """Regression #1367: ensure_ascii=False emitted raw lone surrogates
+    that crashed print() with UnicodeEncodeError after the billed review.
+    Escaped JSON must encode to UTF-8 and round-trip."""
+    from engine.schema import Comment
+
+    comment = Comment(
+        path="a.py",
+        line=1,
+        severity="major",
+        category="correctness",
+        title="\ud800x",
+        body="b\udfff",
+        confidence=0.5,
+    )
+    output = simple_review._serialize_comments([comment])
+    encoded = output.encode("utf-8")  # must not raise
+    assert "\\ud800" in output  # escaped, not raw
+    parsed = json.loads(encoded.decode("utf-8"))
+    assert parsed[0]["title"] == "\ud800x"
+    assert parsed[0]["body"] == "b\udfff"
+
+
 def test_load_pr_rejects_all_whitespace_file(tmp_path):
     """#929: a PR file with no JSON line raises ValueError, not None."""
     pr_file = tmp_path / "pr.jsonl"
@@ -376,6 +399,45 @@ def test_simple_review_shares_review_cli_settings_helper_1457():
     assert simple_review._cli_settings is review_cli._cli_settings
 
 
+def test_load_pr_reads_utf8_bom_and_c_locale_317(tmp_path):
+    """Regression #317: _load_pr used Path.read_text() with no encoding,
+    so a UTF-8 BOM broke json.loads and under the C locale valid UTF-8
+    raised UnicodeDecodeError. It must read utf-8-sig regardless of
+    parent locale."""
+    import os
+
+    pr_file = tmp_path / "pr.jsonl"
+    pr_file.write_bytes(
+        ("\ufeff" + json.dumps({"title": "café"}) + "\n").encode("utf-8")
+    )
+    assert simple_review._load_pr(pr_file)["title"] == "café"
+
+    probe = tmp_path / "probe317.py"
+    probe.write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from scripts.simple_review import _load_pr\n"
+        "pr = _load_pr(Path(sys.argv[1]))\n"
+        "sys.stdout.buffer.write(pr['title'].encode('utf-8'))\n"
+    )
+    env = dict(
+        os.environ,
+        LC_ALL="C",
+        LANG="C",
+        PYTHONCOERCECLOCALE="0",
+        PYTHONUTF8="0",
+        PYTHONPATH=str(Path(__file__).resolve().parents[1]),
+    )
+    proc = subprocess.run(
+        [sys.executable, str(probe), str(pr_file)],
+        capture_output=True,
+        env=env,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")
+    assert proc.stdout.decode("utf-8") == "café"
+
+
 def test_load_pr_accepts_pretty_printed_json_467(tmp_path):
     """Regression #467: a pretty-printed JSON PR file is valid JSON and
     must load, not fail on its first line."""
@@ -401,3 +463,34 @@ def test_load_pr_jsonl_still_reads_first_record_after_pretty_fix_467(tmp_path):
     # rejects it rather than silently skipping to a later record.
     with pytest.raises(json.JSONDecodeError):
         simple_review._load_pr(pr_file)
+
+
+def test_main_unicode_output_under_ascii_stdout_1487(tmp_path, monkeypatch):
+    """Regression #1487: valid Unicode output crashed print under an ascii
+    stdout locale; the entry point now reconfigures stdout to utf-8."""
+    import io
+
+    from engine.schema import Comment
+
+    pr_file = tmp_path / "pr.jsonl"
+    pr_file.write_text('{"title": "t", "files": []}\n')
+    comment = Comment(
+        path="a.py",
+        line=1,
+        severity="minor",
+        category="correctness",
+        title="café",
+        body="b",
+        confidence=0.5,
+    )
+    monkeypatch.setattr(simple_review, "review_pr", lambda pr, settings: [comment])
+    monkeypatch.setattr(
+        review_cli.Settings, "from_env", staticmethod(lambda **kw: object())
+    )
+    buf = io.BytesIO()
+    fake = io.TextIOWrapper(buf, encoding="ascii", errors="strict")
+    monkeypatch.setattr(sys, "stdout", fake)
+    assert simple_review.main([str(pr_file)]) == 0
+    fake.flush()
+    # #1367: output is ASCII-escaped JSON, so compare the decoded value.
+    assert json.loads(buf.getvalue().decode("utf-8"))[0]["title"] == "café"
