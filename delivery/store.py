@@ -6,6 +6,7 @@ import hashlib
 import logging
 import math
 import json
+import os
 import re
 import sqlite3
 import time
@@ -1374,6 +1375,8 @@ class DeliveryStore:
         # SystemExit mirroring their config handling.
         try:
             self._initialize(path, read_only=read_only)
+        except StoreCorruptionError:
+            raise  # already named and explained (#1515)
         except sqlite3.Error as exc:
             raise StoreOpenError(
                 f"cannot open delivery store {Path(path).expanduser()}: {exc}"
@@ -1410,7 +1413,10 @@ class DeliveryStore:
             with closing(self._connect()) as conn:
                 conn.execute("PRAGMA schema_version").fetchone()
             return
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        # #484: the ledger holds private diff quotes and journalled
+        # model responses; create its directory private and keep the
+        # database (and WAL/SHM side files) 0600 like the response cache.
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         # Migration: legacy narrower CHECK constraints (#1637).
         # CREATE TABLE IF NOT EXISTS no-ops on legacy DBs, so an old
         # review_results CHECK lacking 'posting'/'blocked' wedged
@@ -2549,6 +2555,18 @@ class DeliveryStore:
             conn.execute("PRAGMA query_only=ON")
         else:
             conn = sqlite3.connect(self.path, timeout=10.0)
+            # #484: SQLite creates the db/WAL/SHM with umask defaults;
+            # restrict them on every writable connect so secrets stay
+            # private (and pre-existing ledgers are tightened too).
+            for candidate in (
+                self.path,
+                Path(f"{self.path}-wal"),
+                Path(f"{self.path}-shm"),
+            ):
+                try:
+                    os.chmod(candidate, 0o600)
+                except OSError:
+                    pass  # absent, or a filesystem or owner that forbids it
         # #2136: decode-replace invalid UTF-8 TEXT on every connection.
         # The default strict text_factory raised OperationalError during
         # fetch on one corrupt cell, killing the worker's claim/reconcile
@@ -5595,24 +5613,59 @@ class DeliveryStore:
             return []
         return [c for c in comments if isinstance(c, dict)]
 
-    def latest_review_posted_at(self, repo: str, number: int) -> float | None:
-        """created_at of the newest POSTED review result (#369).
+    def _polled_reviews(self, repo: str, number: int) -> list[tuple[float, list]]:
+        """(created_at, comments) of the newest 5 non-empty POSTED reviews.
 
-        Anchors the reaction-feedback poll's ``since`` filter to the
-        review whose findings latest_review_comments returns; None when
-        there is no valid posted result.
+        Reaction feedback polling must match against findings from earlier
+        rounds too (#1306): a later clean APPROVE review has no comments
+        and used to shadow the PR's earlier findings. The scan is bounded;
+        ordering matches _latest_posted_review_row (#400).
         """
-        row = self._latest_posted_review_row(repo, number)
-        if row is None:
-            return None
-        created_at = row[1]
-        if (
-            isinstance(created_at, bool)
-            or not isinstance(created_at, (int, float))
-            or not math.isfinite(created_at)
-        ):
-            return None
-        return created_at
+        repo = self._validate_command(repo, number, require_number=True)
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT r.result_json, r.created_at FROM review_results r "
+                "JOIN review_jobs j ON j.job_id = r.job_id "
+                "WHERE j.repo = ? AND j.number = ? AND r.state = 'posted' "
+                "AND typeof(r.updated_at) IN ('integer', 'real') "
+                "AND r.updated_at > -9e999 AND r.updated_at < 9e999 "
+                "AND typeof(r.created_at) IN ('integer', 'real') "
+                "AND r.created_at > -9e999 AND r.created_at < 9e999 "
+                "ORDER BY r.updated_at DESC, r.created_at DESC LIMIT 50",
+                (repo, number),
+            ).fetchall()
+        reviews: list[tuple[float, list]] = []
+        for raw, created_at in rows:
+            result = _loads_result_json(raw)
+            items = result.get("comments") if isinstance(result, dict) else None
+            if not isinstance(items, list):
+                continue
+            found = [c for c in items if isinstance(c, dict)]
+            if found:
+                reviews.append((created_at, found))
+                if len(reviews) >= 5:
+                    break
+        return reviews
+
+    def polled_review_comments(self, repo: str, number: int) -> list[dict]:
+        """Findings whose reactions are polled, newest review first (#1306).
+
+        A finding repeated unchanged in several rounds is returned once.
+        Explain still uses latest_review_comments (single newest review).
+        """
+        comments: list[dict] = []
+        for _created_at, found in self._polled_reviews(repo, number):
+            comments.extend(c for c in found if c not in comments)
+        return comments
+
+    def polled_reviews_posted_at(self, repo: str, number: int) -> float | None:
+        """created_at of the oldest review polled_review_comments covers.
+
+        Anchors the reaction-feedback poll's ``since`` filter (#369); a
+        newer anchor would filter out the earlier rounds' comments.
+        """
+        reviews = self._polled_reviews(repo, number)
+        return min((created_at for created_at, _ in reviews), default=None)
 
     def known_repos(self) -> list[tuple[str, int]]:
         """Distinct (repo, installation_id) pairs ever delivered (#1772).

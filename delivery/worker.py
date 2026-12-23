@@ -2546,7 +2546,7 @@ class DeliveryWorker:
         # silently dropped the moved head. Same-head replay still hits
         # the duplicate short-circuit.
         replay_delivery = f"command:{command['command_id']}:{head['sha']}"
-        self.store.enqueue_review(
+        queued = self.store.enqueue_review(
             delivery_id=replay_delivery,
             payload_sha256=hashlib.sha256(
                 f"{command['command_id']}:{head['sha']}".encode("utf-8")
@@ -2560,6 +2560,26 @@ class DeliveryWorker:
             allow_draft=is_draft,
             explicit_retry=True,
         )
+        # #1225: silently deduping a command is confusing — tell the
+        # commenter Pascal already has a review for this commit (a
+        # retried command's duplicate_delivery skips a second reply).
+        if (
+            not queued.created
+            and not queued.resurrected
+            and not queued.duplicate_delivery
+            and not self.dry_run
+        ):
+            actor = (
+                command.get("actor") if isinstance(command.get("actor"), str) else ""
+            )
+            prefix = f"@{actor} " if actor else ""
+            self.github.create_issue_comment(
+                command["repo"],
+                command["number"],
+                command["installation_id"],
+                f"{prefix}Pascal already has a review job for commit "
+                f"`{head['sha'][:7]}`. Push a new commit to run it again.",
+            )
 
     def _handle_explain(self, command: dict) -> None:
         comments = self.store.latest_review_comments(command["repo"], command["number"])
@@ -2628,18 +2648,21 @@ class DeliveryWorker:
 
     def _poll_pr_feedback(self, claim: JobClaim, list_comments, number: int) -> None:
         try:
-            stored = self.store.latest_review_comments(claim.repo, number)
+            # #1306: match reactions against the last several non-empty
+            # posted reviews — a later clean APPROVE (no comments) must
+            # not shadow the PR's earlier findings.
+            stored = self.store.polled_review_comments(claim.repo, number)
             if not stored:
                 return
         except Exception:  # noqa: BLE001 — feedback polling is best-effort
             logger.debug("reaction feedback poll skipped for %s#%s", claim.repo, number)
             return
-        # #369: anchor the adapter's `since` filter at the stored
+        # #369: anchor the adapter's `since` filter at the oldest polled
         # review result so we fetch comments updated since that review
         # instead of paging through the PR's entire history.
         since: str | None = None
         try:
-            posted_at = self.store.latest_review_posted_at(claim.repo, number)
+            posted_at = self.store.polled_reviews_posted_at(claim.repo, number)
             if (
                 isinstance(posted_at, (int, float))
                 and not isinstance(posted_at, bool)
@@ -5490,15 +5513,9 @@ def main(argv=None) -> int:
         store = DeliveryStore(
             os.environ.get("REVIEW_DELIVERY_DB", "data/delivery.sqlite3")
         )
-<<<<<<< HEAD
-    except StoreCorruptionError as exc:
-        # #1515: corrupt ledger pages fail cleanly at startup instead of
-        # surfacing as raw tracebacks mid-review.
-=======
-    except (ValueError, TypeError, OSError) as exc:
-        # #1514: corrupt/unopenable ledger -> clean one-line exit, not a
-        # raw sqlite3 traceback under a supervisor.
->>>>>>> origin/main
+    except (StoreCorruptionError, ValueError, TypeError, OSError) as exc:
+        # #1514/#1515: a corrupt or unopenable ledger is a clean one-line exit
+        # at startup, not a raw sqlite3 traceback later.
         raise SystemExit(str(exc)) from exc
     review_body = os.environ.get(
         "REVIEW_REVIEW_BODY", "Pascal approves this change 🐶\n\n"
