@@ -637,6 +637,93 @@ def test_fetch_repo_rules_marks_truncated_rule_text():
         Rule(source="s", text="t", truncated="yes")
 
 
+def test_fetch_repo_rules_parses_frontmatter_before_budget_slice_408():
+    """Regression #408: a budget slice that cuts before the closing ---
+    must not turn a scoped rule global or leak frontmatter into the body."""
+    a = "x" * 7900
+    b_front = (
+        '---\npaths: ["src/*.py", "lib/**/*.py", "tests/test_*.py", '
+        '"src/nested/deep/**/*.py"]\nseverity: blocker\n---\nBody.\n'
+    )
+    github = FakeRulesGitHub(
+        files={
+            ".pascal/rules/a.md": a,
+            ".pascal/rules/b.md": b_front,
+        },
+        listing=["a.md", "b.md"],
+    )
+    _, rules, _contracts = fetch_repo_rules(github, "owner/repo", BASE_SHA, 3)
+    b_rules = [r for r in rules if r.source.endswith("/b.md")]
+    if b_rules:
+        rule = b_rules[0]
+        assert rule.paths == (
+            "src/*.py",
+            "lib/**/*.py",
+            "tests/test_*.py",
+            "src/nested/deep/**/*.py",
+        )
+        assert rule.severity == "blocker"
+        assert not rule.text.startswith("---")
+        assert rules_for_files([rule], [{"path": "other.py"}]) == []
+    assert all("---" not in r.text for r in rules)
+
+
+def test_fetch_repo_rules_truncates_body_after_parsing_frontmatter_408():
+    """Frontmatter that fits the remaining budget is parsed and kept;
+    only the body is truncated to the remaining room."""
+    a = "x" * 7700
+    body = "B" * 2000
+    b = f"---\npaths: [src/*.py]\nseverity: major\n---\n{body}\n"
+    github = FakeRulesGitHub(
+        files={".pascal/rules/a.md": a, ".pascal/rules/b.md": b},
+        listing=["a.md", "b.md"],
+    )
+    _, rules, _contracts = fetch_repo_rules(github, "owner/repo", BASE_SHA, 3)
+    b_rules = [r for r in rules if r.source.endswith("/b.md")]
+    assert len(b_rules) == 1
+    rule = b_rules[0]
+    assert rule.paths == ("src/*.py",)
+    assert rule.severity == "major"
+    assert rule.text == body[: len(rule.text)]
+    assert 0 < len(rule.text) < len(body)
+    assert rule.truncated is True
+    assert rules_for_files([rule], [{"path": "other.py"}]) == []
+
+
+def test_fetch_repo_rules_charges_serialized_frontmatter_to_budget_408():
+    """Regression #408: machine-readable frontmatter (paths) counts
+    against the total rules budget, so tiny bodies cannot smuggle
+    unbounded path lists into the prompt."""
+    import json
+
+    from engine.prompt import _utf8_len
+
+    globs = ",".join(f'"src/module{i:02d}/xxxxxxxxxxxxxxxx/**/*.py"' for i in range(80))
+    rule_text = f"---\npaths: [{globs}]\nseverity: blocker\n---\nBody\n"
+    github = FakeRulesGitHub(
+        files={
+            ".pascal/rules/a.md": rule_text,
+            ".pascal/rules/b.md": rule_text,
+            ".pascal/rules/c.md": rule_text,
+        },
+        listing=["a.md", "b.md", "c.md"],
+    )
+    _, rules, _contracts = fetch_repo_rules(github, "owner/repo", BASE_SHA, 3)
+    assert 0 < len(rules) < 3
+    charged = sum(
+        _utf8_len(
+            json.dumps(
+                {k: v for k, v in r.as_payload().items() if k != "text"},
+                ensure_ascii=False,
+            )
+        )
+        + _utf8_len(r.text)
+        for r in rules
+    )
+    assert charged <= MAX_RULES_TOTAL_CHARS
+    assert all(r.paths for r in rules)
+
+
 def test_rules_for_untouched_folders_do_not_use_up_the_rule_budget():
     """Regression #1228: a long rule scoped to a folder the PR does not
     touch must not consume the shared rule budget before matching rules
