@@ -25,13 +25,15 @@ def _load_conftest():
 def test_restore_environ_undoes_added_changed_and_removed_keys(monkeypatch):
     conftest = _load_conftest()
     monkeypatch.setenv("PASCAL_TEST_KEEP_3057", "before")
+    monkeypatch.setenv("PASCAL_TEST_REMOVED_3057", "before")
     snapshot = conftest._snapshot_environ()
     os.environ["PASCAL_TEST_LEAKED_3057"] = "1"
     os.environ["PASCAL_TEST_KEEP_3057"] = "after"
-    os.environ.pop("PASCAL_TEST_REMOVED_3057", None)
+    del os.environ["PASCAL_TEST_REMOVED_3057"]
     conftest._restore_environ(snapshot)
     assert "PASCAL_TEST_LEAKED_3057" not in os.environ
     assert os.environ["PASCAL_TEST_KEEP_3057"] == "before"
+    assert os.environ["PASCAL_TEST_REMOVED_3057"] == "before"
 
 
 def test_autouse_fixture_isolates_env_between_tests(tmp_path):
