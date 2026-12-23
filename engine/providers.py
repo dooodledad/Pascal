@@ -91,7 +91,9 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, Overflow, ROUND_CEILING
 from typing import NamedTuple
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
+
+from .safe_repr import log_safe
 
 logger = logging.getLogger(__name__)
 
@@ -199,7 +201,13 @@ def _fetch_endpoints_cached(base_url: str, model: str, api_key: str) -> list[dic
 
 def _bounded_cache_put(cache: dict, key, value, max_entries: int) -> None:
     with _CATALOG_CACHE_LOCK:
-        if len(cache) >= max_entries and key not in cache:
+        if key in cache:
+            # #1421: dict assignment to an existing key keeps its old
+            # insertion position, so a just-refreshed entry still looked
+            # "oldest" and got evicted while stale ones survived. Move it
+            # to the end (most-recently-refreshed) on update.
+            del cache[key]
+        elif len(cache) >= max_entries:
             # Evict ONE oldest entry (#1047): clearing the whole cache on
             # the 65th distinct key discarded every warm entry and forced
             # a refetch per key on the next pass. Updates to existing keys
@@ -230,6 +238,29 @@ _NEGATIVE_SLUG_TTL_S = 45.0
 _SLUG_FLIGHTS: dict[tuple[str, str, str], threading.Event] = {}
 
 
+def _validated_model_path(model: str) -> str | None:
+    """Safe path form of a model id for catalog URLs (#365).
+
+    Model ids are ``author/name[:variant]``, so slashes are structural and
+    preserved. Traversal segments (``..``/``.``/empty), whitespace, control
+    chars, query/fragment delimiters and backslashes are refused outright;
+    remaining characters are percent-encoded per segment so reserved
+    characters cannot escape the segment.
+    """
+    if not isinstance(model, str) or not model:
+        return None
+    for ch in model:
+        code = ord(ch)
+        if ch.isspace() or code < 0x20 or code == 0x7F:
+            return None
+    if "?" in model or "#" in model or "\\" in model:
+        return None
+    segments = model.split("/")
+    if any(seg in ("", ".", "..") for seg in segments):
+        return None
+    return "/".join(quote(seg, safe=":") for seg in segments)
+
+
 def canonical_model_slug(base_url: str, model: str, api_key: str) -> str | None:
     """The model's canonical (dated) slug, or None if unresolvable.
 
@@ -240,6 +271,9 @@ def canonical_model_slug(base_url: str, model: str, api_key: str) -> str | None:
     if not is_openrouter(base_url):
         return None
     if not isinstance(model, str) or not model.strip():
+        return None
+    model_path = _validated_model_path(model)
+    if model_path is None:
         return None
     # The api_key is part of the key (#2202, mirroring #1652's catalog
     # cache): a failed lookup caches None for the negative window, so a
@@ -270,7 +304,7 @@ def canonical_model_slug(base_url: str, model: str, api_key: str) -> str | None:
             slug: str | None = None
             try:
                 request = urllib.request.Request(
-                    f"{base_url.rstrip('/')}/model/{model}",
+                    f"{base_url.rstrip('/')}/model/{model_path}",
                     headers={
                         "Authorization": f"Bearer {api_key}",
                         "Accept": "application/json",
@@ -292,7 +326,9 @@ def canonical_model_slug(base_url: str, model: str, api_key: str) -> str | None:
                 # #789: close an HTTPError response body before dropping it.
                 if isinstance(e, urllib.error.HTTPError):
                     e.close()
-                logger.warning("canonical slug lookup failed for %s (%s)", model, e)
+                logger.warning(
+                    "canonical slug lookup failed for %s (%s)", model, log_safe(e)
+                )
             # Cache both outcomes: success for the full TTL, failure for
             # the short negative window (#2054). Every leader path reaches
             # here, so followers waiting on the Event always re-read a
@@ -727,7 +763,9 @@ def fetch_endpoints(base_url: str, model: str, api_key: str) -> list[dict]:
         if isinstance(e, urllib.error.HTTPError):
             e.close()
         logger.warning(
-            "provider catalog fetch failed for %s (%s) — routing unpinned", url, e
+            "provider catalog fetch failed for %s (%s) — routing unpinned",
+            url,
+            log_safe(e),
         )
         return []
 
@@ -1525,9 +1563,21 @@ def direct_cost_bounds(
             # same as direct OpenAI and NIM.
             quantization="not-reported",
         )
-    if provider == "local" and (
-        base_url.startswith("http://localhost:")
-        or base_url.startswith("http://host.docker.internal:")
+    try:
+        parsed_local_url = urlsplit(base_url)
+        local_host = parsed_local_url.hostname
+    except ValueError:
+        parsed_local_url = None
+        local_host = None
+    if (
+        provider == "local"
+        and parsed_local_url is not None
+        and (
+            parsed_local_url.scheme == "http"
+            and parsed_local_url.username is None
+            and parsed_local_url.password is None
+            and local_host in {"localhost", "host.docker.internal", "127.0.0.1", "::1"}
+        )
     ):
         return ProviderCostBounds(
             prompt_rate=Decimal("0"),
