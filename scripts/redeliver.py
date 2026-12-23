@@ -13,6 +13,8 @@ stored dedupe lets it queue normally.
 
 from __future__ import annotations
 
+from scripts._cli import quiet_broken_pipe
+
 import argparse
 import json
 import logging
@@ -20,7 +22,11 @@ import os
 import sys
 import time
 import urllib.request
+<<<<<<< HEAD
 from datetime import datetime, timezone
+=======
+from urllib.parse import quote
+>>>>>>> origin/main
 
 from delivery.github import (
     GITHUB_API,
@@ -32,6 +38,7 @@ from engine.config import load_dotenv
 
 logger = logging.getLogger(__name__)
 _MAX_LISTING_BYTES = 4 * 1024 * 1024
+<<<<<<< HEAD
 _MAX_DELIVERY_AGE_S = 3 * 24 * 60 * 60  # GitHub redelivers for 3 days
 
 
@@ -63,10 +70,41 @@ def _delivery_is_redeliverable(delivery: dict, now: float) -> bool:
             if now - stamp.timestamp() > _MAX_DELIVERY_AGE_S:
                 return False
     return True
+=======
+# Hard bound on followed Link pages (x100 deliveries/page): a broken or
+# hostile Link header cannot loop the cron forever (#1530).
+_MAX_LISTING_PAGES = 100
+>>>>>>> origin/main
 
 
 class ListingError(Exception):
     """The delivery listing could not be fetched or parsed."""
+
+
+def _next_link(link_header: str | None) -> str | None:
+    """Extract the `rel="next"` URL from a GitHub `Link` header (#1530)."""
+    if not isinstance(link_header, str) or not link_header:
+        return None
+    for part in link_header.split(","):
+        segments = [segment.strip() for segment in part.split(";")]
+        if len(segments) < 2:
+            continue
+        url = segments[0]
+        relations = {
+            segment.split("=", 1)[1].strip().strip('"').lower()
+            for segment in segments[1:]
+            if segment.lower().startswith("rel=") and "=" in segment
+        }
+        if "next" in relations and url.startswith("<") and url.endswith(">"):
+            candidate = url[1:-1]
+            # Never follow an off-origin Link (#1530 Pascal review): the
+            # next request carries the app JWT, so a hostile/compromised
+            # Link header must not redirect it to another host (or to
+            # cleartext http). Only same-API relative/absolute URLs pass.
+            if candidate.startswith("/") or candidate.startswith(f"{GITHUB_API}/"):
+                return candidate
+            logger.warning("redeliver: ignoring off-origin Link cursor")
+    return None
 
 
 def redeliver_failed(
@@ -76,8 +114,14 @@ def redeliver_failed(
     failed_posts: list[str] | None = None,
 ) -> int:
     def call(path: str, method: str = "GET"):
+        if path.startswith("/"):
+            url = f"{GITHUB_API}{path}"
+        elif path.startswith(f"{GITHUB_API}/"):
+            url = path
+        else:
+            raise ListingError("refusing to request an off-origin URL")
         request = urllib.request.Request(
-            f"{GITHUB_API}{path}",
+            url,
             method=method,
             headers={
                 "Accept": "application/vnd.github+json",
@@ -87,43 +131,103 @@ def redeliver_failed(
         )
         with app._opener.open(request, timeout=30) as response:
             body = _read_bounded(response, cap=_MAX_LISTING_BYTES)
-        return json.loads(body) if body else None
+            headers = getattr(response, "headers", None)
+            link = headers.get("Link") if headers is not None else None
+        return (json.loads(body) if body else None), link
 
-    # shortcut: newest 100 deliveries only; follow the Link cursor if cron runs rarely.
+    # Follow every Link: rel="next" page, not just the newest 100
+    # deliveries (#1530): older failed deliveries in the same cron
+    # interval fell out of the single-page window permanently.
     try:
-        deliveries = call("/app/hook/deliveries?per_page=100")
+        deliveries: list = []
+        path: str | None = "/app/hook/deliveries?per_page=100"
+        seen: set[str] = set()
+        while path and path not in seen and len(seen) < _MAX_LISTING_PAGES:
+            seen.add(path)
+            page, link = call(path)
+            if not isinstance(page, list):
+                raise ListingError("malformed delivery listing")
+            deliveries.extend(page)
+            path = _next_link(link)
+        if path and path not in seen:
+            logger.warning("redeliver: page cap reached; older deliveries not listed")
     except Exception as exc:  # noqa: BLE001 — cron must never crash on one request
         if strict_listing:
+            if isinstance(exc, ListingError):
+                raise
             raise ListingError(
                 f"could not list deliveries ({type(exc).__name__})"
             ) from exc
-        logger.warning("redeliver: listing failed (%s)", type(exc).__name__)
-        return 0
-    if not isinstance(deliveries, list):
-        if strict_listing:
-            raise ListingError("malformed delivery listing")
-        logger.warning("redeliver: malformed delivery listing")
-        return 0
-    # A redelivery keeps the guid: skip any guid that has succeeded once.
-    done = {
-        d.get("guid")
+        if not deliveries:
+            if isinstance(exc, ListingError):
+                logger.warning("redeliver: malformed delivery listing")
+            else:
+                logger.warning("redeliver: listing failed (%s)", type(exc).__name__)
+            return 0
+        # A failure on a later page must not discard deliveries already
+        # fetched (#1530 Pascal review): process what we have instead of
+        # returning 0 and redelivering nothing this run.
+        if isinstance(exc, ListingError):
+            logger.warning(
+                "redeliver: malformed listing page after %d deliveries; "
+                "processing those",
+                len(deliveries),
+            )
+        else:
+            logger.warning(
+                "redeliver: listing failed after %d deliveries (%s); processing those",
+                len(deliveries),
+                type(exc).__name__,
+            )
+    # #1433: validate row types before building sets/URLs. A non-str
+    # (unhashable) guid crashed pre-transport in the set comprehension,
+    # and a non-int/string id was interpolated raw into the endpoint
+    # path (traversal/bool/float). Malformed rows are skipped.
+    rows = [
+        d
         for d in deliveries
+<<<<<<< HEAD
         if isinstance(d, dict) and d.get("status") == "OK"
     }
     now = time.time()
     failed = {
         d["guid"]: d["id"]
         for d in reversed(deliveries)
+=======
+>>>>>>> origin/main
         if isinstance(d, dict)
-        and d.get("guid") not in done
+        and isinstance(d.get("guid"), str)
         and d.get("guid")
+<<<<<<< HEAD
         and d.get("id") is not None
         and _delivery_is_redeliverable(d, now)
+=======
+        and isinstance(d.get("id"), int)
+        and not isinstance(d.get("id"), bool)
+        and d.get("id") > 0
+    ]
+    # A redelivery keeps the guid: skip any guid that has succeeded once.
+    # Derive `done` from ALL dict deliveries with a usable guid, not the
+    # id-filtered `rows` (Pascal review #1433): an OK delivery whose id
+    # is malformed still succeeded and must keep a later FAIL row for
+    # the same guid from being redelivered (duplicate POST).
+    done = {
+        d["guid"]
+        for d in deliveries
+        if isinstance(d, dict)
+        and isinstance(d.get("guid"), str)
+        and d.get("guid")
+        and d.get("status") == "OK"
+>>>>>>> origin/main
     }
+    failed = {d["guid"]: d["id"] for d in reversed(rows) if d["guid"] not in done}
     sent = 0
     for delivery_id in failed.values():
         try:
-            call(f"/app/hook/deliveries/{delivery_id}/attempts", method="POST")
+            call(
+                f"/app/hook/deliveries/{quote(str(delivery_id), safe='')}/attempts",
+                method="POST",
+            )
         except Exception as exc:  # noqa: BLE001 — continue with the remaining ones
             logger.warning(
                 "redeliver: delivery %s failed (%s)", delivery_id, type(exc).__name__
@@ -137,6 +241,7 @@ def redeliver_failed(
     return sent
 
 
+@quiet_broken_pipe
 def main(argv=None) -> int:
     # Unknown args (incl. typos like --dry-run) exit 2 and --help prints
     # usage (exit 0) BEFORE any live redelivery POST (#1554).
