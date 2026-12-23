@@ -19,7 +19,7 @@ summaries are not available in discussion payloads).
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 
 class PageBoundExceeded(ValueError):
@@ -33,6 +33,7 @@ class PageBoundExceeded(ValueError):
     """
 
 
+@runtime_checkable
 class DeliveryClient(Protocol):
     """Normalized pull-request operations used by worker/webhook paths."""
 
@@ -143,9 +144,19 @@ class DeliveryClient(Protocol):
         ...
 
     def list_review_comments(
-        self, repo: str, number: int, installation_id: int
+        self,
+        repo: str,
+        number: int,
+        installation_id: int,
+        *,
+        since: str | None = None,
     ) -> list[dict]:
-        """Inline review comments ({id, path, line, body, reactions})."""
+        """Inline review comments ({id, path, line, body, reactions}).
+
+        ``since`` (ISO-8601, #369) restricts results to comments updated
+        after that time where the platform supports it, so reaction-
+        feedback polling need not page through the whole history.
+        """
         ...
 
     def create_status(
