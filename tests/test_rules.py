@@ -370,6 +370,19 @@ def _rules_for_files_reference(rules, files):
             [("*",), ("*mid*",), ("*.py",)],
             [{"filename": "xmidy.txt"}, {"filename": "a.py"}],
         ),
+        # Mixed-scope globs inside one rule (#1470 perf fix): the
+        # suffix-scoped and prefix-scoped globs must still select
+        # files either one matches, while non-matching files skip.
+        (
+            [("*.ext", "dir/**"), ("*.md", "src/**")],
+            [
+                {"filename": "dir/deep/a.c"},
+                {"filename": "notes.ext"},
+                {"filename": "src/x.py"},
+                {"filename": "README.md"},
+                {"filename": "other.txt"},
+            ],
+        ),
         # Character-class globs end the literal runs.
         (
             [("[a-c].txt",), ("src/[0-9].py",), ("x[]a].zz",)],
@@ -432,6 +445,60 @@ def test_rules_for_files_no_match_at_documented_caps():
     ]
     files = [{"filename": f"src/mod-{k}/file_{k}.py"} for k in range(3000)]
     assert rules_for_files(rules, files) == []
+
+
+def test_rules_for_files_mixed_scope_globs_bucket_per_glob_1470():
+    """Regression #1470: a rule mixing `*.ext` and `dir/**` globs had no
+    common literal prefix/suffix, so the old rule-level bucketing left
+    it unbucketed and ran the full multi-alternative regex per
+    (rule x file). Per-glob bucketing must select exactly the files the
+    globs match and stay fast at the documented caps."""
+    import fnmatch
+    import time
+
+    from engine.rules import Rule
+
+    mixed = Rule(
+        source="mixed.md",
+        text="t",
+        paths=("*.ext", "dir/**"),
+    )
+    files = [
+        {"filename": "notes.ext"},
+        {"filename": "dir/a/b.py"},
+        {"filename": "dir\x5cwindows.txt"},
+        {"filename": "README.md"},
+    ]
+    expected = [
+        f["filename"]
+        for f in files
+        if any(fnmatch.fnmatch(f["filename"], g) for g in mixed.paths)
+    ]
+    got = [f["filename"] for f in files if rules_for_files([mixed], [f])]
+    assert got == expected == ["notes.ext", "dir/a/b.py"]
+
+    # Audit fixture shape: 53 rules x 100 globs (50 `*.extNNN` + 50
+    # `dirN/**`), 3000 distinct long files, no matches. Pre-fix this
+    # ran the 100-glob alternation regex per (rule x file) (~0.5s
+    # here); per-glob buckets reject cheaply (~0.006s). The bound is
+    # generous for slow CI but far below the old cost.
+    rules = [
+        Rule(
+            source=f"r{i}.md",
+            text="t",
+            paths=tuple(
+                [f"*.ext{j:03d}" for j in range(50)] + [f"dir{i}/**" for _ in range(50)]
+            ),
+        )
+        for i in range(53)
+    ]
+    many_files = [
+        {"filename": "src/" + "a" * 40 + f"/file{k}" + "b" * 40} for k in range(3000)
+    ]
+    started = time.perf_counter()
+    assert rules_for_files(rules, many_files) == []
+    elapsed = time.perf_counter() - started
+    assert elapsed < 0.2, f"mixed-scope bucketing regressed: {elapsed:.3f}s"
 
 
 class FakeRulesGitHub:
@@ -568,6 +635,93 @@ def test_fetch_repo_rules_marks_truncated_rule_text():
     assert marked.as_payload()["truncated"] is True
     with pytest.raises(TypeError, match=r"Rule\.truncated must be bool"):
         Rule(source="s", text="t", truncated="yes")
+
+
+def test_fetch_repo_rules_parses_frontmatter_before_budget_slice_408():
+    """Regression #408: a budget slice that cuts before the closing ---
+    must not turn a scoped rule global or leak frontmatter into the body."""
+    a = "x" * 7900
+    b_front = (
+        '---\npaths: ["src/*.py", "lib/**/*.py", "tests/test_*.py", '
+        '"src/nested/deep/**/*.py"]\nseverity: blocker\n---\nBody.\n'
+    )
+    github = FakeRulesGitHub(
+        files={
+            ".pascal/rules/a.md": a,
+            ".pascal/rules/b.md": b_front,
+        },
+        listing=["a.md", "b.md"],
+    )
+    _, rules, _contracts = fetch_repo_rules(github, "owner/repo", BASE_SHA, 3)
+    b_rules = [r for r in rules if r.source.endswith("/b.md")]
+    if b_rules:
+        rule = b_rules[0]
+        assert rule.paths == (
+            "src/*.py",
+            "lib/**/*.py",
+            "tests/test_*.py",
+            "src/nested/deep/**/*.py",
+        )
+        assert rule.severity == "blocker"
+        assert not rule.text.startswith("---")
+        assert rules_for_files([rule], [{"path": "other.py"}]) == []
+    assert all("---" not in r.text for r in rules)
+
+
+def test_fetch_repo_rules_truncates_body_after_parsing_frontmatter_408():
+    """Frontmatter that fits the remaining budget is parsed and kept;
+    only the body is truncated to the remaining room."""
+    a = "x" * 7700
+    body = "B" * 2000
+    b = f"---\npaths: [src/*.py]\nseverity: major\n---\n{body}\n"
+    github = FakeRulesGitHub(
+        files={".pascal/rules/a.md": a, ".pascal/rules/b.md": b},
+        listing=["a.md", "b.md"],
+    )
+    _, rules, _contracts = fetch_repo_rules(github, "owner/repo", BASE_SHA, 3)
+    b_rules = [r for r in rules if r.source.endswith("/b.md")]
+    assert len(b_rules) == 1
+    rule = b_rules[0]
+    assert rule.paths == ("src/*.py",)
+    assert rule.severity == "major"
+    assert rule.text == body[: len(rule.text)]
+    assert 0 < len(rule.text) < len(body)
+    assert rule.truncated is True
+    assert rules_for_files([rule], [{"path": "other.py"}]) == []
+
+
+def test_fetch_repo_rules_charges_serialized_frontmatter_to_budget_408():
+    """Regression #408: machine-readable frontmatter (paths) counts
+    against the total rules budget, so tiny bodies cannot smuggle
+    unbounded path lists into the prompt."""
+    import json
+
+    from engine.prompt import _utf8_len
+
+    globs = ",".join(f'"src/module{i:02d}/xxxxxxxxxxxxxxxx/**/*.py"' for i in range(80))
+    rule_text = f"---\npaths: [{globs}]\nseverity: blocker\n---\nBody\n"
+    github = FakeRulesGitHub(
+        files={
+            ".pascal/rules/a.md": rule_text,
+            ".pascal/rules/b.md": rule_text,
+            ".pascal/rules/c.md": rule_text,
+        },
+        listing=["a.md", "b.md", "c.md"],
+    )
+    _, rules, _contracts = fetch_repo_rules(github, "owner/repo", BASE_SHA, 3)
+    assert 0 < len(rules) < 3
+    charged = sum(
+        _utf8_len(
+            json.dumps(
+                {k: v for k, v in r.as_payload().items() if k != "text"},
+                ensure_ascii=False,
+            )
+        )
+        + _utf8_len(r.text)
+        for r in rules
+    )
+    assert charged <= MAX_RULES_TOTAL_CHARS
+    assert all(r.paths for r in rules)
 
 
 def test_rules_for_untouched_folders_do_not_use_up_the_rule_budget():
