@@ -6,6 +6,15 @@ from engine.prompt import MAX_CONTEXT_LINES, MAX_TOTAL_LINES
 from engine.verify import build_verify_messages
 
 
+def _findings_payload(messages):
+    user = messages[1]["content"]
+    start = user.index("Numbered findings to verify (untrusted JSON):\n") + len(
+        "Numbered findings to verify (untrusted JSON):\n"
+    )
+    end = user.index("\n\nFor each finding")
+    return user[start:end], json.loads(user[start:end])
+
+
 def _pr_payload(messages):
     user = messages[1]["content"]
     start = user.index("PR input (untrusted JSON):\n") + len(
@@ -13,6 +22,39 @@ def _pr_payload(messages):
     )
     end = user.index("\n\nNumbered findings")
     return json.loads(user[start:end])
+
+
+def test_verify_messages_caps_findings_payload_215():
+    """Regression #215: findings_json was serialized verbatim, so 20
+    findings with huge bodies produced a 400k-char verify prompt and
+    could overflow the model context. Per-entry fields are capped and
+    the total findings payload stays within a fixed budget; later
+    entries are trimmed/dropped first."""
+    findings = [
+        {
+            "index": i,
+            "path": f"src/f{i}.py",
+            "line": i + 1,
+            "title": "T" * 5000,
+            "body": "B" * 20000,
+        }
+        for i in range(20)
+    ]
+    messages = build_verify_messages({"title": "t", "files": []}, findings)
+    raw, payload = _findings_payload(messages)
+    assert payload
+    assert len(payload) < len(findings)
+    assert payload[0]["index"] == 0
+    assert len(payload[0]["title"]) <= 300
+    assert len(payload[0]["body"]) <= 4000
+    assert len(raw.encode("utf-8")) <= 60_000
+    assert len(messages[1]["content"]) < 100_000
+    # Entries that fit are preserved verbatim.
+    small = [{"index": 0, "path": "a.py", "line": 3, "title": "T", "body": "B"}]
+    _raw_small, small_payload = _findings_payload(
+        build_verify_messages({"title": "t", "files": []}, small)
+    )
+    assert small_payload == small
 
 
 def test_verify_messages_caps_patch_and_context():
@@ -37,3 +79,41 @@ def test_verify_messages_caps_patch_and_context():
     # +1 truncation notice per file over the hard caps.
     assert patch_lines <= MAX_TOTAL_LINES + len(files)
     assert ctx_lines <= MAX_CONTEXT_LINES
+
+
+def test_verify_messages_cap_pr_title_293():
+    """Regression #293: verify payload carried the PR title verbatim."""
+    from engine.prompt import MAX_PR_TITLE_CHARS
+
+    payload = _pr_payload(
+        build_verify_messages({"title": "T" + "t" * 100000, "files": []}, [])
+    )
+    assert 0 < len(payload["title"]) <= MAX_PR_TITLE_CHARS
+    assert payload["title"].endswith("... [truncated]")
+    short = _pr_payload(build_verify_messages({"title": "ok", "files": []}, []))
+    assert short["title"] == "ok"
+
+
+def test_verify_messages_encodable_with_lone_surrogates_506():
+    """Regression #506: verify was the only prompt builder dumping with
+    ensure_ascii=False, so a lone surrogate from model JSON (e.g. a
+    finding title) made the message unencodable UTF-8 and tripped
+    verification for the whole batch. The prompt must stay encodable and
+    decode back to the same JSON data."""
+    messages = build_verify_messages(
+        {"title": "t\ud800", "files": []},
+        [{"index": 0, "title": "bad\ud800title", "path": "a.py", "line": 1}],
+    )
+    content = messages[1]["content"]
+    # Must not raise UnicodeEncodeError.
+    content.encode("utf-8")
+    payload = _pr_payload(messages)
+    assert payload["title"] == "t\ud800"
+    start = content.index("Numbered findings to verify (untrusted JSON):\n") + len(
+        "Numbered findings to verify (untrusted JSON):\n"
+    )
+    end = content.index("\n\nFor each finding")
+    findings = json.loads(content[start:end])
+    assert [(f["index"], f["title"], f["path"], f["line"]) for f in findings] == [
+        (0, "bad\ud800title", "a.py", 1)
+    ]

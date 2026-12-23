@@ -35,3 +35,21 @@ def bounded_repr(
             return text[:limit]
         return text[: limit - 3] + "..."
     return text
+
+
+def log_safe(value: object) -> str:
+    """Render ``value`` for a log line with control characters replaced.
+
+    Untrusted header values, file names and provider error text can carry
+    CR/LF, ESC/ANSI, NUL or C1 control characters; interpolating them
+    with %s lets a remote caller forge log lines or inject terminal
+    escapes. Replace every control character except TAB with ``?``
+    (#486). Non-strings are stringified like %s would do.
+    """
+    text = value if isinstance(value, str) else str(value)
+    return "".join(
+        "?"
+        if (ord(ch) < 0x20 and ch != "\t") or ord(ch) == 0x7F or 0x80 <= ord(ch) <= 0x9F
+        else ch
+        for ch in text
+    )
