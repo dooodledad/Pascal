@@ -463,6 +463,32 @@ def test_parse_linked_issue_numbers_singular_ref_reference_446():
     assert parse_linked_issue_numbers("Ref #11 and References #12") == [11, 12]
 
 
+def test_fetch_linked_issues_whole_list_serialization_fits_budget_641():
+    """Regression #641: the fetcher charged each entry's serialized size
+    but not the JSON list envelope ("[]" plus one "," per separator), so
+    the serialized payload returned to the prompt could exceed the
+    documented total by a few bytes. The whole json.dumps(list) must fit."""
+    import json
+
+    from engine.linked_issues import _utf8_len
+
+    class GitHub:
+        def get_issue(self, repo, number, installation_id):
+            return {
+                "number": number,
+                "title": "T" * 100,
+                "body": "B" * 4000,
+                "state": "open",
+            }
+
+    fetched = fetch_linked_issues(GitHub(), "owner/repo", [1, 2, 3, 4, 5], 3)
+    assert len(fetched) >= 1
+    assert _utf8_len(json.dumps(fetched, ensure_ascii=False)) <= MAX_LINKED_TOTAL_CHARS
+    # A budget too small for the brackets yields nothing, never a 2-byte
+    # overrun.
+    assert fetch_linked_issues(GitHub(), "owner/repo", [1], 3, total_chars=2) == []
+
+
 def test_parse_linked_issue_numbers_tilde_fence_needs_at_least_opener_run_2290():
     """Regression #2290: a closing fence is at least as long as its
     opener for tildes too (CommonMark §4.5), so a 4-tilde line inside a

@@ -543,6 +543,12 @@ def parse_rule_file(source: str, text: str, *, truncated: bool = False) -> Rule:
                 # instead of being silently dropped (#579).
                 key, value = key.strip().lower(), value.strip()
                 if key == "paths":
+                    # #508: a repeated paths: key replaces the previous
+                    # scope in BOTH syntaxes. Inline lists already reset
+                    # collected, but a block list appended to the prior
+                    # key's items — so duplicate keys merged in block
+                    # form while overwriting inline. Last key wins.
+                    collected = []
                     current_key = "paths"
                     if value.startswith("["):
                         if value.endswith("]"):

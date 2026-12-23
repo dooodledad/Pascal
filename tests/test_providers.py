@@ -2222,6 +2222,22 @@ def test_local_route_cost_bounds_cover_docker_hostnames():
         assert bounds.price_policy_id == "local-free-local-model"
 
 
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "http://localhost:8080@evil.example/v1",
+        "http://host.docker.internal@evil.example/v1",
+        "https://localhost:8080/v1",
+        "http://evil.example/v1",
+    ],
+)
+def test_local_free_bound_rejects_nonlocal_url_authorities(base_url):
+    with pytest.raises(providers.UnpriceableRoute):
+        providers.direct_cost_bounds(
+            "local", base_url, "model-a", [{"role": "user", "content": "hi"}]
+        )
+
+
 def test_local_free_bound_requires_the_local_provider_conjunct_829():
     """Regression #829: the $0 local-free bound is for the ``local``
     provider only. A different provider pointed at a localhost / docker-host
@@ -3258,3 +3274,10 @@ def test_check_provider_sequence_rejects_non_iterable_and_mapping_2497(bad):
             "k",
             allowed_providers=bad,
         )
+
+
+def test_fetch_endpoints_lone_surrogate_model_id_degrades_333():
+    """quote() cannot encode a lone surrogate; it must not raise."""
+    assert (
+        providers.fetch_endpoints("https://openrouter.ai/api/v1", "a/\ud800", "k") == []
+    )
