@@ -57,6 +57,7 @@ PINS = {
     "build_messages:update": "415c5f86631b837cd8f23c982f2a239bee8d4c706041d0128345d80e5f07ce0d",
     "build_messages_checklist": "1f9f024a459407225e7daa6d3bb239bf4c0dd971a9f8b37e100cfc5a947ac83e",
     "build_messages_expert:correctness": "bef511b7e0fd35337d61b543579130815379ef5623a19d9cbbc73429e52c6c8c",
+    "build_messages_expert:correctness:update": "9223876be2f1edb080044f0d6d5b52802202659be6d24140840e8077b7a7c9a5",
     "build_messages_expert:documentation": "899508ee3d0d506d6f4be6b1cf95067d6320695298059b98f8fde4ffb248fbaf",
     "build_messages_expert:maintainability": "ecc0671e7af2ac481eb17270cf01163f8e5fdbaf1ff1f4d2588776fe55e18900",
     "build_messages_expert:performance": "62bd0f7f241bbf11ae5ba129e65ff6d34bd484c6f63b73ba5fc54f05445f50ab",
@@ -86,7 +87,8 @@ def _render(case: str) -> list[dict]:
         )
     args = ["Fix total()", "Closes #7", FILES]
     if name == "build_messages_expert":
-        args.append(variant)
+        expert, _, variant = variant.partition(":")
+        args.append(expert)
     extra = dict(SECTIONS)
     if variant == "update":
         extra["update_diff"] = UPDATE_DIFF
@@ -107,9 +109,9 @@ def test_every_builder_has_a_pin():
     assert builders == {case.partition(":")[0] for case in PINS} - {"verify"}, (
         "add a pin for every prompt builder"
     )
-    experts = {
-        case.partition(":")[2]
-        for case in PINS
-        if case.startswith("build_messages_expert")
-    }
-    assert experts == set(prompt.EXPERT_SYSTEMS) == set(prompt.EXPERT_CATEGORIES)
+    assert set(prompt.EXPERT_SYSTEMS) == set(prompt.EXPERT_CATEGORIES)
+    # Every expert has a pin; one also pins the follow-up shape they all share.
+    experts = {case for case in PINS if case.startswith("build_messages_expert:")}
+    assert experts == {
+        f"build_messages_expert:{expert}" for expert in prompt.EXPERT_SYSTEMS
+    } | {"build_messages_expert:correctness:update"}

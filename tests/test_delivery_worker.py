@@ -108,11 +108,14 @@ class FakeGitHub:
 def _fake_review(store, head_sha="a" * 40):
     def review(_pr, _settings, *, budget):
         attempt_id = "model-attempt"
-        store.reserve_attempt(budget.job_id, attempt_id, "0.001")
+        store.reserve_attempt(
+            budget.job_id, attempt_id, "0.001", lease_token=budget.lease_token
+        )
         store.record_attempt_response(
             budget.job_id,
             attempt_id,
             {"generation_id": "gen-test", "response_content": "[]"},
+            lease_token=budget.lease_token,
         )
         store.settle_attempt(
             budget.job_id,
@@ -130,6 +133,7 @@ def _fake_review(store, head_sha="a" * 40):
                 "actual_cost_usd": "0.0005",
                 "attestation_valid": True,
             },
+            lease_token=budget.lease_token,
         )
         return [
             Comment(
@@ -281,11 +285,14 @@ def test_worker_blocks_malformed_cost_attestation_before_post(tmp_path, monkeypa
     github = FakeGitHub()
 
     def invalid_cost_review(_pr, _settings, *, budget):
-        store.reserve_attempt(budget.job_id, "model-attempt", "0.001")
+        store.reserve_attempt(
+            budget.job_id, "model-attempt", "0.001", lease_token=budget.lease_token
+        )
         store.record_attempt_response(
             budget.job_id,
             "model-attempt",
             {"generation_id": "gen-test", "response_content": "[]"},
+            lease_token=budget.lease_token,
         )
         store.settle_attempt(
             budget.job_id,
@@ -303,6 +310,7 @@ def test_worker_blocks_malformed_cost_attestation_before_post(tmp_path, monkeypa
                 "actual_cost_usd": "not-a-number",
                 "attestation_valid": True,
             },
+            lease_token=budget.lease_token,
         )
         return [
             Comment(
@@ -339,7 +347,9 @@ def test_worker_blocks_unrecoverable_ambiguous_model_send(tmp_path, monkeypatch)
     github = FakeGitHub()
 
     def timed_out_after_send(_pr, _settings, *, budget):
-        store.reserve_attempt(budget.job_id, "ambiguous", "0.001")
+        store.reserve_attempt(
+            budget.job_id, "ambiguous", "0.001", lease_token=budget.lease_token
+        )
         raise SpendAttemptUnsettled("request may have been accepted")
 
     monkeypatch.setattr("delivery.worker.review_pr", timed_out_after_send)
@@ -871,11 +881,14 @@ def test_successful_live_post_records_remote_review_id(tmp_path, monkeypatch):
 def _no_findings_review(store, head_sha="a" * 40):
     def review(_pr, _settings, *, budget):
         attempt_id = "model-attempt"
-        store.reserve_attempt(budget.job_id, attempt_id, "0.001")
+        store.reserve_attempt(
+            budget.job_id, attempt_id, "0.001", lease_token=budget.lease_token
+        )
         store.record_attempt_response(
             budget.job_id,
             attempt_id,
             {"generation_id": "gen-test", "response_content": "[]"},
+            lease_token=budget.lease_token,
         )
         store.settle_attempt(
             budget.job_id,
@@ -893,6 +906,7 @@ def _no_findings_review(store, head_sha="a" * 40):
                 "actual_cost_usd": "0.0005",
                 "attestation_valid": True,
             },
+            lease_token=budget.lease_token,
         )
         return []
 
@@ -2236,7 +2250,7 @@ def test_retention_sweep_runs_hourly_when_configured(tmp_path):
         retention_days=30,
     )
     t0 = time.time()
-    assert worker.run_once(worker_id="test", now=t0) is None
+    assert worker.run_once(worker_id="test", now=t0, monotonic_now=1000.0) is None
     assert len(calls) == 1
     assert calls[0][1]["max_age_seconds"] == 30 * 86400.0
     conn = sqlite3.connect(store.path)
@@ -2248,10 +2262,12 @@ def test_retention_sweep_runs_hourly_when_configured(tmp_path):
         conn.close()
     assert remaining == 0
     # Second pass inside the interval must not sweep again.
-    assert worker.run_once(worker_id="test", now=t0 + 60) is None
+    assert worker.run_once(worker_id="test", now=t0 + 60, monotonic_now=1060.0) is None
     assert len(calls) == 1
     # After the interval it sweeps again (here: finds nothing).
-    assert worker.run_once(worker_id="test", now=t0 + 3601) is None
+    assert (
+        worker.run_once(worker_id="test", now=t0 + 3601, monotonic_now=4602.0) is None
+    )
     assert len(calls) == 2
 
 
@@ -4355,6 +4371,82 @@ def test_worker_posts_failure_status_with_reason_when_blocked(tmp_path, monkeypa
     ]
 
 
+class _StateGitHub(StatusGitHub):
+    """StatusGitHub whose PR can be closed or made draft (or ready)."""
+
+    def __init__(self, *, state="open", draft=False):
+        super().__init__()
+        self._state = state
+        self._draft = draft
+
+    def get_pull_request(self, repo, number, installation_id):
+        pull = super().get_pull_request(repo, number, installation_id)
+        pull["state"] = self._state
+        pull["draft"] = self._draft
+        return pull
+
+
+def test_worker_draft_block_posts_no_failure_and_ready_requeues_1304(
+    tmp_path, monkeypatch
+):
+    """Regression #1304: a draft PR that was queued and then blocked when
+    the worker reached it gets no failure status; the ready_for_review
+    delivery for the same head requeues it and the review then runs."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    github = _StateGitHub(draft=True)
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+    )
+
+    first = worker.run_once(worker_id="test", now=time.time())
+    assert first is not None and first["status"] == "blocked"
+    assert first["reason"] == "PR head changed or no longer open"
+    assert not any(state == "failure" for _r, _s, _i, state, _d in github.statuses)
+    assert store.claim_next(worker_id="next") is None
+
+    github._draft = False  # ready_for_review at the same head
+    ready = store.enqueue_review(
+        delivery_id="ready-for-review-1",
+        payload_sha256="b" * 64,
+        repo="owner/repo",
+        number=17,
+        head_sha="a" * 40,
+        installation_id=3,
+        prompt_version=PROMPT_VERSION,
+        requeue_blocked=True,
+    )
+    assert ready.created is False
+    second = worker.run_once(worker_id="test2", now=time.time())
+    assert second is not None and second["status"] == "posted"
+
+
+def test_worker_closed_pr_block_posts_no_failure_status_1304(tmp_path, monkeypatch):
+    """Regression #1304: a PR closed/merged before the worker reached it
+    is blocked without posting a misleading failure commit status."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    github = _StateGitHub(state="closed")
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "blocked"
+    assert not any(state == "failure" for _r, _s, _i, state, _d in github.statuses)
+
+
 @pytest.mark.parametrize(
     "exc",
     [
@@ -4491,7 +4583,9 @@ def test_worker_hands_a_provably_not_sent_block_on_to_a_takeover(tmp_path, monke
     github = StatusGitHub()
 
     def refused(_pr, _settings, *, budget):
-        assert store.reserve_attempt(budget.job_id, "refused-1", "0.001")
+        assert store.reserve_attempt(
+            budget.job_id, "refused-1", "0.001", lease_token=budget.lease_token
+        )
         assert store.release_attempt(
             budget.job_id,
             "refused-1",
@@ -4690,7 +4784,8 @@ def test_worker_resumes_under_changed_env_budget_without_conflict(
         max_completion_tokens=100,
         lease_seconds=1.0,
     )
-    first = worker_a.run_once(worker_id="test", now=1000.0)
+    t0 = time.time()
+    first = worker_a.run_once(worker_id="test", now=t0)
     assert first is not None and first["status"] == "dry_run"
     # Simulate a crash before finish(): re-queue the job with its stored
     # dry_run result and the budget row at the original 0.50 limit.
@@ -4710,7 +4805,7 @@ def test_worker_resumes_under_changed_env_budget_without_conflict(
         budget_usd="0.75",
         max_completion_tokens=100,
     )
-    result = worker_b.run_once(worker_id="test", now=2000.0)
+    result = worker_b.run_once(worker_id="test", now=t0 + 11)
     assert result is not None and result["status"] == "dry_run"
     assert store.spend_state(job.job_id)["limit_usd"] == "0.50"
 
@@ -4872,11 +4967,19 @@ def _seed_stored_review(store, comments):
     )
     claim = store.claim_next(worker_id="seed")
     assert claim is not None and claim.job_id == seed.job_id
+    now = time.time()
     store.save_review_result(
-        claim.job_id, "seed-marker", {"comments": comments}, state="ready"
+        claim.job_id,
+        "seed-marker",
+        {"comments": comments},
+        state="ready",
+        lease_token=claim.lease_token,
+        now=now,
     )
-    store.mark_review_posted(claim.job_id, "seed-marker", 42)
-    store.finish(claim.job_id, claim.lease_token, now=time.time(), state="complete")
+    store.mark_review_posted(
+        claim.job_id, "seed-marker", 42, lease_token=claim.lease_token, now=now
+    )
+    store.finish(claim.job_id, claim.lease_token, now=now, state="complete")
 
 
 def test_compose_explain_reply_degrades_huge_int_line():
@@ -5521,11 +5624,19 @@ def test_reactions_on_another_recent_pr_are_recorded(tmp_path, monkeypatch):
     )
     claim = store.claim_next(worker_id="seed")
     assert claim is not None and claim.job_id == other.job_id
+    now = time.time()
     store.save_review_result(
-        claim.job_id, "other-marker", {"comments": [_STORED_FINDING]}, state="ready"
+        claim.job_id,
+        "other-marker",
+        {"comments": [_STORED_FINDING]},
+        state="ready",
+        lease_token=claim.lease_token,
+        now=now,
     )
-    store.mark_review_posted(claim.job_id, "other-marker", 41)
-    store.finish(claim.job_id, claim.lease_token, now=time.time(), state="complete")
+    store.mark_review_posted(
+        claim.job_id, "other-marker", 41, lease_token=claim.lease_token, now=now
+    )
+    store.finish(claim.job_id, claim.lease_token, now=now, state="complete")
 
     class OtherPrGitHub(ConversationalGitHub):
         def list_review_comments(self, repo, number, installation_id, *, since=None):
@@ -6144,7 +6255,7 @@ def test_claim_lease_not_born_expired_after_slow_drain(tmp_path, monkeypatch):
         _time.sleep(0.6)
 
     monkeypatch.setattr(worker, "_drain_commands", slow_drain)
-    monkeypatch.setattr(worker, "_maybe_prune_retention", lambda current: None)
+    monkeypatch.setattr(worker, "_maybe_prune_retention", lambda *args: None)
     monkeypatch.setattr(worker, "_record_heartbeat", lambda wid, cur: None)
     # Capture claim lease_until via _run_claimed stub
     seen = {}
@@ -6375,8 +6486,11 @@ def test_finish_uses_finish_time_clock_not_claim_snapshot_187(tmp_path, monkeypa
     base_review = _fake_review(store)
 
     def slow_review(pr, settings, *, budget):
-        clock["now"] = 1200.0  # lease_until was 1000 + 100; expired
-        return base_review(pr, settings, budget=budget)
+        findings = base_review(pr, settings, budget=budget)
+        # lease_until was 1000 + 100; expired. Advance after the spend,
+        # which #260 fences on the live lease.
+        clock["now"] = 1200.0
+        return findings
 
     monkeypatch.setattr("delivery.worker.review_pr", slow_review)
     worker = DeliveryWorker(
@@ -6712,6 +6826,84 @@ def test_worker_fetches_cross_repo_call_sites(tmp_path, monkeypatch):
     assert "helper() called" in contracts[-1]["text"]
 
 
+class FailingCrossRepoGitHub(CrossRepoGitHub):
+    def search_code(self, repo, query, installation_id):
+        self.searches.append((repo, query))
+        raise RuntimeError("HTTP Error 403: Forbidden")
+
+
+def test_worker_warns_when_configured_cross_repo_search_is_unavailable_456(
+    tmp_path, monkeypatch, caplog
+):
+    """Regression #456: GitHub code search cannot run under a minted
+    installation token (403); a configured linked_repos search used to
+    degrade silently at debug level. It must log a warning once per linked
+    repo per job while still completing the review."""
+    import logging
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    github = FailingCrossRepoGitHub(
+        files={".pascal/review.toml": 'linked_repos = ["owner/sibling"]\n'},
+        pull_files=[
+            {
+                "filename": "src/a.py",
+                "patch": (
+                    "@@ -1 +1,5 @@\n x = 1\n+def helper():\n+    return 1\n"
+                    "+def second():\n+    return 2\n"
+                ),
+            },
+        ],
+    )
+    captured = {}
+    worker = _repo_rules_worker(store, github, monkeypatch, captured)
+    with caplog.at_level(logging.WARNING, logger="delivery.worker"):
+        result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "dry_run"
+    warnings = [
+        r for r in caplog.records if "cross-repo search unavailable" in r.getMessage()
+    ]
+    # Two symbols searched against the same linked repo -> one warning.
+    assert len(github.searches) >= 2
+    assert len(warnings) == 1
+    assert "owner/sibling" in warnings[0].getMessage()
+    assert "403" in warnings[0].getMessage()
+    assert not any(
+        c["source"].startswith("owner/sibling:") for c in captured["pr"]["contracts"]
+    )
+
+
+def test_worker_warns_when_adapter_lacks_search_code_456(tmp_path, monkeypatch, caplog):
+    """#456: an adapter with no search_code must not silently ignore a
+    configured linked_repos."""
+    import logging
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+
+    class NoSearchGitHub(RepoRulesGitHub):
+        search_code = None
+
+    github = NoSearchGitHub(
+        files={".pascal/review.toml": 'linked_repos = ["owner/sibling"]\n'},
+        pull_files=[
+            {
+                "filename": "src/a.py",
+                "patch": "@@ -1 +1,3 @@\n x = 1\n+def helper():\n+    return 1\n",
+            },
+        ],
+    )
+    captured = {}
+    worker = _repo_rules_worker(store, github, monkeypatch, captured)
+    with caplog.at_level(logging.WARNING, logger="delivery.worker"):
+        worker.run_once(worker_id="test", now=time.time())
+    warnings = [
+        r for r in caplog.records if "cross-repo search unavailable" in r.getMessage()
+    ]
+    assert len(warnings) == 1
+    assert "owner/sibling" in warnings[0].getMessage()
+
+
 def test_worker_truncates_context_to_total_budget(tmp_path, monkeypatch):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     _job(store)
@@ -6771,6 +6963,22 @@ def test_worker_runs_review_with_queued_prompt_version(tmp_path, monkeypatch):
 
     assert result is not None and result["status"] == "dry_run"
     assert seen["prompt_version"] == "v15"
+
+
+def test_main_corrupt_store_exits_cleanly_1515(monkeypatch, tmp_path):
+    """Regression #1515: a corrupt ledger raises StoreCorruptionError
+    from construction; worker.main must convert it into the clean
+    SystemExit message instead of a traceback."""
+    from delivery.store import StoreCorruptionError
+
+    _main_env(monkeypatch, tmp_path)
+
+    def corrupt(*a, **k):
+        raise StoreCorruptionError("delivery store failed integrity check: bad page")
+
+    monkeypatch.setattr(worker_module, "DeliveryStore", corrupt)
+    with pytest.raises(SystemExit, match="integrity check"):
+        worker_module.main()
 
 
 def test_worker_marks_budget_truncated_context_file_443(tmp_path, monkeypatch):
@@ -7035,6 +7243,58 @@ def test_worker_never_glues_idempotency_marker_to_body(
     body = github.bodies[0]
     assert "Pascal at your service 🐶\n\n<!-- pascal:" in body
     assert "\n\n\n<!-- pascal:" not in body  # normalised, not stacked
+
+
+def test_worker_posts_pending_after_attempt1_crash_before_status_2448(
+    tmp_path, monkeypatch
+):
+    """Regression #2448: the #2205 attempt<=1 guard skipped the pending
+    status forever when attempt 1 claimed the job and crashed before
+    posting it. The marker is only recorded on an actual successful
+    pending POST, so attempt 2 publishes it."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    start = time.time()
+    first = store.claim_next(worker_id="first", now=start, lease_seconds=10.0)
+    assert first is not None and first.attempt == 1
+    # Simulated crash before any status POST: lease expires, no finish.
+    github = StatusGitHub()
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+    )
+    result = worker.run_once(worker_id="second", now=start + 20.0)
+    assert result is not None and result["status"] == "posted"
+    pending = ("owner/repo", "a" * 40, 3, "pending", "Pascal review in progress")
+    assert github.statuses.count(pending) == 1
+    # The marker must actually be recorded after the successful POST
+    # (Pascal review): otherwise a further retry would post pending again.
+    assert store.pending_status_posted(first.job_id) is True
+
+    # And a job whose marker is already set stays quiet (third-claim half
+    # of the #2205 guarantee) even on a brand-new claim.
+    store2 = DeliveryStore(tmp_path / "delivery2.sqlite3")
+    job2 = _job(store2)
+    job2_id = job2.job_id if hasattr(job2, "job_id") else job2["id"]
+    store2.record_pending_status_posted(job2_id)
+    github2 = StatusGitHub()
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store2))
+    worker2 = DeliveryWorker(
+        store2,
+        cast(GitHubApp, github2),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+    )
+    result2 = worker2.run_once(worker_id="third", now=time.time())
+    assert result2 is not None and result2["status"] == "posted"
+    assert github2.statuses.count(pending) == 0
 
 
 def test_worker_stores_summary_in_dry_run_result(tmp_path, monkeypatch):
@@ -8588,11 +8848,14 @@ def test_worker_blocks_unhashable_limit_parameter_attempt(tmp_path, monkeypatch)
     github = FakeGitHub()
 
     def bad_details_review(_pr, _settings, *, budget):
-        store.reserve_attempt(budget.job_id, "model-attempt", "0.001")
+        store.reserve_attempt(
+            budget.job_id, "model-attempt", "0.001", lease_token=budget.lease_token
+        )
         store.record_attempt_response(
             budget.job_id,
             "model-attempt",
             {"generation_id": "gen-test", "response_content": "[]"},
+            lease_token=budget.lease_token,
         )
         store.settle_attempt(
             budget.job_id,
@@ -8610,6 +8873,7 @@ def test_worker_blocks_unhashable_limit_parameter_attempt(tmp_path, monkeypatch)
                 "actual_cost_usd": "0.0005",
                 "attestation_valid": True,
             },
+            lease_token=budget.lease_token,
         )
         return [
             Comment(
@@ -9161,7 +9425,9 @@ def test_deliver_dry_run_blocks_stored_result_before_finishing_job(tmp_path):
         "attestation": {"valid": True},
         "outcome": "ready",
     }
-    store.save_review_result(job.job_id, marker, result, state="ready")
+    store.save_review_result(
+        job.job_id, marker, result, state="ready", lease_token=claim.lease_token
+    )
     github = FakeGitHub()
     worker = DeliveryWorker(
         store,
@@ -10384,8 +10650,12 @@ def test_reconcile_skips_head_reviewed_under_older_prompt_version(tmp_path):
         "marker-old-version",
         {"summary": "ok", "findings": []},
         state="ready",
+        lease_token=claim.lease_token,
+        now=1000.5,
     )
-    store.mark_review_posted(old.job_id, "marker-old-version", 42)
+    store.mark_review_posted(
+        old.job_id, "marker-old-version", 42, lease_token=claim.lease_token, now=1000.5
+    )
     store.finish(old.job_id, claim.lease_token, state="complete", now=2000.0)
     github = ReconcilingGitHub([_open_pull(2, sha)])
     worker = DeliveryWorker(
@@ -10471,9 +10741,16 @@ def test_reconcile_skips_old_prompt_version_head_only_when_result_posted(tmp_pat
     claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=1000.0)
     assert claim is not None and claim.job_id == old.job_id
     store.save_review_result(
-        old.job_id, "marker-old", {"summary": "ok", "findings": []}, state="ready"
+        old.job_id,
+        "marker-old",
+        {"summary": "ok", "findings": []},
+        state="ready",
+        lease_token=claim.lease_token,
+        now=1000.5,
     )
-    store.mark_review_posted(old.job_id, "marker-old", 42)
+    store.mark_review_posted(
+        old.job_id, "marker-old", 42, lease_token=claim.lease_token, now=1000.5
+    )
     store.finish(old.job_id, claim.lease_token, state="complete", now=2000.0)
     assert store.has_other_prompt_version_jobs("owner/repo", 3, sha, PROMPT_VERSION)
     github = ReconcilingGitHub([_open_pull(3, sha)])
@@ -11723,9 +12000,16 @@ def test_reconcile_noop_precheck_keeps_resurrection_and_conflicts(tmp_path):
     claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=1000.0)
     assert claim is not None and claim.job_id == done.job_id
     store.save_review_result(
-        done.job_id, "m", {"summary": "ok", "findings": []}, state="ready"
+        done.job_id,
+        "m",
+        {"summary": "ok", "findings": []},
+        state="ready",
+        lease_token=claim.lease_token,
+        now=1000.5,
     )
-    store.mark_review_posted(done.job_id, "m", 1)
+    store.mark_review_posted(
+        done.job_id, "m", 1, lease_token=claim.lease_token, now=1000.5
+    )
     store.finish(done.job_id, claim.lease_token, state="complete", now=2000.0)
 
     items = [
@@ -13356,6 +13640,79 @@ def test_429_revert_false_is_logged_1564(tmp_path, monkeypatch, caplog):
     assert any("changed nothing" in rec.message for rec in caplog.records)
 
 
+def test_retention_scheduling_monotonic_and_failure_backoff_488(tmp_path, caplog):
+    """Regression #488: retention scheduling used the wall clock and only
+    advanced on success, so a backward NTP step suppressed sweeps for the
+    whole step, and a persistently failing sweep retried every poll
+    (each paying up to busy_timeout before the drain). The schedule must
+    follow time.monotonic() and back off on failures."""
+    import logging
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    calls = []
+    fail = {"on": True}
+
+    class FlakyStore:
+        def __getattr__(self, name):
+            attr = getattr(store, name)
+            if name == "prune_retention":
+
+                def _prune(*args, **kwargs):
+                    calls.append((args, kwargs))
+                    if fail["on"]:
+                        raise sqlite3.OperationalError("database is locked")
+                    return attr(*args, **kwargs)
+
+                return _prune
+            return attr
+
+    worker = DeliveryWorker(
+        FlakyStore(),
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        retention_days=30,
+    )
+    t0 = time.time()
+    with caplog.at_level(logging.WARNING, logger="delivery.worker"):
+        # Three polls 5s apart while failing -> one attempt, then backoff.
+        worker.run_once(worker_id="test", now=t0, monotonic_now=0.0)
+        worker.run_once(worker_id="test", now=t0 + 5, monotonic_now=5.0)
+        worker.run_once(worker_id="test", now=t0 + 10, monotonic_now=10.0)
+    assert len(calls) == 1
+    assert any(
+        "ledger retention sweep failed" in r.getMessage() for r in caplog.records
+    )
+
+    # First retry at monotonic +300s; still failing -> next delay 600s.
+    worker.run_once(worker_id="test", now=t0 + 300, monotonic_now=300.0)
+    assert len(calls) == 2
+    worker.run_once(worker_id="test", now=t0 + 800, monotonic_now=800.0)
+    assert len(calls) == 2
+    worker.run_once(worker_id="test", now=t0 + 900, monotonic_now=900.0)
+    assert len(calls) == 3
+
+    # Third failure at 900 backs off 1200s -> next attempt at 2100. Recovery
+    # resets to the hourly interval on the monotonic clock.
+    fail["on"] = False
+    worker.run_once(worker_id="test", now=t0 + 1500, monotonic_now=1500.0)
+    assert len(calls) == 3
+    worker.run_once(worker_id="test", now=t0 + 2100, monotonic_now=2100.0)
+    assert len(calls) == 4
+    # A backward wall step (-2 days) does not suppress the next sweep...
+    worker.run_once(worker_id="test", now=t0 - 172800, monotonic_now=5700.0)
+    assert len(calls) == 5
+    # ...and inside the monotonic interval neither a forward wall jump nor
+    # a normal poll triggers an early sweep.
+    worker.run_once(worker_id="test", now=t0 + 90 * 86400, monotonic_now=5701.0)
+    worker.run_once(worker_id="test", now=t0 + 90 * 86400, monotonic_now=9299.0)
+    assert len(calls) == 5
+    worker.run_once(worker_id="test", now=t0 + 90 * 86400, monotonic_now=9300.0)
+    assert len(calls) == 6
+
+
 def test_reconcile_examined_cap_does_not_skip_later_repos_2178(tmp_path):
     """Regression #2178: a repo filling the examined cap must not cause
     the sweep to skip the repos behind it every pass; resuming its
@@ -13522,9 +13879,15 @@ def test_worker_polls_reactions_on_earlier_round_after_clean_approve_1306(
     claim = store.claim_next(worker_id="seed2")
     assert claim is not None and claim.job_id == clean.job_id
     store.save_review_result(
-        claim.job_id, "clean-marker", {"comments": []}, state="ready"
+        claim.job_id,
+        "clean-marker",
+        {"comments": []},
+        state="ready",
+        lease_token=claim.lease_token,
     )
-    store.mark_review_posted(claim.job_id, "clean-marker", 43)
+    store.mark_review_posted(
+        claim.job_id, "clean-marker", 43, lease_token=claim.lease_token
+    )
     store.finish(claim.job_id, claim.lease_token, now=time.time(), state="complete")
 
     _job(store)
@@ -13731,10 +14094,20 @@ def test_worker_retries_unparseable_output_only_when_it_was_free(
 
     def garbage(_pr, _settings, *, budget):
         calls.append(budget.job_id)
-        store.reserve_attempt(budget.job_id, "refused-route", "0.001")
+        store.reserve_attempt(
+            budget.job_id, "refused-route", "0.001", lease_token=budget.lease_token
+        )
         assert store.release_attempt(budget.job_id, "refused-route", proof="502")
-        store.reserve_attempt(budget.job_id, "model-attempt", "0.001")
-        store.settle_attempt(budget.job_id, "model-attempt", cost, details={})
+        store.reserve_attempt(
+            budget.job_id, "model-attempt", "0.001", lease_token=budget.lease_token
+        )
+        store.settle_attempt(
+            budget.job_id,
+            "model-attempt",
+            cost,
+            details={},
+            lease_token=budget.lease_token,
+        )
         raise UnparseableReviewError("model returned unparseable review output")
 
     monkeypatch.setattr("delivery.worker.review_pr", garbage)
