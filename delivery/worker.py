@@ -1353,6 +1353,12 @@ class DeliveryWorker:
             if time.monotonic() >= deadline:
                 raise _ReconcilePassExpired()
 
+        # #1782 (Pascal review): the pre-repo budget check can expire before
+        # the first repo when the tick's prologue (_drain_commands, retention)
+        # already ate the budget. That is a skipped pass, not a failing API,
+        # so it must not take the bounded failure retry — a consistently slow
+        # prologue would otherwise keep the whole sweep backing off.
+        deadline_lapsed_before_repo = False
         for repo_index, (repo, installation_id) in enumerate(window):
             # #1782: out of wall-clock budget — stop listing, keep
             # whatever was already enqueued, and mark the pass failed so
@@ -1362,10 +1368,14 @@ class DeliveryWorker:
                 check_pass_budget()
             except _ReconcilePassExpired:
                 failed = True
+                if repo_index == 0:
+                    deadline_lapsed_before_repo = True
                 logger.warning(
-                    "reconciliation pass deadline (%.1fs) reached after %s "
-                    "repo(s); deferring the rest",
+                    "reconciliation pass deadline (%.1fs) reached before "
+                    "repo %s of %s; deferring the remaining %s repo(s)",
                     _RECONCILE_PASS_DEADLINE_S,
+                    repo_index + 1,
+                    len(window),
                     len(window) - repo_index,
                 )
                 break
@@ -1393,9 +1403,10 @@ class DeliveryWorker:
                 failed = True
                 logger.warning(
                     "reconciliation pass deadline (%.1fs) reached while "
-                    "listing %s; deferring the rest",
+                    "listing %s; deferring the remaining %s repo(s)",
                     _RECONCILE_PASS_DEADLINE_S,
                     repo,
+                    len(window) - repo_index,
                 )
                 break
             except Exception as exc:  # noqa: BLE001 — per-repo degrade
@@ -1490,7 +1501,7 @@ class DeliveryWorker:
         # stale (= every-tick rescan of up to 20 repos against a
         # permanently sick API, e.g. a revoked installation).
         self._reconcile_retry = failed_repos
-        if failed:
+        if failed and not deadline_lapsed_before_repo:
             self._last_reconcile_at = self._reconcile_failed_at(now)
         else:
             self._last_reconcile_at = now
