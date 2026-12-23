@@ -684,6 +684,33 @@ def test_dashboard_load_has_sequence_guard(tmp_path):
         server.server_close()
 
 
+def test_dashboard_auto_refreshes_while_visible_1322(tmp_path):
+    """Regression #1322: the dashboard only fetched on manual Load, so
+    an operator watching an incident saw a stale queue. It must poll
+    periodically while the tab is visible (reusing the loadSeq guard)
+    and keep the manual Load button."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+        _response, body = _get(server, "/")
+        html = body.decode() if isinstance(body, (bytes, bytearray)) else str(body)
+        assert "setInterval(function () {" in html
+        assert "document.visibilityState === 'visible'" in html
+        assert "}, 20000);" in html
+        # Pascal review: the tick must skip while a load is still in
+        # flight, or a load slower than 20s is always superseded by the
+        # next tick and its response discarded.
+        assert "loadsInFlight === 0" in html
+        assert "loadsInFlight += 1;" in html
+        assert "loadsInFlight -= 1;" in html
+        assert (
+            "document.getElementById('reload').addEventListener('click', load);" in html
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_dashboard_api_handles_non_json_error_responses(tmp_path):
     """Regression #2241: api() called r.json() unconditionally, so a
     non-JSON proxy/server error (502 HTML, plain-text 404) surfaced a
@@ -1758,6 +1785,56 @@ def test_server_level_gitlab_dispatch_on_shared_webhook_path_324(tmp_path):
     assert "/gitlab/webhook" in section
 
 
+def test_create_server_normalizes_and_validates_platform_1361(tmp_path):
+    """Regression #1361: create_server(platform=...) silently routed any
+    non-exact-'gitlab' value (e.g. 'GitLab', ' gitlab ') to the GitHub
+    handler. Normalize str values like main() and reject anything not
+    github/gitlab with ValueError."""
+    import pytest
+
+    from delivery.server import create_server
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    for bad in ("bitbucket", "", "  ", None, 3):
+        with pytest.raises(ValueError, match="platform"):
+            create_server(store=store, secret=SECRET, port=0, platform=bad)
+
+    server, _thread = _serve(store, SECRET, platform=" GitLab ")
+    try:
+        payload = {
+            "object_kind": "merge_request",
+            "project": {"id": 42, "path_with_namespace": "group/proj"},
+            "object_attributes": {
+                "iid": 7,
+                "action": "open",
+                "draft": False,
+                "diff_refs": {"head_sha": "a" * 40, "base_sha": "b" * 40},
+            },
+        }
+        body = json.dumps(payload).encode()
+        request = (
+            "POST /github/webhook HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            "X-Gitlab-Token: webhook-secret-for-tests\r\n"
+            "X-Gitlab-Event-UUID: evt-1361\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+        ).encode() + body
+        with socket.create_connection(("127.0.0.1", server.server_port)) as sock:
+            sock.settimeout(5)
+            sock.sendall(request)
+            sock.shutdown(socket.SHUT_WR)
+            data = b""
+            while chunk := sock.recv(4096):
+                data += chunk
+        head, _, resp_body = data.partition(b"\r\n\r\n")
+        assert b" 202 " in head
+        assert json.loads(resp_body) == {"status": "queued"}
+    finally:
+        server.server_close()
+
+
 def test_watchdog_killed_connection_logs_one_line_no_traceback(
     tmp_path, monkeypatch, capsys
 ):
@@ -2700,6 +2777,50 @@ def test_dashboard_authorized_non_latin1_header_returns_false_1410(tmp_path):
         server.server_close()
 
 
+def test_send_handlers_swallow_write_timeout_error_1383(tmp_path):
+    """Regression #1383: _send/_send_html caught only ConnectionError,
+    so a socket-write TimeoutError (OSError sibling, not a
+    ConnectionError subclass) on a stalled peer escaped raw."""
+    from types import SimpleNamespace
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+        handler_cls = server.RequestHandlerClass
+        for method, args in (
+            ("_send", (200, {"status": "ok"})),
+            ("_send_html", (200, "<html></html>")),
+        ):
+            # Instance-level stubs only (Pascal review): never mutate the
+            # shared RequestHandlerClass here.
+            handler = object.__new__(handler_cls)
+
+            def raise_timeout(*_a, **_k):
+                raise TimeoutError("write timed out")
+
+            handler.send_response = raise_timeout
+            handler.send_header = lambda *a, **k: None
+            handler.end_headers = lambda *a, **k: None
+            handler.wfile = SimpleNamespace(write=raise_timeout)
+            getattr(handler, method)(*args)  # must not raise
+
+            # A non-peer OSError is a server bug and must propagate
+            # instead of being swallowed (#1383 Pascal review).
+            handler2 = object.__new__(handler_cls)
+
+            def raise_badfd(*_a, **_k):
+                raise OSError("bad file descriptor")
+
+            handler2.send_response = lambda *a, **k: None
+            handler2.send_header = lambda *a, **k: None
+            handler2.end_headers = lambda *a, **k: None
+            handler2.wfile = SimpleNamespace(write=raise_badfd)
+            with pytest.raises(OSError, match="bad file descriptor"):
+                getattr(handler2, method)(*args)
+    finally:
+        server.server_close()
+
+
 def test_dashboard_status_filters_unsavable_models_1646(tmp_path):
     """Regression #1646: the dashboard picker was built from every
     routes[].models entry, including models the token writer can never
@@ -2861,6 +2982,7 @@ def test_main_out_of_range_port_keeps_accurate_message_1310(tmp_path, monkeypatc
     assert str(excinfo.value) == "GITHUB_WEBHOOK_PORT must be an integer"
 
 
+<<<<<<< HEAD
 def test_main_corrupt_ledger_exits_cleanly_not_sqlite_traceback(tmp_path, monkeypatch):
     """Regression #1514: a corrupt delivery DB must map to server
     main()'s clean SystemExit naming the store."""
@@ -2877,6 +2999,32 @@ def test_main_corrupt_ledger_exits_cleanly_not_sqlite_traceback(tmp_path, monkey
     monkeypatch.setattr(server_module, "configure_logging", lambda log_to=None: None)
     with pytest.raises(SystemExit, match="delivery store"):
         server_module.main()
+=======
+def test_webhook_port_rejects_loose_int_spellings_probe_cannot_use_1448(monkeypatch):
+    """Regression #1448: int() accepted whitespace/'+'/'_'/unicode-digit
+    spellings that the shell health probe interpolates raw and fails on,
+    so the server exited healthy-looking then got killed. Strict ASCII
+    decimal is the one contract both sides share."""
+    import pytest
+
+    from delivery.server import _env_port
+
+    for bad in (
+        " 8765",
+        "8765 ",
+        "+8765",
+        "8_765",
+        "8765\n",
+        "\u0668\u0667\u0666\u0665",
+    ):
+        monkeypatch.setenv("GITHUB_WEBHOOK_PORT", bad)
+        with pytest.raises(ValueError, match="decimal integer"):
+            _env_port()
+    monkeypatch.setenv("GITHUB_WEBHOOK_PORT", "08765")
+    assert _env_port() == 8765
+    monkeypatch.setenv("GITHUB_WEBHOOK_PORT", "8765")
+    assert _env_port() == 8765
+>>>>>>> origin/main
 
 
 def test_do_get_malformed_absolute_form_target_returns_400_555(tmp_path):

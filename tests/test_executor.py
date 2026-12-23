@@ -394,6 +394,20 @@ def test_run_check_bare_name_not_shadowed_by_planted_workspace_binary(
         assert "PLANTED-EXECUTED" not in result.evidence_text()
 
 
+def test_run_check_iterator_raising_mid_iteration_returns_error_1480(tmp_path):
+    """Regression #1480: only TypeError was caught around tuple(argv), so
+    an iterator raising RuntimeError mid-iteration escaped run_check's
+    never-raises contract."""
+
+    def badgen():
+        yield "/bin/echo"
+        raise RuntimeError("boom mid-iteration")
+
+    result = run_check(badgen(), workspace=tmp_path)
+    assert result.returncode is None
+    assert result.error == "argv must be an iterable of strings"
+
+
 def test_ephemeral_workspace_path_repr_refuses_unrepresentable_key():
     """#1627: a huge-int or deeply nested path key must raise the documented
     ValueError (via _describe), not a raw ValueError/RecursionError from repr."""
