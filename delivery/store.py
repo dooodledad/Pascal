@@ -1533,6 +1533,8 @@ class DeliveryStore:
             raise ValueError("read_only must be a bool")
         self.read_only = read_only
         if read_only:
+            # No WAL header check here: a read-only open never discards the WAL,
+            # and it may run while a writer is restarting that file.
             if not self.path.is_file():
                 raise FileNotFoundError(f"read-only store does not exist: {self.path}")
             # #1514: probe readability now instead of deferring the raw

@@ -31,13 +31,8 @@ from engine.config import (
 from engine.prompt import PROMPT_VERSION
 
 from . import restore_child_signal_dispositions
-<<<<<<< HEAD
 from .store import DeliveryStore, StoreCorruptionError, WALHeaderInvalidError
-from .webhook import MAX_BODY_BYTES, handle_webhook
-=======
-from .store import DeliveryStore, StoreCorruptionError
 from .webhook import MAX_BODY_BYTES, clean_header_value, handle_webhook
->>>>>>> origin/main
 
 logger = logging.getLogger(__name__)
 WEBHOOK_PATH = "/github/webhook"
