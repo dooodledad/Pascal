@@ -261,8 +261,9 @@ def _claim_identity(path: Path) -> tuple[int, ...] | None:
 
 def _parsed_claim(path: Path) -> object:
     """Claim JSON for a ledger file, memoized on its stat identity (#461)."""
-    # Absolute, so it already includes the ledger directory; a replaced file
-    # at the same path has a new stat identity and re-parses.
+    # Absolute, so it already includes the ledger directory. A replaced file,
+    # or a symlink pointed at another one, has a new stat identity (stat()
+    # follows links, and ctime covers a reused inode) and re-parses.
     cache_key = os.path.abspath(path)
     identity = _claim_identity(path)
     if identity is None:
