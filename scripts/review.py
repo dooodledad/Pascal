@@ -35,6 +35,7 @@ from scripts._cli import quiet_broken_pipe
 import argparse
 import contextlib
 import errno
+import io
 import json
 import math
 import os
@@ -1203,8 +1204,61 @@ def _meets_fail_threshold(comments: list[Comment], fail_on: str | None) -> bool:
     )
 
 
+def _print_findings(text: str) -> None:
+    """Print findings without ever raising UnicodeEncodeError (#1486).
+
+    ``main`` reconfigures stdout to utf-8 first; whatever it could not
+    reconfigure (custom/captured streams in embedded runs) keeps its
+    original codec. Encode the payload up front and, when it does not
+    fit, write raw utf-8 bytes to the underlying binary buffer so a
+    valid Unicode finding never turns the billed review into a
+    traceback at print time.
+    """
+    stream = sys.stdout
+    encoding = getattr(stream, "encoding", None) or "utf-8"
+    errors = getattr(stream, "errors", None) or "strict"
+    try:
+        text.encode(encoding, errors)
+    except (UnicodeEncodeError, LookupError):
+        payload = (text + "\n").encode("utf-8", "backslashreplace")
+        buffer = getattr(stream, "buffer", None)
+        if buffer is not None:
+            stream.flush()
+            buffer.write(payload)
+            buffer.flush()
+            return
+        # No binary escape hatch: print the text escaped against the
+        # stream's own codec rather than crashing (the CLI still reports
+        # its findings and exit code). Round-tripping through utf-8 and
+        # then ascii (as the byte payload above does) cannot work here:
+        # decode("ascii") raises UnicodeDecodeError on the non-ASCII
+        # utf-8 bytes, and the stream would still refuse them. encode()
+        # itself raises LookupError for an unknown codec name, so that
+        # too must be escaped: this helper never raises (Pascal review).
+        try:
+            text = text.encode(encoding, "backslashreplace").decode(encoding, "replace")
+        except LookupError:
+            text = text.encode("ascii", "backslashreplace").decode("ascii")
+    print(text, file=stream)
+
+
 @quiet_broken_pipe
 def main(argv: list[str] | None = None) -> int:
+    # #1486: valid Unicode findings must not crash under an ascii stdout
+    # locale (cron/CI with LANG=C) after the billed review has already
+    # run. Guarded because pytest capsys and embedded runs may replace
+    # sys.stdout with a stream that has no reconfigure() (or one that
+    # refuses it, e.g. io.UnsupportedOperation) — _print_findings then
+    # keeps the output encodable, and the warning makes that path
+    # diagnosable instead of silent.
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except (AttributeError, ValueError, OSError, io.UnsupportedOperation):
+        print(
+            "Warning: could not set stdout encoding to utf-8; "
+            "using encoding-safe output.",
+            file=sys.stderr,
+        )
     parser = argparse.ArgumentParser(
         prog="review",
         description="Review a git diff locally with Pascal before pushing.",
@@ -1307,7 +1361,7 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:  # noqa: BLE001 — same clean-error boundary (#1738)
         print(f"Error reviewing diff: {exc}", file=sys.stderr)
         return 1
-    print(output)
+    _print_findings(output)
     return 1 if _meets_fail_threshold(comments, args.fail_on) else 0
 
 
@@ -1419,7 +1473,7 @@ def _run_fix_loop(args) -> int:
     except Exception as exc:  # noqa: BLE001 — same clean-error boundary (#1738)
         print(f"Error reviewing diff: {exc}", file=sys.stderr)
         return 1
-    print(output)
+    _print_findings(output)
     if last_check_returncode not in (None, 0):
         print(
             f"Check command failed (exit {last_check_returncode}):\n{last_check_output}",
