@@ -1151,6 +1151,38 @@ def test_ci_smoke_healthz_curls_are_bounded():
         assert float(match.group(1)) > 0
 
 
+def test_review_md_lint_docs_match_provisioned_tooling_1582():
+    """Regression #1582: REVIEW.md must not claim ruff is absent from the
+    dev venv or name black as a lint tool; ruff from requirements-dev is
+    what CI enforces."""
+    review = (ROOT / "REVIEW.md").read_text(encoding="utf-8")
+    # Negative claims only: the wording of the lint bullet is free to
+    # change, but it must not regress to the stale claims.
+    assert "not installed in this venv" not in review
+    assert "(black/ruff)" not in review.lower()
+    # The provisioned tooling must match CI and requirements-dev (derived
+    # from those files, not from REVIEW.md wording).
+    ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    for command in ("ruff check .", "ruff format --check ."):
+        assert command in ci, f"ci.yml lacks the documented lint command {command!r}"
+    dev = (ROOT / "requirements-dev.txt").read_text(encoding="utf-8")
+    dev_packages = {
+        line.split("#", 1)[0]
+        .strip()
+        .split("=", 1)[0]
+        .split(">", 1)[0]
+        .split("<", 1)[0]
+        .strip()
+        .lower()
+        for line in dev.splitlines()
+    }
+    assert "ruff" in dev_packages
+    # If the doc claims black is not used, requirements-dev must indeed
+    # not provision it.
+    if "black" in review.lower():
+        assert "black" not in dev_packages
+
+
 def test_ci_workflow_least_privilege_permissions_and_checkout_256():
     """Regression #256: ci.yml declared no permissions (inheriting the
     repo default token scope) and checkout persisted GITHUB_TOKEN into
@@ -1158,7 +1190,9 @@ def test_ci_workflow_least_privilege_permissions_and_checkout_256():
     ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     lines = ci.splitlines()
     # Top-level (column 0) permissions block granting contents: read only.
-    assert "permissions:" in lines
+    # A job-level block would override it, so it must be the only one.
+    blocks = [line for line in lines if line.strip().startswith("permissions:")]
+    assert blocks == ["permissions:"]
     p_idx = lines.index("permissions:")
     assert lines[p_idx + 1].strip() == "contents: read"
     # Every checkout step disables credential persistence.
@@ -1167,8 +1201,12 @@ def test_ci_workflow_least_privilege_permissions_and_checkout_256():
     ]
     assert len(checkout_indices) >= 3
     for i in checkout_indices:
-        block = [line.strip() for line in lines[i + 1 : i + 5]]
-        assert "persist-credentials: false" in block, lines[i]
+        step = []
+        for line in lines[i + 1 :]:
+            if not line.strip() or line.lstrip().startswith("- "):
+                break
+            step.append(line.strip())
+        assert "persist-credentials: false" in step, lines[i]
 
 
 def test_security_md_lists_redelivery_post():
