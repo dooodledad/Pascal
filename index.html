@@ -31,7 +31,7 @@
 /* Theme tokens, taken from assets/pascal-hero.png */
 :root{
   --bg:#f4f8fa; --surface:#ffffff; --line:#d3dee6; --ink:#0a1624; --muted:#4a5c6c;
-  --accent:#0e7490; --accent2:#059669; --accent-ink:#ffffff; --add:#e3f6ec; --del:#fdecea; --code:#eaf1f5;
+  --accent:#0e7490; --accent2:#047857; --accent-ink:#ffffff; --add:#e3f6ec; --del:#fdecea; --code:#eaf1f5;
   --sans:"IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif;
   --mono:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,monospace;
   color-scheme:light;
@@ -191,7 +191,7 @@ footer a:hover{color:var(--ink)}
       <ul class="features">
         <li><h3>Precision gates</h3><p>Confidence thresholds, category-aware filtering and a spend cap on every review.</p></li>
         <li><h3>Local-first</h3><p>Use a model on your own GPU through any OpenAI-compatible endpoint. No API costs; pin it as primary with <code>REVIEW_MODEL=auto</code>, though keyless Kilo and cloud fallbacks still receive the diff if local fails. For strict no-egress, use the single-route <code>REVIEW_BASE_URL</code> hatch.</p></li>
-        <li><h3>Bring your own key</h3><p>OpenRouter, OpenAI, Anthropic, NVIDIA NIM, Nous or Google. Providers without a key are skipped.</p></li>
+        <li><h3>Bring your own key</h3><p>OpenRouter, NVIDIA NIM or Nous. Providers without a key are skipped.</p></li>
         <li><h3>GitHub native</h3><p>A real GitHub App that posts inline comments and respects your repository permissions.</p></li>
         <li><h3>Deploy anywhere</h3><p>One Docker image runs the webhook server and the worker together.</p></li>
         <li><h3>Open source</h3><p>MIT licensed. Read it, extend it and host it yourself.</p></li>
@@ -210,13 +210,13 @@ footer a:hover{color:var(--ink)}
       </ol>
       <p class="sub" style="margin:36px 0 14px">Works with</p>
       <ul class="providers">
-        <li>Ollama</li><li>vLLM</li><li>llama.cpp</li><li>OpenRouter</li><li>OpenAI</li><li>Anthropic</li><li>NVIDIA NIM</li><li>Nous</li><li>Google</li>
+        <li>Ollama</li><li>vLLM</li><li>llama.cpp</li><li>OpenRouter</li><li>NVIDIA NIM</li><li>Nous</li>
       </ul>
     </section>
 
     <section id="start" tabindex="-1">
       <h2>Quick start</h2>
-      <p class="sub">You need Python 3.12+ and a GitHub App with Pull requests: Read &amp; Write, Contents: Read, Commit statuses: Read &amp; Write, Issues: Read &amp; Write, and Webhooks: Active.</p>
+      <p class="sub">You need Python 3.12 (tested; newer 3.x is not covered by CI) and a GitHub App with Pull requests: Read &amp; Write, Contents: Read, Commit statuses: Read &amp; Write, Issues: Read &amp; Write, and Webhooks: Active.</p>
       <div class="term">
         <button class="copy" type="button" data-copy>Copy</button>
 <span id="copy-status" class="sr-only" role="status" aria-live="polite"></span>
@@ -225,9 +225,10 @@ cd Pascal
 python -m venv .venv &amp;&amp; source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env
+# edit .env and set GITHUB_WEBHOOK_SECRET (required at startup)
 python -m delivery.server</code></pre>
       </div>
-      <p class="next">Then run <code>python -m delivery.worker</code> in a second terminal. The README covers <a href="https://github.com/dooodledad/Pascal#github-app-setup-detailed">GitHub App setup</a>, model routing and Docker deployment.</p>
+      <p class="next">Then run <code>python -m delivery.worker</code> in a second terminal. The README covers <a href="https://github.com/dooodledad/Pascal#github-app-setup-detailed">GitHub App setup</a> (app id, private key, and the rest of <code>.env</code>), model routing and Docker deployment.</p>
     </section>
   </main>
 
