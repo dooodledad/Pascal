@@ -1540,7 +1540,11 @@ class DeliveryWorker:
             logger.warning("ledger retention sweep failed: %s", exc)
             return
         self._last_retention_at = now
-        if pruned["webhook_deliveries"] or pruned["pascal_commands"]:
+        if (
+            pruned["webhook_deliveries"]
+            or pruned["pascal_commands"]
+            or pruned.get("worker_heartbeats")
+        ):
             logger.info("ledger retention pruned %s", pruned)
 
     def _maybe_reconcile(self, now: float, *, worker_id: str | None = None) -> None:
@@ -2385,7 +2389,7 @@ class DeliveryWorker:
                 attempt = 1
             step = max(0, min(attempt, len(_RETRY_DELAYS_S)) - 1)
             delay = min(_RETRY_DELAYS_S[step], self.lease_seconds)
-            self.store.renew_lease(
+            self.store.shorten_lease(
                 claim.job_id,
                 claim.lease_token,
                 now=max(now, time.time()),
@@ -5486,9 +5490,15 @@ def main(argv=None) -> int:
         store = DeliveryStore(
             os.environ.get("REVIEW_DELIVERY_DB", "data/delivery.sqlite3")
         )
+<<<<<<< HEAD
     except StoreCorruptionError as exc:
         # #1515: corrupt ledger pages fail cleanly at startup instead of
         # surfacing as raw tracebacks mid-review.
+=======
+    except (ValueError, TypeError, OSError) as exc:
+        # #1514: corrupt/unopenable ledger -> clean one-line exit, not a
+        # raw sqlite3 traceback under a supervisor.
+>>>>>>> origin/main
         raise SystemExit(str(exc)) from exc
     review_body = os.environ.get(
         "REVIEW_REVIEW_BODY", "Pascal approves this change 🐶\n\n"

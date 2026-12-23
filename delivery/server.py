@@ -730,17 +730,36 @@ tr:hover td{background:rgba(34,211,238,.05)}
 <script>
 (function () {
   var secretInput = document.getElementById('secret');
-  secretInput.value = sessionStorage.getItem('pascal-secret') || '';
+  // #530: sessionStorage access throws SecurityError where site data is
+  // blocked (sandboxed/third-party contexts). Storage is a convenience
+  // only, so every access is best-effort with an in-memory fallback —
+  // a throw here must never abort the IIFE and leave Load/Save inert.
+  var storedSecret = null;
+  function readSecret() {
+    // The value typed on this page wins: storage may have refused it.
+    if (storedSecret !== null) return storedSecret;
+    try { return sessionStorage.getItem('pascal-secret'); } catch (e) { return null; }
+  }
+  function writeSecret(value) {
+    storedSecret = value;
+    try { sessionStorage.setItem('pascal-secret', value); } catch (e) {}
+  }
+  secretInput.value = readSecret() || '';
   function el(tag, text) {
     var node = document.createElement(tag);
     if (text !== undefined) node.textContent = text;
     return node;
   }
   function api(path, options) {
-    sessionStorage.setItem('pascal-secret', secretInput.value);
+    writeSecret(secretInput.value);
     var headers = Object.assign(
       {'X-Pascal-Secret': secretInput.value}, (options && options.headers) || {});
-    return fetch(path, Object.assign({}, options, {headers: headers}))
+    // #530: fetch() can also throw synchronously (e.g. a malformed
+    // request in a locked-down context); route that through a rejected
+    // promise so the existing .catch handlers still display it.
+    return new Promise(function (resolve) {
+      resolve(fetch(path, Object.assign({}, options, {headers: headers})));
+    })
       .then(function (r) {
         return r.text().then(function (text) {
           var data = null;
@@ -1635,9 +1654,15 @@ def main(argv=None) -> int:
         store = DeliveryStore(
             os.environ.get("REVIEW_DELIVERY_DB", "data/delivery.sqlite3")
         )
+<<<<<<< HEAD
     except StoreCorruptionError as exc:
         # #1515: fail before the listening socket opens; a corrupt ledger
         # must not present as a healthy server enqueueing jobs.
+=======
+    except (ValueError, TypeError, OSError) as exc:
+        # #1514: corrupt/unopenable ledger -> clean SystemExit, matching
+        # the config guards above.
+>>>>>>> origin/main
         raise SystemExit(str(exc)) from exc
     # Dashboard model display (#76) is best-effort: a keyless/misconfigured
     # environment must not stop webhook intake.

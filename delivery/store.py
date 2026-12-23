@@ -60,6 +60,9 @@ DEFAULT_MAX_ATTEMPTS = 5
 # 60s is ~12 missed ticks — a detectable stall without false positives
 # on a live-but-idle worker (#568).
 WORKER_HEARTBEAT_STALE_AFTER_S = 60.0
+# Bounded length for a heartbeat worker id (#672): padded/newline/100k
+# variants must not each collect their own immortal-or-stale row.
+_WORKER_ID_MAX_CHARS = 200
 # A reserved spend attempt older than this at job resurrection (#1838)
 # is settled at its reservation bound instead of blocking the
 # resurrected job forever: every provider send is hard-timeout-bounded
@@ -865,6 +868,10 @@ def _older_claim_row(queued_row, expired_row):
 _WRITE_LOCK_RETRY_TOTAL_S = 60.0
 _WRITE_LOCK_BACKOFF_S = (0.05, 0.1, 0.2, 0.4, 0.8, 1.0)
 
+# #1482: opening the store must also survive a peer that holds the write
+# lock for minutes (e.g. a dead-letter scan of a large backlog).
+_INIT_LOCK_TIMEOUT_S = 300.0
+
 
 def _begin_write(
     conn: sqlite3.Connection,
@@ -899,6 +906,10 @@ def _begin_write(
             # review): the next attempt then sees clock() >= deadline.
             sleep(min(delay, max(0.0, deadline - clock())))
             attempt += 1
+
+
+class StoreOpenError(ValueError):
+    """The delivery ledger could not be opened or initialised (#1514)."""
 
 
 def _set_wal_mode(conn: sqlite3.Connection, *, timeout_s: float = 10.0) -> None:
@@ -1357,6 +1368,20 @@ class DeliveryStore:
     def __init__(
         self, path: str | Path = "data/delivery.sqlite3", *, read_only: bool = False
     ):
+        # #1514: corrupt/unopenable ledgers raise a named ValueError at
+        # construction rather than leaking raw sqlite3 errors into the
+        # worker/server startup traceback; both mains map it to a clean
+        # SystemExit mirroring their config handling.
+        try:
+            self._initialize(path, read_only=read_only)
+        except sqlite3.Error as exc:
+            raise StoreOpenError(
+                f"cannot open delivery store {Path(path).expanduser()}: {exc}"
+            ) from exc
+
+    def _initialize(
+        self, path: str | Path = "data/delivery.sqlite3", *, read_only: bool = False
+    ):
         # #552: a blank path must be rejected before Path() normalizes it
         # ("" -> "." which dies as a raw sqlite OperationalError, "   "
         # silently creates a space-named ledger in the cwd).
@@ -1380,6 +1405,10 @@ class DeliveryStore:
         if read_only:
             if not self.path.is_file():
                 raise FileNotFoundError(f"read-only store does not exist: {self.path}")
+            # #1514: probe readability now instead of deferring the raw
+            # DatabaseError to the first query on a corrupt file.
+            with closing(self._connect()) as conn:
+                conn.execute("PRAGMA schema_version").fetchone()
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         # Migration: legacy narrower CHECK constraints (#1637).
@@ -1400,7 +1429,7 @@ class DeliveryStore:
             _verify_store_integrity(conn)
             conn.execute("PRAGMA foreign_keys=OFF")
             try:
-                conn.execute("BEGIN IMMEDIATE")
+                _begin_write(conn, total_s=_INIT_LOCK_TIMEOUT_S)
                 fk_before = {
                     tuple(row) for row in conn.execute("PRAGMA foreign_key_check")
                 }
@@ -1583,7 +1612,7 @@ class DeliveryStore:
 
         with closing(self._connect()) as conn:
             try:
-                conn.execute("BEGIN IMMEDIATE")
+                _begin_write(conn, total_s=_INIT_LOCK_TIMEOUT_S)
                 _rescue_indexed_columns(conn)
                 _dedupe_pascal_command_sources(conn)
                 _execute_schema(conn, _SCHEMA)
@@ -1815,7 +1844,7 @@ class DeliveryStore:
             # transaction) and stays off only for this migration.
             conn.execute("PRAGMA foreign_keys=OFF")
             try:
-                conn.execute("BEGIN IMMEDIATE")
+                _begin_write(conn, total_s=_INIT_LOCK_TIMEOUT_S)
                 job_columns = {
                     row[1] for row in conn.execute("PRAGMA table_info(review_jobs)")
                 }
@@ -2273,7 +2302,7 @@ class DeliveryStore:
                 # inits both see a pre-received_at ledger and the loser
                 # runs ALTER TABLE on the rebuilt table, raising
                 # "duplicate column name: received_at".
-                conn.execute("BEGIN IMMEDIATE")
+                _begin_write(conn, total_s=_INIT_LOCK_TIMEOUT_S)
                 columns = [
                     row[1] for row in conn.execute("PRAGMA table_info(review_jobs)")
                 ]
@@ -3573,6 +3602,64 @@ class DeliveryStore:
                 raise ValueError(
                     "renewal time and lease must be finite; lease must be positive"
                 )
+            # #493: never shorten lease_until. After a backward clock
+            # step every stored expiry is > current, so an unconditional
+            # `lease_until = current + lease_seconds` wrote an expiry
+            # earlier than the existing one; when the clock was restored
+            # the healthy in-flight lease expired instantly and another
+            # worker could reclaim mid-review. MAX keeps the later of
+            # the two (lease_until is non-null thanks to the predicate).
+            cursor = conn.execute(
+                "UPDATE review_jobs SET updated_at = ?, "
+                "lease_until = MAX(lease_until, ?) "
+                "WHERE job_id = ? AND state = 'processing' AND lease_token = ? "
+                "AND typeof(lease_until) IN ('integer', 'real') "
+                "AND lease_until > ?",
+                (current, expiry, job_id, lease_token, current),
+            )
+            conn.commit()
+            return cursor.rowcount == 1
+
+    def shorten_lease(
+        self,
+        job_id: str,
+        lease_token: str,
+        *,
+        now: float | None = None,
+        lease_seconds: float,
+    ) -> bool:
+        """Set a live lease to end at now + lease_seconds, for retry backoff.
+
+        Unlike renew_lease this may move the deadline earlier. It also moves
+        it later when less than the delay is left, or the retry would come
+        before its backoff is over. An expired
+        lease is left alone, because another worker may own the job by now.
+        """
+        self._ensure_writable()
+        requested_now = None if now is None else _to_float(now)
+        base_now = requested_now if requested_now is not None else time.time()
+        if (
+            isinstance(lease_seconds, bool)
+            or not isinstance(lease_seconds, (int, float))
+            or (requested_now is not None and not _is_finite(requested_now))
+            or not _is_finite(lease_seconds)
+            or lease_seconds <= 0
+            or (
+                requested_now is not None
+                and not _is_finite(requested_now + lease_seconds)
+            )
+            or lease_seconds > MAX_LEASE_SECONDS
+            or base_now + lease_seconds <= base_now
+        ):
+            raise ValueError(
+                "retry time and delay must be finite; delay must be positive"
+            )
+        if not isinstance(job_id, str) or not isinstance(lease_token, str):
+            return False
+        with closing(self._connect()) as conn:
+            _begin_write(conn)
+            current = time.time() if requested_now is None else requested_now
+            expiry = current + lease_seconds
             cursor = conn.execute(
                 "UPDATE review_jobs SET updated_at = ?, lease_until = ? "
                 "WHERE job_id = ? AND state = 'processing' AND lease_token = ? "
@@ -5374,6 +5461,10 @@ class DeliveryStore:
           so a very late redelivery of an old comment re-queues it —
           by then the answer it would recompute has long been
           superseded.
+        * ``worker_heartbeats`` — deleted once older than the
+          liveness staleness threshold (#672) or dated further ahead
+          than that, whatever ``max_age_seconds`` is: liveness ignores
+          both, and heartbeat rows must not grow forever.
 
         ``review_jobs``, ``review_results``, ``spend_attempts`` and
         ``comment_feedback`` are deliberately untouched: jobs are
@@ -5430,6 +5521,14 @@ class DeliveryStore:
                 "AND processed_at < ?",
                 (cutoff,),
             ).rowcount
+            heartbeats = conn.execute(
+                "DELETE FROM worker_heartbeats WHERE last_seen < ? OR last_seen > ?",
+                # Not the caller's window: a stale heartbeat has no use.
+                (
+                    current - WORKER_HEARTBEAT_STALE_AFTER_S,
+                    current + WORKER_HEARTBEAT_STALE_AFTER_S,
+                ),
+            ).rowcount
             # #481: scrub raw model responses from attempts that can no
             # longer be reused (terminal job + past the window). The
             # row itself, its costs, state and attestation fields stay
@@ -5454,7 +5553,11 @@ class DeliveryStore:
                     (_dumps_json(details), job_id, attempt_id),
                 )
             conn.commit()
-        return {"webhook_deliveries": deliveries, "pascal_commands": commands}
+        return {
+            "webhook_deliveries": deliveries,
+            "pascal_commands": commands,
+            "worker_heartbeats": heartbeats,
+        }
 
     def _latest_posted_review_row(self, repo: str, number: int):
         """(result_json, created_at) of the newest POSTED review result."""
@@ -6214,16 +6317,32 @@ class DeliveryStore:
     def record_worker_heartbeat(
         self, worker_id: str, *, now: float | None = None
     ) -> None:
-        """Record a worker liveness tick (#568).
+        """Record a worker liveness tick (#568, #672).
 
         Upserted per worker id; the freshest row across workers is the
-        pipeline's liveness signal. Refuses blank ids and non-finite
-        times so a corrupt tick can never masquerade as fresh.
+        pipeline's liveness signal. Ids are stripped and bounded (no
+        control characters) so padding/newline/oversized variants
+        cannot accumulate separate rows, and `now` must be a real
+        finite number — bool/str/non-finite values are refused instead
+        of coercing (`True` -> 1.0, `"1000"` -> 1000.0) so a corrupt
+        tick can never masquerade as fresh.
         """
         self._ensure_writable()
-        if not isinstance(worker_id, str) or not worker_id.strip():
+        if not isinstance(worker_id, str):
             raise ValueError("worker_id is required")
-        current = time.time() if now is None else _to_float(now)
+        normalized = worker_id.strip()
+        if not normalized:
+            raise ValueError("worker_id is required")
+        if len(normalized) > _WORKER_ID_MAX_CHARS or any(
+            ord(ch) < 0x20 or ord(ch) == 0x7F for ch in normalized
+        ):
+            raise ValueError("worker_id is invalid")
+        if now is None:
+            current = time.time()
+        else:
+            if isinstance(now, bool) or not isinstance(now, (int, float)):
+                raise ValueError("heartbeat time must be a real number")
+            current = _to_float(now)
         if not _is_finite(current):
             raise ValueError("heartbeat time must be finite")
         with closing(self._connect()) as conn:
@@ -6245,19 +6364,29 @@ class DeliveryStore:
                 "AND last_seen > -1e308 AND last_seen < 1e308 "
                 "AND last_seen > excluded.last_seen "
                 "THEN last_seen ELSE excluded.last_seen END",
-                (worker_id, current),
+                (normalized, current),
             )
             conn.commit()
 
     def worker_liveness(self, *, now: float | None = None) -> dict:
-        """Freshest worker heartbeat and its age (#568).
+        """Freshest worker heartbeat and its age (#568, #672).
 
         `worker_alive` is True iff some worker ticked within
         WORKER_HEARTBEAT_STALE_AFTER_S. With no heartbeat ever
         recorded, age/last_seen are None and the worker reads dead —
         a never-started worker must not look healthy.
+
+        Rows dated further ahead than that same window (a backward clock
+        step or a corrupt tick) are ignored: taking MAX(last_seen) at face value let one
+        far-future tick make a genuinely dead worker read alive
+        indefinitely.
         """
-        current = time.time() if now is None else _to_float(now)
+        if now is None:
+            current = time.time()
+        else:
+            if isinstance(now, bool) or not isinstance(now, (int, float)):
+                raise ValueError("liveness time must be a real number")
+            current = _to_float(now)
         if not _is_finite(current):
             raise ValueError("liveness time must be finite")
         # #1389: legacy/corrupt rows can hold non-numeric or non-finite
@@ -6275,8 +6404,13 @@ class DeliveryStore:
                 number = float(value)
             except (TypeError, ValueError, OverflowError):
                 continue
-            if _is_finite(number):
-                numeric.append(number)
+            # A future-dated row (clock step, corrupt tick) must not make a
+            # dead worker read alive; slight clock skew still counts as now.
+            if (
+                _is_finite(number)
+                and number <= current + WORKER_HEARTBEAT_STALE_AFTER_S
+            ):
+                numeric.append(min(number, current))
         if not numeric:
             return {
                 "worker_alive": False,

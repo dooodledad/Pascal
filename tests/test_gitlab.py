@@ -613,6 +613,7 @@ def test_create_review_approve_uses_post():
         [
             ("merge_requests/7/approve", note),
             ("merge_requests/7/notes", note),
+            ("merge_requests/7", MR),
         ]
     )
     review_id = client.create_review(
@@ -712,7 +713,7 @@ def test_create_review_summary_only_and_request_changes_post_note():
         seen.append(json.loads(request.data))
         return {"id": 11}
 
-    client = _client([("merge_requests/7/notes", note)])
+    client = _client([("merge_requests/7/notes", note), ("merge_requests/7", MR)])
     assert (
         client.create_review(
             "g/p",
@@ -1314,6 +1315,74 @@ def test_compare_pull_files_refuses_incomplete_timeout_result():
         assert files == [{"filename": "src/a.py", "patch": "@@ -1 +1 @@\n+x\n"}], flag
 
 
+@pytest.mark.parametrize("event", ["APPROVE", "COMMENT"])
+def test_create_review_empty_comments_refuses_moved_head_413(event):
+    """Regression #413: clean-PR summaries/approvals must also be pinned
+    to commit_id before posting the marker note or approving."""
+    import pytest
+
+    seen = []
+
+    def note(request):
+        seen.append("note")
+        return {"id": 77}
+
+    def approve(request):
+        seen.append("approve")
+        return {}
+
+    moved = {
+        **MR,
+        "diff_refs": {
+            "base_sha": "b" * 40,
+            "head_sha": "9" * 40,
+            "start_sha": "c" * 40,
+        },
+    }
+    client = _client(
+        [
+            ("merge_requests/7/approve", approve),
+            ("merge_requests/7/notes", note),
+            ("merge_requests/7", moved),
+        ]
+    )
+    with pytest.raises(ValueError, match="no diff refs"):
+        client.create_review(
+            "g/p",
+            7,
+            1,
+            commit_id="a" * 40,
+            body="summary <!-- marker -->",
+            comments=[],
+            event=event,
+        )
+    assert seen == []
+
+
+def test_create_review_empty_comments_refuses_missing_diff_refs_413():
+    import pytest
+
+    seen = []
+
+    def note(request):
+        seen.append("note")
+        return {"id": 77}
+
+    no_refs = {**MR, "diff_refs": None}
+    client = _client([("merge_requests/7/notes", note), ("merge_requests/7", no_refs)])
+    with pytest.raises(ValueError, match="no diff refs"):
+        client.create_review(
+            "g/p",
+            7,
+            1,
+            commit_id="a" * 40,
+            body="summary <!-- marker -->",
+            comments=[],
+            event="APPROVE",
+        )
+    assert seen == []
+
+
 def test_compare_pull_files_refuses_too_large_diff():
     """#967/#1218: compare keeps failing closed on a withheld diff —
     the worker degrades to full-PR scope on the raise, while a
@@ -1346,7 +1415,9 @@ def test_gitlab_rejects_non_positive_note_ids_304():
     run loop with the job stuck in posting. list_reviews must filter
     the same non-positive ids out."""
     for bad in (0, -3, True, "5", None):
-        client = _client([("merge_requests/7/notes", {"id": bad})])
+        client = _client(
+            [("merge_requests/7/notes", {"id": bad}), ("merge_requests/7", MR)]
+        )
         with pytest.raises(ValueError, match="no valid id"):
             client.create_review(
                 "g/p",
@@ -1599,7 +1670,8 @@ def test_gitlab_create_methods_reject_nonpositive_response_ids_1362():
     keyed later feedback/reaction matching."""
     import pytest
 
-    client = _client([("merge_requests/7/notes", {"id": 0})])
+    # #413: a summary-only review reads the MR head before posting.
+    client = _client([("merge_requests/7/notes", {"id": 0}), ("merge_requests/7", MR)])
     with pytest.raises(ValueError, match="no valid id"):
         client.create_review(
             "g/p", 7, 1, commit_id="a" * 40, body="summary", comments=[]
@@ -1696,7 +1768,7 @@ def test_create_review_rejects_non_list_comments_container_302():
         body="summary <!-- marker -->",
         comments=[],
     )
-    assert len(seen) == 1
+    assert len(seen) == 2  # #413: head check, then the marker note
 
 
 def test_create_review_rejects_non_dict_inline_comments():
