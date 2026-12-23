@@ -39,7 +39,7 @@ def test_to_comment_clamps_and_defaults():
         {
             "path": "a.py",
             "line": "-5",
-            "confidence": "9",
+            "confidence": "0.9",
             "severity": "CRITICAL",
             "title": " T ",
             "body": " b ",
@@ -48,7 +48,7 @@ def test_to_comment_clamps_and_defaults():
     assert c is not None
     assert (c.line, c.confidence, c.severity, c.title, c.body) == (
         0,
-        1.0,
+        0.9,
         "minor",
         "T",
         "b",
@@ -1430,6 +1430,44 @@ def test_per_file_v7_evidence_quote_must_be_in_batch(monkeypatch):
     assert [c.title for c in out] == ["OwnQuote"]
 
 
+def test_exec_evidence_excludes_context_truncated_files_443(monkeypatch):
+    """Regression #443: the executor requires full head content, so a
+    budget-truncated context file must not be materialized in the
+    workspace for the operator check command."""
+    seen = {}
+
+    class FakeResult:
+        def evidence_text(self):
+            return "evidence"
+
+    def fake_run(argv, workspace):
+        import os
+
+        seen["files"] = sorted(os.listdir(workspace))
+        return FakeResult()
+
+    monkeypatch.setattr(reviewer, "run_check", fake_run)
+    from engine.gate import file_path_key
+
+    pr = _pr()
+    pr["files"] = [
+        {
+            "path": "full.py",
+            "patch": "@@ -1 +1 @@\n+x",
+            "context": "x = 1\n",
+        },
+        {
+            "path": "cut.py",
+            "patch": "@@ -1 +1 @@\n+y",
+            "context": "def f():\n    return (1 +",
+            "context_truncated": True,
+        },
+    ]
+    out = reviewer._exec_evidence(pr, _settings(verify_exec_cmd="/bin/true"))
+    assert out == "evidence"
+    assert seen["files"] == [file_path_key(pr["files"][0])] == ["full.py"]
+
+
 @pytest.mark.parametrize(
     "fields",
     [
@@ -1845,6 +1883,35 @@ def test_parse_review_v15_keeps_walkthrough_when_findings_missing_or_nonlist():
         assert extras == expected_extras, variant
 
 
+def test_parse_review_v15_tolerates_surrounding_braced_prose_721():
+    """Regression #721: parse_review_v15 sliced from the first '{' to
+    the last '}', so a brace in trailing (or leading) prose broke the
+    decode and silently dropped summary/effort/merge_risk/intent/proof
+    while keeping the findings via the v8 fallback. Candidate-brace
+    raw decoding must find the real envelope instead."""
+    env = json.dumps(
+        {
+            "summary": "MY SUMMARY",
+            "findings": [{"path": "a.py", "line": 1, "confidence": 0.9}],
+            "effort": 4,
+            "merge_risk": "high",
+        }
+    )
+    expected_findings = [{"path": "a.py", "line": 1, "confidence": 0.9}]
+    for text in (
+        env + " hope {this helps}",
+        "Note {draft}: " + env,
+        "Draft {1}: " + env + " {end}",
+        # A valid unrelated JSON object in leading prose must not shadow
+        # the envelope that actually carries findings/summary.
+        '{"draft": 1}: ' + env,
+    ):
+        summary, raw, extras = reviewer.parse_review_v15(text, _pr())
+        assert summary == "MY SUMMARY", text
+        assert raw == expected_findings, text
+        assert extras == {"effort": 4, "merge_risk": "high"}, text
+
+
 def _one_finding_verify(monkeypatch, verdicts_json):
     payload = json.dumps(
         [
@@ -2144,6 +2211,43 @@ class _TmpWs:
         self._td.cleanup()
 
 
+def test_verify_pass_propagates_spend_attempt_unsettled_337(monkeypatch):
+    """Regression #337: _apply_verification caught bare Exception around
+    the verify chat() call, so a SpendAttemptUnsettled (request possibly
+    accepted/billed) silently degraded to fail-open unverified findings
+    and bypassed the worker's retry_later/blocked spend-integrity
+    handling. Experts mode propagates the same error; verify must too."""
+    from engine.budget import SpendAttemptUnsettled
+
+    payload = json.dumps(
+        [
+            {
+                "path": "a.py",
+                "line": 10,
+                "severity": "major",
+                "category": "correctness",
+                "title": "Bug",
+                "body": "b",
+                "confidence": 0.9,
+            }
+        ]
+    )
+    calls = {"n": 0}
+
+    def fake_chat(*a, **k):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return payload
+        raise SpendAttemptUnsettled("request may have been accepted")
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    pr = _pr()
+    with pytest.raises(SpendAttemptUnsettled, match="may have been accepted"):
+        reviewer.review_pr(pr, _settings(verify=True), budget=object())
+    assert calls["n"] == 2
+    assert not pr.get("verify_failed")
+
+
 def test_to_comment_normalizes_severity_and_category_case_and_padding():
     """Regression #155: severity/category are lowercased+stripped
     before validation. "BLOCKER" used to degrade to "minor" (wrong
@@ -2321,6 +2425,29 @@ def test_per_file_verify_splits_budget_equally_with_batches(monkeypatch):
         pr, _settings(verify=False, pass_mode="per_file"), budget=FakeBudget()
     )
     assert shares[0] == 2
+
+
+@pytest.mark.parametrize("confidence", [5, "9", 1.01, -0.01, "-1", 10])
+def test_to_comment_rejects_out_of_range_confidence_509(confidence):
+    """Regression #509: confidence > 1 was clamped UP to 1.0 (a 0-10
+    scale value 5 passed every nit/style gate as manufactured
+    certainty). Anything outside [0, 1] is rejected like non-finite
+    values."""
+    assert (
+        reviewer.to_comment(
+            {
+                "path": "a.py",
+                "line": 1,
+                "severity": "nit",
+                "category": "style",
+                "title": "t",
+                "body": "b",
+                "confidence": confidence,
+                "suggestion": "x",
+            }
+        )
+        is None
+    )
 
 
 def test_to_comment_drops_contentless_finding_with_whitespace_suggestion_2629():
@@ -2724,6 +2851,83 @@ def test_group_files_docstring_threshold_1817():
     assert "patch + context" in " ".join(doc.split())
 
 
+def _four_file_pr():
+    pr = _pr()
+    pr["files"] = [
+        {"path": "a.py", "patch": "@@ -9 +10 @@\n+x"},
+        {"path": "b.py", "patch": "@@ -19 +20 @@\n+y"},
+        {"path": "c.py", "patch": "@@ -29 +30 @@\n+z"},
+        {"path": "d.py", "patch": "@@ -39 +40 @@\n+w"},
+    ]
+    return pr
+
+
+def test_per_file_one_batch_failure_keeps_earlier_findings_1311(monkeypatch, caplog):
+    """Regression #1311: one batch's provider failure propagated and
+    discarded findings from batches that had already succeeded. The
+    surviving findings must be returned and the failed batch logged."""
+    calls = {"n": 0}
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return json.dumps(
+                [
+                    {
+                        "path": "b.py",
+                        "line": 20,
+                        "severity": "major",
+                        "category": "correctness",
+                        "title": "B-found",
+                        "body": "b",
+                        "confidence": 0.9,
+                    }
+                ]
+            )
+        raise RuntimeError("provider down")
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    pr = _four_file_pr()
+    assert len(reviewer._group_files_for_review(pr["files"])) == 2
+    out = reviewer.review_pr(pr, _settings(pass_mode="per_file"))
+    assert calls["n"] == 2
+    assert [c.title for c in out] == ["B-found"]
+    assert "per-file batch failed" in caplog.text
+    assert "RuntimeError" in caplog.text
+
+
+def test_per_file_all_batches_failed_propagates_first_failure_1311(monkeypatch):
+    """All batches failing must propagate the first failure — never a
+    false-clean empty review."""
+    calls = {"n": 0}
+
+    def fake_chat(*a, **k):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("first down")
+        raise ValueError("second down")
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    with pytest.raises(RuntimeError, match="first down"):
+        reviewer.review_pr(_four_file_pr(), _settings(pass_mode="per_file"))
+    assert calls["n"] == 2
+
+
+def test_per_file_spend_unsettled_propagates_immediately_1311(monkeypatch):
+    """Spend-integrity failures must not be swallowed by batch isolation
+    nor allow later batches to spend."""
+    calls = {"n": 0}
+
+    def fake_chat(*a, **k):
+        calls["n"] += 1
+        raise reviewer.SpendAttemptUnsettled("uncertain spend")
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    with pytest.raises(reviewer.SpendAttemptUnsettled, match="uncertain spend"):
+        reviewer.review_pr(_four_file_pr(), _settings(pass_mode="per_file"))
+    assert calls["n"] == 1
+
+
 def test_parse_versioned_v15_fallback_scopes_v8_to_batch(monkeypatch):
     """Regression #1805: a v15/v16 batch parse whose findings shape is
     unusable runs the v8 fallback over the batch's own files, never the
@@ -3017,44 +3221,6 @@ def test_parsers_skip_non_dict_entries_429():
     assert summary == "s" and raw == []
 
 
-<<<<<<< HEAD
-def test_exec_evidence_excludes_context_truncated_files_443(monkeypatch):
-    """Regression #443: the executor requires full head content, so a
-    budget-truncated context file must not be materialized in the
-    workspace for the operator check command."""
-    seen = {}
-
-    class FakeResult:
-        def evidence_text(self):
-            return "evidence"
-
-    def fake_run(argv, workspace):
-        import os
-
-        seen["files"] = sorted(os.listdir(workspace))
-        return FakeResult()
-
-    monkeypatch.setattr(reviewer, "run_check", fake_run)
-    from engine.gate import file_path_key
-
-    pr = _pr()
-    pr["files"] = [
-        {
-            "path": "full.py",
-            "patch": "@@ -1 +1 @@\n+x",
-            "context": "x = 1\n",
-        },
-        {
-            "path": "cut.py",
-            "patch": "@@ -1 +1 @@\n+y",
-            "context": "def f():\n    return (1 +",
-            "context_truncated": True,
-        },
-    ]
-    out = reviewer._exec_evidence(pr, _settings(verify_exec_cmd="/bin/true"))
-    assert out == "evidence"
-    assert seen["files"] == [file_path_key(pr["files"][0])] == ["full.py"]
-=======
 def test_per_file_batch_failure_is_isolated_339(monkeypatch, caplog):
     """Regression #339: review_pr_per_file had no per-batch isolation —
     one failing batch propagated and discarded findings from batches that
@@ -3189,4 +3355,3 @@ def test_to_comment_drops_blank_finding_with_whitespace_suggestion_2629():
     )
     assert kept is not None
     assert kept.suggestion == "    return x"
->>>>>>> origin/main
