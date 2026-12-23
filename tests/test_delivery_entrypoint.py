@@ -446,9 +446,9 @@ def test_entrypoint_kills_term_ignoring_sibling(tmp_path):
         # The worker ignores TERM, so exit is impossible before the
         # grace expires and the KILL lands — and must not hang past it.
         # #1648: server child sleeps 0.5s before dying, then the 1s
-        # grace runs out before the KILL (~1.5s total). The lower bound
-        # must exceed the server delay + grace, so a deleted grace loop
-        # (immediate KILL, the exact #588 harm) still fails (#1615).
+        # grace runs out before the KILL (~1.5s total). Without the grace
+        # loop (immediate KILL, the exact #588 harm) it ends at ~0.5s, so
+        # a bound just under 1.5s still fails it (#1615).
         assert elapsed >= 1.4, f"teardown finished in {elapsed:.1f}s, before the grace"
         assert elapsed < 10, f"teardown took {elapsed:.1f}s"
         err = proc.stderr.read()
@@ -828,6 +828,73 @@ def test_entrypoint_midrun_child_sigterm_is_failure_not_graceful(tmp_path):
         assert rc == 143, f"expected 143, got {rc}"
         err = proc.stderr.read()
         assert "webhook server exited mid-run (exit 143)" in err
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        proc.wait(timeout=5)
+
+
+@pytest.mark.parametrize(
+    ("worker_body", "expected_rc"),
+    [
+        ("sleep 2; kill -TERM $$", 143),
+        ("sleep 2; exit 3", 3),
+    ],
+)
+def test_entrypoint_worker_exit_after_health_propagates_439(
+    tmp_path, worker_body, expected_rc
+):
+    """Regression #439: after the worker is spawned post-health, its exit
+    code must propagate (and its sibling be reaped). The old stale issue
+    text described a 143/130->0 mapping, but #999 removed that mapping:
+    a child signalled mid-run is a failure, never a clean exit 0."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    fake_curl = bindir / "curl"
+    fake_curl.write_text("#!/bin/sh\nexit 0\n")
+    fake_curl.chmod(0o755)
+    pidfile = tmp_path / "server.pid"
+    fake_python = bindir / "python"
+    fake_python.write_text(
+        "#!/bin/sh\n"
+        'case "$2" in\n'
+        f"  delivery.server) echo $$ > {pidfile}; "
+        "trap '' TERM; while :; do sleep 1; done ;;\n"
+        f"  delivery.worker) {worker_body} ;;\n"
+        "esac\n"
+    )
+    fake_python.chmod(0o755)
+    env = dict(os.environ)
+    env["PYTHON"] = str(fake_python)
+    env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
+    env["GITHUB_WEBHOOK_PORT"] = str(_free_port())
+    env["TERM_GRACE_S"] = "1"
+
+    proc = subprocess.Popen(
+        ["sh", str(ENTRYPOINT)],
+        cwd=REPO_ROOT,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        try:
+            rc = proc.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            raise AssertionError("entrypoint hung after worker exited") from None
+        assert rc == expected_rc, f"expected {expected_rc}, got {rc}"
+        err = proc.stderr.read()
+        assert f"delivery worker exited mid-run (exit {expected_rc})" in err, (
+            f"missing worker exit diagnostic: {err!r}"
+        )
+        assert pidfile.exists(), "server never recorded its pid"
+        assert _wait_until(
+            lambda: not _pid_alive(int(pidfile.read_text().strip())), timeout_s=5
+        ), "server sibling orphaned after worker exited"
     finally:
         try:
             os.killpg(proc.pid, signal.SIGKILL)

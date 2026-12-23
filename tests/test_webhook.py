@@ -2,6 +2,8 @@ import hashlib
 import hmac
 import json
 
+import pytest
+
 from delivery.store import DeliveryStore
 from delivery.webhook import (
     ALLOWED_INSTALLATIONS_ENV,
@@ -598,6 +600,26 @@ def test_valid_signature_with_deep_json_or_huge_int_is_bad_request_1288(
     assert body["status"] == "invalid_json"
 
 
+@pytest.mark.parametrize("bad_id", [None, "oops", 0, -5, True, 1.5, [555]])
+def test_comment_command_rejects_invalid_source_comment_id_517(tmp_path, bad_id):
+    """Regression #517: an invalid comment.id was silently converted to
+    None, which disables record_command's ON CONFLICT dedupe — a
+    redelivery after a crash-before-response queued the same command
+    twice. Invalid ids must be a strict 400 like the number/installation."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    payload = _comment_payload()
+    if bad_id is None:
+        payload["comment"].pop("id", None)
+    else:
+        payload["comment"]["id"] = bad_id
+    for delivery in ("dup-1", "dup-2"):
+        headers, raw = _request(payload, delivery=delivery, event="issue_comment")
+        status, body = handle_webhook(headers, raw, SECRET, store)
+        assert status == 400, (bad_id, status, body)
+        assert body == {"status": "invalid_payload"}
+    assert store.pending_commands() == []
+
+
 def test_base_branch_edit_queues_fresh_review_1226(tmp_path):
     """Regression #1226: an edited event changing the base branch must
     queue a new review for the same head; title-only edits stay ignored."""
@@ -1012,6 +1034,25 @@ def test_parse_pascal_command_unicode_whitespace_and_newline_1488():
         assert parse_pascal_command(f"@pascal explain{sep}2") == ("explain", None)
 
 
+def test_parse_pascal_command_ignores_non_mentions_and_code_276():
+    """Regression #276: the regex had no left boundary and fired inside
+    code spans/fences (email addresses, quoted docs)."""
+    assert parse_pascal_command("mail me@pascal review please") is None
+    assert parse_pascal_command("```\n@pascal review\n```") is None
+    assert parse_pascal_command("```python\n@pascal explain 2\n```") is None
+    assert parse_pascal_command("~~~\n@pascal review\n~~~") is None
+    assert parse_pascal_command("```\n@pascal review") is None
+    assert parse_pascal_command("`@pascal explain 2`") is None
+    # Controls: real mentions outside code still parse.
+    assert parse_pascal_command("@pascal review") == ("review", None)
+    assert parse_pascal_command("please @pascal review now") == ("review", "now")
+    assert parse_pascal_command("(@pascal explain 2)") == ("explain", "2)")
+    assert parse_pascal_command("```\n@pascal review\n```\nthen @pascal explain 2") == (
+        "explain",
+        "2",
+    )
+
+
 def test_webhook_missing_delivery_id_rejected_and_not_queued_430(tmp_path):
     """Regression #430: a correctly signed delivery with no
     X-GitHub-Delivery header must be rejected as missing_delivery_id,
@@ -1201,3 +1242,27 @@ def test_comment_actor_login_sanitised_at_record_time_1443(tmp_path):
     assert queue("good-user", "good-login", 800) == (202, {"status": "command_queued"})
     actors = [cmd["actor"] for cmd in store.pending_commands()]
     assert actors == [None, None, None, None, "good-user"]
+
+
+def test_command_parsing_skips_code_but_keeps_quoted_arguments_276():
+    from delivery.webhook import parse_pascal_command
+
+    for quoted in (
+        "`@pascal review`",
+        "`` a ` @pascal review ``",
+        "`one\n@pascal review`",
+        "```\n@pascal review\n```",
+        "~~~ text\n@pascal review",
+        "me\u00e9@pascal review",
+    ):
+        assert parse_pascal_command(quoted) is None, quoted
+    for live in (
+        "use ` then @pascal review",
+        "a `\n\n@pascal review `",  # a blank line ends the paragraph
+        "\\`@pascal review\\`",  # escaped backticks are plain text
+        "```\nx\n```\n@pascal review",
+        "`@pascal explain a` @pascal review",
+    ):
+        assert parse_pascal_command(live) is not None, live
+        assert parse_pascal_command(live)[0] == "review", live
+    assert parse_pascal_command("@pascal explain `a.py`") == ("explain", "`a.py`")

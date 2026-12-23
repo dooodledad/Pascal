@@ -112,6 +112,13 @@ def _safe_close(client, label: str) -> None:
 
 
 MAX_ATTEMPTS = 6
+# Hard cap on one SDK (httpx) completion response body (#1493). httpx
+# transparently decompresses Content-Encoding: gzip, so a compressed
+# response could expand far beyond its wire size before any JSON parse.
+# Mirror the urllib surfaces' byte caps (16 MiB is generous for a
+# completion with a 1500-char summary and findings) and enforce it on
+# DECODED bytes.
+MAX_SDK_RESPONSE_BYTES = 16 * 1024 * 1024
 
 
 class _DeterministicRefusal(RuntimeError):
@@ -126,8 +133,42 @@ class _TruncatedCompletion(_DeterministicRefusal):
     """Deterministic finish_reason=length refusal (#995, #1542)."""
 
 
+class _ResponseTooLarge(_DeterministicRefusal):
+    """SDK response body exceeded the decoded-byte cap (#1493)."""
+
+
 class _EmptyCompletion(_DeterministicRefusal):
     """Deterministic empty/whitespace completion refusal (#1539, #2417)."""
+
+
+class _ResponseDecodeError(_DeterministicRefusal):
+    """The provider sent a body that cannot be decoded (#1495).
+
+    Resending the same request gets the same undecodable body, so it is
+    deterministic and never retried.
+    """
+
+
+def _is_response_decode_error(exc: BaseException | None) -> bool:
+    """Whether ``exc`` wraps an HTTP body decoding failure (#1495).
+
+    The OpenAI SDK wraps httpx's DecodingError (lying Content-Encoding:
+    gzip over an identity body) in APIConnectionError, which both the SDK
+    and Pascal historically classified retryable (18 sends). Identify the
+    decode error by class/module without importing httpx (the SDK may use
+    httpx2 or classic httpx).
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        cls = type(current)
+        if cls.__name__ in ("DecodingError", "ContentDecodingError"):
+            top = cls.__module__.split(".", 1)[0]
+            if top in ("httpx", "httpx2", "httpcore"):
+                return True
+        current = current.__cause__ or current.__context__
+    return False
 
 
 class _MalformedResponse(_DeterministicRefusal):
@@ -535,13 +576,20 @@ def _call_route(
             base_url=route.base_url,
             api_key=route.api_key or "",
             model=model,
+            # #1540: the batch key is the logical request identity only
+            # (model/prompt/messages/route), NOT the ephemeral provider
+            # pin. A pin flip or catalog outage changes the resolved pin;
+            # keying by it made the new call miss the open claim and
+            # submit a second billed batch for the same request. The pin
+            # still travels as provider_only/claim owner (#983), so a
+            # flipped pin stands down via the cross-pin refusal rather
+            # than resubmitting, and reconcile files under the same key.
             custom_id=cache.cache_key(
                 model,
                 prompt_version,
                 settings.reasoning,
                 messages,
                 route=_route_cache_identity(route, model, settings.reasoning),
-                pin=(pin_slug if pin_slug is not None else (slug or "")),
             ),
             request_body=request_body,
             provider_only=only,
@@ -629,7 +677,7 @@ def _call_route(
         # full prompt body to the redirect target.
         # #344: disable the SDK's own retries (default 2) so they do not
         # multiply the manual MAX_ATTEMPTS loop.
-        http_client = DefaultHttpxClient(follow_redirects=False)
+        http_client = _cap_sdk_response_size(DefaultHttpxClient(follow_redirects=False))
         client = OpenAI(
             base_url=route.base_url,
             api_key=route.api_key or "missing-key",
@@ -739,6 +787,12 @@ def _call_route(
                     f"provider returned malformed JSON: {e}"
                 ) from e
             except Exception as e:  # noqa: BLE001 — transient provider errors, retried
+                if _is_response_decode_error(e):
+                    # #1495: the body is undecodable as delivered —
+                    # retrying the same request cannot fix it.
+                    raise _ResponseDecodeError(
+                        f"provider response could not be decoded: {e}"
+                    ) from e
                 # #176: only retry transient failures (408/429/5xx/timeout/
                 # connection); a permanent error fails this route at once.
                 if not _is_transient_legacy_error(e):
@@ -808,11 +862,21 @@ def _spend_details(
     # alias. The accepted names come from the catalog the route was
     # priced against, which names that exact served model, so the
     # record is matched against what the priced entry can serve.
-    accepted_names = {model} | set(served_model_names)
+    # #1373: a corrupt journalled requested_model/requested_provider
+    # (list/None) used to crash {model}/slug.casefold()/sorted() during
+    # recovery, stranding the reservation; such a journal now attests
+    # invalid but still settles at the reported cost.
+    safe_model = model if isinstance(model, str) else ""
+    safe_slug = slug if isinstance(slug, str) else ""
+    accepted_names = {safe_model} | {
+        name for name in served_model_names if isinstance(name, str)
+    }
     valid = (
-        actual_model in accepted_names
+        isinstance(model, str)
+        and isinstance(slug, str)
+        and actual_model in accepted_names
         and isinstance(actual_provider, str)
-        and actual_provider.casefold() == slug.casefold()
+        and actual_provider.casefold() == safe_slug.casefold()
         and prompt_tokens is not None
         and prompt_tokens <= max_prompt_tokens
         and completion_tokens is not None
@@ -821,8 +885,8 @@ def _spend_details(
     return {
         "generation_id": generation_id,
         "response_content": content,
-        "requested_model": model,
-        "requested_provider": slug,
+        "requested_model": safe_model,
+        "requested_provider": safe_slug,
         "model": actual_model,
         "provider": actual_provider,
         "quantization": quantization,
@@ -1035,12 +1099,22 @@ def _inline_spend_details(
     # The served model is the one OpenRouter reports it ran: the endpoint it
     # marked as selected, else the first endpoint it reports.
     actual_model = selected_model or (served_models[0] if served_models else None)
-    accepted_names = {model} | set(served_model_names)
+    # #1373: same guard as _spend_details — a non-str requested model or
+    # provider (or unhashable actual model) must invalidate the
+    # attestation, never crash recovery and strand the reservation.
+    safe_model = model if isinstance(model, str) else ""
+    safe_slug = slug if isinstance(slug, str) else ""
+    accepted_names = {safe_model} | {
+        name for name in served_model_names if isinstance(name, str)
+    }
     valid = (
         actual_cost is not None
+        and isinstance(model, str)
+        and isinstance(slug, str)
+        and isinstance(actual_model, str)
         and actual_model in accepted_names
         and isinstance(actual_provider, str)
-        and actual_provider.casefold() == slug.casefold()
+        and actual_provider.casefold() == safe_slug.casefold()
         and isinstance(prompt_tokens, int)
         and not isinstance(prompt_tokens, bool)
         and prompt_tokens >= 0
@@ -1053,8 +1127,8 @@ def _inline_spend_details(
     details = {
         "generation_id": generation_id,
         "response_content": content,
-        "requested_model": model,
-        "requested_provider": slug,
+        "requested_model": safe_model,
+        "requested_provider": safe_slug,
         "model": actual_model,
         "provider": actual_provider,
         "quantization": quantization,
@@ -1069,6 +1143,102 @@ def _inline_spend_details(
         "attestation_valid": valid,
     }
     return actual_cost, details
+
+
+def _cap_sdk_response_size(http_client, cap: int | None = None):
+    """Cap decoded response bytes on an httpx-style sync client (#1493).
+
+    Wraps ``send`` so the body is decoded under a byte ceiling (gzip
+    expansion is bounded). Non-streaming sends are returned buffered;
+    ``stream=True`` sends keep the caller's streaming contract and enforce
+    the same ceiling lazily as the caller consumes the stream instead of
+    silently buffering the whole body. Clients without a ``send`` method
+    (test stubs) pass through unchanged.
+    """
+    if cap is None:
+        cap = MAX_SDK_RESPONSE_BYTES
+    original_send = getattr(http_client, "send", None)
+    if not callable(original_send):
+        return http_client
+    try:
+        import httpx2
+    except ImportError:  # pragma: no cover - openai always ships httpx2
+        return http_client
+
+    class _CappedByteStream(httpx2.SyncByteStream):
+        def __init__(self, response):
+            self._response = response
+            self._total = 0
+
+        def __iter__(self):
+            try:
+                for chunk in self._response.iter_bytes():
+                    self._total += len(chunk)
+                    if self._total > cap:
+                        raise _ResponseTooLarge(
+                            f"SDK API response exceeds {cap} byte cap"
+                        )
+                    yield chunk
+            except BaseException:
+                self._response.close()
+                raise
+
+        def close(self):
+            self._response.close()
+
+    # The bytes yielded by iter_bytes() are already decoded; strip
+    # encoding/framing headers so the new Response does not try to decode
+    # them a second time.
+    skip_headers = {
+        "content-encoding",
+        "content-length",
+        "transfer-encoding",
+    }
+
+    def _cleaned_headers(response):
+        return [
+            (name, value)
+            for name, value in response.headers.multi_items()
+            if name.lower() not in skip_headers
+        ]
+
+    def bounded_send(request, *, stream=False, **kwargs):
+        response = original_send(request, stream=True, **kwargs)
+        try:
+            if stream:
+                return httpx2.Response(
+                    status_code=response.status_code,
+                    headers=_cleaned_headers(response),
+                    stream=_CappedByteStream(response),
+                    request=request,
+                    extensions=response.extensions,
+                    history=list(response.history),
+                )
+            chunks: list[bytes] = []
+            total = 0
+            for chunk in response.iter_bytes():
+                total += len(chunk)
+                if total > cap:
+                    raise _ResponseTooLarge(f"SDK API response exceeds {cap} byte cap")
+                chunks.append(chunk)
+        except BaseException:
+            response.close()
+            raise
+        response.close()
+        return httpx2.Response(
+            status_code=response.status_code,
+            headers=_cleaned_headers(response),
+            content=b"".join(chunks),
+            request=request,
+            extensions=response.extensions,
+            history=list(response.history),
+        )
+
+    try:
+        http_client.send = bounded_send
+    except (AttributeError, TypeError):  # pragma: no cover - slotted client
+        pass
+    return http_client
 
 
 def _usage_token_count(usage: object, key: str) -> int | None:
@@ -1194,7 +1364,7 @@ def _call_budgeted_route(
 
     from openai import DefaultHttpxClient, OpenAI
 
-    http_client = DefaultHttpxClient(follow_redirects=False)
+    http_client = _cap_sdk_response_size(DefaultHttpxClient(follow_redirects=False))
     client = OpenAI(
         base_url=route.base_url,
         api_key=route.api_key or "missing-key",
@@ -1246,8 +1416,36 @@ def _call_budgeted_route(
 
     try:
         response = client.chat.completions.create(**kwargs, timeout=settings.timeout_s)
-        choice = response.choices[0]
-        content = _normalize_message_content(choice.message.content)
+        try:
+            choice = response.choices[0]
+            raw_content = choice.message.content
+        except (IndexError, KeyError, TypeError, AttributeError) as exc:
+            # #278: a malformed 200 shape used to escape before
+            # record_response and fall into the generic "may be billed"
+            # handler, retaining a reservation with no recoverable response
+            # identity. The request was billed, so settle at the reservation
+            # bound with an invalid attestation. The amount settled is
+            # maximum_charge, what this attempt reserved; cost_basis only
+            # names how that amount was arrived at.
+            unsettled_details = {
+                "requested_model": model,
+                "requested_provider": slug,
+                "route_index": route_index,
+                "base_url": route.base_url,
+                "request_fingerprint": request_fingerprint,
+                "error": _safe_provider_error_context(exc),
+                "cost_basis": RESERVATION_MAXIMUM_COST_BASIS,
+                "actual_cost_usd": str(maximum_charge),
+                "attestation_valid": False,
+                "usage_error": "malformed provider response shape",
+            }
+            budget.settle(attempt_id, maximum_charge, details=unsettled_details)
+            raise SpendAttemptUnsettled(
+                "provider response has a malformed shape; spend settled at the "
+                "reservation bound and the review is refused",
+                recoverable=False,
+            ) from None
+        content = _normalize_message_content(raw_content)
         if content is None:
             # #279: a non-text message shape is a provider error. The
             # request may have been billed, so settle at the reservation
@@ -1665,6 +1863,10 @@ def _journalled_served_model_names(
     names = identity.get("served_model_names")
     if isinstance(names, list) and all(isinstance(n, str) for n in names):
         return tuple(names)
+    # #1373: a corrupt non-str requested_model must not crash the legacy
+    # slug lookup during recovery.
+    if not isinstance(requested_model, str):
+        requested_model = ""
     slug = providers.canonical_model_slug(base_url, requested_model, api_key)
     if not slug:
         return ()
@@ -1692,9 +1894,28 @@ def _recover_budgeted_response(
 ) -> str | None:
     """Settle a response whose generation id was journaled before a crash."""
     for attempt in budget.ledger.spend_attempts(budget.job_id):
-        if attempt["state"] != "reserved":
+        # #1373: a corrupt ledger row (non-dict attempt/details) used to
+        # escape as raw TypeError/AttributeError/KeyError from chat();
+        # fail closed as a typed refusal like the missing-identity branch.
+        # Never skip such a row: it may be a reservation whose request was
+        # sent, and skipping it would pay for the same review again.
+        if not isinstance(attempt, dict):
+            raise SpendAttemptUnsettled(
+                "prior spend attempt has no recoverable response identity; "
+                "reservation retained",
+                recoverable=False,
+            )
+        if attempt.get("state") != "reserved":
             continue
-        identity = attempt["details"]
+        identity = attempt.get("details")
+        if not isinstance(identity, dict) or not isinstance(
+            attempt.get("attempt_id"), str
+        ):
+            raise SpendAttemptUnsettled(
+                "prior request has no recoverable response identity; "
+                "reservation retained",
+                recoverable=False,
+            )
         generation_id = identity.get("generation_id")
         content = identity.get("response_content")
         route_index = identity.get("route_index")
@@ -1882,8 +2103,11 @@ def _recover_budgeted_response(
                     raise ValueError(
                         "saved direct response identity does not match the request"
                     )
-                saved_cost = Decimal(str(identity.get("actual_cost_usd")))
-                if not saved_cost.is_finite():
+                # #1373: finite-only allowed a negative journalled charge
+                # through to a negative settle; _finite_cost rejects it
+                # (finite and >= 0) before any settle is recorded.
+                saved_cost = _finite_cost(identity.get("actual_cost_usd"))
+                if saved_cost is None:
                     raise ValueError("saved direct usage cost is unavailable")
                 if (
                     identity.get("cost_basis")
@@ -1973,9 +2197,11 @@ def _recover_budgeted_response(
     if budget.cached_response() is None:
         return None
     for attempt in reversed(budget.ledger.spend_attempts(budget.job_id)):
-        if attempt["state"] != "settled":
+        if not isinstance(attempt, dict):
             continue
-        details = attempt["details"]
+        if attempt.get("state") != "settled":
+            continue
+        details = attempt.get("details")
         # #1905: a resurrection-superseded settlement (#1838/#1904) is
         # accounted-but-unusable — cached_response already skipped it
         # when it returned the older valid content above; skip it here
@@ -1991,7 +2217,11 @@ def _recover_budgeted_response(
         if details.get("attestation_valid") is not True or not isinstance(content, str):
             continue
         requested_model = details.get("requested_model")
+        if not isinstance(requested_model, str):
+            requested_model = None
         requested_provider = details.get("requested_provider")
+        if not isinstance(requested_provider, str):
+            requested_provider = None
         base_url = details.get("base_url")
         matching_route = next(
             (
@@ -2165,19 +2395,34 @@ def chat(
                         member_pin = _pin_slug(route, member, settings, messages, None)
                     except Exception:  # noqa: BLE001 — catalog: unpinned
                         member_pin = ""
+                # Batch keys are pin-independent (#1540): sweep the
+                # logical key so a filed batch answer is found after a
+                # pin flip (and before any over-cap send gate).
+                cache_pin = "" if member.endswith(":batch") else member_pin
                 try:
-                    hit = cache.read(
-                        cache.cache_key(
-                            member,
-                            prompt_version,
-                            settings.reasoning,
-                            messages,
-                            route=_route_cache_identity(
-                                route, member, settings.reasoning
-                            ),
-                            pin=member_pin,
-                        )
+                    cache_key = cache.cache_key(
+                        member,
+                        prompt_version,
+                        settings.reasoning,
+                        messages,
+                        route=_route_cache_identity(route, member, settings.reasoning),
+                        pin=cache_pin,
                     )
+                    hit = cache.read(cache_key)
+                    if (
+                        hit is not None
+                        and member.endswith(":batch")
+                        and not batch.cached_owner_allows(
+                            cache_key,
+                            route.base_url,
+                            [member_pin] if member_pin else None,
+                        )
+                    ):
+                        # The pin-independent batch key can hold an answer
+                        # another provider produced; never serve it across
+                        # pins (#1540 Pascal review) — fall through so the
+                        # send path raises the #983 cross-pin refusal.
+                        hit = None
                 except cache.UnkeyableMessages:
                     # Hostile messages (#1243): unkeyable input is a
                     # cache miss, never a chat()-killing crash — the
@@ -2265,6 +2510,12 @@ def chat(
                 if sweep_pin is not None
                 else _pin_slug(route, model, settings, messages, slug)
             )
+            if model.endswith(":batch"):
+                # Consistent with the sweep and the batch ledger (#1540):
+                # batch answers live at the pin-independent logical key;
+                # `batch.cached_owner_allows` enforces the producing pin
+                # on every read instead of keying by the ephemeral pin.
+                write_pin = ""
             try:
                 cache.write(
                     cache.cache_key(
