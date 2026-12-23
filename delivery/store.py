@@ -675,6 +675,12 @@ CREATE INDEX IF NOT EXISTS idx_review_jobs_claim
 -- job_id LIMIT 1 into one ordered seek. IF NOT EXISTS migrates old DBs.
 CREATE INDEX IF NOT EXISTS idx_review_jobs_queued_order
     ON review_jobs(state, created_at, job_id);
+-- recent_jobs() orders the never-pruned review_jobs by (created_at DESC,
+-- job_id DESC) with a LIMIT (#518); without this index SQLite full-scans
+-- the table and builds a temp B-tree on every dashboard status/history
+-- load.
+CREATE INDEX IF NOT EXISTS idx_review_jobs_recent
+    ON review_jobs(created_at DESC, job_id DESC);
 -- known_repos() aggregates MAX(updated_at) per (repo, installation_id)
 -- every sweep (#1793): a covering index lets that GROUP BY stream
 -- without scanning the whole ledger or building a temp B-tree.
@@ -785,6 +791,10 @@ CREATE TABLE IF NOT EXISTS comment_feedback (
     finding_title  TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (repo, number, comment_id, sentiment)
 );
+-- feedback_memory()'s finding_key index is created by init's migration
+-- (#522) AFTER any legacy-missing finding_key column is added — creating
+-- it here would fail on a legacy comment_feedback table without that
+-- column (#1636 class).
 CREATE TABLE IF NOT EXISTS worker_heartbeats (
     worker_id TEXT PRIMARY KEY,
     last_seen REAL NOT NULL
@@ -1666,6 +1676,16 @@ class DeliveryStore:
                         conn.execute(
                             f"ALTER TABLE comment_feedback ADD COLUMN {column} {ddl}"
                         )
+                # #522: feedback_memory filters repo + finding_key and
+                # groups by finding_key on every job attempt; without
+                # this index SQLite scans every repo row and builds a
+                # temp B-tree for the GROUP BY (the table is never
+                # pruned). Created here so legacy tables have the
+                # finding_key column first.
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_comment_feedback_repo_finding "
+                    "ON comment_feedback(repo, finding_key)"
+                )
                 # #1640: a legacy comment_feedback table created without
                 # the composite PRIMARY KEY opened fine, but every
                 # record_feedback raised ON CONFLICT arbiter error
@@ -4479,16 +4499,21 @@ class DeliveryStore:
             raise ValueError("review budget has not been configured")
         conn = self._connect()
         try:
-            budget = conn.execute(
-                "SELECT limit_usd FROM review_budgets WHERE job_id = ?", (job_id,)
-            ).fetchone()
-            if budget is None:
-                raise ValueError("review budget has not been configured")
-            rows = conn.execute(
-                "SELECT state, reserved_usd, actual_usd FROM spend_attempts "
-                "WHERE job_id = ?",
-                (job_id,),
-            ).fetchall()
+            # #399: same snapshot for the budget and attempt rows.
+            conn.execute("BEGIN")
+            try:
+                budget = conn.execute(
+                    "SELECT limit_usd FROM review_budgets WHERE job_id = ?", (job_id,)
+                ).fetchone()
+                if budget is None:
+                    raise ValueError("review budget has not been configured")
+                rows = conn.execute(
+                    "SELECT state, reserved_usd, actual_usd FROM spend_attempts "
+                    "WHERE job_id = ?",
+                    (job_id,),
+                ).fetchall()
+            finally:
+                conn.rollback()  # read-only: just end the snapshot
         finally:
             conn.close()
         charged = sum(
@@ -4532,12 +4557,18 @@ class DeliveryStore:
             )
         conn = self._connect()
         try:
-            cap = conn.execute(
-                "SELECT limit_usd, status FROM spend_caps WHERE cap_id = ?", (cap_id,)
-            ).fetchone()
-            if cap is None:
-                raise KeyError(f"unknown shared spend cap {cap_id!r}")
-            rows = self._cap_attempt_rows(conn, cap_id)
+            # #399: same snapshot for the cap row and its attempt rows.
+            conn.execute("BEGIN")
+            try:
+                cap = conn.execute(
+                    "SELECT limit_usd, status FROM spend_caps WHERE cap_id = ?",
+                    (cap_id,),
+                ).fetchone()
+                if cap is None:
+                    raise KeyError(f"unknown shared spend cap {cap_id!r}")
+                rows = self._cap_attempt_rows(conn, cap_id)
+            finally:
+                conn.rollback()  # read-only: just end the snapshot
         finally:
             conn.close()
         charged = sum(
@@ -5869,21 +5900,29 @@ class DeliveryStore:
         since_value = float(since) if since is not None else None
         severity_re = re.compile(r"^\*\*\[(blocker|major|minor|nit)/")
         with closing(self._connect()) as conn:
-            job_rows = conn.execute(
-                "SELECT j.repo, j.state, j.created_at, r.state, r.result_json "
-                "FROM review_jobs j LEFT JOIN review_results r ON r.job_id = j.job_id "
-                "WHERE (? IS NULL OR (j.created_at >= ? AND j.created_at <= ?)) "
-                "ORDER BY j.created_at",
-                (since_value, since_value, _now),
-            ).fetchall()
-            cost_rows = conn.execute(
-                "SELECT j.repo, j.created_at, a.actual_usd "
-                "FROM spend_attempts a JOIN review_jobs j ON j.job_id = a.job_id "
-                "WHERE a.state IN ('settled', 'breach') "
-                "AND a.actual_usd IS NOT NULL "
-                "AND (? IS NULL OR (j.created_at >= ? AND j.created_at <= ?))",
-                (since_value, since_value, _now),
-            ).fetchall()
+            # #399: one deferred read transaction for both SELECTs so WAL
+            # serves a single snapshot; autocommit let a concurrent
+            # enqueue commit between them, leaving per-repo costs not
+            # summing to cost_usd_total.
+            conn.execute("BEGIN")
+            try:
+                job_rows = conn.execute(
+                    "SELECT j.repo, j.state, j.created_at, r.state, r.result_json "
+                    "FROM review_jobs j LEFT JOIN review_results r ON r.job_id = j.job_id "
+                    "WHERE (? IS NULL OR (j.created_at >= ? AND j.created_at <= ?)) "
+                    "ORDER BY j.created_at",
+                    (since_value, since_value, _now),
+                ).fetchall()
+                cost_rows = conn.execute(
+                    "SELECT j.repo, j.created_at, a.actual_usd "
+                    "FROM spend_attempts a JOIN review_jobs j ON j.job_id = a.job_id "
+                    "WHERE a.state IN ('settled', 'breach') "
+                    "AND a.actual_usd IS NOT NULL "
+                    "AND (? IS NULL OR (j.created_at >= ? AND j.created_at <= ?))",
+                    (since_value, since_value, _now),
+                ).fetchall()
+            finally:
+                conn.rollback()  # read-only: just end the snapshot
         repos: dict[str, dict] = {}
         daily: dict[str, dict] = {}
         findings_by_severity = {
