@@ -7687,7 +7687,10 @@ def _local_completion_job(tmp_path, monkeypatch, finish_reasons):
                 "choices": [
                     {
                         "index": 0,
-                        "message": {"role": "assistant", "content": f"answer-{len(sends)}"},
+                        "message": {
+                            "role": "assistant",
+                            "content": f"answer-{len(sends)}",
+                        },
                         "finish_reason": finish,
                     }
                 ],
@@ -7752,7 +7755,9 @@ def test_budgeted_zero_bound_always_truncated_blocks_but_sweep_can_retry(
     assert len(sends) == 3
     assert store.finish(claim.job_id, claim.lease_token, state="blocked")
 
-    later = delivery_store.time.time() + delivery_store.RESURRECTION_ORPHAN_MIN_AGE_S + 1
+    later = (
+        delivery_store.time.time() + delivery_store.RESURRECTION_ORPHAN_MIN_AGE_S + 1
+    )
     monkeypatch.setattr(delivery_store.time, "time", lambda: later)
     store.enqueue_review(
         delivery_id="reconcile:owner/repo#1@" + "b" * 40,
@@ -7765,3 +7770,36 @@ def test_budgeted_zero_bound_always_truncated_blocks_but_sweep_can_retry(
     )
     again = store.claim_next(worker_id="worker-2")
     assert again is not None and again.job_id == job.job_id
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_explicit_retry_of_blocked_job_asks_a_free_route_again(
+    tmp_path, monkeypatch, explicit
+):
+    """A $0 route can answer with something unusable downstream (an advert
+    instead of JSON). The worker blocks the job, and `@pascal review` must ask
+    again rather than replay that answer. A redelivery that revives a
+    dead-lettered job must still reuse it."""
+    store, job, budget, sends, review = _local_completion_job(
+        tmp_path, monkeypatch, ["stop"]
+    )
+    claim = store.claim_next(worker_id="worker-1")
+    assert review() == "answer-1"
+    state = "blocked" if explicit else "failed"
+    assert store.finish(claim.job_id, claim.lease_token, state=state)
+
+    store.enqueue_review(
+        delivery_id="command:retry" if explicit else "redelivery",
+        payload_sha256="d" * 64,
+        repo="owner/repo",
+        number=1,
+        head_sha="b" * 40,
+        installation_id=1,
+        prompt_version="v15",
+        explicit_retry=explicit,
+    )
+
+    # Both deliveries requeue the job; only the explicit one asks again.
+    assert store.claim_next(worker_id="worker-2") is not None
+    assert review() == ("answer-2" if explicit else "answer-1")
+    assert len(sends) == (2 if explicit else 1)

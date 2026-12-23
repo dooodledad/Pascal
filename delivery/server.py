@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import argparse
 import hmac
+import ipaddress
 import json
 import logging
 import math
 import os
+import re
 import socket
 import stat
 import sys
@@ -33,6 +35,40 @@ from .webhook import MAX_BODY_BYTES, handle_webhook
 
 logger = logging.getLogger(__name__)
 WEBHOOK_PATH = "/github/webhook"
+# #1511: RFC 7230 §5.4 Host = uri-host [ ":" port ]; IP-literal or reg-name.
+_HOST_NAME_RE = re.compile(r"^[A-Za-z0-9._~!$&'()*+,;=%-]+$")
+
+
+def _valid_host_header(host: str) -> bool:
+    """One valid Host header value: IPv6 literal or reg-name, with an
+    optional numeric port in 1..65535."""
+    if not host:
+        return False
+    if host.startswith("["):
+        end = host.find("]")
+        if end == -1:
+            return False
+        try:
+            ipaddress.IPv6Address(host[1:end])
+        except ValueError:
+            return False
+        rest = host[end + 1 :]
+        if not rest:
+            return True
+        if not rest.startswith(":"):
+            return False
+        port_text = rest[1:]
+    else:
+        name, sep, port_text = host.partition(":")
+        if not _HOST_NAME_RE.fullmatch(name):
+            return False
+        if not sep:
+            return True
+    if not port_text or not port_text.isascii() or not port_text.isdigit():
+        return False
+    return 1 <= int(port_text) <= 65535
+
+
 _MAX_ACTIVE_REQUESTS = 32
 # Total pre-dispatch deadline (#869): the 10s socket timeout in
 # Handler.setup() is per-recv, so a client dripping bytes inside
@@ -841,11 +877,27 @@ def create_server(
             # beyond the handler slots (#869 review). The per-recv
             # socket timeout still guards the body read from here on.
             try:
-                return super().parse_request()
+                ok = super().parse_request()
+                if ok and not self._valid_http11_host():
+                    # #1511: RFC 7230 §5.4 requires exactly one valid,
+                    # non-empty Host on HTTP/1.1 requests.
+                    self.close_connection = True
+                    self._send(400, {"status": "invalid_host"})
+                    return False
+                return ok
             finally:
                 watchdog = getattr(self, "_header_watchdog", None)
                 if watchdog is not None:
                     watchdog.cancel()
+
+        def _valid_http11_host(self) -> bool:
+            if self.request_version == "HTTP/1.0":
+                return True
+            hosts = self.headers.get_all("Host") if self.headers is not None else None
+            if not hosts or len(hosts) != 1:
+                return False
+            host = hosts[0].strip()
+            return _valid_host_header(host)
 
         def _expire_body_deadline(self) -> None:
             try:
