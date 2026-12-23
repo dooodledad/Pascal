@@ -31,7 +31,7 @@ from engine.config import (
 from engine.prompt import PROMPT_VERSION
 
 from . import restore_child_signal_dispositions
-from .store import DeliveryStore, StoreCorruptionError
+from .store import DeliveryStore, StoreCorruptionError, WALHeaderInvalidError
 from .webhook import MAX_BODY_BYTES, clean_header_value, handle_webhook
 
 logger = logging.getLogger(__name__)
@@ -1764,9 +1764,15 @@ def main(argv=None) -> int:
         store = DeliveryStore(
             os.environ.get("REVIEW_DELIVERY_DB", "data/delivery.sqlite3")
         )
-    except (StoreCorruptionError, ValueError, TypeError, OSError) as exc:
-        # #1514/#1515: a corrupt or unopenable ledger is a clean one-line exit
-        # at startup, not a raw sqlite3 traceback later.
+    except (
+        StoreCorruptionError,
+        WALHeaderInvalidError,
+        ValueError,
+        TypeError,
+        OSError,
+    ) as exc:
+        # #1514/#1515/#1516: a corrupt or unopenable ledger, or a WAL that
+        # SQLite would silently discard, is a clean one-line exit at startup.
         raise SystemExit(str(exc)) from exc
     # Dashboard model display (#76) is best-effort: a keyless/misconfigured
     # environment must not stop webhook intake.

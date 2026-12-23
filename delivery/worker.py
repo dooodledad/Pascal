@@ -70,6 +70,7 @@ from .store import (
     SpendSettlementConflict,
     StoreCorruptionError,
     UNPARSEABLE_OUTPUT_REASON,
+    WALHeaderInvalidError,
 )
 
 logger = logging.getLogger(__name__)
@@ -5681,9 +5682,15 @@ def main(argv=None) -> int:
         store = DeliveryStore(
             os.environ.get("REVIEW_DELIVERY_DB", "data/delivery.sqlite3")
         )
-    except (StoreCorruptionError, ValueError, TypeError, OSError) as exc:
-        # #1514/#1515: a corrupt or unopenable ledger is a clean one-line exit
-        # at startup, not a raw sqlite3 traceback later.
+    except (
+        StoreCorruptionError,
+        WALHeaderInvalidError,
+        ValueError,
+        TypeError,
+        OSError,
+    ) as exc:
+        # #1514/#1515/#1516: a corrupt or unopenable ledger, or a WAL that
+        # SQLite would silently discard, is a clean one-line exit at startup.
         raise SystemExit(str(exc)) from exc
     review_body = os.environ.get(
         "REVIEW_REVIEW_BODY", "Pascal approves this change 🐶\n\n"

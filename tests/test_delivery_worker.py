@@ -7183,6 +7183,21 @@ def test_worker_prepends_summary_to_posted_review_body(tmp_path, monkeypatch):
     assert "<!-- pascal:" in body  # idempotency marker preserved
 
 
+def test_main_bad_wal_header_exits_cleanly_1516(monkeypatch, tmp_path):
+    """Regression #1516: an invalid WAL header fails construction; worker
+    main must convert it into a clean SystemExit naming the WAL."""
+    from delivery.store import WALHeaderInvalidError
+
+    _main_env(monkeypatch, tmp_path)
+
+    def bad_wal(*a, **k):
+        raise WALHeaderInvalidError("delivery store WAL header is invalid (bad magic)")
+
+    monkeypatch.setattr(worker_module, "DeliveryStore", bad_wal)
+    with pytest.raises(SystemExit, match="WAL header"):
+        worker_module.main()
+
+
 def test_worker_fetches_cross_repo_linked_issue_from_qualified_repo_366(
     tmp_path, monkeypatch
 ):

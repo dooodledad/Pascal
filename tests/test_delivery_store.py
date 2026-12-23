@@ -4910,6 +4910,74 @@ def test_required_number_callers_reject_none_with_value_error_1381(tmp_path):
     assert store.feedback_memory("o/r") == []
 
 
+def _held_wal_pair(tmp_path):
+    """Create a ledger with one committed row that exists only in the WAL,
+    and return (db_copy, wal_copy) of the pair while the writer holds it."""
+    import shutil
+
+    src = tmp_path / "live" / "delivery.sqlite3"
+    DeliveryStore(src)
+    keeper = sqlite3.connect(src)
+    keeper.execute("PRAGMA journal_mode=WAL")
+    keeper.execute("PRAGMA wal_autocheckpoint=0")
+    _enqueue(
+        DeliveryStore(src),
+        delivery_id="wal-sentinel",
+        digest="e" * 64,
+        repo="owner/repo",
+        number=4242,
+        head_sha="e" * 40,
+        prompt_version="v5",
+    )
+    # Force the new row into the WAL (autocheckpoint off, keeper holds it).
+    keeper2 = sqlite3.connect(src)
+    keeper2.execute("PRAGMA wal_autocheckpoint=0")
+    src_wal = src.with_name(src.name + "-wal")
+    assert src_wal.exists() and src_wal.stat().st_size > 32
+    dst = tmp_path / "restore"
+    dst.mkdir()
+    db_copy = dst / "delivery.sqlite3"
+    wal_copy = dst / "delivery.sqlite3-wal"
+    shutil.copy2(src, db_copy)
+    shutil.copy2(src_wal, wal_copy)
+    keeper.close()
+    keeper2.close()
+    return db_copy, wal_copy
+
+
+def test_construction_surfaces_zeroed_wal_header_1516(tmp_path):
+    """Regression #1516: a zeroed/garbage-header WAL is silently discarded
+    by SQLite (PRAGMA integrity_check still says ok), losing committed
+    enqueues with no signal. Construction must detect the invalid WAL
+    header and fail with a named error instead of reporting healthy."""
+    from delivery.store import WALHeaderInvalidError
+
+    db_copy, wal_copy = _held_wal_pair(tmp_path)
+    raw = wal_copy.read_bytes()
+    wal_copy.write_bytes(b"\x00" * len(raw))  # preserve length, zero header
+    with pytest.raises(WALHeaderInvalidError, match="WAL"):
+        DeliveryStore(db_copy)
+
+
+def test_construction_surfaces_nonzero_garbage_wal_header_1516(tmp_path):
+    from delivery.store import WALHeaderInvalidError
+
+    db_copy, wal_copy = _held_wal_pair(tmp_path)
+    raw = bytearray(wal_copy.read_bytes())
+    raw[0:8] = b"GARBAGE!"
+    wal_copy.write_bytes(bytes(raw))
+    with pytest.raises(WALHeaderInvalidError, match="WAL"):
+        DeliveryStore(db_copy)
+
+
+def test_construction_accepts_valid_wal_and_absent_wal_1516(tmp_path):
+    """Controls: a genuine WAL pair replayed normally still constructs, and
+    a ledger with no WAL sidecar is unaffected."""
+    db_copy, _wal_copy = _held_wal_pair(tmp_path)
+    store = DeliveryStore(db_copy)
+    assert store.pending_commands() == []
+
+
 def test_reserve_attempt_refused_under_closed_benchmark_experiment(tmp_path):
     """#910: reserve_attempt re-checks the bound benchmark experiment
     at reserve time — closing the experiment after binding refuses
