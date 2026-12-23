@@ -2498,7 +2498,6 @@ def test_build_payload_files_non_iterable_container_returns_empty():
     assert build_payload_files("abc") == []
 
 
-<<<<<<< HEAD
 def test_cut_paths_reports_files_dropped_from_the_payload_1220(monkeypatch):
     """A file left out of the payload must not shift the comparison."""
     from engine import prompt
@@ -2509,7 +2508,8 @@ def test_cut_paths_reports_files_dropped_from_the_payload_1220(monkeypatch):
         {"path": "b.py", "patch": "@@ -1 +1 @@\n+y"},
     ]
     assert prompt.cut_paths(files) == ["a-very-long-path.py"]
-=======
+
+
 def test_prompt_category_vocabularies_are_one_canonical_set_405():
     """Regression #405: prompt category vocabularies disagreed — V11/V12
     examples emitted 'testing' while their enums offered 'test', V10
@@ -2559,7 +2559,6 @@ def test_prompt_category_vocabularies_are_one_canonical_set_405():
         for value in values:
             if "|" not in value:
                 assert value in categories, (expert, value)
->>>>>>> origin/main
 
 
 def test_source_context_windows_around_changed_hunk_and_marks_truncation_1550():
