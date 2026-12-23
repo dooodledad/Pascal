@@ -34,7 +34,11 @@ _PROMPT_CATEGORY_TOKEN = "__CATEGORY_ENUM__"
 
 
 def _apply_category_enum(prompt: str) -> str:
-    """Substitute the canonical category enum token (#405)."""
+    """Substitute the canonical category enum token (#405).
+
+    An expert may report outside its specialty: the gate picks its
+    thresholds by the finding's own category, not by who reported it.
+    """
     return prompt.replace(_PROMPT_CATEGORY_TOKEN, PROMPT_CATEGORY_ENUM)
 
 
