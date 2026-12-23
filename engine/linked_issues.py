@@ -445,7 +445,31 @@ def _blank_unterminated_fences(text: str) -> str:
 # `<!-- Closes #123 -->` that GitHub does not render; it must not fetch
 # or inject that issue into the review prompt. Closed comments only, so
 # a stray opener in prose does not swallow the rest of the body.
-_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+def _blank_html_comments(text: str) -> str:
+    """Replace closed ``<!-- ... -->`` comments with a single space.
+
+    Linear single pass (#3058): the former ``re.compile(r"<!--.*?-->")``
+    with ``re.sub`` retried from every opener and rescanned to EOF when
+    no closer followed, so ``"<!--" * 16384`` (GitHub's 64KB body cap)
+    cost ~4s of worker CPU per review. ``str.find`` only moves forward;
+    closed comments are replaced, an unterminated opener is left intact
+    for the prose guards to handle.
+    """
+    pieces = []
+    pos = 0
+    while True:
+        start = text.find("<!--", pos)
+        if start < 0:
+            pieces.append(text[pos:])
+            break
+        end = text.find("-->", start + 4)
+        if end < 0:
+            pieces.append(text[pos:])
+            break
+        pieces.append(text[pos:start])
+        pieces.append(" ")
+        pos = end + 3
+    return "".join(pieces)
 
 
 def _strip_code_constructs(text: str) -> str:
@@ -473,7 +497,7 @@ def _strip_code_constructs(text: str) -> str:
         # Run HTML-comment stripping last (#3059) so an unmatched `<!--`
         # inside a code fence, indented block, or inline span is already
         # blanked and cannot pair with a later `-->` across prose.
-        text = _HTML_COMMENT_RE.sub(" ", text)
+        text = _blank_html_comments(text)
     except Exception:  # noqa: BLE001 — best-effort sanitize, scan raw on failure
         return text
     return text
