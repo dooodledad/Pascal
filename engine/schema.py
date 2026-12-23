@@ -60,4 +60,25 @@ class Comment:
             else 0
         )
         path = self.path if isinstance(self.path, str) else ""
-        return (rank, -confidence, path, line)
+        # #1440: deterministic total-order tiebreaks after the documented
+        # severity/confidence/location prefix. Without them, distinct
+        # comments sharing the same key let input order pick the dedupe
+        # survivor (and the apply_gate cap boundary).
+        category = self.category if isinstance(self.category, str) else ""
+        title = self.title if isinstance(self.title, str) else ""
+        body = self.body if isinstance(self.body, str) else ""
+        reasoning = self.reasoning if isinstance(self.reasoning, str) else ""
+        expert = self.expert_origin if isinstance(self.expert_origin, str) else ""
+        suggestion = self.suggestion if isinstance(self.suggestion, str) else ""
+        return (
+            rank,
+            -confidence,
+            path,
+            line,
+            category,
+            title,
+            body,
+            reasoning,
+            expert,
+            suggestion,
+        )
