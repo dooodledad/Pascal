@@ -114,6 +114,15 @@ class Rule:
     # string ops instead of one 100-glob alternation regex (#943).
     _required_prefix: str = field(default="", init=False, repr=False, compare=False)
     _required_suffix: str = field(default="", init=False, repr=False, compare=False)
+    # #1470: per-glob match buckets for mixed-scope rules. A rule
+    # mixing `*.ext` and `dir/**` globs has no common prefix/suffix, so
+    # the old rule-level bucketing left it unbucketed and ran one big
+    # alternation regex per (rule x file). Each bucket groups only the
+    # globs sharing a leading/trailing literal run (kind "first"/"last")
+    # or no affix at all ("any"), with that group's own required prefix/
+    # suffix and combined matcher. Tuple entries:
+    # (kind, anchor_char, required_prefix, required_suffix, matcher).
+    _buckets: tuple = field(default=(), init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         # Boundary validation (#1328): Rule is the type every consumer
@@ -176,19 +185,49 @@ class Rule:
             object.__setattr__(
                 self, "_required_suffix", _common_suffix([s for _, s in runs])
             )
+            groups: dict[tuple[str, str], list[tuple[str, str, str]]] = {}
+            for g, (prefix, suffix) in zip(normcased, runs):
+                if prefix:
+                    key = ("first", prefix[0])
+                elif suffix:
+                    key = ("last", suffix[-1])
+                else:
+                    key = ("any", "")
+                groups.setdefault(key, []).append((g, prefix, suffix))
+            buckets = []
+            for (kind, char), members in groups.items():
+                bucket_regex = (
+                    "(?:"
+                    + "|".join(
+                        fnmatch.translate(g).removesuffix("\\Z") for g, _, _ in members
+                    )
+                    + ")\\Z"
+                )
+                buckets.append(
+                    (
+                        kind,
+                        char,
+                        _common_prefix([p for _, p, _ in members]),
+                        _common_suffix([s for _, _, s in members]),
+                        re.compile(bucket_regex),
+                    )
+                )
+            object.__setattr__(self, "_buckets", tuple(buckets))
 
     def _matches_normcased(self, normcased_path: str) -> bool:
-        # Sound pre-filter (#943): every glob's literal run must be a
-        # prefix/suffix of any string it matches, so a path missing
-        # the common run cannot match. Survivors go through the exact
-        # combined regex (false positives allowed, false negatives not).
-        if self._required_prefix and not normcased_path.startswith(
-            self._required_prefix
-        ):
-            return False
-        if self._required_suffix and not normcased_path.endswith(self._required_suffix):
-            return False
-        return self._matcher.match(normcased_path) is not None
+        # Sound pre-filter per bucket (#943/#1470): every glob's literal
+        # run must be a prefix/suffix of any string it matches, so a
+        # path missing the bucket's common run cannot match that bucket.
+        # Survivors go through that bucket's exact regex (false
+        # positives allowed, false negatives not).
+        for _kind, _char, prefix, suffix, matcher in self._buckets:
+            if prefix and not normcased_path.startswith(prefix):
+                continue
+            if suffix and not normcased_path.endswith(suffix):
+                continue
+            if matcher.match(normcased_path) is not None:
+                return True
+        return False
 
     def as_payload(self) -> dict:
         entry = {"source": self.source, "text": self.text}
@@ -220,6 +259,11 @@ def _clean_str_list(value: object, cap: int, *, strip: bool = True) -> tuple[str
 
 def parse_repo_config(text: str | None) -> RepoConfig:
     """Parse + validate review.toml text; any defect falls back to defaults."""
+    # #299: tomllib rejects a leading U+FEFF, which silently discarded
+    # the whole config for BOM-saved (e.g. Windows-editor) review.toml
+    # files. Strip the BOM before the emptiness/length checks.
+    if isinstance(text, str):
+        text = text.removeprefix("\ufeff")
     if not text or not text.strip():
         return RepoConfig()
     if len(text) > MAX_REPO_CONFIG_CHARS:
@@ -427,6 +471,46 @@ def _split_inline_path_list(inner: str) -> list[str]:
     return items
 
 
+def _strip_yaml_comment(line: str) -> str:
+    """Strip a YAML end-of-line comment (#230).
+
+    A ``#`` starts a comment only at line start or after whitespace and
+    only outside single/double quotes, so globs like ``d#e.py`` and
+    quoted ``"b # c.py"`` survive.
+    """
+    quote: str | None = None
+    escaped = False
+    for i, ch in enumerate(line):
+        if quote is not None:
+            if quote == '"' and escaped:
+                escaped = False
+            elif quote == '"' and ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in "\"'":
+            quote = ch
+        elif ch == "#" and (i == 0 or line[i - 1] in " \t"):
+            return line[:i].rstrip()
+    return line
+
+
+def _parse_paths_flow(inner: str) -> list[str]:
+    items = (_parse_path_item(raw) for raw in _split_inline_path_list(inner))
+    return [item for item in items if item]
+
+
+def _is_frontmatter_delimiter(line: str) -> bool:
+    """True for a `---` YAML document marker, optionally followed by a
+    trailing comment/whitespace (#447). A line of 4+ dashes or a token
+    like `---x` is not a delimiter."""
+    stripped = line.strip()
+    return stripped == "---" or (
+        stripped.startswith("---") and (len(stripped) == 3 or stripped[3] in " \t#")
+    )
+
+
 def parse_rule_file(source: str, text: str, *, truncated: bool = False) -> Rule:
     """Split optional frontmatter (``paths`` / ``severity``) from the body.
 
@@ -449,15 +533,35 @@ def parse_rule_file(source: str, text: str, *, truncated: bool = False) -> Rule:
     # of the #755/#294 class). Body is sliced out of the original text so
     # every non-"\n" separator survives byte-for-byte.
     lines = text.split("\n")
-    if lines and lines[0].strip() == "---":
-        end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
+    if lines and _is_frontmatter_delimiter(lines[0]):
+        end = next(
+            (i for i in range(1, len(lines)) if _is_frontmatter_delimiter(lines[i])),
+            None,
+        )
         if end is not None:
             fm = lines[1:end]
             body = "\n".join(lines[end + 1 :])
             current_key: str | None = None
             collected: list[str] = []
-            for line in fm:
+            flow_buffer: str | None = None
+            for raw_line in fm:
+                # End-of-line comments are stripped quote-aware before any
+                # value parsing (#230): a trailing comment must not break
+                # an inline list or severity scalar.
+                line = _strip_yaml_comment(raw_line)
                 stripped = line.strip()
+                if flow_buffer is not None:
+                    # Multiline flow list: keep accumulating until a line
+                    # closes with "]"; an unterminated list at frontmatter
+                    # end is rejected (collected stays empty).
+                    flow_buffer += " " + stripped
+                    if stripped.endswith("]"):
+                        collected = _parse_paths_flow(
+                            flow_buffer[: flow_buffer.rfind("]")]
+                        )
+                        flow_buffer = None
+                        current_key = None
+                    continue
                 if current_key == "paths" and stripped.startswith("-"):
                     item = _parse_path_item(stripped[1:])
                     if item:
@@ -478,14 +582,20 @@ def parse_rule_file(source: str, text: str, *, truncated: bool = False) -> Rule:
                 # instead of being silently dropped (#579).
                 key, value = key.strip().lower(), value.strip()
                 if key == "paths":
+                    # #508: a repeated paths: key replaces the previous
+                    # scope in BOTH syntaxes. Inline lists already reset
+                    # collected, but a block list appended to the prior
+                    # key's items — so duplicate keys merged in block
+                    # form while overwriting inline. Last key wins.
+                    collected = []
                     current_key = "paths"
-                    if value.startswith("[") and value.endswith("]"):
-                        collected = []
-                        for raw in _split_inline_path_list(value[1:-1]):
-                            item = _parse_path_item(raw)
-                            if item:
-                                collected.append(item)
-                        current_key = None
+                    if value.startswith("["):
+                        if value.endswith("]"):
+                            collected = _parse_paths_flow(value[1:-1])
+                            current_key = None
+                        else:
+                            collected = []
+                            flow_buffer = value[1:]
                     elif value:
                         item = _parse_path_item(value)
                         if item:
@@ -666,22 +776,34 @@ def rules_for_files(rules: list[Rule], files: list[dict]) -> list[Rule]:
         files = []
     paths = [p for p in (file_path_key(f) for f in files) if p is not None]
     normcased = list(dict.fromkeys(os.path.normcase(p) for p in paths))
-    # Partition scoped rules by a character every match must have:
-    # the required prefix's first char, else the required suffix's
-    # last char, else unbucketed (some glob can match anywhere).
-    # A file then only tests its two buckets plus the unbucketed
-    # rules, instead of every scoped rule (#943).
+    # Partition scoped rules per glob bucket (#943/#1470): a rule is
+    # indexed under every anchor char any of its bucketed globs
+    # requires, plus the always-tested list if one of its globs has no
+    # literal affix. A file then only tests the rules in its first-char
+    # and last-char buckets plus the always-tested rules, instead of
+    # every scoped rule (and mixed-scope globs no longer defeat the
+    # fast path).
     by_first: dict[str, list[Rule]] = {}
     by_last: dict[str, list[Rule]] = {}
     unbucketed: list[Rule] = []
     for rule in rules:
         if not rule.paths:
             continue
-        if rule._required_prefix:
-            by_first.setdefault(rule._required_prefix[0], []).append(rule)
-        elif rule._required_suffix:
-            by_last.setdefault(rule._required_suffix[-1], []).append(rule)
-        else:
+        first_seen: set[str] = set()
+        last_seen: set[str] = set()
+        has_any = False
+        for kind, char, _prefix, _suffix, _matcher in rule._buckets:
+            if kind == "first":
+                if char not in first_seen:
+                    first_seen.add(char)
+                    by_first.setdefault(char, []).append(rule)
+            elif kind == "last":
+                if char not in last_seen:
+                    last_seen.add(char)
+                    by_last.setdefault(char, []).append(rule)
+            else:
+                has_any = True
+        if has_any:
             unbucketed.append(rule)
     pending: set[int] = {id(r) for r in unbucketed}
     for bucket in (*by_first.values(), *by_last.values()):

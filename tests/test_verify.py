@@ -79,3 +79,41 @@ def test_verify_messages_caps_patch_and_context():
     # +1 truncation notice per file over the hard caps.
     assert patch_lines <= MAX_TOTAL_LINES + len(files)
     assert ctx_lines <= MAX_CONTEXT_LINES
+
+
+def test_verify_messages_cap_pr_title_293():
+    """Regression #293: verify payload carried the PR title verbatim."""
+    from engine.prompt import MAX_PR_TITLE_CHARS
+
+    payload = _pr_payload(
+        build_verify_messages({"title": "T" + "t" * 100000, "files": []}, [])
+    )
+    assert 0 < len(payload["title"]) <= MAX_PR_TITLE_CHARS
+    assert payload["title"].endswith("... [truncated]")
+    short = _pr_payload(build_verify_messages({"title": "ok", "files": []}, []))
+    assert short["title"] == "ok"
+
+
+def test_verify_messages_encodable_with_lone_surrogates_506():
+    """Regression #506: verify was the only prompt builder dumping with
+    ensure_ascii=False, so a lone surrogate from model JSON (e.g. a
+    finding title) made the message unencodable UTF-8 and tripped
+    verification for the whole batch. The prompt must stay encodable and
+    decode back to the same JSON data."""
+    messages = build_verify_messages(
+        {"title": "t\ud800", "files": []},
+        [{"index": 0, "title": "bad\ud800title", "path": "a.py", "line": 1}],
+    )
+    content = messages[1]["content"]
+    # Must not raise UnicodeEncodeError.
+    content.encode("utf-8")
+    payload = _pr_payload(messages)
+    assert payload["title"] == "t\ud800"
+    start = content.index("Numbered findings to verify (untrusted JSON):\n") + len(
+        "Numbered findings to verify (untrusted JSON):\n"
+    )
+    end = content.index("\n\nFor each finding")
+    findings = json.loads(content[start:end])
+    assert [(f["index"], f["title"], f["path"], f["line"]) for f in findings] == [
+        (0, "bad\ud800title", "a.py", 1)
+    ]

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import argparse
 import hmac
+import ipaddress
 import json
 import logging
 import math
 import os
+import re
 import socket
 import stat
 import sys
@@ -18,14 +20,55 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import ParseResult, parse_qs, urlparse
 
-from engine.config import Settings, configure_logging, load_dotenv, log_file
+from engine.config import (
+    Settings,
+    configure_logging,
+    is_strict_int,
+    load_dotenv,
+    log_file,
+)
 from engine.prompt import PROMPT_VERSION
 
+from . import restore_child_signal_dispositions
 from .store import DeliveryStore, StoreCorruptionError
 from .webhook import MAX_BODY_BYTES, handle_webhook
 
 logger = logging.getLogger(__name__)
 WEBHOOK_PATH = "/github/webhook"
+# #1511: RFC 7230 §5.4 Host = uri-host [ ":" port ]; IP-literal or reg-name.
+_HOST_NAME_RE = re.compile(r"^[A-Za-z0-9._~!$&'()*+,;=%-]+$")
+
+
+def _valid_host_header(host: str) -> bool:
+    """One valid Host header value: IPv6 literal or reg-name, with an
+    optional numeric port in 1..65535."""
+    if not host:
+        return False
+    if host.startswith("["):
+        end = host.find("]")
+        if end == -1:
+            return False
+        try:
+            ipaddress.IPv6Address(host[1:end])
+        except ValueError:
+            return False
+        rest = host[end + 1 :]
+        if not rest:
+            return True
+        if not rest.startswith(":"):
+            return False
+        port_text = rest[1:]
+    else:
+        name, sep, port_text = host.partition(":")
+        if not _HOST_NAME_RE.fullmatch(name):
+            return False
+        if not sep:
+            return True
+    if not port_text or not port_text.isascii() or not port_text.isdigit():
+        return False
+    return 1 <= int(port_text) <= 65535
+
+
 _MAX_ACTIVE_REQUESTS = 32
 # Total pre-dispatch deadline (#869): the 10s socket timeout in
 # Handler.setup() is per-recv, so a client dripping bytes inside
@@ -213,7 +256,15 @@ DEFAULT_WEBHOOK_PORT = 8765
 
 
 def _env_port() -> int:
-    port = int(os.environ.get("GITHUB_WEBHOOK_PORT", str(DEFAULT_WEBHOOK_PORT)))
+    raw = os.environ.get("GITHUB_WEBHOOK_PORT", str(DEFAULT_WEBHOOK_PORT))
+    # #1448: strict ASCII-decimal only. int() also accepts surrounding
+    # whitespace, a leading '+', and underscore separators, which the
+    # shell probes (entrypoint.sh / Dockerfile HEALTHCHECK) interpolate
+    # raw into a curl URL and reject — killing a healthy server after
+    # the readiness loop. One contract both sides agree on.
+    if not raw or not raw.isascii() or not raw.isdigit():
+        raise ValueError(f"GITHUB_WEBHOOK_PORT must be a decimal integer, got {raw!r}")
+    port = int(raw)
     # Out-of-range values passed straight to the socket bind: 0 binds
     # an ephemeral port the entrypoint/healthcheck never probes (a
     # healthy-looking process that is permanently "unhealthy"), and
@@ -222,6 +273,21 @@ def _env_port() -> int:
     if not 1 <= port <= 65535:
         raise ValueError(f"GITHUB_WEBHOOK_PORT must be in 1..65535, got {port}")
     return port
+
+
+def effective_webhook_host(default: str = "127.0.0.1") -> str:
+    """The bind host the server will listen on, including .env (#526).
+
+    Reads .env through the same loader as main() so the entrypoint can
+    apply its container default (0.0.0.0) only when neither the process
+    environment nor .env sets GITHUB_WEBHOOK_HOST: an explicit loopback
+    host in .env (a co-located reverse proxy) must not be overridden by
+    the entrypoint's export, because the loader's real-env precedence
+    would then pin 0.0.0.0 for the whole run.
+    """
+    load_dotenv()
+    host = (os.environ.get("GITHUB_WEBHOOK_HOST") or "").strip()
+    return host or default
 
 
 def effective_webhook_port() -> int:
@@ -553,6 +619,8 @@ tr:hover td{background:rgba(34,211,238,.05)}
 
 .backup{display:flex;flex-wrap:wrap;align-items:end;gap:10px;margin:16px 0 0}
 #backup-result{font-size:14px;color:var(--muted);padding-bottom:10px}
+.empty{color:var(--muted);margin:0}
+.btn:disabled{opacity:.5;cursor:not-allowed}
 
 .job{background:var(--panel);border:1px solid var(--line);border-left:3px solid var(--line2);border-radius:10px;margin:0 0 10px}
 .job.is-queued{border-left-color:var(--accent)}
@@ -595,7 +663,7 @@ tr:hover td{background:rgba(34,211,238,.05)}
   <div id="routes"></div>
   <p class="backup"><label>Backup model
   <select id="backup-model"></select></label>
-  <button id="save-backup" class="btn" type="button">Save backup model</button>
+  <button id="save-backup" class="btn" type="button" disabled>Save backup model</button>
   <span id="backup-result"></span></p>
 </section>
 <section>
@@ -626,6 +694,11 @@ tr:hover td{background:rgba(34,211,238,.05)}
         });
       });
   }
+  function emptyNote(text) {
+    var note = el('p', text);
+    note.className = 'empty';
+    return note;
+  }
   function renderTable(rows, columns) {
     var table = el('table');
     var head = el('tr');
@@ -648,7 +721,11 @@ tr:hover td{background:rgba(34,211,238,.05)}
       if (seq !== loadSeq) return null;
       var counts = document.getElementById('counts');
       counts.textContent = '';
-      Object.keys(status.jobs).sort().forEach(function (state) {
+      var jobStates = Object.keys(status.jobs).sort();
+      if (jobStates.length === 0) {
+        counts.appendChild(emptyNote('No jobs yet'));
+      }
+      jobStates.forEach(function (state) {
         var pill = el('span', state + ': ' + status.jobs[state]);
         pill.className = 'count is-' + state;
         counts.appendChild(pill);
@@ -666,21 +743,32 @@ tr:hover td{background:rgba(34,211,238,.05)}
       workerPanel.className = 'worker ' + (status.worker_alive ? 'is-alive' : 'is-dead');
       var routes = document.getElementById('routes');
       routes.textContent = '';
-      routes.appendChild(renderTable(status.routes, ['provider', 'base_url', 'models']));
+      if (status.routes.length === 0) {
+        routes.appendChild(emptyNote(
+          'No model route configured — set a provider API key.'));
+      } else {
+        routes.appendChild(renderTable(status.routes, ['provider', 'base_url', 'models']));
+      }
       var select = document.getElementById('backup-model');
       select.textContent = '';
+      var hasModels = false;
       status.routes.forEach(function (route) {
         route.models.forEach(function (model) {
           var option = el('option', model);
           option.value = model;
           select.appendChild(option);
+          hasModels = true;
         });
       });
+      document.getElementById('save-backup').disabled = !hasModels;
       return api('/api/history?limit=20');
     }).then(function (data) {
       if (!data || seq !== loadSeq) return;
       var history = document.getElementById('history');
       history.textContent = '';
+      if (data.jobs.length === 0) {
+        history.appendChild(emptyNote('No jobs yet'));
+      }
       data.jobs.forEach(function (job) {
         var details = el('details');
         details.className = 'job is-' + job.state;
@@ -716,6 +804,11 @@ tr:hover td{background:rgba(34,211,238,.05)}
     var seq = ++saveSeq;
     var button = document.getElementById('save-backup');
     var model = document.getElementById('backup-model').value;
+    if (!model) {
+      document.getElementById('backup-result').textContent =
+        'Model routes unavailable — configure a provider key first.';
+      return;
+    }
     button.disabled = true;
     var finished = false;
     var fallback = setTimeout(function () {
@@ -746,7 +839,10 @@ tr:hover td{background:rgba(34,211,238,.05)}
         finish();
         return;
       }
-      document.getElementById('backup-result').textContent = 'Failed: ' + err.message;
+      var message = err.message === 'settings_unavailable'
+        ? 'Model routes unavailable — configure a provider key first.'
+        : 'Failed: ' + err.message;
+      document.getElementById('backup-result').textContent = message;
       finish();
     });
   });
@@ -758,16 +854,22 @@ tr:hover td{background:rgba(34,211,238,.05)}
 """
 
 
+def _access_log_level(code: object) -> int:
+    """Severity for an HTTP access-log line: 4xx/5xx are WARNING (#752)."""
+    try:
+        status = int(code)
+    except (TypeError, ValueError):
+        return logging.INFO
+    return logging.WARNING if status >= 400 else logging.INFO
+
+
 def _sanitize_log_text(value: object) -> str:
     """Replace control characters (except tab) so untrusted request lines
-    cannot inject ANSI escapes, NULs, or forged log lines."""
-    s = value if isinstance(value, str) else str(value)
-    return "".join(
-        "?"
-        if (ord(ch) < 0x20 and ch != "\t") or ord(ch) == 0x7F or 0x80 <= ord(ch) <= 0x9F
-        else ch
-        for ch in s
-    )
+    cannot inject ANSI escapes, NULs, or forged log lines (#486: shared
+    with the webhook/worker/provider log sites)."""
+    from engine.safe_repr import log_safe
+
+    return log_safe(value)
 
 
 def create_server(
@@ -808,6 +910,18 @@ def create_server(
             self._header_watchdog.daemon = True
             self._header_watchdog.start()
 
+        def finish(self) -> None:
+            # #1491: handle_one_request() reads the request line BEFORE
+            # parse_request() runs; a connect-then-close (FIN -> empty
+            # readline) or RST leaves the handler without ever reaching
+            # parse_request's cancel, orphaning the 10s Timer thread per
+            # connection. finish() always runs from BaseRequestHandler's
+            # finally, so cancel here too.
+            watchdog = getattr(self, "_header_watchdog", None)
+            if watchdog is not None:
+                watchdog.cancel()
+            super().finish()
+
         def _expire_header_deadline(self) -> None:
             try:
                 self.connection.shutdown(2)  # SHUT_RDWR
@@ -825,11 +939,27 @@ def create_server(
             # beyond the handler slots (#869 review). The per-recv
             # socket timeout still guards the body read from here on.
             try:
-                return super().parse_request()
+                ok = super().parse_request()
+                if ok and not self._valid_http11_host():
+                    # #1511: RFC 7230 §5.4 requires exactly one valid,
+                    # non-empty Host on HTTP/1.1 requests.
+                    self.close_connection = True
+                    self._send(400, {"status": "invalid_host"})
+                    return False
+                return ok
             finally:
                 watchdog = getattr(self, "_header_watchdog", None)
                 if watchdog is not None:
                     watchdog.cancel()
+
+        def _valid_http11_host(self) -> bool:
+            if self.request_version == "HTTP/1.0":
+                return True
+            hosts = self.headers.get_all("Host") if self.headers is not None else None
+            if not hosts or len(hosts) != 1:
+                return False
+            host = hosts[0].strip()
+            return _valid_host_header(host)
 
         def _expire_body_deadline(self) -> None:
             try:
@@ -919,6 +1049,9 @@ def create_server(
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("X-Content-Type-Options", "nosniff")
+                # #535: authenticated dashboard/API JSON must never be
+                # cached (shared proxies or back/forward cache).
+                self.send_header("Cache-Control", "no-store")
                 for name, header_value in (extra_headers or {}).items():
                     self.send_header(name, header_value)
                 self.send_header("Content-Length", str(len(raw)))
@@ -1084,7 +1217,9 @@ def create_server(
         def do_GET(self) -> None:
             parsed = self._parsed_target()
             if parsed is None:
-                self._send(404, {"status": "not_found"})
+                # #555: GET answers the same structured 400 as the other
+                # bad-input paths.
+                self._send(400, {"status": "invalid_path"})
                 return
             if parsed.path == "/healthz":
                 self._send(200, self._healthz_payload())
@@ -1113,11 +1248,13 @@ def create_server(
             # ?limit reach int() and 400 invalid_limit instead of
             # silently falling back to the default.
             params = parse_qs(parsed.query, keep_blank_values=True)
-            try:
-                limit = int(params.get("limit", ["20"])[0])
-            except ValueError:
+            raw_limit = params.get("limit", ["20"])[0]
+            if not is_strict_int(raw_limit):
+                # #1278: bare int() accepted "1_0", "+5", padding and
+                # non-ASCII digits as valid limits.
                 self._send(400, {"status": "invalid_limit"})
                 return
+            limit = int(raw_limit)
             limit = max(1, min(limit, 100))
             # Cap comments at parse time (#945): comments_count
             # is the full total from the store, the list itself
@@ -1299,11 +1436,53 @@ def create_server(
                 status, value = 500, {"status": "handler_error"}
             self._send(status, value)
 
+        def send_error(self, code, message=None, explain=None):
+            """stdlib send_error override: its default HTML error pages
+            were the one response path without nosniff/frame-denial
+            headers (#387/#535). Mirrors stdlib's logging + body shape
+            with those headers added and escaped error text."""
+            import html as _html
+
+            try:
+                short, long = self.responses[code]
+            except KeyError:
+                short, long = "???", "???"
+            if message is None:
+                message = short
+            if explain is None:
+                explain = long
+            self.log_error("code %d, message %s", code, message)
+            content = (
+                "<!DOCTYPE HTML>\n"
+                "<html lang=en>\n"
+                f"<head><meta charset=utf-8><title>Error response</title></head>\n"
+                f"<body><h1>Error response</h1>\n"
+                f"<p>Error code: {code}</p>\n"
+                f"<p>Message: {_html.escape(str(message))}.</p>\n"
+                f"<p>Error code explanation: {code} - "
+                f"{_html.escape(str(explain))}.</p></body>\n"
+                "</html>\n"
+            ).encode("utf-8")
+            self.send_response(code, message)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
+            self.send_header("Content-Length", str(len(content)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if self.command != "HEAD" and code >= 200 and code not in (204, 205, 304):
+                self.wfile.write(content)
+            self.close_connection = True
+
         def log_request(self, code="-", size="-") -> None:
             # #753: keep the request line; the old log_message kept only
             # args[1] (the status), making every entry identical.
             # Request bodies, signatures, and credentials are never logged.
-            logger.info(
+            # #752: 4xx/5xx (401 auth failures, 404 path probes) log at
+            # WARNING so they separate from routine intake by level.
+            logger.log(
+                _access_log_level(code),
                 "webhook %s %s",
                 _sanitize_log_text(getattr(self, "requestline", "-")),
                 code,
@@ -1312,12 +1491,13 @@ def create_server(
         def log_error(self, format, *args) -> None:
             # send_error routes here with (code, message) args; log the
             # formatted message with its real status instead of letting
-            # reason text land in a status slot (#753).
+            # reason text land in a status slot (#753). This is always an
+            # error path, so log at WARNING (#752).
             try:
                 text = format % args
             except Exception:
                 text = format
-            logger.info(
+            logger.warning(
                 "webhook %s %s",
                 _sanitize_log_text(getattr(self, "requestline", "-")),
                 _sanitize_log_text(text),
@@ -1341,6 +1521,9 @@ def create_server(
 
 
 def main(argv=None) -> int:
+    # #1504: the entrypoint spawns us as an async shell child, so
+    # SIGINT/SIGQUIT inherit SIG_IGN; restore default handling first.
+    restore_child_signal_dispositions()
     # --help prints usage (exit 0); any other flag is a usage error
     # (exit 2) — configuration is via environment/.env only (#1857).
     parser = argparse.ArgumentParser(
@@ -1354,7 +1537,9 @@ def main(argv=None) -> int:
     secret = (os.environ.get("GITHUB_WEBHOOK_SECRET") or "").strip()
     if not secret:
         raise SystemExit("GITHUB_WEBHOOK_SECRET is required")
-    host = os.environ.get("GITHUB_WEBHOOK_HOST", "127.0.0.1")
+    # #417: present-but-empty must fall back to the documented loopback
+    # default, not bind 0.0.0.0 (compose ${VAR:-} / blanked .env lines).
+    host = (os.environ.get("GITHUB_WEBHOOK_HOST") or "127.0.0.1").strip() or "127.0.0.1"
     try:
         port = _env_port()
     except ValueError as exc:

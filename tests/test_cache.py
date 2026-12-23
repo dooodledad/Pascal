@@ -348,6 +348,25 @@ def test_prune_skips_stat_for_non_owned_json(tmp_path, monkeypatch):
     assert statted == []
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "[" * 5000 + "]" * 5000,
+        '{"content": ' + "9" * 5000 + "}",
+        "{not json",
+        "null",
+    ],
+    ids=["deep", "huge-int", "invalid", "null"],
+)
+def test_read_corrupt_entries_are_misses_1291(tmp_path, monkeypatch, raw):
+    """Regression #1291: deep nesting, huge ints and other corrupt cache
+    entries must read as a miss instead of raising out of read()."""
+    monkeypatch.setenv("REVIEW_CACHE_DIR", str(tmp_path))
+    key = "a" * 40
+    (tmp_path / f"{key}.json").write_text(raw)
+    assert cache.read(key) is None
+
+
 def test_prune_sweeps_aged_cache_tmp_orphans_only_788(tmp_path):
     """Regression #788: a crash between mkstemp and replace leaves
     .<40hex>.<random>.tmp orphans that pruning never saw (it only
@@ -510,3 +529,68 @@ def test_read_huge_int_and_deep_nesting_json_are_misses_426(tmp_path, monkeypatc
     ok_key = "e" * 40
     assert cache.write(ok_key, "answer") is True
     assert cache.read(ok_key) == "answer"
+
+
+def test_prune_grace_protects_just_written_entry_across_processes_690(tmp_path):
+    """Regression #690: `keep` only protected the writing process's own
+    entry; another worker pruning concurrently evicted a just-written
+    answer under clock-skew/future-mtime ordering. Entries younger than
+    the small grace window must survive any process's prune."""
+    now = 1000.0
+    just_written = _write_file(tmp_path, "a" * 40 + ".json", now)
+    future1 = _write_file(tmp_path, "b" * 40 + ".json", now + 1000)
+    future2 = _write_file(tmp_path, "c" * 40 + ".json", now + 2000)
+
+    # Another process prunes with its own keep entry (a future file).
+    cache._prune_cache_dir(
+        tmp_path, max_files=2, max_age_s=10**9, now=now, keep=future2
+    )
+
+    assert just_written.exists()
+    assert future2.exists()
+    assert not future1.exists()
+    assert len(list(tmp_path.glob("*.json"))) == 2
+
+
+def test_prune_grace_protects_entry_whose_mtime_is_ahead_of_the_pruner_690(tmp_path):
+    """Regression #690 review: the grace window required
+    0.0 <= now - mtime, so an entry written by a process whose clock is
+    slightly ahead of this pruner's was NOT young and was evicted by
+    excess eviction — the very cross-process skew case the window is for.
+    The window must be symmetric: small future skew protected, far-future
+    / restored mtimes not."""
+    now = 1000.0
+    ahead = _write_file(tmp_path, "a" * 40 + ".json", now + 0.25)
+    far = _write_file(tmp_path, "b" * 40 + ".json", now + 1000)
+
+    cache._prune_cache_dir(tmp_path, max_files=1, max_age_s=10**9, now=now)
+
+    assert ahead.exists()
+    assert not far.exists()
+    assert len(list(tmp_path.glob("*.json"))) == 1
+
+
+def test_prune_skips_candidate_replaced_after_scan_690(tmp_path, monkeypatch):
+    """Regression #690 TOCTOU: a victim that was aged at scan time but
+    replaced with fresh content before unlink must not be deleted on the
+    stale snapshot (re-stat via open+fstat immediately before unlink)."""
+    now = 1000.0
+    victim = _write_file(tmp_path, "a" * 40 + ".json", 0)
+    real_open = os.open
+    replaced = []
+
+    def swap_before_open(path, flags, *args, **kwargs):
+        if str(path) == str(victim) and not replaced:
+            replaced.append(True)
+            fresh = tmp_path / "new.tmp"
+            fresh.write_text('{"content": "fresh"}')
+            os.utime(fresh, (now, now))
+            os.replace(fresh, victim)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(cache.os, "open", swap_before_open)
+    cache._prune_cache_dir(tmp_path, max_files=10, max_age_s=100, now=now)
+
+    assert replaced
+    assert victim.exists()
+    assert victim.read_text() == '{"content": "fresh"}'

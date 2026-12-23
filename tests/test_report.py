@@ -359,6 +359,17 @@ def test_report_cli_huge_since_days_is_clean_error(tmp_path, capsys):
     assert "Traceback" not in err
 
 
+def test_report_rejects_empty_db_flag_420(capsys):
+    """Regression #420: --db '' must error, not silently use the default."""
+    with pytest.raises(SystemExit) as excinfo:
+        report_mod.main(["--db", ""])
+    assert excinfo.value.code == 2
+    assert "--db must not be empty" in capsys.readouterr().err
+    with pytest.raises(SystemExit) as excinfo:
+        report_mod.main(["--db", "   "])
+    assert excinfo.value.code == 2
+
+
 @pytest.mark.parametrize("raw", ["-1", "-365"])
 def test_report_cli_negative_since_days_is_usage_error_680(tmp_path, capsys, raw):
     """Regression #680: --since-days < 0 must be rejected as a parser

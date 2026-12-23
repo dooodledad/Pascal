@@ -1191,7 +1191,11 @@ def test_reconcile_skips_claim_with_non_string_owner_1352(tmp_path, monkeypatch)
 
     monkeypatch.setattr(batch, "_http", fake_http)
     monkeypatch.setattr(batch, "_extract", lambda body, bid, key: "answer")
-    monkeypatch.setattr(batch, "_clear", lambda key: (ledger / f"{key}.json").unlink())
+    monkeypatch.setattr(
+        batch,
+        "_clear",
+        lambda key, expect_batch_id=None: (ledger / f"{key}.json").unlink(),
+    )
     assert sorted(batch.reconcile(OR, "k")) == [good, legacy]
     assert sorted(calls) == ["/batches/b-good", "/batches/b-legacy"]
     assert cache.read(good) == "answer"
@@ -1322,6 +1326,58 @@ def test_clear_failure_after_filing_keeps_answer(tmp_path, monkeypatch, caplog):
     assert out == "answer-1"
     assert cache.read(KEY) == "answer-1"
     assert KEY in caplog.text
+
+
+@pytest.mark.parametrize(
+    "bad_id",
+    [{"x": 1}, ["b-1"], True, "", "   "],
+)
+def test_submit_202_with_non_string_batch_id_refuses_and_keeps_claim_423(
+    tmp_path, monkeypatch, bad_id
+):
+    """Regression #423: a non-string/blank id in a 202 submit response must
+    not be recorded and polled as a URL component."""
+    monkeypatch.chdir(tmp_path)
+    fake = _install(monkeypatch, [(202, {"id": bad_id})])
+    with pytest.raises(batch.BatchError, match="without a usable id"):
+        batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
+    assert fake.calls == [("POST", "/batches", fake.calls[0][2])]
+    claim_path = tmp_path / "data" / "batch" / f"{KEY}.json"
+    assert claim_path.exists()
+    claim = json.loads(claim_path.read_text())
+    assert claim["batch_id"] is None
+
+
+def test_submit_202_with_padded_batch_id_records_stripped_id_423(tmp_path, monkeypatch):
+    """Regression #423 review: a padded id ("  b-1  ") passes the
+    non-blank guard; it must be recorded STRIPPED so the later batch URL
+    never carries surrounding whitespace (an invalid URL / failed poll)."""
+    monkeypatch.chdir(tmp_path)
+    fake = _install(
+        monkeypatch,
+        [(202, {"data": {"id": "  b-1  ", "status": "validating"}}), _completed(KEY)],
+    )
+    assert batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30) == "batch-answer"
+    # The poll URL uses the stripped id, never the padded form.
+    assert fake.calls[1] == ("GET", "/batches/b-1", None)
+
+    # And the recorded claim carries the stripped id (claim survives when
+    # the cache write fails after the batch answered).
+    monkeypatch.setattr(
+        batch.cache,
+        "write",
+        lambda key, content: (_ for _ in ()).throw(OSError(28, "no space")),
+    )
+    key2 = "j" * 40
+    fake2 = _install(
+        monkeypatch,
+        [(202, {"data": {"id": "  b-2  ", "status": "validating"}}), _completed(key2)],
+    )
+    # #670 on main: a failed cache write keeps the claim and still answers.
+    assert batch.call(OR, "k", "m/x:batch", key2, BODY, wait_s=30) == "batch-answer"
+    claim = json.loads((tmp_path / "data" / "batch" / f"{key2}.json").read_text())
+    assert claim["batch_id"] == "b-2"
+    assert fake2.calls[1][1] == "/batches/b-2"
 
 
 def test_batch_ledger_dir_follows_review_cache_dir_217(tmp_path, monkeypatch):
@@ -1541,7 +1597,7 @@ def test_submit_202_without_batch_id_refuses_and_keeps_claim(tmp_path, monkeypat
     monkeypatch.chdir(tmp_path)
     fake = _install(monkeypatch, [(202, {})])
     with pytest.raises(batch.BatchError, match="without a usable id"):
-        batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
+        batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=0)
     assert fake.calls == [("POST", "/batches", fake.calls[0][2])]
     claim_path = tmp_path / "data" / "batch" / f"{KEY}.json"
     assert claim_path.exists()
@@ -1829,6 +1885,73 @@ def test_main_rejects_args_before_reconciling_1857(monkeypatch, capsys):
     assert "usage" in capsys.readouterr().out.lower()
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "[" * 5000 + "]" * 5000,  # RecursionError on json.loads
+        "1" + "0" * 5000,  # huge int -> ValueError
+        "{not json",
+        "[1, 2, 3]",
+        '"x"',
+        "42",
+        "null",
+    ],
+    ids=["deep", "huge-int", "invalid", "list", "string", "int", "null"],
+)
+def test_read_claim_corrupt_files_degrade_to_none_1292(tmp_path, monkeypatch, raw):
+    """Regression #1292: corrupt claim files (deep nesting, huge ints,
+    non-dict JSON) must read as 'no claim', never raise into call()."""
+    monkeypatch.chdir(tmp_path)
+    key = "a" * 40
+    d = tmp_path / "data" / "batch"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"{key}.json").write_text(raw)
+    assert batch._read_claim(key) is None
+
+
+def test_reconcile_skips_deep_and_non_dict_claim_files_1292(
+    tmp_path, monkeypatch, caplog
+):
+    """Regression #1292: one non-dict or deeply nested claim file must
+    not abort the whole reconcile pass; later valid claims still file."""
+    monkeypatch.chdir(tmp_path)
+    d = tmp_path / "data" / "batch"
+    d.mkdir(parents=True, exist_ok=True)
+    list_path = d / f"{'1' * 40}.json"
+    deep_path = d / f"{'2' * 40}.json"
+    good_key = "b" * 40
+    list_path.write_text("[1, 2, 3]")
+    deep_path.write_text("[" * 5000 + "]" * 5000)
+    good_claim = _claim_file(tmp_path, good_key, "good")
+    _install(monkeypatch, [_completed(good_key, "good answer")])
+    with caplog.at_level("WARNING", logger="engine.batch"):
+        assert batch.reconcile(OR, "k") == [good_key]
+    assert list_path.exists() and deep_path.exists()
+    assert not good_claim.exists()
+    assert cache.read(good_key) == "good answer"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"{not json",
+        ("[" * 5000 + "]" * 5000).encode(),
+        ("1" + "0" * 5000).encode(),
+    ],
+    ids=["invalid", "deep", "huge-int"],
+)
+def test_http_malformed_success_body_returns_status_none_1292(monkeypatch, raw):
+    """Regression #1292: a 2xx body that is invalid JSON, deeply nested or
+    holds a huge int degrades to (status, None) like the error path
+    instead of raising raw JSONDecodeError/RecursionError/ValueError."""
+    monkeypatch.setattr(
+        batch.providers,
+        "open_no_redirect",
+        lambda req, timeout=None: _BoundedResp(raw, status=200),
+    )
+    assert batch._http("GET", OR, "k", "/batches/b-1") == (200, None)
+
+
 @pytest.mark.parametrize("bad_pin", [[None], [1], [True], [{"p": 1}], ("ok", 2)])
 def test_call_rejects_non_str_provider_only_elements(tmp_path, monkeypatch, bad_pin):
     """Regression #2331: non-str elements in provider_only must fail with a
@@ -1842,6 +1965,32 @@ def test_call_rejects_non_str_provider_only_elements(tmp_path, monkeypatch, bad_
     with pytest.raises(TypeError, match="provider_only elements must be strings"):
         batch.call(OR, "test-key", "m/x", KEY, BODY, provider_only=bad_pin)
     assert not (tmp_path / "data" / "batch" / f"{KEY}.json").exists()
+
+
+def test_call_and_reconcile_proceed_past_corrupt_cache_entry_1291(
+    tmp_path, monkeypatch
+):
+    """Regression #1291: a deep/huge-int corrupt cache entry for the key
+    must be treated as a miss so batch.call() re-answers and reconcile
+    files a completed answer instead of crashing on cache.read."""
+    monkeypatch.chdir(tmp_path)
+    cache.cache_dir().mkdir(parents=True, exist_ok=True)
+    corrupt = "[" * 5000 + "]" * 5000
+    (cache.cache_dir() / f"{KEY}.json").write_text(corrupt)
+    _install(monkeypatch, [_submitted("b-1291"), _completed(KEY, "fresh-answer")])
+    out = batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
+    assert out == "fresh-answer"
+    assert cache.read(KEY) == "fresh-answer"
+
+    good_key = "c" * 40
+    (cache.cache_dir() / f"{good_key}.json").write_text(
+        '{"content": ' + "9" * 5000 + "}"
+    )
+    claim = _claim_file(tmp_path, good_key, "good")
+    _install(monkeypatch, [_completed(good_key, "reconciled")])
+    assert batch.reconcile(OR, "k") == [good_key]
+    assert not claim.exists()
+    assert cache.read(good_key) == "reconciled"
 
 
 def test_poll_oversized_success_body_fails_fast_1497(tmp_path, monkeypatch):
@@ -1957,3 +2106,56 @@ def test_reconcile_skips_claim_with_non_cache_key_stem_1296(tmp_path, monkeypatc
     assert bad.exists()
     assert cache.read(key) == "ANSWER"
     assert fake.calls == [("GET", "/batches/b-GOOD", None)]
+
+
+def test_stale_clear_never_deletes_a_fresh_claim_637(tmp_path, monkeypatch):
+    """Regression #637: a stale reconcile poll must not unlink a claim
+    another caller re-created for the same key in the meantime (that
+    would let the next call() POST a second billed batch)."""
+    import json as _json
+
+    monkeypatch.chdir(tmp_path)
+    d = tmp_path / "data" / "batch"
+    d.mkdir(parents=True)
+    key = "a" * 40
+    claim = d / f"{key}.json"
+    claim.write_text(_json.dumps({"custom_id": key, "batch_id": "b2", "created_at": 0}))
+    # A stale caller that polled b1 must not clear b2's claim.
+    batch._clear(key, "b1")
+    assert claim.exists()
+    assert _json.loads(claim.read_text())["batch_id"] == "b2"
+    # The owner of b2 can still clear it.
+    batch._clear(key, "b2")
+    assert not claim.exists()
+
+
+def test_reconcile_stale_poll_keeps_fresh_claim_637(tmp_path, monkeypatch):
+    """Regression #637 (interleaving): the reconciler polls b1 while
+    another caller clears b1 and re-claims the key with b2; b1's answer
+    must be filed without deleting b2's live claim."""
+    import json as _json
+
+    monkeypatch.chdir(tmp_path)
+    d = tmp_path / "data" / "batch"
+    d.mkdir(parents=True)
+    key = "b" * 40
+    claim = d / f"{key}.json"
+    claim.write_text(_json.dumps({"custom_id": key, "batch_id": "b1", "created_at": 0}))
+
+    state = {}
+
+    def http(method, base_url, api_key, path, body=None):
+        state["calls"] = state.get("calls", []) + [(method, path)]
+        # Between the reconcile read and its clear, the original caller
+        # clears b1 and a second caller re-claims the key with b2.
+        claim.write_text(
+            _json.dumps({"custom_id": key, "batch_id": "b2", "created_at": 0})
+        )
+        return _completed(key, "ANSWER")
+
+    monkeypatch.setattr(batch, "_http", http)
+    assert batch.reconcile(OR, "k") == [key]
+    assert cache.read(key) == "ANSWER"
+    # b2's fresh claim survived the stale clear.
+    assert claim.exists()
+    assert _json.loads(claim.read_text())["batch_id"] == "b2"
