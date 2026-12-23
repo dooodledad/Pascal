@@ -6,6 +6,7 @@ import hashlib
 import logging
 import math
 import json
+import os
 import re
 import sqlite3
 import time
@@ -50,6 +51,9 @@ DEFAULT_MAX_ATTEMPTS = 5
 # 60s is ~12 missed ticks — a detectable stall without false positives
 # on a live-but-idle worker (#568).
 WORKER_HEARTBEAT_STALE_AFTER_S = 60.0
+# Bounded length for a heartbeat worker id (#672): padded/newline/100k
+# variants must not each collect their own immortal-or-stale row.
+_WORKER_ID_MAX_CHARS = 200
 # A reserved spend attempt older than this at job resurrection (#1838)
 # is settled at its reservation bound instead of blocking the
 # resurrected job forever: every provider send is hard-timeout-bounded
@@ -675,6 +679,12 @@ CREATE INDEX IF NOT EXISTS idx_review_jobs_claim
 -- job_id LIMIT 1 into one ordered seek. IF NOT EXISTS migrates old DBs.
 CREATE INDEX IF NOT EXISTS idx_review_jobs_queued_order
     ON review_jobs(state, created_at, job_id);
+-- recent_jobs() orders the never-pruned review_jobs by (created_at DESC,
+-- job_id DESC) with a LIMIT (#518); without this index SQLite full-scans
+-- the table and builds a temp B-tree on every dashboard status/history
+-- load.
+CREATE INDEX IF NOT EXISTS idx_review_jobs_recent
+    ON review_jobs(created_at DESC, job_id DESC);
 -- known_repos() aggregates MAX(updated_at) per (repo, installation_id)
 -- every sweep (#1793): a covering index lets that GROUP BY stream
 -- without scanning the whole ledger or building a temp B-tree.
@@ -785,6 +795,10 @@ CREATE TABLE IF NOT EXISTS comment_feedback (
     finding_title  TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (repo, number, comment_id, sentiment)
 );
+-- feedback_memory()'s finding_key index is created by init's migration
+-- (#522) AFTER any legacy-missing finding_key column is added — creating
+-- it here would fail on a legacy comment_feedback table without that
+-- column (#1636 class).
 CREATE TABLE IF NOT EXISTS worker_heartbeats (
     worker_id TEXT PRIMARY KEY,
     last_seen REAL NOT NULL
@@ -845,6 +859,10 @@ def _older_claim_row(queued_row, expired_row):
 _WRITE_LOCK_RETRY_TOTAL_S = 60.0
 _WRITE_LOCK_BACKOFF_S = (0.05, 0.1, 0.2, 0.4, 0.8, 1.0)
 
+# #1482: opening the store must also survive a peer that holds the write
+# lock for minutes (e.g. a dead-letter scan of a large backlog).
+_INIT_LOCK_TIMEOUT_S = 300.0
+
 
 def _begin_write(
     conn: sqlite3.Connection,
@@ -879,6 +897,10 @@ def _begin_write(
             # review): the next attempt then sees clock() >= deadline.
             sleep(min(delay, max(0.0, deadline - clock())))
             attempt += 1
+
+
+class StoreOpenError(ValueError):
+    """The delivery ledger could not be opened or initialised (#1514)."""
 
 
 def _set_wal_mode(conn: sqlite3.Connection, *, timeout_s: float = 10.0) -> None:
@@ -1319,6 +1341,20 @@ class DeliveryStore:
     def __init__(
         self, path: str | Path = "data/delivery.sqlite3", *, read_only: bool = False
     ):
+        # #1514: corrupt/unopenable ledgers raise a named ValueError at
+        # construction rather than leaking raw sqlite3 errors into the
+        # worker/server startup traceback; both mains map it to a clean
+        # SystemExit mirroring their config handling.
+        try:
+            self._initialize(path, read_only=read_only)
+        except sqlite3.Error as exc:
+            raise StoreOpenError(
+                f"cannot open delivery store {Path(path).expanduser()}: {exc}"
+            ) from exc
+
+    def _initialize(
+        self, path: str | Path = "data/delivery.sqlite3", *, read_only: bool = False
+    ):
         # #552: a blank path must be rejected before Path() normalizes it
         # ("" -> "." which dies as a raw sqlite OperationalError, "   "
         # silently creates a space-named ledger in the cwd).
@@ -1342,8 +1378,15 @@ class DeliveryStore:
         if read_only:
             if not self.path.is_file():
                 raise FileNotFoundError(f"read-only store does not exist: {self.path}")
+            # #1514: probe readability now instead of deferring the raw
+            # DatabaseError to the first query on a corrupt file.
+            with closing(self._connect()) as conn:
+                conn.execute("PRAGMA schema_version").fetchone()
             return
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        # #484: the ledger holds private diff quotes and journalled
+        # model responses; create its directory private and keep the
+        # database (and WAL/SHM side files) 0600 like the response cache.
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         # Migration: legacy narrower CHECK constraints (#1637).
         # CREATE TABLE IF NOT EXISTS no-ops on legacy DBs, so an old
         # review_results CHECK lacking 'posting'/'blocked' wedged
@@ -1361,7 +1404,7 @@ class DeliveryStore:
             _set_wal_mode(conn)
             conn.execute("PRAGMA foreign_keys=OFF")
             try:
-                conn.execute("BEGIN IMMEDIATE")
+                _begin_write(conn, total_s=_INIT_LOCK_TIMEOUT_S)
                 fk_before = {
                     tuple(row) for row in conn.execute("PRAGMA foreign_key_check")
                 }
@@ -1544,7 +1587,7 @@ class DeliveryStore:
 
         with closing(self._connect()) as conn:
             try:
-                conn.execute("BEGIN IMMEDIATE")
+                _begin_write(conn, total_s=_INIT_LOCK_TIMEOUT_S)
                 _rescue_indexed_columns(conn)
                 _dedupe_pascal_command_sources(conn)
                 _execute_schema(conn, _SCHEMA)
@@ -1666,6 +1709,16 @@ class DeliveryStore:
                         conn.execute(
                             f"ALTER TABLE comment_feedback ADD COLUMN {column} {ddl}"
                         )
+                # #522: feedback_memory filters repo + finding_key and
+                # groups by finding_key on every job attempt; without
+                # this index SQLite scans every repo row and builds a
+                # temp B-tree for the GROUP BY (the table is never
+                # pruned). Created here so legacy tables have the
+                # finding_key column first.
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_comment_feedback_repo_finding "
+                    "ON comment_feedback(repo, finding_key)"
+                )
                 # #1640: a legacy comment_feedback table created without
                 # the composite PRIMARY KEY opened fine, but every
                 # record_feedback raised ON CONFLICT arbiter error
@@ -1766,7 +1819,7 @@ class DeliveryStore:
             # transaction) and stays off only for this migration.
             conn.execute("PRAGMA foreign_keys=OFF")
             try:
-                conn.execute("BEGIN IMMEDIATE")
+                _begin_write(conn, total_s=_INIT_LOCK_TIMEOUT_S)
                 job_columns = {
                     row[1] for row in conn.execute("PRAGMA table_info(review_jobs)")
                 }
@@ -2224,7 +2277,7 @@ class DeliveryStore:
                 # inits both see a pre-received_at ledger and the loser
                 # runs ALTER TABLE on the rebuilt table, raising
                 # "duplicate column name: received_at".
-                conn.execute("BEGIN IMMEDIATE")
+                _begin_write(conn, total_s=_INIT_LOCK_TIMEOUT_S)
                 columns = [
                     row[1] for row in conn.execute("PRAGMA table_info(review_jobs)")
                 ]
@@ -2471,6 +2524,18 @@ class DeliveryStore:
             conn.execute("PRAGMA query_only=ON")
         else:
             conn = sqlite3.connect(self.path, timeout=10.0)
+            # #484: SQLite creates the db/WAL/SHM with umask defaults;
+            # restrict them on every writable connect so secrets stay
+            # private (and pre-existing ledgers are tightened too).
+            for candidate in (
+                self.path,
+                Path(f"{self.path}-wal"),
+                Path(f"{self.path}-shm"),
+            ):
+                try:
+                    os.chmod(candidate, 0o600)
+                except OSError:
+                    pass  # absent, or a filesystem or owner that forbids it
         # #2136: decode-replace invalid UTF-8 TEXT on every connection.
         # The default strict text_factory raised OperationalError during
         # fetch on one corrupt cell, killing the worker's claim/reconcile
@@ -3524,6 +3589,64 @@ class DeliveryStore:
                 raise ValueError(
                     "renewal time and lease must be finite; lease must be positive"
                 )
+            # #493: never shorten lease_until. After a backward clock
+            # step every stored expiry is > current, so an unconditional
+            # `lease_until = current + lease_seconds` wrote an expiry
+            # earlier than the existing one; when the clock was restored
+            # the healthy in-flight lease expired instantly and another
+            # worker could reclaim mid-review. MAX keeps the later of
+            # the two (lease_until is non-null thanks to the predicate).
+            cursor = conn.execute(
+                "UPDATE review_jobs SET updated_at = ?, "
+                "lease_until = MAX(lease_until, ?) "
+                "WHERE job_id = ? AND state = 'processing' AND lease_token = ? "
+                "AND typeof(lease_until) IN ('integer', 'real') "
+                "AND lease_until > ?",
+                (current, expiry, job_id, lease_token, current),
+            )
+            conn.commit()
+            return cursor.rowcount == 1
+
+    def shorten_lease(
+        self,
+        job_id: str,
+        lease_token: str,
+        *,
+        now: float | None = None,
+        lease_seconds: float,
+    ) -> bool:
+        """Set a live lease to end at now + lease_seconds, for retry backoff.
+
+        Unlike renew_lease this may move the deadline earlier. It also moves
+        it later when less than the delay is left, or the retry would come
+        before its backoff is over. An expired
+        lease is left alone, because another worker may own the job by now.
+        """
+        self._ensure_writable()
+        requested_now = None if now is None else _to_float(now)
+        base_now = requested_now if requested_now is not None else time.time()
+        if (
+            isinstance(lease_seconds, bool)
+            or not isinstance(lease_seconds, (int, float))
+            or (requested_now is not None and not _is_finite(requested_now))
+            or not _is_finite(lease_seconds)
+            or lease_seconds <= 0
+            or (
+                requested_now is not None
+                and not _is_finite(requested_now + lease_seconds)
+            )
+            or lease_seconds > MAX_LEASE_SECONDS
+            or base_now + lease_seconds <= base_now
+        ):
+            raise ValueError(
+                "retry time and delay must be finite; delay must be positive"
+            )
+        if not isinstance(job_id, str) or not isinstance(lease_token, str):
+            return False
+        with closing(self._connect()) as conn:
+            _begin_write(conn)
+            current = time.time() if requested_now is None else requested_now
+            expiry = current + lease_seconds
             cursor = conn.execute(
                 "UPDATE review_jobs SET updated_at = ?, lease_until = ? "
                 "WHERE job_id = ? AND state = 'processing' AND lease_token = ? "
@@ -5325,6 +5448,10 @@ class DeliveryStore:
           so a very late redelivery of an old comment re-queues it —
           by then the answer it would recompute has long been
           superseded.
+        * ``worker_heartbeats`` — deleted once older than the
+          liveness staleness threshold (#672) or dated further ahead
+          than that, whatever ``max_age_seconds`` is: liveness ignores
+          both, and heartbeat rows must not grow forever.
 
         ``review_jobs``, ``review_results``, ``spend_attempts`` and
         ``comment_feedback`` are deliberately untouched: jobs are
@@ -5381,6 +5508,14 @@ class DeliveryStore:
                 "AND processed_at < ?",
                 (cutoff,),
             ).rowcount
+            heartbeats = conn.execute(
+                "DELETE FROM worker_heartbeats WHERE last_seen < ? OR last_seen > ?",
+                # Not the caller's window: a stale heartbeat has no use.
+                (
+                    current - WORKER_HEARTBEAT_STALE_AFTER_S,
+                    current + WORKER_HEARTBEAT_STALE_AFTER_S,
+                ),
+            ).rowcount
             # #481: scrub raw model responses from attempts that can no
             # longer be reused (terminal job + past the window). The
             # row itself, its costs, state and attestation fields stay
@@ -5405,7 +5540,11 @@ class DeliveryStore:
                     (_dumps_json(details), job_id, attempt_id),
                 )
             conn.commit()
-        return {"webhook_deliveries": deliveries, "pascal_commands": commands}
+        return {
+            "webhook_deliveries": deliveries,
+            "pascal_commands": commands,
+            "worker_heartbeats": heartbeats,
+        }
 
     def _latest_posted_review_row(self, repo: str, number: int):
         """(result_json, created_at) of the newest POSTED review result."""
@@ -5443,24 +5582,59 @@ class DeliveryStore:
             return []
         return [c for c in comments if isinstance(c, dict)]
 
-    def latest_review_posted_at(self, repo: str, number: int) -> float | None:
-        """created_at of the newest POSTED review result (#369).
+    def _polled_reviews(self, repo: str, number: int) -> list[tuple[float, list]]:
+        """(created_at, comments) of the newest 5 non-empty POSTED reviews.
 
-        Anchors the reaction-feedback poll's ``since`` filter to the
-        review whose findings latest_review_comments returns; None when
-        there is no valid posted result.
+        Reaction feedback polling must match against findings from earlier
+        rounds too (#1306): a later clean APPROVE review has no comments
+        and used to shadow the PR's earlier findings. The scan is bounded;
+        ordering matches _latest_posted_review_row (#400).
         """
-        row = self._latest_posted_review_row(repo, number)
-        if row is None:
-            return None
-        created_at = row[1]
-        if (
-            isinstance(created_at, bool)
-            or not isinstance(created_at, (int, float))
-            or not math.isfinite(created_at)
-        ):
-            return None
-        return created_at
+        repo = self._validate_command(repo, number, require_number=True)
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT r.result_json, r.created_at FROM review_results r "
+                "JOIN review_jobs j ON j.job_id = r.job_id "
+                "WHERE j.repo = ? AND j.number = ? AND r.state = 'posted' "
+                "AND typeof(r.updated_at) IN ('integer', 'real') "
+                "AND r.updated_at > -9e999 AND r.updated_at < 9e999 "
+                "AND typeof(r.created_at) IN ('integer', 'real') "
+                "AND r.created_at > -9e999 AND r.created_at < 9e999 "
+                "ORDER BY r.updated_at DESC, r.created_at DESC LIMIT 50",
+                (repo, number),
+            ).fetchall()
+        reviews: list[tuple[float, list]] = []
+        for raw, created_at in rows:
+            result = _loads_result_json(raw)
+            items = result.get("comments") if isinstance(result, dict) else None
+            if not isinstance(items, list):
+                continue
+            found = [c for c in items if isinstance(c, dict)]
+            if found:
+                reviews.append((created_at, found))
+                if len(reviews) >= 5:
+                    break
+        return reviews
+
+    def polled_review_comments(self, repo: str, number: int) -> list[dict]:
+        """Findings whose reactions are polled, newest review first (#1306).
+
+        A finding repeated unchanged in several rounds is returned once.
+        Explain still uses latest_review_comments (single newest review).
+        """
+        comments: list[dict] = []
+        for _created_at, found in self._polled_reviews(repo, number):
+            comments.extend(c for c in found if c not in comments)
+        return comments
+
+    def polled_reviews_posted_at(self, repo: str, number: int) -> float | None:
+        """created_at of the oldest review polled_review_comments covers.
+
+        Anchors the reaction-feedback poll's ``since`` filter (#369); a
+        newer anchor would filter out the earlier rounds' comments.
+        """
+        reviews = self._polled_reviews(repo, number)
+        return min((created_at for created_at, _ in reviews), default=None)
 
     def known_repos(self) -> list[tuple[str, int]]:
         """Distinct (repo, installation_id) pairs ever delivered (#1772).
@@ -6165,16 +6339,32 @@ class DeliveryStore:
     def record_worker_heartbeat(
         self, worker_id: str, *, now: float | None = None
     ) -> None:
-        """Record a worker liveness tick (#568).
+        """Record a worker liveness tick (#568, #672).
 
         Upserted per worker id; the freshest row across workers is the
-        pipeline's liveness signal. Refuses blank ids and non-finite
-        times so a corrupt tick can never masquerade as fresh.
+        pipeline's liveness signal. Ids are stripped and bounded (no
+        control characters) so padding/newline/oversized variants
+        cannot accumulate separate rows, and `now` must be a real
+        finite number — bool/str/non-finite values are refused instead
+        of coercing (`True` -> 1.0, `"1000"` -> 1000.0) so a corrupt
+        tick can never masquerade as fresh.
         """
         self._ensure_writable()
-        if not isinstance(worker_id, str) or not worker_id.strip():
+        if not isinstance(worker_id, str):
             raise ValueError("worker_id is required")
-        current = time.time() if now is None else _to_float(now)
+        normalized = worker_id.strip()
+        if not normalized:
+            raise ValueError("worker_id is required")
+        if len(normalized) > _WORKER_ID_MAX_CHARS or any(
+            ord(ch) < 0x20 or ord(ch) == 0x7F for ch in normalized
+        ):
+            raise ValueError("worker_id is invalid")
+        if now is None:
+            current = time.time()
+        else:
+            if isinstance(now, bool) or not isinstance(now, (int, float)):
+                raise ValueError("heartbeat time must be a real number")
+            current = _to_float(now)
         if not _is_finite(current):
             raise ValueError("heartbeat time must be finite")
         with closing(self._connect()) as conn:
@@ -6196,19 +6386,29 @@ class DeliveryStore:
                 "AND last_seen > -1e308 AND last_seen < 1e308 "
                 "AND last_seen > excluded.last_seen "
                 "THEN last_seen ELSE excluded.last_seen END",
-                (worker_id, current),
+                (normalized, current),
             )
             conn.commit()
 
     def worker_liveness(self, *, now: float | None = None) -> dict:
-        """Freshest worker heartbeat and its age (#568).
+        """Freshest worker heartbeat and its age (#568, #672).
 
         `worker_alive` is True iff some worker ticked within
         WORKER_HEARTBEAT_STALE_AFTER_S. With no heartbeat ever
         recorded, age/last_seen are None and the worker reads dead —
         a never-started worker must not look healthy.
+
+        Rows dated further ahead than that same window (a backward clock
+        step or a corrupt tick) are ignored: taking MAX(last_seen) at face value let one
+        far-future tick make a genuinely dead worker read alive
+        indefinitely.
         """
-        current = time.time() if now is None else _to_float(now)
+        if now is None:
+            current = time.time()
+        else:
+            if isinstance(now, bool) or not isinstance(now, (int, float)):
+                raise ValueError("liveness time must be a real number")
+            current = _to_float(now)
         if not _is_finite(current):
             raise ValueError("liveness time must be finite")
         # #1389: legacy/corrupt rows can hold non-numeric or non-finite
@@ -6226,8 +6426,13 @@ class DeliveryStore:
                 number = float(value)
             except (TypeError, ValueError, OverflowError):
                 continue
-            if _is_finite(number):
-                numeric.append(number)
+            # A future-dated row (clock step, corrupt tick) must not make a
+            # dead worker read alive; slight clock skew still counts as now.
+            if (
+                _is_finite(number)
+                and number <= current + WORKER_HEARTBEAT_STALE_AFTER_S
+            ):
+                numeric.append(min(number, current))
         if not numeric:
             return {
                 "worker_alive": False,
