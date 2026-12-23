@@ -1,10 +1,12 @@
 .venv/
-__pycache__/
+**/__pycache__/
 .pytest_cache/
 .cache/
 data/
 .env
 **/.env
+.env.*
+*.pem
 .git/
 *.sqlite3
 # Patterns above without a slash anchor at the context root, so nested
@@ -24,4 +26,4 @@ tests/
 eval/
 .hermes/
 .freebuff/
-*.egg-info/
+**/*.egg-info/
