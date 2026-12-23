@@ -5880,7 +5880,9 @@ class DeliveryStore:
         since_value = float(since) if since is not None else None
         severity_re = re.compile(r"^\*\*\[(blocker|major|minor|nit)/")
         with closing(self._connect()) as conn:
-<<<<<<< HEAD
+            # #399: one read transaction, so that both SELECTs see the same
+            # snapshot; closing the connection ends it.
+            conn.execute("BEGIN")
             # #462: iterate the cursors: fetchall() held every posted
             # result_json in memory at once.
             job_rows = conn.execute(
@@ -5971,70 +5973,6 @@ class DeliveryStore:
                 "AND a.actual_usd IS NOT NULL "
                 "AND (? IS NULL OR (j.created_at >= ? AND j.created_at <= ?))",
                 (since_value, since_value, _now),
-=======
-            # #399: one deferred read transaction for both SELECTs so WAL
-            # serves a single snapshot; autocommit let a concurrent
-            # enqueue commit between them, leaving per-repo costs not
-            # summing to cost_usd_total.
-            conn.execute("BEGIN")
-            try:
-                job_rows = conn.execute(
-                    "SELECT j.repo, j.state, j.created_at, r.state, r.result_json "
-                    "FROM review_jobs j LEFT JOIN review_results r ON r.job_id = j.job_id "
-                    "WHERE (? IS NULL OR (j.created_at >= ? AND j.created_at <= ?)) "
-                    "ORDER BY j.created_at",
-                    (since_value, since_value, _now),
-                ).fetchall()
-                cost_rows = conn.execute(
-                    "SELECT j.repo, j.created_at, a.actual_usd "
-                    "FROM spend_attempts a JOIN review_jobs j ON j.job_id = a.job_id "
-                    "WHERE a.state IN ('settled', 'breach') "
-                    "AND a.actual_usd IS NOT NULL "
-                    "AND (? IS NULL OR (j.created_at >= ? AND j.created_at <= ?))",
-                    (since_value, since_value, _now),
-                ).fetchall()
-            finally:
-                conn.rollback()  # read-only: just end the snapshot
-        repos: dict[str, dict] = {}
-        daily: dict[str, dict] = {}
-        findings_by_severity = {
-            "blocker": 0,
-            "major": 0,
-            "minor": 0,
-            "nit": 0,
-            "unknown": 0,
-        }
-
-        jobs_by_state: dict[str, int] = {}
-        for repo_name, job_state, created_at, result_state, result_json in job_rows:
-            # #1463: a BLOB-typed repo is unusable for the per-repo
-            # breakdown (JSON TypeError, CSV literal b'...' corruption,
-            # mixed sort TypeError); it still contributes to the global
-            # aggregates and per-day series.
-            repo_ok = isinstance(repo_name, str)
-            jobs_by_state[job_state] = jobs_by_state.get(job_state, 0) + 1
-            repo_entry = (
-                repos.setdefault(
-                    repo_name,
-                    {
-                        "repo": repo_name,
-                        "jobs": 0,
-                        "completed": 0,
-                        "posted_reviews": 0,
-                        "findings_total": 0,
-                        "findings_by_severity": {
-                            "blocker": 0,
-                            "major": 0,
-                            "minor": 0,
-                            "nit": 0,
-                            "unknown": 0,
-                        },
-                        "cost_usd": "0",
-                    },
-                )
-                if repo_ok
-                else None
->>>>>>> origin/main
             )
             with localcontext() as ctx:
                 ctx.prec = 50
