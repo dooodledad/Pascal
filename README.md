@@ -12,14 +12,14 @@
 
 ---
 
-**Pascal** is an open-source AI code review agent that runs on your infrastructure — hooked to your local model (Ollama, vLLM, llama.cpp) or any BYOK provider (OpenRouter, OpenAI, Anthropic, NVIDIA NIM, Nous, Google). It posts review comments directly to GitHub PRs via a GitHub App, with a precision-first approach that minimizes noise while catching real issues.
+**Pascal** is an open-source AI code review agent that runs on your infrastructure — hooked to your local model (Ollama, vLLM, llama.cpp) or any BYOK provider (OpenRouter, NVIDIA NIM, Nous). It posts review comments directly to GitHub PRs via a GitHub App, with a precision-first approach that minimizes noise while catching real issues.
 
 ## Why Pascal?
 
 | Feature | Pascal |
 |---------|--------|
 | **Local-first** | Run on your GPU via `http://localhost:8080/v1` — zero API costs. Local is primary when pinned (`REVIEW_MODEL=auto` or your local model id); the keyless Kilo route and any configured cloud fallbacks stay in the chain and receive the diff if the local route fails. For strict no-egress, pin the single-route `REVIEW_BASE_URL` hatch (see Local Model Setup) |
-| **BYOK** | Bring your own keys: OpenRouter, OpenAI, Anthropic, NVIDIA, Nous, Google |
+| **BYOK** | Bring your own keys: OpenRouter, NVIDIA, Nous |
 | **GitHub native** | Real GitHub App — posts inline comments, respects your repo permissions |
 | **Precision gates** | Confidence thresholds, category-aware filtering, spend caps per review |
 | **Deploy anywhere** | Single Docker image: `docker run -e ... pascal` — webhook server + worker in one container |
@@ -384,7 +384,7 @@ Config and rules are read from the PR's **base** branch head, not the PR head �
 
 When a PR title/body references an issue (`Closes #123`, `Fixes #1, #2`, `Refs #7`), Pascal fetches those issues (title/body/state, capped at 5 issues / 8k chars total) and injects them into the prompt as untrusted context, so findings can be checked against the stated intent. Missing or inaccessible issues are silently skipped.
 
-👍/👎 reactions on posted findings are recorded per finding (path + title) and aggregated per repo: findings reviewers repeatedly confirm or refute (≥3 reactions) re-enter later prompts as a capped feedback-memory window (`confirmed-useful` / `often-refuted`). Memory is prompt calibration only — it never changes model routing, budgets, or the precision gate. On re-review (each push), prior findings that no longer appear in the new review are listed as "Addressed in <sha>" in the review body, so fixed findings get a visible close-out signal (full GraphQL thread resolution is a follow-on).
+👍/👎 reactions on posted findings are recorded per finding (path + title) and aggregated per repo: findings reviewers repeatedly confirm or refute (≥3 reactions) re-enter later prompts as a capped feedback-memory window (`confirmed-useful` / `often-refuted`). Memory is prompt calibration only — it never changes model routing, budgets, or the precision gate. On re-review (each push), prior findings whose code changed since the last review and that are not raised again are listed as "Addressed in <sha>" in the review body, so fixed findings get a visible close-out signal (full GraphQL thread resolution is a follow-on).
 
 **Reaction feedback is untrusted, adversarial input.** GitHub's aggregate reaction counts include every account able to react — on a public repo that includes the PR author and any sockpuppet accounts — and the finding title is model-generated. A motivated actor can therefore plant reactions on one PR to steer the prompt memory on later PRs (prompt-integrity/calibration poisoning). Treat feedback memory strictly as best-effort calibration, never as a trusted or security-relevant signal; public-repo operators who consider this surface unacceptable should restrict Pascal to trusted/private repos (the polling is best-effort and never required for a review to run).
 
@@ -444,9 +444,18 @@ pascal/
 │   ├── server.py     # HTTP webhook ingress
 │   ├── worker.py     # Queue consumer, dry-run review
 │   ├── github.py     # GitHub App auth, PR fetch, review post
+│   ├── gitlab.py     # GitLab MR/issue client, webhook handling
+│   ├── webhook.py    # Authenticated GitHub pull-request webhook intake
+│   ├── platform.py   # Platform (GitHub/GitLab) dispatch selected by PASCAL_PLATFORM
+│   ├── review_payload.py # Validate findings against changed lines before review creation
 │   ├── store.py      # SQLite queue, leases, spend ledger
 │   └── entrypoint.sh # Docker: server (bg) + worker (bg), shell-supervised
-├── scripts/          # simple_review: one-off local review runner
+├── scripts/          # Operator + local CLIs
+│   ├── review.py     # Local pre-push review CLI (same engine/gate as the worker)
+│   ├── simple_review.py # One-off local review runner against a pr.jsonl record
+│   ├── report.py     # Aggregate delivery metrics from the ledger (JSON/CSV)
+│   ├── draft_rules.py # Propose draft rule files from repeated findings (draft-rules/)
+│   └── redeliver.py  # Re-enqueue missed/closed webhook deliveries
 └── tests/            # Unit + integration tests
 ```
 

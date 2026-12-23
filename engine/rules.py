@@ -114,6 +114,15 @@ class Rule:
     # string ops instead of one 100-glob alternation regex (#943).
     _required_prefix: str = field(default="", init=False, repr=False, compare=False)
     _required_suffix: str = field(default="", init=False, repr=False, compare=False)
+    # #1470: per-glob match buckets for mixed-scope rules. A rule
+    # mixing `*.ext` and `dir/**` globs has no common prefix/suffix, so
+    # the old rule-level bucketing left it unbucketed and ran one big
+    # alternation regex per (rule x file). Each bucket groups only the
+    # globs sharing a leading/trailing literal run (kind "first"/"last")
+    # or no affix at all ("any"), with that group's own required prefix/
+    # suffix and combined matcher. Tuple entries:
+    # (kind, anchor_char, required_prefix, required_suffix, matcher).
+    _buckets: tuple = field(default=(), init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         # Boundary validation (#1328): Rule is the type every consumer
@@ -163,32 +172,69 @@ class Rule:
         # fnmatch's OS-case folding is preserved (#749 review).
         if self.paths:
             normcased = [os.path.normcase(g) for g in self.paths]
+            # #341: a whole-segment `**/` means zero or more directories
+            # (gitignore/globset dialect), but fnmatch requires the slash
+            # — so `**/*.py` missed root-level `main.py`. Compile the
+            # original glob plus every zero-directory collapse.
+            expanded: list[str] = []
+            for glob in normcased:
+                expanded.extend(_globstar_zero_variants(glob))
             combined = (
                 "(?:"
-                + "|".join(fnmatch.translate(g).removesuffix("\\Z") for g in normcased)
+                + "|".join(fnmatch.translate(g).removesuffix("\\Z") for g in expanded)
                 + ")\\Z"
             )
             object.__setattr__(self, "_matcher", re.compile(combined))
-            runs = [_glob_literal_runs(g) for g in normcased]
+            runs = [_glob_literal_runs(g) for g in expanded]
             object.__setattr__(
                 self, "_required_prefix", _common_prefix([p for p, _ in runs])
             )
             object.__setattr__(
                 self, "_required_suffix", _common_suffix([s for _, s in runs])
             )
+            groups: dict[tuple[str, str], list[tuple[str, str, str]]] = {}
+            for g, (prefix, suffix) in zip(expanded, runs):
+                if prefix:
+                    key = ("first", prefix[0])
+                elif suffix:
+                    key = ("last", suffix[-1])
+                else:
+                    key = ("any", "")
+                groups.setdefault(key, []).append((g, prefix, suffix))
+            buckets = []
+            for (kind, char), members in groups.items():
+                bucket_regex = (
+                    "(?:"
+                    + "|".join(
+                        fnmatch.translate(g).removesuffix("\\Z") for g, _, _ in members
+                    )
+                    + ")\\Z"
+                )
+                buckets.append(
+                    (
+                        kind,
+                        char,
+                        _common_prefix([p for _, p, _ in members]),
+                        _common_suffix([s for _, _, s in members]),
+                        re.compile(bucket_regex),
+                    )
+                )
+            object.__setattr__(self, "_buckets", tuple(buckets))
 
     def _matches_normcased(self, normcased_path: str) -> bool:
-        # Sound pre-filter (#943): every glob's literal run must be a
-        # prefix/suffix of any string it matches, so a path missing
-        # the common run cannot match. Survivors go through the exact
-        # combined regex (false positives allowed, false negatives not).
-        if self._required_prefix and not normcased_path.startswith(
-            self._required_prefix
-        ):
-            return False
-        if self._required_suffix and not normcased_path.endswith(self._required_suffix):
-            return False
-        return self._matcher.match(normcased_path) is not None
+        # Sound pre-filter per bucket (#943/#1470): every glob's literal
+        # run must be a prefix/suffix of any string it matches, so a
+        # path missing the bucket's common run cannot match that bucket.
+        # Survivors go through that bucket's exact regex (false
+        # positives allowed, false negatives not).
+        for _kind, _char, prefix, suffix, matcher in self._buckets:
+            if prefix and not normcased_path.startswith(prefix):
+                continue
+            if suffix and not normcased_path.endswith(suffix):
+                continue
+            if matcher.match(normcased_path) is not None:
+                return True
+        return False
 
     def as_payload(self) -> dict:
         entry = {"source": self.source, "text": self.text}
@@ -576,6 +622,44 @@ def parse_rule_file(source: str, text: str, *, truncated: bool = False) -> Rule:
     )
 
 
+_MAX_GLOBSTAR_SEGMENTS = 5
+
+
+def _globstar_zero_variants(glob: str) -> list[str]:
+    """Every variant of ``glob`` with whole-segment ``**/`` collapsed (#341).
+
+    ``**/`` at the start or right after a ``/`` means zero or more
+    directories in common glob dialects; fnmatch treats it as requiring
+    a literal slash, so ``**/*.py`` never matched root-level files. Each
+    eligible ``**/`` can be removed; the original glob is always kept so
+    fnmatch semantics still apply. Non-segment occurrences (``a**/b``)
+    are left untouched.
+
+    Each distinct ``**/`` doubles the variants, so repeats are merged first
+    and a glob with more than ``_MAX_GLOBSTAR_SEGMENTS`` left only gets the
+    original and the fully collapsed form."""
+    collapsed_all = re.sub(r"(?:(?<=/)|^)(?:\*\*/)+", "", glob)
+    glob = re.sub(r"(?:(?<=/)|^)(?:\*\*/)+", "**/", glob)
+    if len(re.findall(r"(?:(?<=/)|^)\*\*/", glob)) > _MAX_GLOBSTAR_SEGMENTS:
+        return [glob, collapsed_all]
+    variants = {glob}
+    frontier = [glob]
+    while frontier:
+        current = frontier.pop()
+        index = 0
+        while True:
+            pos = current.find("**/", index)
+            if pos == -1:
+                break
+            index = pos + 1
+            if pos == 0 or current[pos - 1] == "/":
+                collapsed = current[:pos] + current[pos + 3 :]
+                if collapsed not in variants:
+                    variants.add(collapsed)
+                    frontier.append(collapsed)
+    return list(variants)
+
+
 def _glob_literal_runs(glob: str) -> tuple[str, str]:
     """Leading/trailing literal runs of a glob, tokenised like fnmatch.
 
@@ -737,22 +821,34 @@ def rules_for_files(rules: list[Rule], files: list[dict]) -> list[Rule]:
         files = []
     paths = [p for p in (file_path_key(f) for f in files) if p is not None]
     normcased = list(dict.fromkeys(os.path.normcase(p) for p in paths))
-    # Partition scoped rules by a character every match must have:
-    # the required prefix's first char, else the required suffix's
-    # last char, else unbucketed (some glob can match anywhere).
-    # A file then only tests its two buckets plus the unbucketed
-    # rules, instead of every scoped rule (#943).
+    # Partition scoped rules per glob bucket (#943/#1470): a rule is
+    # indexed under every anchor char any of its bucketed globs
+    # requires, plus the always-tested list if one of its globs has no
+    # literal affix. A file then only tests the rules in its first-char
+    # and last-char buckets plus the always-tested rules, instead of
+    # every scoped rule (and mixed-scope globs no longer defeat the
+    # fast path).
     by_first: dict[str, list[Rule]] = {}
     by_last: dict[str, list[Rule]] = {}
     unbucketed: list[Rule] = []
     for rule in rules:
         if not rule.paths:
             continue
-        if rule._required_prefix:
-            by_first.setdefault(rule._required_prefix[0], []).append(rule)
-        elif rule._required_suffix:
-            by_last.setdefault(rule._required_suffix[-1], []).append(rule)
-        else:
+        first_seen: set[str] = set()
+        last_seen: set[str] = set()
+        has_any = False
+        for kind, char, _prefix, _suffix, _matcher in rule._buckets:
+            if kind == "first":
+                if char not in first_seen:
+                    first_seen.add(char)
+                    by_first.setdefault(char, []).append(rule)
+            elif kind == "last":
+                if char not in last_seen:
+                    last_seen.add(char)
+                    by_last.setdefault(char, []).append(rule)
+            else:
+                has_any = True
+        if has_any:
             unbucketed.append(rule)
     pending: set[int] = {id(r) for r in unbucketed}
     for bucket in (*by_first.values(), *by_last.values()):
@@ -854,13 +950,22 @@ def fetch_repo_rules(
         rule = parse_rule_file(source, text)
         if not rule.text:
             return
-        kept = _utf8_prefix(rule.text, budget)
+        # #408: charge the serialized frontmatter (source/paths/severity,
+        # as they ship in the prompt payload) in addition to the body, so
+        # a tiny body cannot smuggle huge path lists past the budget.
+        payload = {**rule.as_payload(), "text": ""}
+        frontmatter_bytes = _utf8_len(json.dumps(payload, ensure_ascii=False))
+        kept = _utf8_prefix(rule.text, max(0, budget - frontmatter_bytes))
+        if not kept:
+            # No room for any of the body: skip the rule rather than
+            # emitting an empty one.
+            return
         rule = replace(
             rule,
             text=kept,
             truncated=rule.truncated or _utf8_len(kept) < _utf8_len(rule.text),
         )
-        budget -= _utf8_len(kept)
+        budget -= frontmatter_bytes + _utf8_len(kept)
         rules.append(rule)
 
     try:
