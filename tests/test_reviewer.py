@@ -2434,6 +2434,56 @@ def test_per_file_verify_splits_budget_equally_with_batches(monkeypatch):
     assert shares[0] == 2
 
 
+def test_per_file_v15_walkthrough_aggregates_all_batches_340(monkeypatch):
+    """Regression #340: _parse_versioned wrote summary/effort/merge_risk
+    onto the shared pr dict with first-wins semantics, so in per-file
+    mode batch 1's envelope permanently won and the worker posted a
+    subset summary/effort/risk as the whole-PR walkthrough. Batch extras
+    must now be parsed against a scratch copy and aggregated across all
+    batches (summaries joined, effort maxed, merge_risk highest)."""
+    responses = iter(
+        [
+            json.dumps(
+                {
+                    "summary": "Only explains batch 1 files.",
+                    "effort": 1,
+                    "merge_risk": "low",
+                    "findings": [],
+                }
+            ),
+            json.dumps(
+                {
+                    "summary": "Batch 2 adds the parser.",
+                    "effort": 3,
+                    "merge_risk": "high",
+                    "findings": [],
+                }
+            ),
+        ]
+    )
+    calls = {"n": 0}
+
+    def fake_chat(*a, **k):
+        calls["n"] += 1
+        return next(responses)
+
+    monkeypatch.setattr(
+        reviewer, "_group_files_for_review", lambda files: [[files[0]], [files[1]]]
+    )
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    pr = _pr()
+    pr["files"] = [
+        {"path": "a.py", "patch": "@@ -9 +10 @@\n+x"},
+        {"path": "b.py", "patch": "@@ -9 +10 @@\n+y"},
+    ]
+    reviewer.review_pr(pr, _settings(prompt_version="v15", pass_mode="per_file"))
+    assert calls["n"] == 2
+    assert "Only explains batch 1 files." in pr["summary"]
+    assert "Batch 2 adds the parser." in pr["summary"]
+    assert pr["effort"] == 3
+    assert pr["merge_risk"] == "high"
+
+
 @pytest.mark.parametrize("confidence", [5, "9", 1.01, -0.01, "-1", 10])
 def test_to_comment_rejects_out_of_range_confidence_509(confidence):
     """Regression #509: confidence > 1 was clamped UP to 1.0 (a 0-10
