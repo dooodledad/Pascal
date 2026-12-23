@@ -30,3 +30,15 @@ def test_bounded_repr_never_raises_for_unrepresentable_values():
 
     assert bounded_repr(_DeepRepr()) == "<_DeepRepr>"
     assert bounded_repr(_DeepRepr(), limit=0) == "<_DeepRepr>"
+
+
+def test_log_safe_replaces_control_characters_486():
+    """Regression #486: log_safe replaces CR/LF/ESC/NUL/C1 control chars
+    (preserving TAB and printable text) so untrusted values cannot forge
+    log lines or inject terminal escapes."""
+    from engine.safe_repr import log_safe
+
+    assert log_safe("ok\tkeep") == "ok\tkeep"
+    assert log_safe("a\r\nb\x1b[31mRED\x1b[0m\x00\x7f\x9b") == "a??b?[31mRED?[0m???"
+    assert log_safe(42) == "42"
+    assert log_safe(None) == "None"
