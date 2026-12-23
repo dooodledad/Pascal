@@ -552,6 +552,34 @@ def test_parse_linked_issue_numbers_linear_on_pathological_fence_runs():
     assert time.monotonic() - started < budget
 
 
+def test_parse_linked_issue_numbers_linear_on_unterminated_html_comments_3058():
+    """Regression #3058: HTML-comment stripping must stay linear.
+
+    An unterminated ``<!--`` run at GitHub's 64KB PR-body cap used to
+    cost ~4.1s in ``_HTML_COMMENT_RE`` backtracking (every opener
+    rescanned to EOF). The linear ``str.find`` scan handles it in one
+    pass; the bound is loose enough for a slow CI runner and still
+    fails on the quadratic code.
+    """
+    budget = 1.5
+    started = time.monotonic()
+    assert parse_linked_issue_numbers("<!--" * 16384 + "\nCloses #123") == [123]
+    assert time.monotonic() - started < budget
+
+    started = time.monotonic()
+    assert parse_linked_issue_numbers("<!--x" * 12000 + "\nCloses #7") == [7]
+    assert time.monotonic() - started < budget
+
+
+def test_parse_linked_issue_numbers_closed_html_comments_still_blanked_3058():
+    """The linear scanner keeps the #1418 closed-comment behaviour."""
+    assert parse_linked_issue_numbers("<!-- Closes #5 -->") == []
+    assert parse_linked_issue_numbers("<!-- a -->\nCloses #4\n<!-- Closes #6 -->") == [
+        4
+    ]
+    assert parse_linked_issue_numbers("<!-- unterminated\nCloses #8") == [8]
+
+
 def test_parse_linked_issue_numbers_large_closed_fence_body_keeps_real_refs():
     """The linear fence scan still separates closed fences from prose in
     a large body: references inside thousands of closed blocks are

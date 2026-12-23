@@ -12,14 +12,14 @@
 
 ---
 
-**Pascal** is an open-source AI code review agent that runs on your infrastructure — hooked to your local model (Ollama, vLLM, llama.cpp) or any BYOK provider (OpenRouter, OpenAI, Anthropic, NVIDIA NIM, Nous, Google). It posts review comments directly to GitHub PRs via a GitHub App, with a precision-first approach that minimizes noise while catching real issues.
+**Pascal** is an open-source AI code review agent that runs on your infrastructure — hooked to your local model (Ollama, vLLM, llama.cpp) or any BYOK provider (OpenRouter, NVIDIA NIM, Nous). It posts review comments directly to GitHub PRs via a GitHub App, with a precision-first approach that minimizes noise while catching real issues.
 
 ## Why Pascal?
 
 | Feature | Pascal |
 |---------|--------|
 | **Local-first** | Run on your GPU via `http://localhost:8080/v1` — zero API costs. Local is primary when pinned (`REVIEW_MODEL=auto` or your local model id); the keyless Kilo route and any configured cloud fallbacks stay in the chain and receive the diff if the local route fails. For strict no-egress, pin the single-route `REVIEW_BASE_URL` hatch (see Local Model Setup) |
-| **BYOK** | Bring your own keys: OpenRouter, OpenAI, Anthropic, NVIDIA, Nous, Google |
+| **BYOK** | Bring your own keys: OpenRouter, NVIDIA, Nous |
 | **GitHub native** | Real GitHub App — posts inline comments, respects your repo permissions |
 | **Precision gates** | Confidence thresholds, category-aware filtering, spend caps per review |
 | **Deploy anywhere** | Single Docker image: `docker run -e ... pascal` — webhook server + worker in one container |
@@ -453,9 +453,18 @@ pascal/
 │   ├── server.py     # HTTP webhook ingress
 │   ├── worker.py     # Queue consumer, dry-run review
 │   ├── github.py     # GitHub App auth, PR fetch, review post
+│   ├── gitlab.py     # GitLab MR/issue client, webhook handling
+│   ├── webhook.py    # Authenticated GitHub pull-request webhook intake
+│   ├── platform.py   # Platform (GitHub/GitLab) dispatch selected by PASCAL_PLATFORM
+│   ├── review_payload.py # Validate findings against changed lines before review creation
 │   ├── store.py      # SQLite queue, leases, spend ledger
 │   └── entrypoint.sh # Docker: server (bg) + worker (bg), shell-supervised
-├── scripts/          # simple_review: one-off local review runner
+├── scripts/          # Operator + local CLIs
+│   ├── review.py     # Local pre-push review CLI (same engine/gate as the worker)
+│   ├── simple_review.py # One-off local review runner against a pr.jsonl record
+│   ├── report.py     # Aggregate delivery metrics from the ledger (JSON/CSV)
+│   ├── draft_rules.py # Propose draft rule files from repeated findings (draft-rules/)
+│   └── redeliver.py  # Re-enqueue missed/closed webhook deliveries
 └── tests/            # Unit + integration tests
 ```
 
