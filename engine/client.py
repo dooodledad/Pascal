@@ -212,6 +212,27 @@ def _is_server_error_status(status: int | None) -> bool:
     )
 
 
+def _is_transient_legacy_error(exc: Exception) -> bool:
+    """True for legacy provider errors resending the same request may fix (#176).
+
+    Only timeouts, connection failures, 408, 429 and 5xx are transient. A
+    permanent refusal (400/401/403/404/422, malformed request, local bug)
+    must fail the route immediately instead of burning MAX_ATTEMPTS sends
+    and backoff sleeps before falling through.
+    """
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int) and not isinstance(status, bool):
+        return status in (408, 429) or _is_server_error_status(status)
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return True
+    return any(
+        "Timeout" in cls.__name__
+        or "ConnectionError" in cls.__name__
+        or cls.__name__ in ("ConnectError", "NetworkError")
+        for cls in type(exc).__mro__
+    )
+
+
 # The cost basis of a spend settled without a verifiable usage report: the
 # conservative reservation maximum for that exact request, which bounds the
 # real charge from above. Used when a provider bills a response whose usage
@@ -693,6 +714,10 @@ def _call_route(
                     f"provider returned malformed JSON: {e}"
                 ) from e
             except Exception as e:  # noqa: BLE001 — transient provider errors, retried
+                # #176: only retry transient failures (408/429/5xx/timeout/
+                # connection); a permanent error fails this route at once.
+                if not _is_transient_legacy_error(e):
+                    raise
                 last_err = e
                 if attempt == attempts - 1:
                     raise
