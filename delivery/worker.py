@@ -4078,9 +4078,18 @@ class DeliveryWorker:
             return []
         search_code = getattr(self.github, "search_code", None)
         if search_code is None:
+            # #456: a configured linked_repos search that the adapter cannot
+            # run must not fail silently.
+            logger.warning(
+                "cross-repo search unavailable: configured linked_repos %s "
+                "ignored because %s has no search_code support",
+                ", ".join(config.linked_repos),
+                type(self.github).__name__,
+            )
             return []
         entries: list[dict] = []
         budget = 4000
+        warned: set[str] = set()
         deadline = time.monotonic() + _CROSS_REPO_FETCH_DEADLINE_S
         for symbol in _changed_symbols(files):
             if len(symbol) > _MAX_CHANGED_SYMBOL_LEN:
@@ -4090,10 +4099,27 @@ class DeliveryWorker:
                     return entries
                 try:
                     hits = search_code(linked_repo, symbol, claim.installation_id)
-                except Exception:  # noqa: BLE001 — cross-repo context is best-effort
-                    logger.debug(
-                        "cross-repo search skipped for %s %s", linked_repo, symbol
-                    )
+                except Exception as exc:  # noqa: BLE001 — best-effort
+                    # #456: GitHub's search/code cannot run under a minted
+                    # installation token, so a configured linked_repos
+                    # search silently returned nothing. Warn once per repo
+                    # per job (not per symbol) so operators see the dead
+                    # capability instead of only debug spam.
+                    if linked_repo not in warned:
+                        warned.add(linked_repo)
+                        logger.warning(
+                            "cross-repo search unavailable for %s: %s: %s",
+                            linked_repo,
+                            type(exc).__name__,
+                            exc,
+                        )
+                    else:
+                        logger.debug(
+                            "cross-repo search skipped for %s %s: %s",
+                            linked_repo,
+                            symbol,
+                            type(exc).__name__,
+                        )
                     continue
                 if not isinstance(hits, list):
                     continue

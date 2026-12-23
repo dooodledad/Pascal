@@ -6712,6 +6712,84 @@ def test_worker_fetches_cross_repo_call_sites(tmp_path, monkeypatch):
     assert "helper() called" in contracts[-1]["text"]
 
 
+class FailingCrossRepoGitHub(CrossRepoGitHub):
+    def search_code(self, repo, query, installation_id):
+        self.searches.append((repo, query))
+        raise RuntimeError("HTTP Error 403: Forbidden")
+
+
+def test_worker_warns_when_configured_cross_repo_search_is_unavailable_456(
+    tmp_path, monkeypatch, caplog
+):
+    """Regression #456: GitHub code search cannot run under a minted
+    installation token (403); a configured linked_repos search used to
+    degrade silently at debug level. It must log a warning once per linked
+    repo per job while still completing the review."""
+    import logging
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    github = FailingCrossRepoGitHub(
+        files={".pascal/review.toml": 'linked_repos = ["owner/sibling"]\n'},
+        pull_files=[
+            {
+                "filename": "src/a.py",
+                "patch": (
+                    "@@ -1 +1,5 @@\n x = 1\n+def helper():\n+    return 1\n"
+                    "+def second():\n+    return 2\n"
+                ),
+            },
+        ],
+    )
+    captured = {}
+    worker = _repo_rules_worker(store, github, monkeypatch, captured)
+    with caplog.at_level(logging.WARNING, logger="delivery.worker"):
+        result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "dry_run"
+    warnings = [
+        r for r in caplog.records if "cross-repo search unavailable" in r.getMessage()
+    ]
+    # Two symbols searched against the same linked repo -> one warning.
+    assert len(github.searches) >= 2
+    assert len(warnings) == 1
+    assert "owner/sibling" in warnings[0].getMessage()
+    assert "403" in warnings[0].getMessage()
+    assert not any(
+        c["source"].startswith("owner/sibling:") for c in captured["pr"]["contracts"]
+    )
+
+
+def test_worker_warns_when_adapter_lacks_search_code_456(tmp_path, monkeypatch, caplog):
+    """#456: an adapter with no search_code must not silently ignore a
+    configured linked_repos."""
+    import logging
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+
+    class NoSearchGitHub(RepoRulesGitHub):
+        search_code = None
+
+    github = NoSearchGitHub(
+        files={".pascal/review.toml": 'linked_repos = ["owner/sibling"]\n'},
+        pull_files=[
+            {
+                "filename": "src/a.py",
+                "patch": "@@ -1 +1,3 @@\n x = 1\n+def helper():\n+    return 1\n",
+            },
+        ],
+    )
+    captured = {}
+    worker = _repo_rules_worker(store, github, monkeypatch, captured)
+    with caplog.at_level(logging.WARNING, logger="delivery.worker"):
+        worker.run_once(worker_id="test", now=time.time())
+    warnings = [
+        r for r in caplog.records if "cross-repo search unavailable" in r.getMessage()
+    ]
+    assert len(warnings) == 1
+    assert "owner/sibling" in warnings[0].getMessage()
+
+
 def test_worker_truncates_context_to_total_budget(tmp_path, monkeypatch):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     _job(store)

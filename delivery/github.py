@@ -1265,6 +1265,14 @@ class GitHubApp:
         by the caller. Transport/shape errors propagate ValueError for
         malformed payloads; HTTP errors propagate for the caller to
         treat as best-effort.
+
+        Known limitation (#456): GitHub's code-search endpoint does not
+        accept a minted installation access token and the App permission
+        model has no grantable scope for it, so calls with this adapter's
+        token can 403. Cross-repo context (``linked_repos``) is therefore
+        unavailable on GitHub and the worker logs a warning when it
+        degrades; the method remains for a future user-token path and for
+        adapters/tests that support search.
         """
         if not isinstance(query, str) or not query.strip():
             raise ValueError("search query is required")
