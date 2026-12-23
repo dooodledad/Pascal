@@ -10548,6 +10548,101 @@ def test_resolve_gitlab_api_url_returns_valid_value_unchanged(monkeypatch):
     )
 
 
+def test_blocked_handlers_store_errors_defer_instead_of_killing_loop_489(
+    tmp_path, monkeypatch, caplog
+):
+    """Regression #489: the SpendAttemptUnsettled and deterministic-budget
+    blocked-job handlers called store.spend_attempts/_finish unguarded, so
+    a locked/failing DB raised out of run_once and killed the worker loop.
+    A store error there now degrades to retry_later with the lease left
+    for reclaim instead of escaping."""
+    import logging
+
+    from delivery.store import BudgetExceeded
+
+    def _locked_finish(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    def _job_state(path, job_id):
+        conn = sqlite3.connect(path)
+        try:
+            return conn.execute(
+                "SELECT state FROM review_jobs WHERE job_id = ?", (job_id,)
+            ).fetchone()[0]
+        finally:
+            conn.close()
+
+    # 1. spend_attempts raises in the SpendAttemptUnsettled handler.
+    store = DeliveryStore(tmp_path / "a.sqlite3")
+    job = _job(store)
+    store.set_review_budget(job.job_id, "0.01")
+    assert store.reserve_attempt(job.job_id, "amb", "0.001")
+
+    def unsettled(_pr, _settings, *, budget):
+        raise SpendAttemptUnsettled("request may have been accepted")
+
+    monkeypatch.setattr("delivery.worker.review_pr", unsettled)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+
+    def locked_attempts(_job_id):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(store, "spend_attempts", locked_attempts)
+    with caplog.at_level(logging.WARNING, logger="delivery.worker"):
+        result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "retry_later"
+    assert _job_state(store.path, job.job_id) == "processing"
+    assert any(
+        "blocked-job handler store error" in r.getMessage() for r in caplog.records
+    )
+
+    # 2. _finish raises in the SpendAttemptUnsettled block arm.
+    store2 = DeliveryStore(tmp_path / "b.sqlite3")
+    job2 = _job(store2)
+    store2.set_review_budget(job2.job_id, "0.01")
+    # A reserved attempt without a journalled identity is unrecoverable,
+    # so the handler takes the _finish(blocked) path.
+    assert store2.reserve_attempt(job2.job_id, "amb", "0.001")
+    worker2 = DeliveryWorker(
+        store2,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    monkeypatch.setattr(store2, "finish", _locked_finish)
+    result = worker2.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "retry_later"
+    assert _job_state(store2.path, job2.job_id) == "processing"
+
+    # 3. _finish raises in the deterministic-budget handler.
+    store3 = DeliveryStore(tmp_path / "c.sqlite3")
+    job3 = _job(store3)
+    store3.set_review_budget(job3.job_id, "0.01")
+
+    def refused(_pr, _settings, *, budget):
+        raise BudgetExceeded("cap")
+
+    monkeypatch.setattr("delivery.worker.review_pr", refused)
+    worker3 = DeliveryWorker(
+        store3,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    monkeypatch.setattr(store3, "finish", _locked_finish)
+    result = worker3.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "retry_later"
+    assert _job_state(store3.path, job3.job_id) == "processing"
+
+
 def test_main_bad_gitlab_api_url_exits_cleanly(monkeypatch, tmp_path):
     """#1595: main() exits via the clean SystemExit path for a bad URL."""
     _main_env(
