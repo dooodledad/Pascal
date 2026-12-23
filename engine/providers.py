@@ -798,6 +798,32 @@ def is_openrouter(base_url: str) -> bool:
         return False
 
 
+def _endpoint_model_path(model: str) -> str | None:
+    """Safe path form of a model id for the endpoints catalog URL (#333).
+
+    Model ids are ``author/name[:variant]``, so slashes are structural and
+    preserved. Traversal segments (``..``/``.``/empty), whitespace, control
+    chars, query/fragment delimiters and backslashes are refused outright;
+    every remaining segment is percent-encoded so reserved characters can
+    never escape the segment.
+    """
+    if not isinstance(model, str) or not model:
+        return None
+    for ch in model:
+        code = ord(ch)
+        if ch.isspace() or code < 0x20 or code == 0x7F:
+            return None
+    if "?" in model or "#" in model or "\\" in model:
+        return None
+    segments = model.split("/")
+    if any(seg in ("", ".", "..") for seg in segments):
+        return None
+    try:
+        return "/".join(quote(seg, safe=":") for seg in segments)
+    except UnicodeEncodeError:
+        return None  # a lone surrogate has no UTF-8 form to encode
+
+
 def fetch_endpoints(base_url: str, model: str, api_key: str) -> list[dict]:
     """Every OpenRouter provider serving ``model``, or [] if unknown.
 
@@ -819,7 +845,14 @@ def fetch_endpoints(base_url: str, model: str, api_key: str) -> list[dict]:
     # the try block instead of degrading to unpinned.
     if not isinstance(base_url, str):
         return []
-    url = f"{base_url.rstrip('/')}/models/{model}/endpoints"
+    model_path = _endpoint_model_path(model)
+    if model_path is None:
+        logger.warning(
+            "provider catalog fetch refused for invalid model id %r — routing unpinned",
+            model,
+        )
+        return []
+    url = f"{base_url.rstrip('/')}/models/{model_path}/endpoints"
     try:
         req = urllib.request.Request(
             url, headers={"Authorization": f"Bearer {api_key}"}
@@ -1138,6 +1171,11 @@ def _endpoint_candidates(
             return []
     candidates = []
     fitting_slugs: set[str] = set()
+    # #1401: the legacy path must agree with provider_cost_bounds on the
+    # serveable set of a pin — a slug with ANY healthy unpriced/invalid
+    # row is unpriceable as a whole (the cap must not pass on the priced
+    # row while the pin may serve the unpriced one).
+    unpriceable_lower: set[str] = set()
     for e in endpoints or []:
         if not isinstance(e, dict):
             continue
@@ -1148,10 +1186,13 @@ def _endpoint_candidates(
             continue
         rate = blended_rate(e.get("pricing") or {})
         if rate is None:
+            unpriceable_lower.add(slug.lower())
             continue
         candidates.append((rate, _endpoint_latency(e), _endpoint_throughput(e), slug))
         if est_prompt_tokens is None or _capacity_fits(e, est_prompt_tokens):
             fitting_slugs.add(slug.casefold())
+    if unpriceable_lower:
+        candidates = [c for c in candidates if c[3].lower() not in unpriceable_lower]
     if est_prompt_tokens is not None:
         # #1570: worst-rate pricing must see every priced healthy row of
         # the slug, then drop only slugs with no capacity-fitting row —
@@ -1319,6 +1360,26 @@ def select_target(
     return best.model, best.provider, best.rate
 
 
+def _has_unpriceable_healthy_endpoint(endpoints, allowed_providers=()) -> bool:
+    """Whether any healthy allowlisted endpoint has missing/invalid pricing
+    (#1401)."""
+    _check_provider_sequence(allowed_providers, "allowed_providers")
+    approved = {
+        str(p).strip().lower() for p in allowed_providers if str(p or "").strip()
+    }
+    for e in endpoints or []:
+        if not isinstance(e, dict) or not _endpoint_status_healthy(e):
+            continue
+        slug = _provider_slug(e)
+        if not slug:
+            continue
+        if approved and slug.lower() not in approved:
+            continue
+        if blended_rate(e.get("pricing") or {}) is None:
+            return True
+    return False
+
+
 def provider_pin(
     base_url: str,
     model: str,
@@ -1345,6 +1406,14 @@ def provider_pin(
         endpoints, est_prompt_tokens, allowed_providers, max_rate
     )
     if not slug:
+        # #1401: a healthy row that cannot be priced makes the catalog
+        # unpriceable (mirrors provider_cost_bounds); refuse instead of
+        # returning None ("run unpinned") on an unknown price. That holds
+        # when no row is priced too: "unpinned" would hide the same risk.
+        if _has_unpriceable_healthy_endpoint(endpoints, allowed_providers):
+            raise UnpriceableRoute(
+                "catalog has a healthy provider endpoint with no valid pricing"
+            )
         # #1399: an explicit non-empty allowlist binds the legacy pin.
         # A readable catalog (endpoints present) whose providers are all
         # disallowed must refuse rather than return None — None means

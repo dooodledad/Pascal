@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import re
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import replace
 
 from .budget import SpendAttemptUnsettled, SpendBreachError
@@ -43,6 +44,37 @@ from .verify import VERIFY_PROMPT_VERSION, build_verify_messages
 logger = logging.getLogger(__name__)
 
 VALID_SEVERITIES = ("blocker", "major", "minor", "nit")
+
+# Bound on concurrent specialist/batch passes (#1309): independent
+# model calls run in parallel, but never unboundedly many at once.
+_MAX_PARALLEL_PASSES = 4
+
+
+def _map_parallel(fn, items):
+    """Run ``fn(item)`` on a small bounded pool, returning results in
+    input order (#1309). A single item runs inline without a thread.
+
+    The first exception cancels every pass that has not started, so a
+    spend-integrity failure stops further paid calls. Calls already in
+    flight finish first: they have been sent and must settle."""
+    items = list(items)
+    workers = min(_MAX_PARALLEL_PASSES, len(items))
+    if workers <= 1:
+        return [fn(item) for item in items]
+    with ThreadPoolExecutor(
+        max_workers=workers, thread_name_prefix="review-pass"
+    ) as executor:
+        futures = [executor.submit(fn, item) for item in items]
+        try:
+            for future in as_completed(futures):
+                future.result()
+        except BaseException:
+            # Waits for calls in flight: each holds a spend reservation that
+            # must settle before the job's failure is recorded.
+            executor.shutdown(wait=True, cancel_futures=True)
+            raise
+        return [future.result() for future in futures]
+
 
 # Trust-boundary caps and sanitization for model-supplied comment text
 # (#212). GitHub rejects comment bodies over 65,536 characters, which
@@ -1243,7 +1275,8 @@ def review_pr_experts(pr: dict, settings: Settings, *, budget=None) -> list[Comm
 
     union: list[Comment] = []
     failures: list[Exception] = []
-    for category in categories:
+
+    def run_expert_pass(category: str):
         messages = build_messages_expert(
             pr.get("title", ""),
             pr.get("body") or "",
@@ -1279,6 +1312,16 @@ def review_pr_experts(pr: dict, settings: Settings, *, budget=None) -> list[Comm
             raise
         except Exception as exc:  # noqa: BLE001 — one specialist down ≠ review down
             logger.warning("expert pass %s failed (%s)", category, type(exc).__name__)
+            return None, exc
+        return comments, None
+
+    # Specialists are independent calls (#1309): run them on a bounded
+    # pool but collect in category order so findings/failures stay
+    # deterministic. A spend-integrity failure cancels the passes that
+    # have not started and propagates.
+    results = _map_parallel(run_expert_pass, categories)
+    for comments, exc in results:
+        if exc is not None:
             failures.append(exc)
             continue
         union.extend(comments)
@@ -1361,21 +1404,22 @@ def review_pr_per_file(pr: dict, settings: Settings, *, budget=None) -> list[Com
     risks: list[str] = []
     first_strings: dict[str, str] = {}
     failures: list[Exception] = []
-    succeeded = 0
-    for batch in batches:
+
+    def run_batch(batch):
         # #1311: isolate each batch like experts mode (#654) — one
         # batch's provider/transport/parse failure must not discard
         # findings already paid for by sibling batches. Spend-integrity
-        # failures still propagate immediately, and a review where
-        # every batch failed propagates the first failure instead of
-        # returning a false-clean empty result.
+        # failures still propagate, and a review where every batch failed
+        # propagates the first failure instead of returning a false-clean
+        # empty result.
         scratch = {
             key: value for key, value in pr.items() if key not in _WALKTHROUGH_KEYS
         }
         try:
-            batch_comments = _review_files_batch(
+            comments = _review_files_batch(
                 scratch, batch, settings, budget=batch_budget
             )
+            return (comments, scratch), None
         except SpendAttemptUnsettled:
             raise
         except Exception as exc:  # noqa: BLE001 — one batch down ≠ review down
@@ -1383,9 +1427,15 @@ def review_pr_per_file(pr: dict, settings: Settings, *, budget=None) -> list[Com
             logger.warning(
                 "per-file batch failed (%s) for %s", type(exc).__name__, paths
             )
+            return None, exc
+
+    # Batches are independent calls (#1309): run them on a bounded pool
+    # and collect in batch order so the union stays deterministic.
+    for outcome, exc in _map_parallel(run_batch, batches):
+        if exc is not None:
             failures.append(exc)
             continue
-        succeeded += 1
+        batch_comments, scratch = outcome
         all_comments.extend(batch_comments)
         summary = scratch.get("summary")
         if isinstance(summary, str) and summary.strip():
@@ -1400,7 +1450,7 @@ def review_pr_per_file(pr: dict, settings: Settings, *, budget=None) -> list[Com
             value = scratch.get(key)
             if isinstance(value, str) and value.strip() and key not in first_strings:
                 first_strings[key] = value
-    if succeeded == 0 and failures:
+    if len(failures) == len(batches) and failures:
         raise failures[0]
     # One whole-PR walkthrough from every batch: summaries are joined in
     # batch order, effort is the max estimate, merge_risk the highest of
