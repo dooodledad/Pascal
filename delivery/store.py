@@ -4549,14 +4549,6 @@ class DeliveryStore:
             )
         conn = self._connect()
         try:
-<<<<<<< HEAD
-            cap = conn.execute(
-                "SELECT limit_usd, status FROM spend_caps WHERE cap_id = ?", (cap_id,)
-            ).fetchone()
-            if cap is None:
-                raise KeyError(f"unknown shared spend cap {cap_id!r}")
-            charged, reserved = self._cap_totals(conn, cap_id)
-=======
             # #399: same snapshot for the cap row and its attempt rows.
             conn.execute("BEGIN")
             try:
@@ -4566,10 +4558,9 @@ class DeliveryStore:
                 ).fetchone()
                 if cap is None:
                     raise KeyError(f"unknown shared spend cap {cap_id!r}")
-                rows = self._cap_attempt_rows(conn, cap_id)
+                charged, reserved = self._cap_totals(conn, cap_id)
             finally:
                 conn.rollback()  # read-only: just end the snapshot
->>>>>>> origin/main
         finally:
             conn.close()
         limit = _finite_money_text(cap[0])
