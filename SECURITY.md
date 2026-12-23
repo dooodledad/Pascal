@@ -27,16 +27,23 @@ Pascal is designed with strict trust boundaries. The key invariants (from
 [REVIEW.md](REVIEW.md)):
 
 - **Never bill an unchosen provider** — a route whose key env var is unset is
-  skipped entirely; `REVIEW_MODEL` outside the flattened model set is refused
+  skipped entirely; `REVIEW_MODEL` outside the flattened model set is refused,
+  unless the operator explicitly sets `REVIEW_BASE_URL`/`REVIEW_API_KEY` (and
+  optionally `REVIEW_MODEL`), which is the deliberate single-route escape hatch
+  that pins an arbitrary route by design
 - **The cost cap gates the RPC, not the cache** — a known over-cap blended
   rate refuses the route (`OverBudgetError`); an unmeasurable price degrades
   to an unpinned call (cost control is best-effort only where it cannot
   measure); cached answers bill nothing and are never discarded for today's
   price
 - **Delivery's per-review cap is fail-closed and separate** — a budgeted job
-  requires a pinned OpenRouter provider, complete price/capacity bounds, and a
-  token-limit parameter advertised across every eligible provider variant;
-  missing data refuses the RPC
+  requires complete price/capacity bounds and a token-limit parameter
+  advertised across every eligible provider variant. OpenRouter routes must
+  resolve to a pinned priced provider; direct routes are admitted only when
+  `direct_cost_bounds` has a verified bound for the exact provider, endpoint
+  and model (OpenAI's verified price policy, free NVIDIA NIM models, Nous's
+  fixed rate, and local `localhost`/`host.docker.internal` endpoints), and
+  anything else raises `UnpriceableRoute`; missing data refuses the RPC
 - **Answers cache under the model that produced them** — never under the
   primary's id
 - **The provider pin rides in `extra_body`**, never as a top-level kwarg
@@ -44,6 +51,11 @@ Pascal is designed with strict trust boundaries. The key invariants (from
   queue wedge presents as a live run making zero progress
 - **Never two batch submissions for one review request** — the batch ledger
   claims each response-cache key once with an atomic `O_EXCL` create
+- **Reaction feedback memory is untrusted prompt context** — 👍/👎 counts come
+  from GitHub's aggregate summaries, which include the PR author and
+  sockpuppets on public repos, and carry a model-generated finding title. It
+  is advisory calibration only: it never changes routing, budgets, or the
+  precision gate, and operators must not treat it as a trusted signal
 
 ## Secrets & Configuration
 
@@ -82,11 +94,13 @@ the GitHub API and an LLM provider.
   review comments; no provider payload declares `tools`/`tool_choice`,
   and extra capability fields in model JSON (`action`, `fork`,
   `command`, …) are inert by construction.
-- **No fork / PR-create / write surface.** The only POSTs in the
-  review path are: SDK `chat.completions.create` to the configured
-  route endpoint (the per-review model call), LLM batch submission,
-  GitHub installation-token mint, review create, commit status,
-  issue comment; GitLab MR note, MR discussion, MR approve, status.
+- **No fork / PR-create / write surface.** The only POSTs are: SDK
+  `chat.completions.create` to the configured route endpoint (the
+  per-review model call), LLM batch submission, GitHub
+  installation-token mint, review create, commit status, issue
+  comment; GitLab MR note, MR discussion, MR approve, status; and,
+  outside the review path, the operator-run redelivery endpoint
+  `POST /app/hook/deliveries/{}/attempts` (`scripts/redeliver.py`).
   `tests/test_capability_boundary.py` pins this allowlist — the raw
   HTTP POSTs by endpoint and the SDK `chat.completions.create` call
   sites by count — a new endpoint fails CI until deliberately
@@ -111,4 +125,4 @@ the GitHub API and an LLM provider.
 
 - GitHub Actions runs tests on every push/PR (`python -m pytest -q`)
 - No secrets in workflow files
-- Python 3.12 pinned
+- Shipped image pins `python:3.15-slim` by digest in the `Dockerfile` (CI lint/test run on Python 3.12; the `docker` job builds and boots the pinned image, but does not run the pytest suite on 3.15 — #2208)

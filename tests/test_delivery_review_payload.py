@@ -406,3 +406,31 @@ def test_whitespace_only_suggestion_is_dropped_1522():
     )
     valid, _ = build_inline_comments([indented], files)
     assert valid[0]["body"].endswith("\n\n```suggestion\n    fixed = True\n```")
+
+
+def test_build_inline_comments_category_line_breaks_fall_back_1358():
+    """Regression #1358: a category containing a line-break separator
+    split the bold finding header so _parsed_title returned a fragment.
+    Every splitlines whitespace separator falls back to correctness."""
+    from dataclasses import replace
+
+    from delivery.worker import _parsed_title
+
+    seps = ["\n", "\r", "\x0b", "\x85", "\u2028", "\u2029"]
+    files = [
+        {
+            "filename": "src/a.py",
+            "patch": "@@ -1 +1,7 @@\n+1\n+2\n+3\n+4\n+5\n+6\n+7",
+        }
+    ]
+    comments = [
+        replace(
+            _comment(line=i + 1, title="RealTitle"), category=f"correctness{sep}forged"
+        )
+        for i, sep in enumerate(seps)
+    ]
+    valid, _ = build_inline_comments(comments, files)
+    assert len(valid) == len(seps)
+    for row in valid:
+        assert row["body"].splitlines()[0] == "**[major/correctness] RealTitle**"
+        assert _parsed_title(row) == "RealTitle"
