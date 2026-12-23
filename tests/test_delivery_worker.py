@@ -12204,6 +12204,35 @@ def test_reconcile_version_check_uses_configured_prompt_version_2462(tmp_path):
     assert seen == ["v15"]
 
 
+<<<<<<< HEAD
+def test_explain_reply_sanitises_actor_login_1443(tmp_path, monkeypatch):
+    """Regression #1443: a stored actor with a newline/@ was rendered
+    raw into the explain-reply prefix, pinging arbitrary users. Only a
+    well-formed GitHub login yields an @mention; others drop the prefix."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _seed_stored_review(store, [_STORED_FINDING])
+    bad_actors = ["alice\n@victim", " alice bob ", "@victim", "a" * 40, ""]
+    for i, actor in enumerate(bad_actors):
+        store.record_command(
+            repo="owner/repo",
+            number=17,
+            installation_id=3,
+            command="explain",
+            argument="1",
+            actor=actor,
+            source_comment_id=9000 + i,
+        )
+    store.record_command(
+        repo="owner/repo",
+        number=17,
+        installation_id=3,
+        command="explain",
+        argument="1",
+        actor="good-user",
+        source_comment_id=9100,
+    )
+    github = ConversationalGitHub()
+=======
 def test_follow_up_scope_only_covers_files_under_review(tmp_path, monkeypatch):
     """Regression #1216: update_diff only includes files under review
     (skip_paths filtered), never base-branch merges."""
@@ -12368,6 +12397,7 @@ def test_429_rearm_transient_store_error_reverts_posting_not_false_block_1564(
     monkeypatch.setattr(
         "delivery.worker.review_pr", lambda *a, **k: _fake_review(store)(*a, **k)
     )
+>>>>>>> origin/main
     worker = DeliveryWorker(
         store,
         cast(GitHubApp, github),
@@ -12375,6 +12405,18 @@ def test_429_rearm_transient_store_error_reverts_posting_not_false_block_1564(
         budget_usd="0.01",
         max_completion_tokens=100,
         dry_run=False,
+<<<<<<< HEAD
+    )
+    for _ in range(len(bad_actors) + 2):
+        worker.run_once(worker_id="test", now=time.time())
+    assert store.pending_commands() == []
+    bodies = [body for _, _, body in github.issue_comments]
+    assert len(bodies) == len(bad_actors) + 1
+    for body in bodies:
+        assert "\n@" not in body
+        assert body.startswith("Finding #") or body.startswith("@good-user Finding #")
+    assert sum(body.startswith("@good-user Finding #") for body in bodies) == 1
+=======
         lease_seconds=10,
     )
     now = time.time()
@@ -12938,3 +12980,4 @@ def test_worker_retries_unparseable_output_only_when_it_was_free(
         worker.run_once(worker_id="test", now=time.time())
     assert len(calls) == sends
     assert len(set(calls)) == sends
+>>>>>>> origin/main

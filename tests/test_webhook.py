@@ -1102,6 +1102,28 @@ def test_allowed_installations_oversized_entry_log_is_bounded_1529(caplog, monke
                 assert len(message) < 300
 
 
+<<<<<<< HEAD
+def test_comment_actor_login_sanitised_at_record_time_1443(tmp_path):
+    """Regression #1443: malformed logins (newline/@/spaces/overlong)
+    must not be stored as the command actor; a well-formed login is."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+
+    def queue(login, delivery, comment_id):
+        payload = _comment_payload(body="@pascal review")
+        payload["comment"]["id"] = comment_id
+        payload["comment"]["user"] = {"login": login, "type": "User"}
+        headers, raw = _request(payload, delivery=delivery, event="issue_comment")
+        return handle_webhook(headers, raw, SECRET, store)
+
+    for i, login in enumerate(["alice\n@victim", " alice bob ", "@victim", "a" * 40]):
+        assert queue(login, f"bad-login-{i}", 700 + i) == (
+            202,
+            {"status": "command_queued"},
+        )
+    assert queue("good-user", "good-login", 800) == (202, {"status": "command_queued"})
+    actors = [cmd["actor"] for cmd in store.pending_commands()]
+    assert actors == [None, None, None, None, "good-user"]
+=======
 def test_source_comment_id_over_int64_is_nulled_and_queued_1446(tmp_path):
     """Regression #1446: a comment id above SQLite's signed 64-bit max
     reached record_command and raised, so the webhook returned 400 on
@@ -1179,3 +1201,4 @@ def test_hyphen_glued_verb_suffix_is_ignored_1444(tmp_path):
     # Controls: punctuation/space boundaries still parse.
     assert parse_pascal_command("@pascal review, now") == ("review", None)
     assert parse_pascal_command("@pascal explain 1") == ("explain", "1")
+>>>>>>> origin/main
