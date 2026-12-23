@@ -35,6 +35,7 @@ import sqlite3
 import urllib.error
 import urllib.request
 import ipaddress
+from collections.abc import Callable
 from datetime import datetime, timezone
 from urllib.parse import quote, urlencode, urlsplit
 
@@ -296,7 +297,7 @@ class GitLabClient:
         repo: str,
         installation_id: int,
         *,
-        on_page=None,
+        on_page: Callable[[], None] | None = None,
     ) -> list[dict]:
         """Fetch every opened MR (#1772 reconciliation), protocol-shaped.
 

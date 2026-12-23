@@ -68,6 +68,7 @@ from .store import (
     JobClaim,
     SpendError,
     SpendSettlementConflict,
+    StoreCorruptionError,
     UNPARSEABLE_OUTPUT_REASON,
 )
 
@@ -2239,12 +2240,9 @@ class DeliveryWorker:
                     # PR immediately, before the (slow) model work starts.
                     # #2205: once per incarnation — retries of the same job
                     # replace an identical pending status, so only the first
-                    # claim posts it; a new head or takeover is a new job and
-                    # posts its own pending.
-                    if claim.attempt <= 1:
-                        self._post_review_status(
-                            claim, "pending", "Pascal review in progress"
-                        )
+                    # claim that actually posted it does so; a new head or
+                    # takeover is a new job and posts its own pending.
+                    self._post_pending_once(claim)
                     result = self._run_held(claim, current)
                 deferred = self._finish_deferral
             finally:
@@ -3190,10 +3188,10 @@ class DeliveryWorker:
         #1820): no pending/terminal status is published, so a dry-run
         review never reveals that Pascal ran."""
         if self.dry_run:
-            return
+            return False
         create_status = getattr(self.github, "create_status", None)
         if create_status is None:
-            return
+            return False
         queued = False
         if state != "pending":
             # #1609: persist the intent before the best-effort POST so a
@@ -3216,12 +3214,32 @@ class DeliveryWorker:
             )
         except Exception:  # noqa: BLE001 — status feedback is best-effort
             logger.debug("review status post skipped (%s)", state)
-            return
+            return False
         if queued:
             try:
                 self.store.clear_terminal_status(claim.job_id)
             except Exception as exc:  # noqa: BLE001 — sweep will repost once
                 logger.debug("terminal status clear skipped (%s)", type(exc).__name__)
+        return True
+
+    def _post_pending_once(self, claim: JobClaim) -> None:
+        """Publish "in progress" once per job, whichever attempt gets there.
+
+        #2448: a crash between the claim and the POST leaves the marker
+        unset, so the next attempt posts it. A crash later, during model
+        work, needs no repost: GitHub already shows the pending status.
+        """
+        try:
+            if self.store.pending_status_posted(claim.job_id):
+                return
+        except Exception as exc:  # noqa: BLE001 — status is best-effort
+            logger.debug("pending status marker read skipped (%s)", type(exc).__name__)
+        if not self._post_review_status(claim, "pending", "Pascal review in progress"):
+            return
+        try:
+            self.store.record_pending_status_posted(claim.job_id)
+        except Exception as exc:  # noqa: BLE001 — status is best-effort
+            logger.debug("pending status marker write skipped (%s)", type(exc).__name__)
 
     def _sweep_terminal_statuses(self) -> None:
         """Retry durable terminal status intents (#1609), best-effort."""
@@ -4100,9 +4118,18 @@ class DeliveryWorker:
             return []
         search_code = getattr(self.github, "search_code", None)
         if search_code is None:
+            # #456: a configured linked_repos search that the adapter cannot
+            # run must not fail silently.
+            logger.warning(
+                "cross-repo search unavailable: configured linked_repos %s "
+                "ignored because %s has no search_code support",
+                ", ".join(config.linked_repos),
+                type(self.github).__name__,
+            )
             return []
         entries: list[dict] = []
         budget = 4000
+        warned: set[str] = set()
         deadline = time.monotonic() + _CROSS_REPO_FETCH_DEADLINE_S
         for symbol in _changed_symbols(files):
             if len(symbol) > _MAX_CHANGED_SYMBOL_LEN:
@@ -4112,10 +4139,27 @@ class DeliveryWorker:
                     return entries
                 try:
                     hits = search_code(linked_repo, symbol, claim.installation_id)
-                except Exception:  # noqa: BLE001 — cross-repo context is best-effort
-                    logger.debug(
-                        "cross-repo search skipped for %s %s", linked_repo, symbol
-                    )
+                except Exception as exc:  # noqa: BLE001 — best-effort
+                    # #456: GitHub's search/code cannot run under a minted
+                    # installation token, so a configured linked_repos
+                    # search silently returned nothing. Warn once per repo
+                    # per job (not per symbol) so operators see the dead
+                    # capability instead of only debug spam.
+                    if linked_repo not in warned:
+                        warned.add(linked_repo)
+                        logger.warning(
+                            "cross-repo search unavailable for %s: %s: %s",
+                            linked_repo,
+                            type(exc).__name__,
+                            exc,
+                        )
+                    else:
+                        logger.debug(
+                            "cross-repo search skipped for %s %s: %s",
+                            linked_repo,
+                            symbol,
+                            type(exc).__name__,
+                        )
                     continue
                 if not isinstance(hits, list):
                     continue
@@ -5565,9 +5609,9 @@ def main(argv=None) -> int:
         store = DeliveryStore(
             os.environ.get("REVIEW_DELIVERY_DB", "data/delivery.sqlite3")
         )
-    except (ValueError, TypeError, OSError) as exc:
-        # #1514: corrupt/unopenable ledger -> clean one-line exit, not a
-        # raw sqlite3 traceback under a supervisor.
+    except (StoreCorruptionError, ValueError, TypeError, OSError) as exc:
+        # #1514/#1515: a corrupt or unopenable ledger is a clean one-line exit
+        # at startup, not a raw sqlite3 traceback later.
         raise SystemExit(str(exc)) from exc
     review_body = os.environ.get(
         "REVIEW_REVIEW_BODY", "Pascal approves this change 🐶\n\n"
