@@ -462,6 +462,20 @@ def _posted_result_has_comments(conn, job_id: str) -> bool:
     return isinstance(comments, list) and len(comments) > 0
 
 
+def _blocked_as_unparseable(conn, job_id: str) -> bool:
+    """True when the job blocked because the model answer was unusable.
+
+    The one stored block a fresh send can change: a free route may answer
+    with an advert instead of JSON. The worker saves a result for it, so
+    the result-less resurrection never reaches this job.
+    """
+    row = conn.execute(
+        "SELECT reason FROM review_results WHERE job_id = ? AND state = 'blocked'",
+        (job_id,),
+    ).fetchone()
+    return row is not None and row[0] == "unparseable model output"
+
+
 def _dumps_json(obj) -> str:
     """Canonical JSON for persisted rows (#856).
 
@@ -2730,10 +2744,9 @@ class DeliveryStore:
                 # Webhook/sweep deliveries never take this arm
                 # (explicit_retry is command-only), so redeliveries
                 # cannot loop paid reviews.
-                if (
-                    explicit_retry
-                    and row[2] == "complete"
-                    and _posted_result_has_comments(conn, job_id)
+                if explicit_retry and (
+                    (row[2] == "complete" and _posted_result_has_comments(conn, job_id))
+                    or (row[2] == "blocked" and _blocked_as_unparseable(conn, job_id))
                 ):
                     conn.execute(
                         "UPDATE review_jobs SET received_at = ? WHERE job_id = ?",

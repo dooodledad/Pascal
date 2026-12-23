@@ -12780,3 +12780,36 @@ def test_reconcile_examined_cap_cursor_survives_list_shift_2178(tmp_path):
             ).fetchone()[0]
             == 1
         )
+
+
+@pytest.mark.parametrize("cost, sends", [("0", 4), ("0.0005", 1)])
+def test_worker_retries_unparseable_output_only_when_it_was_free(
+    tmp_path, monkeypatch, cost, sends
+):
+    """A $0 route can answer with an advert instead of JSON. The head is
+    asked again, up to the takeover generation cap; priced answers are not."""
+    from engine.reviewer import UnparseableReviewError
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    calls = []
+
+    def garbage(_pr, _settings, *, budget):
+        calls.append(budget.job_id)
+        store.reserve_attempt(budget.job_id, "model-attempt", "0.001")
+        store.settle_attempt(budget.job_id, "model-attempt", cost, details={})
+        raise UnparseableReviewError("model returned unparseable review output")
+
+    monkeypatch.setattr("delivery.worker.review_pr", garbage)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, StatusGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+    )
+    for _ in range(10):
+        worker.run_once(worker_id="test", now=time.time())
+    assert len(calls) == sends
+    assert len(set(calls)) == sends
