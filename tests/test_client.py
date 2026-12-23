@@ -69,6 +69,7 @@ def _install_fake_openai(monkeypatch, store):
             store["closed"] = store.get("closed", 0) + 1
 
     fake_openai.OpenAI = _FakeClient
+    fake_openai.DefaultHttpxClient = lambda **kwargs: object()
     monkeypatch.setitem(sys.modules, "openai", fake_openai)
 
 
@@ -215,6 +216,7 @@ def _install_failing_openai(monkeypatch, store, fail_n):
             store["closed"] = store.get("closed", 0) + 1
 
     fake_openai.OpenAI = _FakeClient
+    fake_openai.DefaultHttpxClient = lambda **kwargs: object()
     monkeypatch.setitem(sys.modules, "openai", fake_openai)
 
 
@@ -254,6 +256,7 @@ def test_legacy_retry_honors_retry_after_718(tmp_path, monkeypatch):
             pass
 
     fake_openai.OpenAI = FakeClient
+    fake_openai.DefaultHttpxClient = lambda **kwargs: object()
     monkeypatch.setitem(sys.modules, "openai", fake_openai)
     out = client_mod.chat([{"role": "user", "content": "hi"}], _settings(), "v1")
     assert out == "[]"
@@ -1490,6 +1493,7 @@ def test_legacy_chat_refuses_length_truncated_and_never_caches_it(
             pass
 
     fake_openai.OpenAI = _FakeClient
+    fake_openai.DefaultHttpxClient = lambda **kwargs: object()
     monkeypatch.setitem(sys.modules, "openai", fake_openai)
     monkeypatch.setattr(client_mod.time, "sleep", lambda *a, **k: None)
     monkeypatch.setattr(client_mod, "MAX_ATTEMPTS", 2)
@@ -1531,6 +1535,7 @@ def test_legacy_chat_refuses_content_filter_and_never_caches_it_1588(
             pass
 
     fake_openai.OpenAI = _FakeClient
+    fake_openai.DefaultHttpxClient = lambda **kwargs: object()
     monkeypatch.setitem(sys.modules, "openai", fake_openai)
     monkeypatch.setattr(client_mod.time, "sleep", lambda *a, **k: None)
     monkeypatch.setattr(client_mod, "MAX_ATTEMPTS", 2)
@@ -1568,6 +1573,7 @@ def test_legacy_truncation_falls_through_each_route_once_1542(monkeypatch):
             pass
 
     fake_openai.OpenAI = _FakeClient
+    fake_openai.DefaultHttpxClient = lambda **kwargs: object()
     monkeypatch.setitem(sys.modules, "openai", fake_openai)
     monkeypatch.setattr(client_mod.time, "sleep", lambda *a, **k: None)
     monkeypatch.setattr(client_mod, "MAX_ATTEMPTS", 3)
@@ -1613,6 +1619,7 @@ def test_legacy_empty_completion_refusal_is_not_retried_2417(monkeypatch):
             pass
 
     fake_openai.OpenAI = _FakeClient
+    fake_openai.DefaultHttpxClient = lambda **kwargs: object()
     monkeypatch.setitem(sys.modules, "openai", fake_openai)
     monkeypatch.setattr(client_mod.time, "sleep", lambda *a, **k: None)
     monkeypatch.setattr(client_mod, "MAX_ATTEMPTS", 3)
@@ -1662,6 +1669,7 @@ def test_legacy_chat_refuses_empty_completion_and_never_caches_it_1539(
             pass
 
     fake_openai.OpenAI = _FakeClient
+    fake_openai.DefaultHttpxClient = lambda **kwargs: object()
     monkeypatch.setitem(sys.modules, "openai", fake_openai)
     monkeypatch.setattr(client_mod.time, "sleep", lambda *a, **k: None)
     msgs = [{"role": "user", "content": "hi"}]
@@ -1983,6 +1991,7 @@ def test_legacy_malformed_json_response_is_not_retried_1496(monkeypatch):
             pass
 
     fake_openai.OpenAI = _FakeClient
+    fake_openai.DefaultHttpxClient = lambda **kwargs: object()
     monkeypatch.setitem(sys.modules, "openai", fake_openai)
     monkeypatch.setattr(client_mod.time, "sleep", lambda *a, **k: None)
     monkeypatch.setattr(client_mod, "MAX_ATTEMPTS", 4)
@@ -1991,6 +2000,38 @@ def test_legacy_malformed_json_response_is_not_retried_1496(monkeypatch):
     assert isinstance(excinfo.value, client_mod._MalformedResponse)
     assert isinstance(excinfo.value, client_mod._DeterministicRefusal)
     assert calls["n"] == 1
+
+
+def test_legacy_openai_client_disables_redirects_483(tmp_path, monkeypatch):
+    """Regression #483: the legacy (non-budgeted) OpenAI client followed
+    redirects, forwarding the full prompt body to the redirect target.
+    It must pass a DefaultHttpxClient(follow_redirects=False), matching
+    the budgeted path."""
+    monkeypatch.chdir(tmp_path)
+    fake_openai = types.ModuleType("openai")
+    seen = {}
+    sentinel = object()
+
+    def make_http_client(**kwargs):
+        seen["http_client_kwargs"] = kwargs
+        return sentinel
+
+    class _Client:
+        def __init__(self, **kwargs):
+            seen["openai_kwargs"] = kwargs
+            self.chat = types.SimpleNamespace(completions=_FakeCompletions(seen))
+
+        def close(self):
+            pass
+
+    fake_openai.OpenAI = _Client
+    fake_openai.DefaultHttpxClient = make_http_client
+    monkeypatch.setitem(sys.modules, "openai", fake_openai)
+
+    msgs = [{"role": "user", "content": "hi"}]
+    assert client_mod.chat(msgs, _settings(), "v1") == "[]"
+    assert seen["http_client_kwargs"] == {"follow_redirects": False}
+    assert seen["openai_kwargs"]["http_client"] is sentinel
 
 
 def test_legacy_content_parts_are_normalized_and_cached_279(tmp_path, monkeypatch):
@@ -2022,6 +2063,7 @@ def test_legacy_content_parts_are_normalized_and_cached_279(tmp_path, monkeypatc
             pass
 
     fake_openai.OpenAI = _FakeClient
+    fake_openai.DefaultHttpxClient = lambda **kwargs: object()
     monkeypatch.setitem(sys.modules, "openai", fake_openai)
     msgs = [{"role": "user", "content": "hi"}]
     assert client_mod.chat(msgs, _settings(), "v1") == "[]"
@@ -2068,6 +2110,7 @@ def test_legacy_non_text_content_is_deterministic_provider_error_279(
             pass
 
     fake_openai.OpenAI = _FakeClient
+    fake_openai.DefaultHttpxClient = lambda **kwargs: object()
     monkeypatch.setitem(sys.modules, "openai", fake_openai)
     monkeypatch.setattr(client_mod.time, "sleep", lambda *a, **k: None)
     monkeypatch.setattr(client_mod, "MAX_ATTEMPTS", 3)
@@ -2094,6 +2137,7 @@ def test_legacy_close_failure_does_not_discard_billed_response_422(
             raise RuntimeError("close boom")
 
     fake_openai.OpenAI = _CloseBoomClient
+    fake_openai.DefaultHttpxClient = lambda **kwargs: object()
     monkeypatch.setitem(sys.modules, "openai", fake_openai)
     assert (
         client_mod.chat([{"role": "user", "content": "hi"}], _settings(), "v1") == "[]"
@@ -2128,6 +2172,7 @@ def test_legacy_openai_client_disables_sdk_internal_retries_344(tmp_path, monkey
             pass
 
     fake_openai.OpenAI = _FakeClient
+    fake_openai.DefaultHttpxClient = lambda **kwargs: object()
     monkeypatch.setitem(sys.modules, "openai", fake_openai)
     assert (
         client_mod.chat([{"role": "user", "content": "hi"}], _settings(), "v1") == "[]"
