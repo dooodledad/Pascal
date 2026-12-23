@@ -675,6 +675,12 @@ CREATE INDEX IF NOT EXISTS idx_review_jobs_claim
 -- job_id LIMIT 1 into one ordered seek. IF NOT EXISTS migrates old DBs.
 CREATE INDEX IF NOT EXISTS idx_review_jobs_queued_order
     ON review_jobs(state, created_at, job_id);
+-- recent_jobs() orders the never-pruned review_jobs by (created_at DESC,
+-- job_id DESC) with a LIMIT (#518); without this index SQLite full-scans
+-- the table and builds a temp B-tree on every dashboard status/history
+-- load.
+CREATE INDEX IF NOT EXISTS idx_review_jobs_recent
+    ON review_jobs(created_at DESC, job_id DESC);
 -- known_repos() aggregates MAX(updated_at) per (repo, installation_id)
 -- every sweep (#1793): a covering index lets that GROUP BY stream
 -- without scanning the whole ledger or building a temp B-tree.

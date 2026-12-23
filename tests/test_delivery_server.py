@@ -106,6 +106,29 @@ def test_default_webhook_port_is_8765_everywhere(monkeypatch):
     assert _env_port() == 65535
 
 
+def test_env_port_rejects_non_strict_spellings_1274(monkeypatch):
+    """Regression #1274: GITHUB_WEBHOOK_PORT accepts strict ASCII decimal
+    spellings only; underscores, Unicode digits, "+" and padding are
+    refused with the existing clean ValueError."""
+    import pytest
+
+    from delivery.server import _env_port
+
+    for bad in (
+        "8_765",
+        "\u0668\u0667\u0666\u0665",
+        "+8765",
+        " 8765",
+        "8765\n",
+        "8765 ",
+    ):
+        monkeypatch.setenv("GITHUB_WEBHOOK_PORT", bad)
+        with pytest.raises(ValueError, match="GITHUB_WEBHOOK_PORT"):
+            _env_port()
+    monkeypatch.setenv("GITHUB_WEBHOOK_PORT", "8765")
+    assert _env_port() == 8765
+
+
 def test_dashboard_status_and_history_require_secret_and_serialize(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     job = store.enqueue_review(

@@ -8345,6 +8345,47 @@ def test_partial_head_index_survives_reinit_and_convergence(tmp_path):
     assert sql and "WHERE received_at IS NULL" in sql[0]
 
 
+def test_recent_jobs_uses_created_at_index_without_temp_sort_518(tmp_path, monkeypatch):
+    """Regression #518: recent_jobs orders the never-pruned review_jobs
+    by (created_at DESC, job_id DESC) with LIMIT; the schema only had the
+    claim index, so every dashboard load full-scanned and temp-sorted.
+    The index must let SQLite satisfy the ORDER BY without a temp B-tree."""
+    import sqlite3
+
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    older = _enqueue(store)
+    newer = _enqueue(store, delivery_id="delivery-2", number=18)
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "UPDATE review_jobs SET created_at = 100 WHERE job_id = ?", (older.job_id,)
+        )
+        conn.execute(
+            "UPDATE review_jobs SET created_at = 200 WHERE job_id = ?", (newer.job_id,)
+        )
+    # Capture the statement recent_jobs really runs, so the plan below
+    # cannot drift from it.
+    statements = []
+    connect = store._connect
+
+    def tracing_connect():
+        conn = connect()
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(store, "_connect", tracing_connect)
+    jobs = store.recent_jobs(limit=5)
+    assert [job["job_id"] for job in jobs] == [newer.job_id, older.job_id]
+    [query] = [s for s in statements if "FROM review_jobs j" in s]
+    with sqlite3.connect(path) as conn:
+        indexes = {row[1] for row in conn.execute("PRAGMA index_list(review_jobs)")}
+        assert "idx_review_jobs_recent" in indexes
+        plan = conn.execute("EXPLAIN QUERY PLAN " + query).fetchall()
+    details = " ".join(str(row[-1]) for row in plan)
+    assert "idx_review_jobs_recent" in details
+    assert "TEMP B-TREE FOR ORDER BY" not in details
+
+
 def test_settled_valid_block_never_ages_into_a_resurrection(tmp_path):
     """#2101 (Pascal review): a settled attempt with a VALID attestation
     means the review was sent and billed; an aged block carrying it must

@@ -815,6 +815,51 @@ def test_apply_suggestions_skips_non_numeric_confidence_and_unhashable_path(tmp_
     assert [a["line"] for a in applied_good] == [2]
 
 
+def test_lone_surrogates_in_comments_never_crash_apply_or_output_312(tmp_path):
+    """Regression #312: JSON model output can decode to lone UTF-16
+    surrogates (e.g. "\ud800"), which cannot be UTF-8 encoded. --fix
+    writes raised UnicodeEncodeError mid-loop after earlier files were
+    applied, and printed/JSON output raised too (losing all findings).
+    Comment sanitizes lone surrogates to U+FFFD at construction."""
+    from engine.reviewer import to_comment
+
+    raw = json.loads('["\\ud800 title"]')[0]
+    assert "\ud800" in raw
+    from_model = to_comment(
+        {
+            "path": "a.py",
+            "line": 1,
+            "severity": "minor",
+            "category": "correctness",
+            "title": raw,
+            "body": "ok " + raw,
+            "confidence": 0.9,
+            "suggestion": raw + "broken",
+        }
+    )
+    assert from_model is not None
+    assert "\ud800" not in from_model.title
+    assert "\ud800" not in from_model.body
+    assert "\ud800" not in from_model.suggestion
+    assert "\ufffd" in from_model.title
+
+    bad = _comment(
+        path="a.py",
+        line=1,
+        title="bad \ud800 title",
+        body="body \ud800",
+        suggestion="\ud800broken",
+    )
+    assert "\ud800" not in bad.title and "\ud800" not in bad.body
+    assert bad.suggestion == "\ufffdbroken"
+    for prompt_only in (True, False):
+        cli.format_findings([bad], prompt_only=prompt_only).encode("utf-8")
+    (tmp_path / "a.py").write_text("old\nkeep\n")
+    applied = cli.apply_suggestions([bad], tmp_path, allowed_paths={"a.py"})
+    assert [a["line"] for a in applied] == [1]
+    assert (tmp_path / "a.py").read_text() == "\ufffdbroken\nkeep\n"
+
+
 def test_apply_suggestions_replaces_lines_bottom_up_and_skips_unsafe():
     import tempfile
     from pathlib import Path as _P
