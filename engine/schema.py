@@ -59,6 +59,7 @@ class Comment:
     def __post_init__(self) -> None:
         # #312: sanitize lone surrogates at the Comment boundary so every
         # downstream writer/serializer/print gets UTF-8-encodable text.
+        # Non-strings are left alone: gate.is_well_formed drops those.
         for field in (
             "path",
             "severity",
