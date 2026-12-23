@@ -2222,6 +2222,22 @@ def test_local_route_cost_bounds_cover_docker_hostnames():
         assert bounds.price_policy_id == "local-free-local-model"
 
 
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "http://localhost:8080@evil.example/v1",
+        "http://host.docker.internal@evil.example/v1",
+        "https://localhost:8080/v1",
+        "http://evil.example/v1",
+    ],
+)
+def test_local_free_bound_rejects_nonlocal_url_authorities(base_url):
+    with pytest.raises(providers.UnpriceableRoute):
+        providers.direct_cost_bounds(
+            "local", base_url, "model-a", [{"role": "user", "content": "hi"}]
+        )
+
+
 def test_local_free_bound_requires_the_local_provider_conjunct_829():
     """Regression #829: the $0 local-free bound is for the ``local``
     provider only. A different provider pointed at a localhost / docker-host
@@ -2552,6 +2568,52 @@ def test_upper_charge_rejects_out_of_bounds_usage():
     # Controls: in-bounds usage prices at the route rates.
     assert bounds.upper_charge(1000, 10) == Decimal("1.020000")
     assert bounds.upper_charge(0, 0) == Decimal("0.000000")
+
+
+def test_provider_pin_refuses_disallowed_only_catalog_1399(monkeypatch):
+    """Regression #1399: a non-empty allowlist with a readable catalog
+    whose providers are all disallowed returned None (send unpinned);
+    it must refuse instead. Blank-only allowlists and an unavailable
+    catalog keep the unpinned degradation."""
+    eps = [_ep("Bad", "0.0000001", "0.0000001")]
+    monkeypatch.setattr(providers, "fetch_endpoints", lambda *a: eps)
+    providers._catalog_cache.clear()
+
+    with pytest.raises(providers.UnpriceableRoute, match="allowlist"):
+        providers.provider_pin(
+            "https://openrouter.ai/api/v1",
+            "m/x",
+            "k",
+            allowed_providers=("Good",),
+            max_rate=0.3,
+        )
+    # Control: an allowed provider still pins.
+    providers._catalog_cache.clear()
+    assert providers.provider_pin(
+        "https://openrouter.ai/api/v1",
+        "m/x",
+        "k",
+        allowed_providers=("bad",),
+        max_rate=0.3,
+    ) == {"provider": {"only": ["Bad"], "allow_fallbacks": False}}
+    # Control: a blank-only allowlist selects nothing (#290 on main) and
+    # keeps the unpinned degradation here.
+    providers._catalog_cache.clear()
+    assert (
+        providers.provider_pin(
+            "https://openrouter.ai/api/v1", "m/x", "k", allowed_providers=("", "  ")
+        )
+        is None
+    )
+    # Control: unavailable catalog still degrades to unpinned.
+    monkeypatch.setattr(providers, "fetch_endpoints", lambda *a: [])
+    providers._catalog_cache.clear()
+    assert (
+        providers.provider_pin(
+            "https://openrouter.ai/api/v1", "m/x", "k", allowed_providers=("Good",)
+        )
+        is None
+    )
 
 
 def test_endpoint_candidates_rejects_string_allowed_providers():

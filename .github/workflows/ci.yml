@@ -71,6 +71,22 @@ jobs:
             fi
             sleep 1
           done
+          # #1616: the entrypoint spawns the worker only after its own
+          # health probe succeeds, and a worker startup crash takes a
+          # couple of seconds to exit the container. Poll the container
+          # state for 10s so a late crash cannot slip past a single
+          # fixed settle sleep (Pascal review) before going green. The
+          # full window is deliberate: breaking on the first healthy
+          # sample would only prove the container was up at t=0, which is
+          # the race this guards against. Fail explicitly on a dead
+          # container instead of relying on the step's `set -e`.
+          for i in $(seq 1 10); do
+            if test "$(docker inspect -f '{{.State.Running}}' "$cid")" != "true"; then
+              echo "container exited during the post-health settle window" >&2
+              exit 1
+            fi
+            sleep 1
+          done
           # #58: the IMAGE's default user is still pascal; this smoke run
           # overrides it with --user so the 0600 runner-owned key is
           # readable (#416), which makes the running container's
@@ -78,10 +94,28 @@ jobs:
           test "$(docker inspect -f '{{.Config.User}}' pascal-delivery:test)" = "pascal"
           test "$(docker inspect -f '{{.Config.User}}' "$cid")" = "$(id -u):$(id -g)"
           curl -fsS --max-time 5 --noproxy "127.0.0.1" http://127.0.0.1:8765/healthz
+          # The hand-rolled curl above can pass while the image HEALTHCHECK
+          # itself is broken (#505): assert Docker's own health status
+          # reaches "healthy" too. Interval 30s + start-period 5s + retries 3
+          # means up to ~2 min; poll bounded within the job's 15 min timeout.
+          for i in $(seq 1 60); do
+            status=$(docker inspect -f '{{.State.Health.Status}}' "$cid")
+            if [ "$status" = "healthy" ]; then
+              break
+            fi
+            if [ "$status" = "unhealthy" ]; then
+              echo "container HEALTHCHECK reported unhealthy" >&2
+              exit 1
+            fi
+            sleep 2
+          done
+          test "$(docker inspect -f '{{.State.Health.Status}}' "$cid")" = "healthy"
 
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # The full suite takes 8-20 minutes on hosted runners and grows with
+    # every regression test; 20 cancelled runs mid-suite, including on main.
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0

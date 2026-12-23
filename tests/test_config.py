@@ -1074,6 +1074,23 @@ def test_readme_documents_expert_categories_fallback_327(monkeypatch):
     assert _parse_expert_categories() == ("security", "performance")
 
 
+def test_docs_do_not_promise_untested_python_versions_329():
+    """Regression #329: README/CONTRIBUTING/index.html promised
+    "Python 3.12+", but every CI job pins python-version 3.12 only
+    (SECURITY.md says 3.12 pinned). Docs must claim 3.12 tested instead
+    of an untested 3.13+ range."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    for name in ("README.md", "CONTRIBUTING.md", "index.html"):
+        text = (root / name).read_text()
+        assert "3.12+" not in text, name
+    assert "Python 3.12" in (root / "README.md").read_text()
+    assert "Python 3.12" in (root / "CONTRIBUTING.md").read_text()
+    ci = (root / ".github/workflows/ci.yml").read_text()
+    assert ci.count('python-version: "3.12"') == 2
+
+
 def test_env_example_model_examples_name_served_models():
     """Regression #771: .env.example advertised kimi-k3 / nemotron-3-ultra
     examples that the router refuses as not in the Hermes model set.
@@ -1287,6 +1304,31 @@ def test_readme_config_table_lists_local_fallback_1424():
     assert "`0`/`false`/`off`/`no` disables it" in row
 
 
+def test_docs_no_false_type_hint_claim_and_document_prompt_version_226():
+    """Regression #226: CONTRIBUTING claimed type hints are 'checked by
+    tests' (no such test exists), and the README config table omitted
+    REVIEW_PROMPT_VERSION (and previously checklist / category
+    thresholds)."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    contributing = (root / "CONTRIBUTING.md").read_text()
+    assert "checked by tests" not in contributing
+    assert "Type hints on public functions" in contributing
+    readme = (root / "README.md").read_text()
+    row = next(
+        line
+        for line in readme.splitlines()
+        if line.startswith("| `REVIEW_PROMPT_VERSION`")
+    )
+    assert "v16" in row and "v6" in row
+    pass_row = next(
+        line for line in readme.splitlines() if line.startswith("| `REVIEW_PASS_MODE`")
+    )
+    assert "checklist" in pass_row
+    assert "| `REVIEW_CATEGORY_THRESHOLDS` |" in readme
+
+
 def test_readme_config_table_lists_live_delivery_vars():
     """Regression #811: the README Configuration table omitted nine
     live vars — the GitHub App creds, provider keys, PASCAL_PLATFORM,
@@ -1446,6 +1488,27 @@ def test_local_fallback_opt_out_removes_trailing_local_route(tmp_path, monkeypat
     monkeypatch.setenv("REVIEW_MODEL", "auto")
     s = Settings.from_env()
     assert s.routes[0].provider == "local"
+
+
+def test_nous_key_not_advertised_as_active_while_route_disabled_466():
+    """Regression #466: NOUS_API_KEY was listed as a live provider key in
+    .env.example and README while the Nous RouteSpec is commented out, so
+    a Nous-only config failed startup with a message omitting that key.
+    While the route is disabled, docs must not show it active."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    active_keys = {spec.key_env for spec in config.ROUTES if spec.key_env}
+    if "NOUS_API_KEY" in active_keys:
+        return
+    env_example = (root / ".env.example").read_text().splitlines()
+    assert not any(line.strip().startswith("NOUS_API_KEY=") for line in env_example), (
+        ".env.example shows NOUS_API_KEY= as an active route key"
+    )
+    readme = (root / "README.md").read_text().splitlines()
+    assert not any(line.strip().startswith("NOUS_API_KEY=") for line in readme), (
+        "README setup snippet shows NOUS_API_KEY= as an active route key"
+    )
 
 
 def test_local_fallback_absent_without_local_key(tmp_path, monkeypatch):
@@ -2486,6 +2549,20 @@ def test_load_dotenv_multiline_quoted_values_1533(tmp_path, monkeypatch):
     assert os.environ["M1533_AFTER"] == "still-loaded"
 
 
+def test_category_thresholds_env_parsing_reaches_settings_432(tmp_path, monkeypatch):
+    """Regression #432: nothing pinned the valid-value path of
+    REVIEW_CATEGORY_THRESHOLDS from env to Settings. Making
+    _parse_category_thresholds return None unconditionally left the whole
+    suite green. Settings.from_env must surface the parsed mapping."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("REVIEW_CATEGORY_THRESHOLDS", raising=False)
+    assert Settings.from_env().category_thresholds is None
+
+    monkeypatch.setenv("REVIEW_CATEGORY_THRESHOLDS", '{"correctness": 0.99}')
+    assert Settings.from_env().category_thresholds == {"correctness": 0.99}
+
+
 def test_load_dotenv_multiline_review_findings_1533(tmp_path, monkeypatch):
     """Regression #1533 (Pascal review): multiline closing-line
     indentation is preserved, an unterminated quote skips only its own
@@ -2569,6 +2646,29 @@ def test_settings_str_and_bool_fields_are_typed_and_stripped_1472(
     assert kilo.api_key == ""
 
 
+def test_category_thresholds_huge_int_value_named_error_1489(tmp_path, monkeypatch):
+    """Regression #1489: a huge-int threshold must raise the documented
+    category_thresholds message, not a raw 4300-digit ValueError from
+    repr() inside the handler."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    route = Settings.from_env().routes[0]
+    base = dict(
+        base_url=route.base_url,
+        api_key=route.api_key,
+        model=route.model,
+        min_confidence=0.7,
+        allow_nits=False,
+        routes=(route,),
+    )
+    with pytest.raises(ValueError, match="category_thresholds") as excinfo:
+        Settings(**base, category_thresholds={"style": 10**5000})
+    msg = str(excinfo.value)
+    assert "finite number in [0, 1]" in msg
+    assert "Exceeds the limit" not in msg
+    assert len(msg) < 300
+
+
 def test_category_thresholds_exact_duplicate_key_uses_higher_threshold_2514(
     monkeypatch,
 ):
@@ -2608,6 +2708,33 @@ def test_category_thresholds_empty_json_array_warns_non_object_2518(
         monkeypatch.setenv("REVIEW_CATEGORY_THRESHOLDS", '{"style": 0.5, "style": 0.3}')
         assert _parse_category_thresholds() == {"style": 0.5}
         assert caplog.records == []
+
+
+def test_load_dotenv_duplicate_keys_last_wins_within_file_578(tmp_path, monkeypatch):
+    """Regression #578: within one .env the LAST definition of a key must
+    win (shell sourcing / python-dotenv semantics), so appending a
+    corrected line at the bottom actually takes effect. Real process
+    environment still wins over the file (#50)."""
+    monkeypatch.chdir(tmp_path)
+    # setenv before delenv so teardown also removes what load_dotenv sets.
+    for name in ("REVIEW_MODEL", "REVIEW_TIMEOUT_S"):
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+    (tmp_path / ".env").write_text(
+        "REVIEW_MODEL=old-model\n"
+        "REVIEW_TIMEOUT_S=10\n"
+        "REVIEW_MODEL=new-model\n"
+        "REVIEW_TIMEOUT_S=99\n",
+        encoding="utf-8",
+    )
+    load_dotenv()
+    assert os.environ["REVIEW_MODEL"] == "new-model"
+    assert os.environ["REVIEW_TIMEOUT_S"] == "99"
+
+    # Real environment keeps precedence over every duplicate in the file.
+    monkeypatch.setenv("REVIEW_MODEL", "from-real-env")
+    load_dotenv()
+    assert os.environ["REVIEW_MODEL"] == "from-real-env"
 
 
 def test_env_positive_int_rejects_over_digit_limit_with_named_error(monkeypatch):
