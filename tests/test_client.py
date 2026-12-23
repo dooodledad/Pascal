@@ -916,6 +916,38 @@ def test_group_on_non_openrouter_never_ranks(tmp_path, monkeypatch):
     assert seen["model"] == "first-model"
 
 
+def test_legacy_empty_choices_response_is_not_retried_332(monkeypatch):
+    """Regression #332: a 200 response with choices=[] raised IndexError
+    inside the legacy retry loop, which caught every Exception and burned
+    MAX_ATTEMPTS billed calls before surfacing the raw IndexError. A
+    malformed-success shape is deterministic: fail the route once with a
+    typed _MalformedResponse."""
+    fake_openai = types.ModuleType("openai")
+    calls = {"n": 0}
+
+    class _Completions:
+        def create(self, **kw):
+            calls["n"] += 1
+            return types.SimpleNamespace(choices=[])
+
+    class _FakeClient:
+        def __init__(self, **kw):
+            self.chat = types.SimpleNamespace(completions=_Completions())
+
+        def close(self):
+            pass
+
+    fake_openai.OpenAI = _FakeClient
+    monkeypatch.setitem(sys.modules, "openai", fake_openai)
+    monkeypatch.setattr(client_mod.time, "sleep", lambda *a, **k: None)
+    monkeypatch.setattr(client_mod, "MAX_ATTEMPTS", 4)
+    with pytest.raises(RuntimeError, match="malformed completion") as excinfo:
+        client_mod.chat([{"role": "user", "content": "hi"}], _settings(), "v1")
+    assert isinstance(excinfo.value, client_mod._MalformedResponse)
+    assert not isinstance(excinfo.value, IndexError)
+    assert calls["n"] == 1
+
+
 def test_single_model_openrouter_over_cap_raises(tmp_path, monkeypatch):
     """The cap also gates the plain single-model pin path (call time, after
     the cache check)."""
