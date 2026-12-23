@@ -1011,6 +1011,59 @@ def test_blocked_no_result_job_resurrects_only_on_explicit_retry(tmp_path):
     assert claim.attempt == 1
 
 
+def test_stale_blocked_job_requeues_on_new_same_head_delivery_1304(tmp_path):
+    """Regression #1304: a PR blocked because it was draft/closed when the
+    worker reached it must be reviewed again when ready_for_review or
+    reopen arrives for the same head (a new delivery id). The blocked row
+    has no stored result, so it resets to queued with a fresh attempt
+    budget instead of deduping forever."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    first = _enqueue(store, delivery_id="webhook-1")
+    claim = store.claim_next(worker_id="w", now=100.0, lease_seconds=30.0)
+    assert claim is not None and claim.job_id == first.job_id
+    assert (
+        store.finish(first.job_id, claim.lease_token, now=101.0, state="blocked")
+        is True
+    )
+    assert store.claim_next(worker_id="w", now=102.0) is None
+
+    ready = store.enqueue_review(
+        delivery_id="webhook-ready-for-review",
+        payload_sha256="b" * 64,
+        repo="owner/repo",
+        number=17,
+        head_sha="a" * 40,
+        installation_id=3,
+        prompt_version="v5",
+        requeue_blocked=True,
+    )
+    assert ready.created is False and ready.job_id == first.job_id
+    row = next(j for j in store.recent_jobs(limit=10) if j["job_id"] == first.job_id)
+    assert row["state"] == "queued"
+    assert row["attempt_count"] == 0
+    claim2 = store.claim_next(worker_id="w", now=103.0, lease_seconds=30.0)
+    assert claim2 is not None and claim2.job_id == first.job_id
+
+
+def test_stale_blocked_job_not_requeued_by_reconcile_sweep_1304(tmp_path):
+    """The #2031/#2101 sweep must not immediately resurrect a fresh stale
+    block; only a user-visible new webhook delivery (ready_for_review /
+    reopened) does."""
+    import time
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    first = _enqueue(store, delivery_id="webhook-1")
+    base = time.time()
+    claim = store.claim_next(worker_id="w", now=base, lease_seconds=30.0)
+    store.finish(first.job_id, claim.lease_token, now=base + 0.1, state="blocked")
+
+    sweep = _enqueue(store, delivery_id="reconcile:owner/repo#17@a", digest="c" * 64)
+    assert sweep.created is False and sweep.job_id == first.job_id
+    row = next(j for j in store.recent_jobs(limit=10) if j["job_id"] == first.job_id)
+    assert row["state"] == "blocked"
+    assert store.claim_next(worker_id="w", now=base + 0.2) is None
+
+
 def test_request_fingerprint_shape_is_validated(tmp_path):
     """#1600: reserve_attempt and request_response refuse non-SHA-256
     fingerprints at write/lookup time, before any row or scan depends on

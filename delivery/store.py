@@ -2662,6 +2662,7 @@ class DeliveryStore:
         received_at: float | None = None,
         explicit_retry: bool = False,
         spawn: bool = False,
+        requeue_blocked: bool = False,
     ) -> EnqueueResult:
         """Persist a webhook delivery and one job per PR head/prompt version.
 
@@ -2692,6 +2693,8 @@ class DeliveryStore:
             raise ValueError("explicit_retry must be a bool")
         if not isinstance(spawn, bool):
             raise ValueError("spawn must be a bool")
+        if not isinstance(requeue_blocked, bool):
+            raise ValueError("requeue_blocked must be a bool")
         if spawn and explicit_retry:
             raise ValueError("spawn and explicit_retry are mutually exclusive")
         repo, head_sha = self._validate(
@@ -2948,6 +2951,16 @@ class DeliveryStore:
                             and (
                                 explicit_retry
                                 or allow_draft
+                                # #1304: a blocked result-less job (the PR
+                                # was draft/closed when the worker reached
+                                # it) is not permanently unreviewable — a
+                                # new same-head webhook delivery for a
+                                # lifecycle action (ready_for_review /
+                                # reopened / opened) requeues it so the same
+                                # head is reviewed without a new push.
+                                # Reconcile sweeps and plain redeliveries
+                                # keep the aged-transient gate.
+                                or (requeue_blocked and same_head_delivery)
                                 # #2031/#2101: a transient failure blocks the
                                 # job with no result and no deterministic
                                 # answer (one 502 after the send, a chain of

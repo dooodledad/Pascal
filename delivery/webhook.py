@@ -476,6 +476,10 @@ def handle_webhook(
             installation_id=installation_id,
             prompt_version=PROMPT_VERSION,
             pass_mode="single",  # webhook deliveries default to single-pass
+            # #1304: lifecycle events for an already-queued head requeue
+            # a result-less blocked job (e.g. PR was draft/closed when
+            # the worker reached it) instead of deduping forever.
+            requeue_blocked=action in ("opened", "reopened", "ready_for_review"),
             # #1226: a base-branch change reopens the same head under a
             # new incarnation: spawn inserts a fresh review_jobs row
             # carrying _BASE_EDIT_INCARNATION_STAMP (non-NULL, so it is

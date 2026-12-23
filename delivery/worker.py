@@ -240,7 +240,15 @@ class _StalePullRequest(ValueError):
     blocked jobs on a transient API failure instead of preserving
     retry_later. Subclassing ValueError keeps existing handlers that
     catch the guard's old type working.
+
+    ``suppress_failure_status`` is True when the PR is simply closed or
+    draft right now (#1304): that is not a review failure, so the worker
+    must not mark the commit failed.
     """
+
+    def __init__(self, message: str, *, suppress_failure_status: bool = False):
+        super().__init__(message)
+        self.suppress_failure_status = suppress_failure_status
 
 
 def _validate_stored_limit(stored_limit) -> Decimal:
@@ -1049,6 +1057,10 @@ class DeliveryWorker:
         # so a timed-out join cannot let an in-flight renewal overwrite it
         # (#2228).
         self._lease_write_lock = threading.Lock()
+        # #1304: leases whose job was blocked because the PR is closed/draft;
+        # they must not post a failure commit status. Keyed by lease token,
+        # so an entry can never affect a later claim of the same job.
+        self._silent_block_leases: set[str] = set()
         # #673: count of observable review-pipeline progress steps. The lease-renewal thread only refreshes the worker
         # heartbeat when this count changes, so a main/review thread
         # wedged in a slow-drip call cannot keep liveness fresh merely
@@ -3155,7 +3167,17 @@ class DeliveryWorker:
             or not isinstance(head, dict)
             or head.get("sha") != claim.head_sha
         ):
-            raise _StalePullRequest("pull request is no longer the queued open head")
+            # #1304: closed or still-draft PRs are not review failures;
+            # suppress the failure commit status for those states (an
+            # open PR whose head moved still reports a stale-head block).
+            head_moved = not isinstance(head, dict) or head.get("sha") != claim.head_sha
+            closed_or_draft = isinstance(pull, dict) and (
+                pull.get("state") != "open" or (not draft_ok and not head_moved)
+            )
+            raise _StalePullRequest(
+                "pull request is no longer the queued open head",
+                suppress_failure_status=closed_or_draft,
+            )
         return pull
 
     def _post_review_status(
@@ -3268,7 +3290,12 @@ class DeliveryWorker:
         (retry_later, post_uncertain) leave the pending status standing.
         """
         status = result.get("status")
+        silent = claim.lease_token in self._silent_block_leases
+        self._silent_block_leases.discard(claim.lease_token)
         if status == "blocked":
+            if silent:
+                # #1304: a closed/draft PR is not a review failure.
+                return
             reason = result.get("reason")
             detail = f": {reason}" if isinstance(reason, str) and reason else ""
             self._post_review_status(claim, "failure", f"Pascal review blocked{detail}")
@@ -3399,9 +3426,11 @@ class DeliveryWorker:
             }
         try:
             pull = self._current_pr(claim)
-        except _StalePullRequest:
+        except _StalePullRequest as exc:
             if not self._finish(claim, now=now, state="blocked"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
+            if exc.suppress_failure_status:
+                self._silent_block_leases.add(claim.lease_token)
             return {
                 "job_id": claim.job_id,
                 "status": "blocked",
@@ -4889,7 +4918,7 @@ class DeliveryWorker:
             }
         try:
             pull = self._current_pr(claim)
-        except _StalePullRequest:
+        except _StalePullRequest as exc:
             # A PR that is no longer the queued open head (closed, merged,
             # drafted, or the head moved) can never accept this POST: it is
             # a permanent condition, not a transient API failure. Retrying
@@ -4901,6 +4930,8 @@ class DeliveryWorker:
             )
             if not self._finish(claim, now=now, state="blocked"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
+            if exc.suppress_failure_status:
+                self._silent_block_leases.add(claim.lease_token)
             return {
                 "job_id": claim.job_id,
                 "status": "blocked",
