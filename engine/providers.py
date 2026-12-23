@@ -183,14 +183,25 @@ def _fetch_endpoints_cached(base_url: str, model: str, api_key: str) -> list[dic
                 flight = _ENDPOINT_FLIGHTS.setdefault(key, my_flight)
             if flight is not my_flight:
                 flight.wait()
-                continue
+                # #444: only non-empty catalogs are cached, so a follower
+                # waking to no fresh entry shares the leader's empty
+                # result instead of refetching in a serial cascade. The
+                # leader fills the cache before it releases the flight, so
+                # a non-empty result is always visible here.
+                fresh = _bounded_cache_get(_catalog_cache, key)
+                if fresh is not None and time.monotonic() - fresh[0] < CATALOG_TTL_S:
+                    return fresh[1]
+                return []
             endpoints = fetch_endpoints(base_url, model, api_key)
-            _bounded_cache_put(
-                _catalog_cache,
-                key,
-                (time.monotonic(), endpoints),
-                _MAX_CATALOG_CACHE_ENTRIES,
-            )
+            if endpoints:
+                # #444: a transient failure degrades to [] — never pin an
+                # empty catalog in the TTL cache; a later call refetches.
+                _bounded_cache_put(
+                    _catalog_cache,
+                    key,
+                    (time.monotonic(), endpoints),
+                    _MAX_CATALOG_CACHE_ENTRIES,
+                )
             return endpoints
         finally:
             with _CATALOG_CACHE_LOCK:
@@ -201,7 +212,13 @@ def _fetch_endpoints_cached(base_url: str, model: str, api_key: str) -> list[dic
 
 def _bounded_cache_put(cache: dict, key, value, max_entries: int) -> None:
     with _CATALOG_CACHE_LOCK:
-        if len(cache) >= max_entries and key not in cache:
+        if key in cache:
+            # #1421: dict assignment to an existing key keeps its old
+            # insertion position, so a just-refreshed entry still looked
+            # "oldest" and got evicted while stale ones survived. Move it
+            # to the end (most-recently-refreshed) on update.
+            del cache[key]
+        elif len(cache) >= max_entries:
             # Evict ONE oldest entry (#1047): clearing the whole cache on
             # the 65th distinct key discarded every warm entry and forced
             # a refetch per key on the next pass. Updates to existing keys
@@ -232,6 +249,29 @@ _NEGATIVE_SLUG_TTL_S = 45.0
 _SLUG_FLIGHTS: dict[tuple[str, str, str], threading.Event] = {}
 
 
+def _validated_model_path(model: str) -> str | None:
+    """Safe path form of a model id for catalog URLs (#365).
+
+    Model ids are ``author/name[:variant]``, so slashes are structural and
+    preserved. Traversal segments (``..``/``.``/empty), whitespace, control
+    chars, query/fragment delimiters and backslashes are refused outright;
+    remaining characters are percent-encoded per segment so reserved
+    characters cannot escape the segment.
+    """
+    if not isinstance(model, str) or not model:
+        return None
+    for ch in model:
+        code = ord(ch)
+        if ch.isspace() or code < 0x20 or code == 0x7F:
+            return None
+    if "?" in model or "#" in model or "\\" in model:
+        return None
+    segments = model.split("/")
+    if any(seg in ("", ".", "..") for seg in segments):
+        return None
+    return "/".join(quote(seg, safe=":") for seg in segments)
+
+
 def canonical_model_slug(base_url: str, model: str, api_key: str) -> str | None:
     """The model's canonical (dated) slug, or None if unresolvable.
 
@@ -242,6 +282,9 @@ def canonical_model_slug(base_url: str, model: str, api_key: str) -> str | None:
     if not is_openrouter(base_url):
         return None
     if not isinstance(model, str) or not model.strip():
+        return None
+    model_path = _validated_model_path(model)
+    if model_path is None:
         return None
     # The api_key is part of the key (#2202, mirroring #1652's catalog
     # cache): a failed lookup caches None for the negative window, so a
@@ -272,7 +315,7 @@ def canonical_model_slug(base_url: str, model: str, api_key: str) -> str | None:
             slug: str | None = None
             try:
                 request = urllib.request.Request(
-                    f"{base_url.rstrip('/')}/model/{model}",
+                    f"{base_url.rstrip('/')}/model/{model_path}",
                     headers={
                         "Authorization": f"Bearer {api_key}",
                         "Accept": "application/json",
@@ -1168,9 +1211,9 @@ def cheapest_provider_slug(
 def _catalogs(base_url: str, models: list[str], api_key: str) -> dict[str, list[dict]]:
     """Endpoints per model, one fetch per cold (base_url, model, api_key).
 
-    Shares ``_catalog_cache`` with the single-model pin path; empty
-    results are cached too, so a model that is not on OpenRouter does
-    not re-fetch on every call.
+    Shares ``_catalog_cache`` with the single-model pin path; only
+    non-empty results are cached (#444), so a transient failure is
+    not pinned for the whole TTL.
     """
     now = time.monotonic()
     catalogs, cold = {}, []
