@@ -393,6 +393,26 @@ def test_app_id_must_be_positive(tmp_path):
         GitHubApp(app_id="0", private_key_path=path)
 
 
+def test_github_app_rejects_non_finite_bool_or_non_positive_timeout_252(tmp_path):
+    """Regression #252: NaN passed `timeout_s <= 0`, inf meant no timeout,
+    and bool is int. All non-finite/bool/non-positive values must raise
+    the constructor's named ValueError."""
+    path, _ = _key_file(tmp_path)
+    for bad in (
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        True,
+        False,
+        0,
+        -5.0,
+        None,
+        "10",
+    ):
+        with pytest.raises(ValueError, match="timeout_s"):
+            GitHubApp(app_id="12345", private_key_path=path, timeout_s=bad)
+
+
 def test_installation_token_is_cached_and_scoped_to_minimum_permissions(
     tmp_path, monkeypatch
 ):
@@ -3200,6 +3220,63 @@ def test_search_code_validates_repo_qualifier_306(tmp_path, monkeypatch):
     q = parse_qs(urlsplit(seen[0]).query)["q"][0]
     assert q == "sym repo:Own_er/re.po-name"
     assert seen[0].startswith("/search/code?")
+
+
+def test_search_code_strips_query_side_qualifiers_1414(tmp_path, monkeypatch):
+    """Regression #1414: a caller query containing `repo:`/`user:`/`org:`
+    qualifiers was interpolated into the GitHub search string verbatim,
+    so the validated repo did not constrain the search. Qualifier tokens
+    must be dropped while plain terms and the authoritative repo: remain."""
+    from delivery.github import GitHubApp
+
+    key_path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=key_path)
+    seen = {}
+
+    def fake_api_json(method, path, installation_id, **kwargs):
+        seen["path"] = path
+        return {"items": []}
+
+    monkeypatch.setattr(app, "_api_json", fake_api_json)
+    assert app.search_code("owner/repo", "sym repo:evil/x user:evil", 3) == []
+    from urllib.parse import parse_qs, urlparse
+
+    q = parse_qs(urlparse(seen["path"]).query)["q"][0]
+    assert q == "sym repo:owner/repo"
+    # A qualifier-only query leaves no plain terms: fail closed.
+    with pytest.raises(ValueError, match="search query is required"):
+        app.search_code("owner/repo", "repo:evil/x", 3)
+    with pytest.raises(ValueError, match="search query is required"):
+        app.search_code("owner/repo", "   ", 3)
+    # Punctuation-wrapped and quoted multi-word qualifiers must also be
+    # dropped (Pascal review): a `^`-anchored match let `(repo:evil/x)`
+    # and `repo:evil/x,` survive as plain terms.
+    for hostile in (
+        "(repo:evil/x) sym",
+        "sym repo:evil/x,",
+        'user:"evil org" sym',
+        'sym "repo:evil/x"',
+        "sym -repo:owner/repo -user:evil",
+    ):
+        assert app.search_code("owner/repo", hostile, 3) == []
+        q = parse_qs(urlparse(seen["path"]).query)["q"][0]
+        assert q == "sym repo:owner/repo", (hostile, q)
+    with pytest.raises(ValueError, match="search query is required"):
+        app.search_code("owner/repo", '(repo:evil/x), user:"evil org"', 3)
+    # Qualifiers that only narrow the search, and code with colons, survive.
+    app.search_code("owner/repo", "path:src language:python std::move", 3)
+    q = parse_qs(urlparse(seen["path"]).query)["q"][0]
+    assert q == "path:src language:python std::move repo:owner/repo"
+    # Phrases and backslashes keep their meaning; quotes that do not pair up
+    # cleanly go, so that they cannot swallow the appended qualifier.
+    for query, expected in (
+        ('"exact phrase" foo\\bar', '"exact phrase" foo\\bar'),
+        ('sym "open', "sym open"),
+        ('"a\\" sym', "a\\ sym"),
+    ):
+        app.search_code("owner/repo", query, 3)
+        q = parse_qs(urlparse(seen["path"]).query)["q"][0]
+        assert q == f"{expected} repo:owner/repo", query
 
 
 def test_list_pull_files_invalid_filename_on_counted_change_is_omitted_1359(
