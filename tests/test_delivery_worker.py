@@ -6770,6 +6770,50 @@ def test_worker_runs_review_with_queued_prompt_version(tmp_path, monkeypatch):
     assert seen["prompt_version"] == "v15"
 
 
+def test_worker_marks_budget_truncated_context_file_443(tmp_path, monkeypatch):
+    """Regression #443: a context file cut mid-text by the char budget is
+    flagged context_truncated so verify-exec excludes it; a full-context
+    sibling is not flagged."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    monkeypatch.setattr("delivery.worker._CONTEXT_MAX_TOTAL_CHARS", 15)
+    monkeypatch.setattr("delivery.worker._CONTEXT_MAX_FILES", 2)
+
+    class ContextGitHub(FakeGitHub):
+        def get_file_contents(self, repo, path, ref, installation_id):
+            if path == "src/a.py":
+                return "A" * 10
+            return "B" * 10
+
+    github = ContextGitHub()
+    captured = {}
+
+    def context_review(pr, settings, *, budget):
+        captured["files"] = pr["files"]
+        return _fake_review(store)(pr, settings, budget=budget)
+
+    monkeypatch.setattr("delivery.worker.review_pr", context_review)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(repo_context=True),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    files = [
+        {"filename": "src/a.py", "patch": "@@ -1 +1 @@\n" + "a" * 40},
+        {"filename": "src/b.py", "patch": "@@ -1 +1 @@\n" + "b" * 20},
+    ]
+    claim = store.claim_next(worker_id="w")
+    assert claim is not None
+    worker._add_repo_context(claim, files)
+    by_name = {f["filename"]: f for f in files}
+    assert by_name["src/a.py"]["context"] == "A" * 10
+    assert not by_name["src/a.py"].get("context_truncated")
+    assert by_name["src/b.py"]["context"] == "B" * 5
+    assert by_name["src/b.py"]["context_truncated"] is True
+
+
 def test_worker_configured_prompt_version_applies_to_default_stamped_job_2277(
     tmp_path, monkeypatch
 ):
@@ -7778,6 +7822,36 @@ def test_followup_compare_failure_falls_back_to_full_summary(tmp_path, monkeypat
     assert "update_files" not in stored["result"]
 
 
+def test_followup_compare_behind_degrades_to_full_summary_745(tmp_path, monkeypatch):
+    """Regression #745: a non-forward (behind) compare is refused by the
+    adapter; the worker must degrade to full-PR scope and never feed the
+    reverse diff or list removed files as changes since last review."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    _seed_prior_posted(store)
+    github = _UpdateFakeGitHub(
+        update_files=[
+            {"filename": "src/risky_new_code.py", "patch": "@@ -1 +0,0 @@\n-x"}
+        ],
+        compare_error=ValueError("GitHub compare is not forward (status='behind')"),
+    )
+    seen = []
+    monkeypatch.setattr("delivery.worker.review_pr", _capturing_review(store, seen))
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "dry_run"
+    assert seen and "update_diff" not in seen[0]
+    stored = store.get_review_result(job.job_id)
+    assert "previous_head_sha" not in stored["result"]
+    assert "update_files" not in stored["result"]
+
+
 def test_first_round_review_has_no_update_scope(tmp_path, monkeypatch):
     """Regression #634: no prior posted review means no compare
     call, no update_diff, and no stored update metadata."""
@@ -8177,6 +8251,63 @@ def test_label_skipped_pr_pays_only_for_the_config_fetch(tmp_path, monkeypatch):
             "CONTRACT.md": "Contract text.\n",
         },
         labels=["skip-review"],
+    )
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "skipped"
+    assert fetched == [".pascal/review.toml"]
+    assert listed == []
+
+
+def test_all_paths_skipped_pr_pays_only_for_the_config_and_file_listing_1543(
+    tmp_path, monkeypatch
+):
+    """Regression #1543: rules/contracts were fetched before
+    list_pull_files and the skip_paths filter, so a PR whose every path
+    is skipped paid the full rules + auto-file + contract fetch. They
+    must be fetched only after the path-skip gate."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+
+    def fail_review(pr, settings, *, budget):
+        raise AssertionError("fully-skipped PR must not be reviewed")
+
+    monkeypatch.setattr("delivery.worker.review_pr", fail_review)
+    fetched = []
+    listed = []
+
+    class RecordingGitHub(RepoRulesGitHub):
+        def get_file_contents(self, repo, path, ref, installation_id):
+            fetched.append(path)
+            return super().get_file_contents(repo, path, ref, installation_id)
+
+        def list_directory(self, repo, path, ref, installation_id):
+            listed.append(path)
+            return super().list_directory(repo, path, ref, installation_id)
+
+    github = RecordingGitHub(
+        files={
+            ".pascal/review.toml": (
+                'skip_paths = ["docs/**"]\ncontext_files = ["CONTRACT.md"]\n'
+            ),
+            ".pascal/rules/db.md": "Never raw SQL.\n",
+            "AGENTS.md": "Always add tests.\n",
+            "CONTRACT.md": "Contract text.\n",
+            "docs/readme.md": "doc change\n",
+        },
+        pull_files=[
+            {
+                "filename": "docs/readme.md",
+                "patch": "@@ -1 +1 @@\n+doc",
+                "status": "modified",
+            }
+        ],
     )
     worker = DeliveryWorker(
         store,
