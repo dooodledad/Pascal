@@ -117,7 +117,9 @@ def _command_re(app_slug: object = None) -> re.Pattern[str]:
     # paid review; `explain-1` swallowed the number as no argument), so
     # the boundary is a negative lookahead, not `\b`.
     return re.compile(
-        rf"@{mention}\s+(review|explain)(?![\w-])"
+        # #276: no word character before "@", so email addresses like
+        # "me@pascal review" do not trigger commands.
+        rf"(?<!\w)@{mention}\s+(review|explain)(?![\w-])"
         r"(?:[^\S\r\n\v\f\x1c-\x1e\u0085\u2028\u2029]+(\S+))?",
         re.IGNORECASE,
     )
@@ -188,6 +190,55 @@ def _installation_id_of(payload: dict) -> int | None:
     return value
 
 
+def _inline_code_spans(text: str, start: int, end: int) -> list[tuple[int, int]]:
+    """Inline code in one paragraph: a backtick run up to the next equal run."""
+    runs = [(m.start(), m.end()) for m in re.finditer("`+", text[start:end])]
+    later: dict[int, list[int]] = {}
+    for index in range(len(runs) - 1, -1, -1):
+        later.setdefault(runs[index][1] - runs[index][0], []).append(index)
+    spans = []
+    index = 0
+    while index < len(runs):
+        left, right = runs[index]
+        before = text[start : start + left]
+        if (len(before) - len(before.rstrip("\\"))) % 2:
+            left += 1  # an escaped backtick is literal text, not a delimiter
+        closers = later.get(right - left, [])
+        while closers and closers[-1] <= index:
+            closers.pop()
+        if closers:
+            index = closers.pop()
+            spans.append((start + left, start + runs[index][1]))
+        index += 1
+    return spans
+
+
+def _code_spans(text: str) -> list[tuple[int, int]]:
+    """Offsets of fenced and inline code, where commands are quoted (#276)."""
+    spans: list[tuple[int, int]] = []
+    fence: str | None = None
+    fence_start = paragraph = position = 0
+    for line in text.split("\n"):
+        end = position + len(line) + 1
+        marker = re.match(r" {0,3}(`{3,}(?=[^`]*$)|~{3,})", line)
+        if fence is not None:
+            run = marker.group(1) if marker else ""
+            if run.startswith(fence) and not line[marker.end() :].strip():
+                spans.append((fence_start, end))
+                fence, paragraph = None, end
+        elif marker or not line.strip():
+            spans.extend(_inline_code_spans(text, paragraph, position))
+            paragraph = end
+            if marker:
+                fence, fence_start = marker.group(1), position
+        position = end
+    if fence is not None:
+        spans.append((fence_start, position))
+    else:
+        spans.extend(_inline_code_spans(text, paragraph, len(text)))
+    return spans
+
+
 def parse_pascal_command(
     text: str, *, app_slug: object = None
 ) -> tuple[str, str | None] | None:
@@ -204,10 +255,14 @@ def parse_pascal_command(
     """
     if not isinstance(text, str):
         return None
-    match = _command_re(app_slug).search(text)
-    if match is None:
-        return None
-    return match.group(1).lower(), match.group(2)
+    # Match the original text, so an argument may itself be quoted as code.
+    code: list[tuple[int, int]] | None = None
+    for match in _command_re(app_slug).finditer(text):
+        if code is None:
+            code = _code_spans(text)
+        if not any(start <= match.start() < end for start, end in code):
+            return match.group(1).lower(), match.group(2)
+    return None
 
 
 def _response(status: int, value: str) -> tuple[int, dict[str, str]]:
