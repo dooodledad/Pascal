@@ -3600,6 +3600,8 @@ class DeliveryWorker:
             if not self._finish(claim, now=now, state="complete"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "skipped"}
+        # #1543: skipped PRs returned above, so they never pay for this
+        # fetch.
         # #1228: fetch rules AFTER the changed files are known so the
         # shared rule budget is spent only on rules applicable to them.
         repo_rules, repo_contracts = self._repo_rules_and_contracts(
@@ -4936,8 +4938,8 @@ class DeliveryWorker:
             # before blocking on reclaim with a false "outcome
             # unresolved" reason. Block now with the status
             # persisted; no lease burn, no reclaim cycle. (Distinct
-            # from #411's definite 5xx, which should rearm; 429
-            # rearms below. A bare ValueError is NOT treated here:
+            # from #411's definite 5xx and 429, which both
+            # rearm below. A bare ValueError is NOT treated here:
             # adapters raise it both pre-send (validation) and
             # post-send (malformed response id), and only the
             # worker cannot tell which — that stays uncertain.)
@@ -5007,6 +5009,24 @@ class DeliveryWorker:
                     return {"job_id": claim.job_id, "status": "retry_later"}
                 if rearmed:
                     logger.warning("GitHub rate-limited review POST; retry deferred")
+                    return {"job_id": claim.job_id, "status": "retry_later"}
+            if 500 <= exc.code < 600:
+                # #411: a definite 5xx says GitHub's edge answered without
+                # committing a review (nothing was posted). Rearm with a
+                # backoff instead of leaving posting/post_uncertain, which
+                # the reclaim guard would permanently block.
+                rejected_at = time.time()
+                if self.store.rearm_review_post(
+                    claim.job_id,
+                    marker,
+                    claim.lease_token,
+                    now=rejected_at,
+                    retry_after_s=_retry_after_seconds(exc, rejected_at),
+                ):
+                    logger.warning(
+                        "GitHub review POST failed with HTTP %s; retry deferred",
+                        exc.code,
+                    )
                     return {"job_id": claim.job_id, "status": "retry_later"}
             logger.warning("GitHub review POST outcome uncertain (HTTP %s)", exc.code)
             return {"job_id": claim.job_id, "status": "post_uncertain"}
