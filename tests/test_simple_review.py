@@ -415,6 +415,45 @@ def test_simple_review_shares_review_cli_settings_helper_1457():
     assert simple_review._cli_settings is review_cli._cli_settings
 
 
+def test_load_pr_reads_utf8_bom_and_c_locale_317(tmp_path):
+    """Regression #317: _load_pr used Path.read_text() with no encoding,
+    so a UTF-8 BOM broke json.loads and under the C locale valid UTF-8
+    raised UnicodeDecodeError. It must read utf-8-sig regardless of
+    parent locale."""
+    import os
+
+    pr_file = tmp_path / "pr.jsonl"
+    pr_file.write_bytes(
+        ("\ufeff" + json.dumps({"title": "café"}) + "\n").encode("utf-8")
+    )
+    assert simple_review._load_pr(pr_file)["title"] == "café"
+
+    probe = tmp_path / "probe317.py"
+    probe.write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from scripts.simple_review import _load_pr\n"
+        "pr = _load_pr(Path(sys.argv[1]))\n"
+        "sys.stdout.buffer.write(pr['title'].encode('utf-8'))\n"
+    )
+    env = dict(
+        os.environ,
+        LC_ALL="C",
+        LANG="C",
+        PYTHONCOERCECLOCALE="0",
+        PYTHONUTF8="0",
+        PYTHONPATH=str(Path(__file__).resolve().parents[1]),
+    )
+    proc = subprocess.run(
+        [sys.executable, str(probe), str(pr_file)],
+        capture_output=True,
+        env=env,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")
+    assert proc.stdout.decode("utf-8") == "café"
+
+
 def test_load_pr_accepts_pretty_printed_json_467(tmp_path):
     """Regression #467: a pretty-printed JSON PR file is valid JSON and
     must load, not fail on its first line."""

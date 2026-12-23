@@ -31,9 +31,12 @@ def _load_pr(path: Path) -> dict:
         return pr
 
     # #255: a large JSONL dataset must not be materialized just to read its
-    # first record. A first line that parses on its own is the whole answer.
+    # first record. A first line that parses on its own is the whole answer:
+    # if it is not an object, neither reading below could be a PR either.
     first = ""
-    with path.open() as handle:
+    # #317: an explicit encoding avoids the parent locale (C locale rejected
+    # valid UTF-8) and strips a leading BOM that would fail json.loads.
+    with path.open(encoding="utf-8-sig") as handle:
         for raw in handle:
             first = raw.strip()
             if first:
@@ -43,7 +46,7 @@ def _load_pr(path: Path) -> dict:
             return _parse(first)
         except json.JSONDecodeError:
             pass
-    text = path.read_text()
+    text = path.read_text(encoding="utf-8-sig")
     # #467: pretty-printed JSON is a valid PR file; try the whole document
     # before falling back to the first non-empty line of a JSONL export.
     try:
