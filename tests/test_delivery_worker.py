@@ -551,6 +551,73 @@ def test_definite_429_rejection_rearms_post_after_retry_after(tmp_path, monkeypa
     assert review_calls == [1]
 
 
+def test_definite_5xx_review_post_failure_rearms_instead_of_uncertain_411(
+    tmp_path, monkeypatch
+):
+    """Regression #411: a definite HTTP 5xx says GitHub rejected the POST
+    without committing a review; rearm with backoff like 429 instead of
+    leaving posting/post_uncertain (which blocks the reclaim)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    rejected_at = []
+
+    class EdgeErrorGitHub(FakeGitHub):
+        def create_review(
+            self,
+            repo,
+            number,
+            installation_id,
+            *,
+            commit_id,
+            body,
+            comments,
+            event="COMMENT",
+        ) -> int:
+            self.create_count += 1
+            if self.create_count == 1:
+                rejected_at.append(time.time())
+                raise HTTPError(
+                    "https://api.github.com/reviews",
+                    502,
+                    "bad gateway",
+                    Message(),
+                    None,
+                )
+            self.reviews.append({"id": 44, "body": body, "commit_id": commit_id})
+            return 44
+
+    github = EdgeErrorGitHub()
+    review_calls = []
+
+    def fake_review(*args, **kwargs):
+        review_calls.append(1)
+        return _fake_review(store)(*args, **kwargs)
+
+    monkeypatch.setattr("delivery.worker.review_pr", fake_review)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+        lease_seconds=10,
+    )
+
+    first = worker.run_once(worker_id="first")
+
+    assert first == {"job_id": job.job_id, "status": "retry_later"}
+    assert store.get_review_result(job.job_id)["state"] == "ready"
+    assert store.claim_next(worker_id="early", now=rejected_at[0] + 1.0) is None
+
+    second = worker.run_once(worker_id="second", now=rejected_at[0] + 61.0)
+
+    assert second == {"job_id": job.job_id, "status": "posted", "review_id": 44}
+    assert store.get_review_result(job.job_id)["state"] == "posted"
+    assert github.create_count == 2
+    assert review_calls == [1]
+
+
 def test_definite_403_rate_limit_with_retry_after_rearms_post_246(
     tmp_path, monkeypatch
 ):
@@ -6703,6 +6770,50 @@ def test_worker_runs_review_with_queued_prompt_version(tmp_path, monkeypatch):
     assert seen["prompt_version"] == "v15"
 
 
+def test_worker_marks_budget_truncated_context_file_443(tmp_path, monkeypatch):
+    """Regression #443: a context file cut mid-text by the char budget is
+    flagged context_truncated so verify-exec excludes it; a full-context
+    sibling is not flagged."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    monkeypatch.setattr("delivery.worker._CONTEXT_MAX_TOTAL_CHARS", 15)
+    monkeypatch.setattr("delivery.worker._CONTEXT_MAX_FILES", 2)
+
+    class ContextGitHub(FakeGitHub):
+        def get_file_contents(self, repo, path, ref, installation_id):
+            if path == "src/a.py":
+                return "A" * 10
+            return "B" * 10
+
+    github = ContextGitHub()
+    captured = {}
+
+    def context_review(pr, settings, *, budget):
+        captured["files"] = pr["files"]
+        return _fake_review(store)(pr, settings, budget=budget)
+
+    monkeypatch.setattr("delivery.worker.review_pr", context_review)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(repo_context=True),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    files = [
+        {"filename": "src/a.py", "patch": "@@ -1 +1 @@\n" + "a" * 40},
+        {"filename": "src/b.py", "patch": "@@ -1 +1 @@\n" + "b" * 20},
+    ]
+    claim = store.claim_next(worker_id="w")
+    assert claim is not None
+    worker._add_repo_context(claim, files)
+    by_name = {f["filename"]: f for f in files}
+    assert by_name["src/a.py"]["context"] == "A" * 10
+    assert not by_name["src/a.py"].get("context_truncated")
+    assert by_name["src/b.py"]["context"] == "B" * 5
+    assert by_name["src/b.py"]["context_truncated"] is True
+
+
 def test_worker_configured_prompt_version_applies_to_default_stamped_job_2277(
     tmp_path, monkeypatch
 ):
@@ -7168,11 +7279,11 @@ def test_run_once_records_worker_heartbeat(tmp_path):
 
 
 def test_renewal_loop_keeps_heartbeat_fresh_during_long_job(tmp_path):
-    """Regression #568 review: a busy tick (fetch + LLM review + posting)
-    routinely exceeds the 60s staleness threshold, so the heartbeat
-    written at tick entry ages out mid-work and /api/status would flap
-    worker_alive=false on a healthy worker. The lease-renewal thread
-    must refresh the heartbeat while a job runs."""
+    """Regression #568 review (+ #673): a busy tick (fetch + LLM review +
+    posting) routinely exceeds the 60s staleness threshold, so a
+    heartbeat written only at tick entry ages out mid-work on a healthy
+    worker. The lease-renewal thread refreshes it when the pipeline
+    records observable progress."""
     import threading
 
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
@@ -7185,6 +7296,7 @@ def test_renewal_loop_keeps_heartbeat_fresh_during_long_job(tmp_path):
         max_completion_tokens=100,
         lease_seconds=0.3,
     )
+    worker._mark_progress()
     # A claimed job so renew_lease succeeds instead of exiting the loop.
     job = _job(store)
     claim = store.claim_next(worker_id="review-worker", lease_seconds=0.3)
@@ -7195,8 +7307,8 @@ def test_renewal_loop_keeps_heartbeat_fresh_during_long_job(tmp_path):
     )
     thread.start()
     try:
-        # The seeded heartbeat is an hour old; within a couple of
-        # renewal ticks it must read fresh again.
+        # The seeded heartbeat is an hour old; with progress recorded,
+        # within a couple of renewal ticks it must read fresh again.
         deadline = time.time() + 5.0
         while time.time() < deadline:
             if store.worker_liveness()["worker_alive"]:
@@ -7206,6 +7318,70 @@ def test_renewal_loop_keeps_heartbeat_fresh_during_long_job(tmp_path):
     finally:
         stop.set()
         thread.join(timeout=5)
+
+
+def test_renewal_loop_does_not_tick_heartbeat_without_progress_673(tmp_path):
+    """Regression #673: the renewal thread's heartbeat refresh used to
+    run unconditionally, so a main/review thread wedged in a slow-drip
+    call kept worker_alive=True for up to the full renewal deadline.
+    Without observable pipeline progress it must not refresh."""
+    import threading
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    store.record_worker_heartbeat("review-worker", now=time.time() - 3600.0)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        lease_seconds=0.3,
+    )
+    job = _job(store)
+    claim = store.claim_next(worker_id="review-worker", lease_seconds=0.3)
+    assert claim is not None and claim.job_id == job.job_id
+    stop = threading.Event()
+    thread = threading.Thread(
+        target=worker._renew_lease_loop, args=(claim, stop), daemon=True
+    )
+    thread.start()
+    try:
+        # Several renewal/heartbeat slices pass with no progress mark;
+        # the seeded stale heartbeat must stay stale.
+        time.sleep(1.2)
+        live = store.worker_liveness()
+        assert live["worker_alive"] is False
+        assert live["worker_last_seen_age_s"] > 3000
+        # Once the pipeline records progress, the next slice revives it.
+        worker._mark_progress()
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            if store.worker_liveness()["worker_alive"]:
+                break
+            time.sleep(0.05)
+        assert store.worker_liveness()["worker_alive"] is True
+    finally:
+        stop.set()
+        thread.join(timeout=5)
+
+
+def test_worker_marks_progress_as_pipeline_advances_673(tmp_path, monkeypatch):
+    """Regression #673: run_once and the review pipeline record progress
+    so the renewal thread can distinguish real work from a wedged call."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    worker = DeliveryWorker(
+        store,
+        FakeGitHub(),
+        _settings(),
+        budget_usd="1.00",
+        max_completion_tokens=100,
+        dry_run=True,
+    )
+    before = worker._progress_count
+    worker._mark_progress()
+    assert worker._progress_count > before
+    worker.run_once(now=5000.0)  # empty queue still marks tick progress
+    assert worker._progress_count > before
 
 
 def test_poll_sleep_keeps_heartbeat_fresh_at_long_poll_interval(tmp_path, monkeypatch):
@@ -7711,6 +7887,36 @@ def test_followup_compare_failure_falls_back_to_full_summary(tmp_path, monkeypat
     assert "update_files" not in stored["result"]
 
 
+def test_followup_compare_behind_degrades_to_full_summary_745(tmp_path, monkeypatch):
+    """Regression #745: a non-forward (behind) compare is refused by the
+    adapter; the worker must degrade to full-PR scope and never feed the
+    reverse diff or list removed files as changes since last review."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    _seed_prior_posted(store)
+    github = _UpdateFakeGitHub(
+        update_files=[
+            {"filename": "src/risky_new_code.py", "patch": "@@ -1 +0,0 @@\n-x"}
+        ],
+        compare_error=ValueError("GitHub compare is not forward (status='behind')"),
+    )
+    seen = []
+    monkeypatch.setattr("delivery.worker.review_pr", _capturing_review(store, seen))
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "dry_run"
+    assert seen and "update_diff" not in seen[0]
+    stored = store.get_review_result(job.job_id)
+    assert "previous_head_sha" not in stored["result"]
+    assert "update_files" not in stored["result"]
+
+
 def test_first_round_review_has_no_update_scope(tmp_path, monkeypatch):
     """Regression #634: no prior posted review means no compare
     call, no update_diff, and no stored update metadata."""
@@ -8110,6 +8316,63 @@ def test_label_skipped_pr_pays_only_for_the_config_fetch(tmp_path, monkeypatch):
             "CONTRACT.md": "Contract text.\n",
         },
         labels=["skip-review"],
+    )
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "skipped"
+    assert fetched == [".pascal/review.toml"]
+    assert listed == []
+
+
+def test_all_paths_skipped_pr_pays_only_for_the_config_and_file_listing_1543(
+    tmp_path, monkeypatch
+):
+    """Regression #1543: rules/contracts were fetched before
+    list_pull_files and the skip_paths filter, so a PR whose every path
+    is skipped paid the full rules + auto-file + contract fetch. They
+    must be fetched only after the path-skip gate."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+
+    def fail_review(pr, settings, *, budget):
+        raise AssertionError("fully-skipped PR must not be reviewed")
+
+    monkeypatch.setattr("delivery.worker.review_pr", fail_review)
+    fetched = []
+    listed = []
+
+    class RecordingGitHub(RepoRulesGitHub):
+        def get_file_contents(self, repo, path, ref, installation_id):
+            fetched.append(path)
+            return super().get_file_contents(repo, path, ref, installation_id)
+
+        def list_directory(self, repo, path, ref, installation_id):
+            listed.append(path)
+            return super().list_directory(repo, path, ref, installation_id)
+
+    github = RecordingGitHub(
+        files={
+            ".pascal/review.toml": (
+                'skip_paths = ["docs/**"]\ncontext_files = ["CONTRACT.md"]\n'
+            ),
+            ".pascal/rules/db.md": "Never raw SQL.\n",
+            "AGENTS.md": "Always add tests.\n",
+            "CONTRACT.md": "Contract text.\n",
+            "docs/readme.md": "doc change\n",
+        },
+        pull_files=[
+            {
+                "filename": "docs/readme.md",
+                "patch": "@@ -1 +1 @@\n+doc",
+                "status": "modified",
+            }
+        ],
     )
     worker = DeliveryWorker(
         store,
@@ -9708,8 +9971,10 @@ class ReconcilingGitHub(FakeGitHub):
         self._pulls = pulls
         self.list_calls = []
 
-    def list_open_pull_requests(self, repo, installation_id):
+    def list_open_pull_requests(self, repo, installation_id, *, on_page=None):
         self.list_calls.append((repo, installation_id))
+        if on_page is not None:
+            on_page()
         if isinstance(self._pulls, Exception):
             raise self._pulls
         return list(self._pulls)
@@ -10090,8 +10355,10 @@ class _ListFakeGitHub(ReconcilingGitHub):
         super().__init__([])
         self._pulls_by_repo = pulls_by_repo
 
-    def list_open_pull_requests(self, repo, installation_id):
+    def list_open_pull_requests(self, repo, installation_id, *, on_page=None):
         self.list_calls.append((repo, installation_id))
+        if on_page is not None:
+            on_page()
         pulls = self._pulls_by_repo.get(repo, [])
         if isinstance(pulls, Exception):
             raise pulls
@@ -10119,8 +10386,10 @@ def test_reconcile_dead_installation_pair_backs_off(tmp_path):
     github = _ListFakeGitHub({})  # pulls empty; we key errors separately below
     calls = []
 
-    def list_open(repo, installation_id):
+    def list_open(repo, installation_id, *, on_page=None):
         calls.append((repo, installation_id))
+        if on_page is not None:
+            on_page()
         if installation_id == 3:
             raise RuntimeError("installation token 404")
         return []
@@ -11468,7 +11737,7 @@ class _DiscoveringGitHub(ReconcilingGitHub):
             raise self._discovered
         return list(self._discovered)
 
-    def list_open_pull_requests(self, repo, installation_id):
+    def list_open_pull_requests(self, repo, installation_id, *, on_page=None):
         self.list_calls.append((repo, installation_id))
         return list(self._pulls_by_repo.get(repo, []))
 
@@ -13253,3 +13522,162 @@ def test_explain_reply_sanitises_actor_login_1443(tmp_path, monkeypatch):
         assert "\n@" not in body
         assert body.startswith("Finding #") or body.startswith("@good-user Finding #")
     assert sum(body.startswith("@good-user Finding #") for body in bodies) == 1
+
+
+class _SlowListGitHub(ReconcilingGitHub):
+    """Fake listing that burns wall time per repo, like a sick API."""
+
+    def __init__(self, *, delay=0.2, pulls_by_repo=None):
+        super().__init__([])
+        self._delay = delay
+        self._pulls_by_repo = pulls_by_repo or {}
+
+    def list_open_pull_requests(self, repo, installation_id, *, on_page=None):
+        self.list_calls.append((repo, installation_id))
+        if on_page is not None:
+            on_page()
+        time.sleep(self._delay)
+        return list(self._pulls_by_repo.get(repo, []))
+
+
+def _seed_known_repos(store, count):
+    for i in range(count):
+        store.enqueue_review(
+            delivery_id=f"seed-1782-{i}",
+            payload_sha256=f"{i:064x}",
+            repo=f"owner/r{i}",
+            number=17,
+            head_sha=f"{i + 1:040x}",
+            installation_id=3,
+            prompt_version=PROMPT_VERSION,
+        )
+
+
+def test_reconcile_pass_deadline_bounds_sick_api_1782(tmp_path, monkeypatch):
+    """Regression #1782: a slow API made one reconcile pass block the
+    whole tick for repos x pages x timeout. The pass must stop near its
+    wall-clock deadline, keep what it enqueued, and mark the pass failed
+    so the bounded retry cadence applies."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    _seed_known_repos(store, 19)
+    # First listed repo is a real missed head: it must be kept even
+    # though the pass stops at its deadline before the rest.
+    store.known_repos = lambda: (
+        [("owner/repo", 3)] + [(f"owner/r{i}", 3) for i in range(19)]
+    )
+    github = _SlowListGitHub(
+        delay=0.2,
+        pulls_by_repo={"owner/repo": [_open_pull(99, "c" * 40)]},
+    )
+    monkeypatch.setattr(worker_module, "_RECONCILE_PASS_DEADLINE_S", 0.35)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    t0 = time.time()
+    started = time.monotonic()
+    worker._maybe_reconcile(t0)
+    elapsed = time.monotonic() - started
+    # 20 repos x 0.2s would be ~4s; the deadline stops after a few.
+    assert elapsed < 1.5, f"pass ran {elapsed:.2f}s past its deadline"
+    assert 1 <= len(github.list_calls) < 10
+    # The reconciled head listed before the deadline is kept (assert the
+    # #1782 head itself, not a pre-seeded row: Pascal review).
+    with sqlite3.connect(store.path) as conn:
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM review_jobs "
+                "WHERE repo = 'owner/repo' AND number = 99 AND state = 'queued'"
+            ).fetchone()[0]
+            == 1
+        )
+    # Failure cadence: retry after the bounded failure delay, not the
+    # full interval and not immediately.
+    assert worker._last_reconcile_at is not None
+    assert worker._last_reconcile_at < t0
+
+
+def test_reconcile_pass_deadline_refreshes_heartbeat_1782(tmp_path, monkeypatch):
+    """Regression #1782: the worker heartbeat was written only at tick
+    start, so a sweep stuck in slow list calls looked dead."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _seed_known_repos(store, 10)
+    github = _SlowListGitHub(delay=0.12)
+    monkeypatch.setattr(worker_module, "_RECONCILE_PASS_DEADLINE_S", 0.35)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    beats = []
+    monkeypatch.setattr(
+        worker,
+        "_record_heartbeat",
+        lambda worker_id, now: beats.append((worker_id, now)),
+    )
+    t0 = time.time()
+    worker._maybe_reconcile(t0, worker_id="w-1782")
+    assert len(beats) >= 2
+    assert all(worker_id == "w-1782" for worker_id, _ in beats)
+    assert beats[-1][1] > t0
+
+
+class _PagedSlowListGitHub(ReconcilingGitHub):
+    """One repo whose listing paginates through several slow pages."""
+
+    def __init__(self, *, pages=10, delay=0.1):
+        super().__init__([])
+        self._pages = pages
+        self._delay = delay
+
+    def list_open_pull_requests(self, repo, installation_id, *, on_page=None):
+        self.list_calls.append((repo, installation_id))
+        pulls = []
+        for page in range(self._pages):
+            if on_page is not None:
+                on_page()
+            time.sleep(self._delay)
+            if page == 0:
+                pulls.append(_open_pull(99, "c" * 40))
+        return pulls
+
+
+def test_reconcile_pass_deadline_checked_within_paginated_listing_1782(
+    tmp_path, monkeypatch
+):
+    """Regression #1782 (Pascal review): the pass deadline and heartbeat
+    must be observed inside one repo's paginated listing, not only
+    between repos."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)  # only owner/repo is known, so the pass has one repo
+    github = _PagedSlowListGitHub(pages=10, delay=0.1)
+    monkeypatch.setattr(worker_module, "_RECONCILE_PASS_DEADLINE_S", 0.25)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    beats = []
+    monkeypatch.setattr(
+        worker,
+        "_record_heartbeat",
+        lambda worker_id, now: beats.append((worker_id, now)),
+    )
+    t0 = time.time()
+    started = time.monotonic()
+    worker._maybe_reconcile(t0, worker_id="w-paged")
+    elapsed = time.monotonic() - started
+    # 10 pages x 0.1s would be ~1s; the deadline must stop mid-listing.
+    assert elapsed < 0.8, f"paginated listing ran {elapsed:.2f}s past deadline"
+    assert len(github.list_calls) == 1
+    # Heartbeat refreshed during the single repo's pages, not just once.
+    assert len(beats) >= 3
+    assert all(worker_id == "w-paged" for worker_id, _ in beats)
