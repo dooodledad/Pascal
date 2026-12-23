@@ -236,6 +236,51 @@ def _child_with(parent: int, needle: str) -> int | None:
     return None
 
 
+def test_entrypoint_reads_webhook_host_from_dotenv_526(_boot_env, tmp_path):
+    """Regression #526: a GITHUB_WEBHOOK_HOST set only in .env must not be
+    overridden by the entrypoint's container default (0.0.0.0). The
+    effective host is exported to the server child and drives the
+    readiness probe's address derivation (::1 probes [::1])."""
+    env, port = _boot_env
+    env.pop("GITHUB_WEBHOOK_HOST", None)
+    env["GITHUB_WEBHOOK_PORT"] = str(port)
+    env["HEALTH_WAIT_TRIES"] = "1"
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    probe_log = tmp_path / "probes.log"
+    fake_curl = bindir / "curl"
+    fake_curl.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{probe_log}"\nexit 0\n')
+    fake_curl.chmod(0o755)
+    env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
+    (tmp_path / ".env").write_text("GITHUB_WEBHOOK_HOST=::1\n")
+    # #319: the script runs from its own repo root, so install a copy under
+    # tmp_path to make that directory (and its .env) the root.
+    copy = tmp_path / "delivery" / "entrypoint.sh"
+    copy.parent.mkdir()
+    copy.write_text(ENTRYPOINT.read_text())
+    proc = subprocess.Popen(
+        ["sh", str(copy)],
+        cwd=tmp_path,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert _wait_until(
+            lambda: (
+                probe_log.exists() and f"[::1]:{port}/healthz" in probe_log.read_text()
+            )
+        ), (
+            "entrypoint probed the container default 127.0.0.1 instead of the "
+            f".env host: {probe_log.read_text() if probe_log.exists() else ''}"
+        )
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
 def test_entrypoint_exits_when_server_dies_mid_run(_boot_env):
     """Regression #568/#200: if the server dies after startup, the
     entrypoint must notice, reap the worker, and exit — not sit
