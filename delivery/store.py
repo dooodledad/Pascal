@@ -675,6 +675,12 @@ CREATE INDEX IF NOT EXISTS idx_review_jobs_claim
 -- job_id LIMIT 1 into one ordered seek. IF NOT EXISTS migrates old DBs.
 CREATE INDEX IF NOT EXISTS idx_review_jobs_queued_order
     ON review_jobs(state, created_at, job_id);
+-- recent_jobs() orders the never-pruned review_jobs by (created_at DESC,
+-- job_id DESC) with a LIMIT (#518); without this index SQLite full-scans
+-- the table and builds a temp B-tree on every dashboard status/history
+-- load.
+CREATE INDEX IF NOT EXISTS idx_review_jobs_recent
+    ON review_jobs(created_at DESC, job_id DESC);
 -- known_repos() aggregates MAX(updated_at) per (repo, installation_id)
 -- every sweep (#1793): a covering index lets that GROUP BY stream
 -- without scanning the whole ledger or building a temp B-tree.
@@ -785,6 +791,10 @@ CREATE TABLE IF NOT EXISTS comment_feedback (
     finding_title  TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (repo, number, comment_id, sentiment)
 );
+-- feedback_memory()'s finding_key index is created by init's migration
+-- (#522) AFTER any legacy-missing finding_key column is added — creating
+-- it here would fail on a legacy comment_feedback table without that
+-- column (#1636 class).
 CREATE TABLE IF NOT EXISTS worker_heartbeats (
     worker_id TEXT PRIMARY KEY,
     last_seen REAL NOT NULL
@@ -1344,8 +1354,205 @@ class DeliveryStore:
                 raise FileNotFoundError(f"read-only store does not exist: {self.path}")
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        # Migration: legacy narrower CHECK constraints (#1637).
+        # CREATE TABLE IF NOT EXISTS no-ops on legacy DBs, so an old
+        # review_results CHECK lacking 'posting'/'blocked' wedged
+        # begin_review_post (and claim_next's dead-letter UPDATE) with
+        # raw IntegrityError, and an old spend_attempts CHECK lacking
+        # 'breach' turned an overrun settle into raw IntegrityError and
+        # left the attempt reserved forever. Rebuild each table when its
+        # stored DDL lacks the widened token, intersecting columns so an
+        # extra old column never wedges the copy (#973 pattern).
+        # #2201: this must run BEFORE the startup repairs below
+        # (_rescue_indexed_columns writes 'breach', marker dedupe writes
+        # 'blocked'); otherwise a legacy narrow CHECK raises raw
+        # IntegrityError in the first transaction and every boot fails.
         with closing(self._connect()) as conn:
             _set_wal_mode(conn)
+            conn.execute("PRAGMA foreign_keys=OFF")
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                fk_before = {
+                    tuple(row) for row in conn.execute("PRAGMA foreign_key_check")
+                }
+                rr_row = conn.execute(
+                    "SELECT sql FROM sqlite_master "
+                    "WHERE type = 'table' AND name = 'review_results'"
+                ).fetchone()
+                rr_sql = rr_row[0] if rr_row and rr_row[0] else ""
+                if rr_sql and ("posting" not in rr_sql or "blocked" not in rr_sql):
+                    new_columns = [
+                        "job_id",
+                        "marker",
+                        "result_json",
+                        "state",
+                        "review_id",
+                        "reason",
+                        "created_at",
+                        "updated_at",
+                    ]
+                    indexes = []
+                    for _row in conn.execute(
+                        "SELECT name, sql FROM sqlite_master "
+                        "WHERE type = 'index' AND tbl_name = 'review_results' "
+                        "AND sql IS NOT NULL"
+                    ):
+                        _cols = [
+                            r[2]
+                            for r in conn.execute(f"PRAGMA index_info({_row[0]!r})")
+                        ]
+                        if any(c not in new_columns for c in _cols):
+                            continue
+                        indexes.append(_row[1])
+                    columns = [
+                        row[1]
+                        for row in conn.execute("PRAGMA table_info(review_results)")
+                        if row[1] in new_columns
+                    ]
+                    column_list = ", ".join(columns)
+                    conn.execute("DROP TABLE IF EXISTS review_results_new")
+                    conn.execute(
+                        "CREATE TABLE review_results_new ("
+                        "job_id TEXT PRIMARY KEY REFERENCES review_jobs(job_id), "
+                        # #2201: no UNIQUE here — a legacy table may hold
+                        # duplicate markers, and the marker dedupe runs in
+                        # the following transaction (now that the widened
+                        # CHECK accepts 'blocked') before uq_review_results_marker
+                        # is restored there.
+                        "marker TEXT NOT NULL, "
+                        "result_json TEXT NOT NULL, "
+                        "state TEXT NOT NULL CHECK (state IN "
+                        "('dry_run', 'ready', 'posting', 'posted', 'blocked')), "
+                        "review_id INTEGER, reason TEXT, "
+                        "created_at REAL NOT NULL, updated_at REAL NOT NULL"
+                        ")"
+                    )
+                    conn.execute(
+                        f"INSERT INTO review_results_new ({column_list}) "
+                        f"SELECT {column_list} FROM review_results"
+                    )
+                    conn.execute("DROP TABLE review_results")
+                    conn.execute(
+                        "ALTER TABLE review_results_new RENAME TO review_results"
+                    )
+                    for index_sql in indexes:
+                        if "uq_review_results_marker" in index_sql:
+                            continue
+                        try:
+                            conn.execute(index_sql)
+                        except sqlite3.OperationalError as exc:
+                            logger.warning(
+                                "skipping legacy review_results index during "
+                                "rebuild: %s",
+                                exc,
+                            )
+                    # Restore the marker uniqueness invariant right here
+                    # (unconditionally, after deduping any legacy
+                    # duplicates) rather than relying on the later repair
+                    # transaction.
+                    _dedupe_review_result_markers(conn)
+                    conn.execute(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS uq_review_results_marker "
+                        "ON review_results(marker)"
+                    )
+                sa_row = conn.execute(
+                    "SELECT sql FROM sqlite_master "
+                    "WHERE type = 'table' AND name = 'spend_attempts'"
+                ).fetchone()
+                sa_sql = sa_row[0] if sa_row and sa_row[0] else ""
+                if sa_sql and "breach" not in sa_sql:
+                    new_columns = [
+                        "job_id",
+                        "attempt_id",
+                        "reserved_usd",
+                        "actual_usd",
+                        "state",
+                        "details_json",
+                        "created_at",
+                        "settled_at",
+                    ]
+                    indexes = []
+                    for _row in conn.execute(
+                        "SELECT name, sql FROM sqlite_master "
+                        "WHERE type = 'index' AND tbl_name = 'spend_attempts' "
+                        "AND sql IS NOT NULL"
+                    ):
+                        _cols = [
+                            r[2]
+                            for r in conn.execute(f"PRAGMA index_info({_row[0]!r})")
+                        ]
+                        if any(c not in new_columns for c in _cols):
+                            continue
+                        indexes.append(_row[1])
+                    columns = [
+                        row[1]
+                        for row in conn.execute("PRAGMA table_info(spend_attempts)")
+                        if row[1] in new_columns
+                    ]
+                    column_list = ", ".join(columns)
+                    select_list = column_list
+                    if "state" not in columns:
+                        # #2201: pre-state legacy tables (repaired by
+                        # _rescue_indexed_columns later) lack the NOT NULL
+                        # state column the widened table declares; seed
+                        # 'reserved' and let the #1976 rescue backfill it
+                        # from actual_usd in the next transaction.
+                        column_list = f"{column_list}, state"
+                        select_list = f"{select_list}, 'reserved'"
+                    conn.execute("DROP TABLE IF EXISTS spend_attempts_new")
+                    conn.execute(
+                        "CREATE TABLE spend_attempts_new ("
+                        "job_id TEXT NOT NULL REFERENCES review_jobs(job_id), "
+                        "attempt_id TEXT NOT NULL, "
+                        "reserved_usd TEXT NOT NULL, "
+                        "actual_usd TEXT, "
+                        "state TEXT NOT NULL CHECK (state IN "
+                        "('reserved', 'settled', 'not_sent', 'breach')), "
+                        "details_json TEXT NOT NULL, "
+                        "created_at REAL NOT NULL, settled_at REAL, "
+                        "PRIMARY KEY (job_id, attempt_id)"
+                        ")"
+                    )
+                    conn.execute(
+                        f"INSERT INTO spend_attempts_new ({column_list}) "
+                        f"SELECT {select_list} FROM spend_attempts"
+                    )
+                    conn.execute("DROP TABLE spend_attempts")
+                    conn.execute(
+                        "ALTER TABLE spend_attempts_new RENAME TO spend_attempts"
+                    )
+                    for index_sql in indexes:
+                        try:
+                            conn.execute(index_sql)
+                        except sqlite3.OperationalError as exc:
+                            logger.warning(
+                                "skipping legacy spend_attempts index during "
+                                "rebuild: %s",
+                                exc,
+                            )
+                fk_after = {
+                    tuple(row) for row in conn.execute("PRAGMA foreign_key_check")
+                }
+                introduced = fk_after - fk_before
+                if introduced:
+                    raise RuntimeError(
+                        "foreign key check failed after check-constraint migration"
+                    )
+                if fk_before:
+                    logger.warning(
+                        "%d pre-existing foreign key violation(s) "
+                        "tolerated during check-constraint migration "
+                        "(not introduced by the rebuild)",
+                        len(fk_before),
+                    )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.execute("PRAGMA foreign_keys=ON")
+
+        with closing(self._connect()) as conn:
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 _rescue_indexed_columns(conn)
@@ -1469,6 +1676,16 @@ class DeliveryStore:
                         conn.execute(
                             f"ALTER TABLE comment_feedback ADD COLUMN {column} {ddl}"
                         )
+                # #522: feedback_memory filters repo + finding_key and
+                # groups by finding_key on every job attempt; without
+                # this index SQLite scans every repo row and builds a
+                # temp B-tree for the GROUP BY (the table is never
+                # pruned). Created here so legacy tables have the
+                # finding_key column first.
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_comment_feedback_repo_finding "
+                    "ON comment_feedback(repo, finding_key)"
+                )
                 # #1640: a legacy comment_feedback table created without
                 # the composite PRIMARY KEY opened fine, but every
                 # record_feedback raised ON CONFLICT arbiter error
@@ -2246,176 +2463,6 @@ class DeliveryStore:
                     # caller transaction exists to lose); roll back only to
                     # release that lock.
                     conn.rollback()
-            except Exception:
-                conn.rollback()
-                raise
-            finally:
-                conn.execute("PRAGMA foreign_keys=ON")
-
-        # Migration: legacy narrower CHECK constraints (#1637).
-        # CREATE TABLE IF NOT EXISTS no-ops on legacy DBs, so an old
-        # review_results CHECK lacking 'posting'/'blocked' wedged
-        # begin_review_post (and claim_next's dead-letter UPDATE) with
-        # raw IntegrityError, and an old spend_attempts CHECK lacking
-        # 'breach' turned an overrun settle into raw IntegrityError and
-        # left the attempt reserved forever. Rebuild each table when its
-        # stored DDL lacks the widened token, intersecting columns so an
-        # extra old column never wedges the copy (#973 pattern).
-        with closing(self._connect()) as conn:
-            conn.execute("PRAGMA foreign_keys=OFF")
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                fk_before = {
-                    tuple(row) for row in conn.execute("PRAGMA foreign_key_check")
-                }
-                rr_row = conn.execute(
-                    "SELECT sql FROM sqlite_master "
-                    "WHERE type = 'table' AND name = 'review_results'"
-                ).fetchone()
-                rr_sql = rr_row[0] if rr_row and rr_row[0] else ""
-                if rr_sql and ("posting" not in rr_sql or "blocked" not in rr_sql):
-                    new_columns = [
-                        "job_id",
-                        "marker",
-                        "result_json",
-                        "state",
-                        "review_id",
-                        "reason",
-                        "created_at",
-                        "updated_at",
-                    ]
-                    indexes = []
-                    for _row in conn.execute(
-                        "SELECT name, sql FROM sqlite_master "
-                        "WHERE type = 'index' AND tbl_name = 'review_results' "
-                        "AND sql IS NOT NULL"
-                    ):
-                        _cols = [
-                            r[2]
-                            for r in conn.execute(f"PRAGMA index_info({_row[0]!r})")
-                        ]
-                        if any(c not in new_columns for c in _cols):
-                            continue
-                        indexes.append(_row[1])
-                    columns = [
-                        row[1]
-                        for row in conn.execute("PRAGMA table_info(review_results)")
-                        if row[1] in new_columns
-                    ]
-                    column_list = ", ".join(columns)
-                    conn.execute("DROP TABLE IF EXISTS review_results_new")
-                    conn.execute(
-                        "CREATE TABLE review_results_new ("
-                        "job_id TEXT PRIMARY KEY REFERENCES review_jobs(job_id), "
-                        "marker TEXT NOT NULL UNIQUE, "
-                        "result_json TEXT NOT NULL, "
-                        "state TEXT NOT NULL CHECK (state IN "
-                        "('dry_run', 'ready', 'posting', 'posted', 'blocked')), "
-                        "review_id INTEGER, reason TEXT, "
-                        "created_at REAL NOT NULL, updated_at REAL NOT NULL"
-                        ")"
-                    )
-                    conn.execute(
-                        f"INSERT INTO review_results_new ({column_list}) "
-                        f"SELECT {column_list} FROM review_results"
-                    )
-                    conn.execute("DROP TABLE review_results")
-                    conn.execute(
-                        "ALTER TABLE review_results_new RENAME TO review_results"
-                    )
-                    for index_sql in indexes:
-                        if "uq_review_results_marker" in index_sql:
-                            continue
-                        try:
-                            conn.execute(index_sql)
-                        except sqlite3.OperationalError as exc:
-                            logger.warning(
-                                "skipping legacy review_results index during "
-                                "rebuild: %s",
-                                exc,
-                            )
-                sa_row = conn.execute(
-                    "SELECT sql FROM sqlite_master "
-                    "WHERE type = 'table' AND name = 'spend_attempts'"
-                ).fetchone()
-                sa_sql = sa_row[0] if sa_row and sa_row[0] else ""
-                if sa_sql and "breach" not in sa_sql:
-                    new_columns = [
-                        "job_id",
-                        "attempt_id",
-                        "reserved_usd",
-                        "actual_usd",
-                        "state",
-                        "details_json",
-                        "created_at",
-                        "settled_at",
-                    ]
-                    indexes = []
-                    for _row in conn.execute(
-                        "SELECT name, sql FROM sqlite_master "
-                        "WHERE type = 'index' AND tbl_name = 'spend_attempts' "
-                        "AND sql IS NOT NULL"
-                    ):
-                        _cols = [
-                            r[2]
-                            for r in conn.execute(f"PRAGMA index_info({_row[0]!r})")
-                        ]
-                        if any(c not in new_columns for c in _cols):
-                            continue
-                        indexes.append(_row[1])
-                    columns = [
-                        row[1]
-                        for row in conn.execute("PRAGMA table_info(spend_attempts)")
-                        if row[1] in new_columns
-                    ]
-                    column_list = ", ".join(columns)
-                    conn.execute("DROP TABLE IF EXISTS spend_attempts_new")
-                    conn.execute(
-                        "CREATE TABLE spend_attempts_new ("
-                        "job_id TEXT NOT NULL REFERENCES review_jobs(job_id), "
-                        "attempt_id TEXT NOT NULL, "
-                        "reserved_usd TEXT NOT NULL, "
-                        "actual_usd TEXT, "
-                        "state TEXT NOT NULL CHECK (state IN "
-                        "('reserved', 'settled', 'not_sent', 'breach')), "
-                        "details_json TEXT NOT NULL, "
-                        "created_at REAL NOT NULL, settled_at REAL, "
-                        "PRIMARY KEY (job_id, attempt_id)"
-                        ")"
-                    )
-                    conn.execute(
-                        f"INSERT INTO spend_attempts_new ({column_list}) "
-                        f"SELECT {column_list} FROM spend_attempts"
-                    )
-                    conn.execute("DROP TABLE spend_attempts")
-                    conn.execute(
-                        "ALTER TABLE spend_attempts_new RENAME TO spend_attempts"
-                    )
-                    for index_sql in indexes:
-                        try:
-                            conn.execute(index_sql)
-                        except sqlite3.OperationalError as exc:
-                            logger.warning(
-                                "skipping legacy spend_attempts index during "
-                                "rebuild: %s",
-                                exc,
-                            )
-                fk_after = {
-                    tuple(row) for row in conn.execute("PRAGMA foreign_key_check")
-                }
-                introduced = fk_after - fk_before
-                if introduced:
-                    raise RuntimeError(
-                        "foreign key check failed after check-constraint migration"
-                    )
-                if fk_before:
-                    logger.warning(
-                        "%d pre-existing foreign key violation(s) "
-                        "tolerated during check-constraint migration "
-                        "(not introduced by the rebuild)",
-                        len(fk_before),
-                    )
-                conn.commit()
             except Exception:
                 conn.rollback()
                 raise
@@ -4293,12 +4340,20 @@ class DeliveryStore:
                     "response identity must precede settlement"
                 )
             prior_details = _loads_spend_details(row[1])
-            combined_details = prior_details | _normalize_detail_keys(details)
-            if "generation_id" in prior_details:
-                if prior_details == combined_details:
-                    conn.commit()
-                    return False
-                raise SpendSettlementConflict("attempt response identity changed")
+            normalized_details = _normalize_detail_keys(details)
+            combined_details = prior_details | normalized_details
+            # #259: a recorded detail key is immutable — a second record
+            # call may add new keys but must never rewrite an existing one
+            # (in particular the reserved request_fingerprint, which would
+            # otherwise let the answer be reused under a fingerprint that
+            # was never reserved). Exact replays are idempotent regardless
+            # of whether generation_id is present yet.
+            for key, value in normalized_details.items():
+                if key in prior_details and prior_details[key] != value:
+                    raise SpendSettlementConflict("attempt response identity changed")
+            if prior_details == combined_details:
+                conn.commit()
+                return False
             details_json = _dumps_json(combined_details)
             conn.execute(
                 "UPDATE spend_attempts SET details_json = ? "
@@ -4444,16 +4499,21 @@ class DeliveryStore:
             raise ValueError("review budget has not been configured")
         conn = self._connect()
         try:
-            budget = conn.execute(
-                "SELECT limit_usd FROM review_budgets WHERE job_id = ?", (job_id,)
-            ).fetchone()
-            if budget is None:
-                raise ValueError("review budget has not been configured")
-            rows = conn.execute(
-                "SELECT state, reserved_usd, actual_usd FROM spend_attempts "
-                "WHERE job_id = ?",
-                (job_id,),
-            ).fetchall()
+            # #399: same snapshot for the budget and attempt rows.
+            conn.execute("BEGIN")
+            try:
+                budget = conn.execute(
+                    "SELECT limit_usd FROM review_budgets WHERE job_id = ?", (job_id,)
+                ).fetchone()
+                if budget is None:
+                    raise ValueError("review budget has not been configured")
+                rows = conn.execute(
+                    "SELECT state, reserved_usd, actual_usd FROM spend_attempts "
+                    "WHERE job_id = ?",
+                    (job_id,),
+                ).fetchall()
+            finally:
+                conn.rollback()  # read-only: just end the snapshot
         finally:
             conn.close()
         charged = sum(
@@ -4497,12 +4557,18 @@ class DeliveryStore:
             )
         conn = self._connect()
         try:
-            cap = conn.execute(
-                "SELECT limit_usd, status FROM spend_caps WHERE cap_id = ?", (cap_id,)
-            ).fetchone()
-            if cap is None:
-                raise KeyError(f"unknown shared spend cap {cap_id!r}")
-            rows = self._cap_attempt_rows(conn, cap_id)
+            # #399: same snapshot for the cap row and its attempt rows.
+            conn.execute("BEGIN")
+            try:
+                cap = conn.execute(
+                    "SELECT limit_usd, status FROM spend_caps WHERE cap_id = ?",
+                    (cap_id,),
+                ).fetchone()
+                if cap is None:
+                    raise KeyError(f"unknown shared spend cap {cap_id!r}")
+                rows = self._cap_attempt_rows(conn, cap_id)
+            finally:
+                conn.rollback()  # read-only: just end the snapshot
         finally:
             conn.close()
         charged = sum(
@@ -5834,21 +5900,29 @@ class DeliveryStore:
         since_value = float(since) if since is not None else None
         severity_re = re.compile(r"^\*\*\[(blocker|major|minor|nit)/")
         with closing(self._connect()) as conn:
-            job_rows = conn.execute(
-                "SELECT j.repo, j.state, j.created_at, r.state, r.result_json "
-                "FROM review_jobs j LEFT JOIN review_results r ON r.job_id = j.job_id "
-                "WHERE (? IS NULL OR (j.created_at >= ? AND j.created_at <= ?)) "
-                "ORDER BY j.created_at",
-                (since_value, since_value, _now),
-            ).fetchall()
-            cost_rows = conn.execute(
-                "SELECT j.repo, j.created_at, a.actual_usd "
-                "FROM spend_attempts a JOIN review_jobs j ON j.job_id = a.job_id "
-                "WHERE a.state IN ('settled', 'breach') "
-                "AND a.actual_usd IS NOT NULL "
-                "AND (? IS NULL OR (j.created_at >= ? AND j.created_at <= ?))",
-                (since_value, since_value, _now),
-            ).fetchall()
+            # #399: one deferred read transaction for both SELECTs so WAL
+            # serves a single snapshot; autocommit let a concurrent
+            # enqueue commit between them, leaving per-repo costs not
+            # summing to cost_usd_total.
+            conn.execute("BEGIN")
+            try:
+                job_rows = conn.execute(
+                    "SELECT j.repo, j.state, j.created_at, r.state, r.result_json "
+                    "FROM review_jobs j LEFT JOIN review_results r ON r.job_id = j.job_id "
+                    "WHERE (? IS NULL OR (j.created_at >= ? AND j.created_at <= ?)) "
+                    "ORDER BY j.created_at",
+                    (since_value, since_value, _now),
+                ).fetchall()
+                cost_rows = conn.execute(
+                    "SELECT j.repo, j.created_at, a.actual_usd "
+                    "FROM spend_attempts a JOIN review_jobs j ON j.job_id = a.job_id "
+                    "WHERE a.state IN ('settled', 'breach') "
+                    "AND a.actual_usd IS NOT NULL "
+                    "AND (? IS NULL OR (j.created_at >= ? AND j.created_at <= ?))",
+                    (since_value, since_value, _now),
+                ).fetchall()
+            finally:
+                conn.rollback()  # read-only: just end the snapshot
         repos: dict[str, dict] = {}
         daily: dict[str, dict] = {}
         findings_by_severity = {
