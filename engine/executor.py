@@ -32,11 +32,8 @@ import contextlib
 import math
 import numbers
 import os
-<<<<<<< HEAD
-import select
-=======
 import secrets
->>>>>>> origin/main
+import select
 import shlex
 import shutil
 import signal
