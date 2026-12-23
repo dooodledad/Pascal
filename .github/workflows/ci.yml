@@ -21,6 +21,11 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+          # #1326: reuse the pip wheel cache across runs instead of cold
+          # resolving dev deps on every PR (transient PyPI failures also
+          # fail the merge gate for unrelated reasons).
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
       - run: pip install -r requirements-dev.txt
       - name: Run ruff lint
         # Rule set lives in ruff.toml (repo root).
@@ -43,6 +48,9 @@ jobs:
         # Dummy key/env keep the worker loop alive on an empty queue.
         run: |
           openssl genpkey -algorithm RSA -out "$RUNNER_TEMP/gh-key.pem" -pkeyopt rsa_keygen_bits:2048 2>/dev/null
+          # Throwaway key: the image's unprivileged user must be able to read
+          # it, or the worker exits and the HEALTHCHECK below goes unhealthy.
+          chmod 0644 "$RUNNER_TEMP/gh-key.pem"
           cid=$(docker run -d --name pascal-smoke -p 8765:8765 \
             -v "$RUNNER_TEMP/gh-key.pem:/run/secrets/gh-key.pem:ro" \
             -e GITHUB_WEBHOOK_SECRET=smoke-secret \
@@ -54,27 +62,76 @@ jobs:
             pascal-delivery:test)
           trap "docker logs $cid; docker rm -f $cid" EXIT
           for i in $(seq 1 30); do
-            if curl -fsS --noproxy "127.0.0.1" http://127.0.0.1:8765/healthz >/dev/null 2>&1; then
+            if curl -fsS --max-time 2 --noproxy "127.0.0.1" http://127.0.0.1:8765/healthz >/dev/null 2>&1; then
               break
             fi
             sleep 1
           done
+          # #1616: the entrypoint spawns the worker only after its own
+          # health probe succeeds, and a worker startup crash takes a
+          # couple of seconds to exit the container. Poll the container
+          # state for 10s so a late crash cannot slip past a single
+          # fixed settle sleep (Pascal review) before going green. The
+          # full window is deliberate: breaking on the first healthy
+          # sample would only prove the container was up at t=0, which is
+          # the race this guards against. Fail explicitly on a dead
+          # container instead of relying on the step's `set -e`.
+          for i in $(seq 1 10); do
+            if test "$(docker inspect -f '{{.State.Running}}' "$cid")" != "true"; then
+              echo "container exited during the post-health settle window" >&2
+              exit 1
+            fi
+            sleep 1
+          done
           test "$(docker inspect -f '{{.Config.User}}' "$cid")" = "pascal"
-          curl -fsS --noproxy "127.0.0.1" http://127.0.0.1:8765/healthz
+          curl -fsS --max-time 5 --noproxy "127.0.0.1" http://127.0.0.1:8765/healthz
+          # The hand-rolled curl above can pass while the image HEALTHCHECK
+          # itself is broken (#505): assert Docker's own health status
+          # reaches "healthy" too. Interval 30s + start-period 5s + retries 3
+          # means up to ~2 min; poll bounded within the job's 15 min timeout.
+          for i in $(seq 1 60); do
+            status=$(docker inspect -f '{{.State.Health.Status}}' "$cid")
+            if [ "$status" = "healthy" ]; then
+              break
+            fi
+            if [ "$status" = "unhealthy" ]; then
+              echo "container HEALTHCHECK reported unhealthy" >&2
+              exit 1
+            fi
+            sleep 2
+          done
+          test "$(docker inspect -f '{{.State.Health.Status}}' "$cid")" = "healthy"
 
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # The full suite takes 8-20 minutes on hosted runners and grows with
+    # every regression test; 20 cancelled runs mid-suite, including on main.
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+          # #1326: reuse the pip wheel cache across runs instead of cold
+          # resolving dev deps on every PR (transient PyPI failures also
+          # fail the merge gate for unrelated reasons).
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      # test_index_html.py shells out to node for its copy-script
+      # probes and skips them if node is absent (#1559): pin node so
+      # those regressions run in CI by contract, not runner trivia.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
       - run: pip install -r requirements-dev.txt
       - name: Run tests
         # Pascal engine + delivery suite (offline: fakes/mocks only).
         # Tee the output so the --durations table can be summarized below.
-        run: python -m pytest -q | tee pytest-output.txt
+        # pipefail: the default `bash -e` shell would report tee's exit code,
+        # so a failing suite would pass.
+        run: |
+          set -o pipefail
+          python -m pytest -q | tee pytest-output.txt
       - name: Summarize slowest tests
         # #1318: record the slowest-test durations in the job summary on
         # every run so suite wall-clock regressions are visible in CI.
