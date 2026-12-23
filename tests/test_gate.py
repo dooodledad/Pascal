@@ -990,6 +990,48 @@ def test_apply_gate_survives_a_malformed_comment():
 # --- a confidence too large for a float (#1294 follow-up) -------------------
 
 
+def test_added_line_filter_normalizes_equivalent_path_spellings_403():
+    """Regression #403: comments naming a changed file with equivalent
+    POSIX spellings ('./src/a.py', 'src//a.py', 'src/./a.py') were
+    rejected file_not_changed because lookup used the raw string while
+    only the absolute/'..' guards used PurePosixPath. Resolved paths are
+    normalized onto the changed file's key; unsafe spellings stay
+    invalid_path and unchanged files still fail lookup."""
+    patch = "@@ -0,0 +10 @@\n+x\n"
+    files = [{"filename": "src/a.py", "patch": patch}]
+    comments = [
+        _c(path="./src/a.py", line=10, title="dot prefix"),
+        _c(path="src//a.py", line=10, title="double slash"),
+        _c(path="src/./a.py", line=10, title="dot segment"),
+    ]
+    kept, rejected = filter_added_line_comments(comments, files)
+    assert [c.title for c in kept] == ["dot prefix", "double slash", "dot segment"]
+    assert [c.path for c in kept] == ["src/a.py"] * 3
+    assert rejected == []
+
+    # Unsafe / unchanged spellings stay rejected.
+    bad = [
+        _c(path="/src/a.py", line=10, title="abs"),
+        _c(path="./../a.py", line=10, title="escape"),
+        _c(path="./src/b.py", line=10, title="unchanged"),
+    ]
+    kept, rejected = filter_added_line_comments(bad, files)
+    assert kept == []
+    assert [(r["title"], r["reason"]) for r in rejected] == [
+        ("abs", "invalid_path"),
+        ("escape", "invalid_path"),
+        ("unchanged", "file_not_changed"),
+    ]
+
+    # A changed-file key that itself is spelled redundantly still matches
+    # exact and normalized spellings (keys normalized alongside lookup).
+    files_odd = [{"filename": "./src/a.py", "patch": patch}]
+    kept, rejected = filter_added_line_comments(
+        [_c(path="src/a.py", line=10, title="reverse")], files_odd
+    )
+    assert [c.path for c in kept] == ["./src/a.py"] and rejected == []
+
+
 def test_a_huge_int_confidence_is_dropped_not_raised():
     """math.isfinite raises OverflowError on 10**400, so the guard converts first."""
     junk = Comment("db.py", 10, "minor", "security", "sql injection", "body", 10**400)
@@ -1035,6 +1077,19 @@ def test_dedupe_collapses_titles_differing_only_in_internal_whitespace():
     )
     out = apply_gate([a, b], 0.7, False)
     assert len(out) == 1
+
+
+def test_passes_gate_raised_category_threshold_rejects_432():
+    """Regression #432: passes_gate's category_thresholds parameter had no
+    direct coverage. A raised per-category bar must reject a finding that
+    clears the global floor (independent of #338's lowered-threshold
+    semantics)."""
+    finding = _c(category="correctness", confidence=0.8)
+    assert passes_gate(finding, 0.7, False) is True
+    assert (
+        passes_gate(finding, 0.7, False, category_thresholds={"correctness": 0.99})
+        is False
+    )
 
 
 def test_expert_agreement_matches_titles_differing_in_internal_whitespace():
@@ -1120,7 +1175,12 @@ def test_path_skipped_combined_matcher_matches_fnmatch_semantics_774():
         "README.md",
     ]
     for path in paths:
-        expected = any(fnmatch_mod.fnmatch(path, g) for g in globs)
+        # #651: `**/` also matches zero directories.
+        expected = any(
+            fnmatch_mod.fnmatch(path, g)
+            or ("**/" in g and fnmatch_mod.fnmatch(path, g.replace("**/", "")))
+            for g in globs
+        )
         assert path_skipped({"filename": path}, globs) is expected, path
 
 
@@ -1134,6 +1194,21 @@ def test_path_skipped_rejects_bare_string_globs():
 
     assert path_skipped({"filename": "readme.md"}, ("*.txt",)) is False
     assert path_skipped({"filename": "a.py"}, ("*.py",)) is True
+
+
+def test_path_skipped_globstar_matches_root_level_files():
+    """Regression #651: fnmatch requires a `/` for `**/`, so the
+    conventional globstar skip pattern matched nested files but not
+    root-level ones ("a.py" escaped "**/*.py"). The zero-directory
+    variant must match files at the repo root too."""
+    from engine.gate import path_skipped
+
+    assert path_skipped({"filename": "a.py"}, ("**/*.py",)) is True
+    assert path_skipped({"filename": "docs/a.py"}, ("**/*.py",)) is True
+    assert path_skipped({"filename": "a.md"}, ("**/*.py",)) is False
+    assert path_skipped({"filename": "root.test.py"}, ("**/*.test.py",)) is True
+    assert path_skipped({"filename": "generated/x.py"}, ("**/generated/**",)) is True
+    assert path_skipped({"filename": "docs/readme.md"}, ("*.md",)) is True
 
 
 def test_path_skipped_rejects_non_iterable_dict_and_non_str_elements():
@@ -1264,3 +1339,12 @@ def test_changed_right_lines_full_diff_headers_not_counted_1416():
         changed_right_lines("@@ -1 +0,0 @@\n-a\n+++ b/other.py\n--- a/other.py\n")
         == set()
     )
+
+
+def test_strict_global_floor_still_applies_to_style_and_nits_338():
+    """A min_confidence above the fixed 0.9 bar must not be loosened by it."""
+    from engine.gate import passes_gate
+
+    assert passes_gate(_c(category="style", confidence=0.92), 0.95, True) is False
+    assert passes_gate(_c(severity="nit", confidence=0.92), 0.95, True) is False
+    assert passes_gate(_c(category="style", confidence=0.96), 0.95, True) is True
