@@ -600,6 +600,17 @@ def _normalize_detail_keys(details: dict) -> dict:
 _SQLITE_INT64_MAX = 2**63 - 1
 
 
+# The shared-cap attempt rollup query (reserve_attempt and
+# spend_cap_state). Hoisted to a module constant so the covering-index
+# regression test (#739) runs EXPLAIN QUERY PLAN on the exact production
+# SQL instead of a hand-written look-alike.
+_CAP_JOINED_ATTEMPTS_SQL = (
+    "SELECT a.state, a.reserved_usd, a.actual_usd "
+    "FROM spend_attempts a JOIN review_spend_caps j "
+    "ON j.job_id = a.job_id WHERE j.cap_id = ?"
+)
+
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS review_jobs (
     job_id          TEXT PRIMARY KEY,
@@ -683,6 +694,11 @@ CREATE TABLE IF NOT EXISTS review_spend_caps (
     job_id      TEXT PRIMARY KEY REFERENCES review_budgets(job_id),
     cap_id      TEXT NOT NULL REFERENCES spend_caps(cap_id)
 );
+-- #739: reverse cap_id lookups (reserve_attempt's cap JOIN and
+-- spend_cap_state) full-scanned every binding on each RPC otherwise;
+-- spend bindings are never pruned, so the scan grew without bound.
+CREATE INDEX IF NOT EXISTS idx_review_spend_caps_cap
+    ON review_spend_caps(cap_id, job_id);
 CREATE TABLE IF NOT EXISTS spend_attempts (
     job_id       TEXT NOT NULL REFERENCES review_jobs(job_id),
     attempt_id   TEXT NOT NULL,
@@ -725,6 +741,9 @@ CREATE TABLE IF NOT EXISTS benchmark_spend_experiment_caps (
     experiment_id TEXT PRIMARY KEY REFERENCES benchmark_spend_experiments(experiment_id),
     spend_cap_id  TEXT NOT NULL REFERENCES spend_caps(cap_id)
 );
+-- #739: reserve_attempt probes this table by spend_cap_id.
+CREATE INDEX IF NOT EXISTS idx_benchmark_spend_experiment_caps_spend_cap
+    ON benchmark_spend_experiment_caps(spend_cap_id, experiment_id);
 CREATE TABLE IF NOT EXISTS pascal_commands (
     command_id       TEXT PRIMARY KEY,
     repo             TEXT NOT NULL,
@@ -745,9 +764,15 @@ CREATE INDEX IF NOT EXISTS idx_pascal_commands_pending
 -- Companion covering index for known_repos() (#1793).
 CREATE INDEX IF NOT EXISTS idx_pascal_commands_repo_install_created
     ON pascal_commands(repo, installation_id, created_at);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_pascal_commands_source
-    ON pascal_commands(repo, source_kind, source_comment_id)
-    WHERE source_comment_id IS NOT NULL AND source_kind IS NOT NULL;
+-- The kind-scoped unique source index (#346) is created by init's
+-- migration AFTER the source_kind column is added (#402: the legacy
+-- table lacks it) and legacy rows are backfilled/deduped, under a name
+-- distinct from the pre-#346 idx_pascal_commands_source (#494): reusing
+-- the old name made a downgraded pre-#346 binary's
+-- `CREATE INDEX IF NOT EXISTS idx_pascal_commands_source (repo,
+-- source_comment_id)` a silent no-op, so its `ON CONFLICT(repo,
+-- source_comment_id)` upserts all failed with "does not match any
+-- PRIMARY KEY or UNIQUE constraint". Never reuse that legacy name here.
 CREATE TABLE IF NOT EXISTS comment_feedback (
     repo           TEXT NOT NULL,
     number         INTEGER NOT NULL CHECK (number > 0),
@@ -1104,6 +1129,9 @@ class DeadLetter:
     installation_id: int
     pass_mode: str = "single"
     allow_draft: bool = False
+    # #516: outcome for a job the scan completed with an already-final
+    # result ("posted"/"dry_run"); "" for blocked/failed dead letters.
+    result_state: str = ""
 
 
 @dataclass(frozen=True)
@@ -1367,36 +1395,34 @@ class DeliveryStore:
                 # review-comment id sequences. Backfill pre-existing
                 # rows as issue_comment (the dominant @pascal source;
                 # a redelivered legacy review-comment webhook would
-                # simply re-queue, never silently drop) and swap in the
-                # kind-scoped index. This is gated on the stored index
-                # definition, not column presence, so it is re-runnable:
-                # an interrupted init between the ALTER and the swap
-                # (ALTER autocommits; the rest lands at commit) is
-                # repaired by the next init instead of stranding the DB
-                # on the old index, which would break every upsert.
-                source_index_row = conn.execute(
-                    "SELECT sql FROM sqlite_master "
-                    "WHERE type = 'index' AND name = 'idx_pascal_commands_source'"
-                ).fetchone()
-                source_index_sql = source_index_row[0] if source_index_row else ""
-                if "source_kind" not in source_index_sql:
-                    conn.execute(
-                        "UPDATE pascal_commands SET source_kind = 'issue_comment' "
-                        "WHERE source_comment_id IS NOT NULL "
-                        "AND source_kind IS NULL"
-                    )
-                    conn.execute("DROP INDEX IF EXISTS idx_pascal_commands_source")
-                    conn.execute(
-                        "CREATE UNIQUE INDEX IF NOT EXISTS idx_pascal_commands_source "
-                        "ON pascal_commands(repo, source_kind, source_comment_id) "
-                        "WHERE source_comment_id IS NOT NULL "
-                        "AND source_kind IS NOT NULL"
-                    )
-                # #1639: gate on uniqueness structurally, not on the
-                # stored index SQL substring — a legacy index with the
-                # right columns but non-unique passes a substring check
-                # yet leaves record_command's ON CONFLICT arbiter with
-                # no matching unique constraint, killing every command.
+                # simply re-queue, never silently drop) and ensure the
+                # kind-scoped unique index exists.
+                #
+                # #494: the kind-scoped index lives under its OWN name
+                # (idx_pascal_commands_source_kind), never the pre-#346
+                # name (idx_pascal_commands_source). A downgraded old
+                # binary runs `CREATE INDEX IF NOT EXISTS
+                # idx_pascal_commands_source ON (repo, source_comment_id)`
+                # in its init and then `ON CONFLICT(repo, source_comment_id)`
+                # on every @pascal command; if HEAD's kind-scoped index
+                # kept the shared name, the old binary's CREATE was a
+                # silent no-op and every command insert failed the
+                # conflict-arbiter check. Drop the legacy-named index
+                # (any shape — the old two-column one or a prior HEAD
+                # kind-scoped one) so the legacy name is free again, and
+                # create/reuse the new-named kind-scoped unique index.
+                # All of this is re-runnable: an interrupted init is
+                # repaired on the next start.
+                conn.execute(
+                    "UPDATE pascal_commands SET source_kind = 'issue_comment' "
+                    "WHERE source_comment_id IS NOT NULL "
+                    "AND source_kind IS NULL"
+                )
+                conn.execute("DROP INDEX IF EXISTS idx_pascal_commands_source")
+                # #1639: gate on uniqueness structurally, not on a
+                # stored-SQL substring — a legacy index with the right
+                # columns but non-unique would leave record_command's
+                # ON CONFLICT arbiter with no matching unique constraint.
                 has_source_unique = False
                 for _idx in conn.execute("PRAGMA index_list(pascal_commands)"):
                     # (seq, name, unique, origin, partial)
@@ -1405,14 +1431,19 @@ class DeliveryStore:
                     _cols = [
                         r[2] for r in conn.execute(f"PRAGMA index_info({_idx[1]!r})")
                     ]
-                    if _cols == ["repo", "source_kind", "source_comment_id"]:
+                    if _idx[1] == "idx_pascal_commands_source_kind" and _cols == [
+                        "repo",
+                        "source_kind",
+                        "source_comment_id",
+                    ]:
                         has_source_unique = True
                         break
                 if not has_source_unique:
                     _dedupe_pascal_command_sources(conn)
-                    conn.execute("DROP INDEX IF EXISTS idx_pascal_commands_source")
+                    conn.execute("DROP INDEX IF EXISTS idx_pascal_commands_source_kind")
                     conn.execute(
-                        "CREATE UNIQUE INDEX IF NOT EXISTS idx_pascal_commands_source "
+                        "CREATE UNIQUE INDEX IF NOT EXISTS "
+                        "idx_pascal_commands_source_kind "
                         "ON pascal_commands(repo, source_kind, source_comment_id) "
                         "WHERE source_comment_id IS NOT NULL "
                         "AND source_kind IS NOT NULL"
@@ -3367,7 +3398,11 @@ class DeliveryStore:
                         "WHERE job_id = ?",
                         (job_state, current, row[0]),
                     )
-                    if dead_lettered is not None and job_state != "complete":
+                    # #516: a posted/dry_run result is stamped complete
+                    # here, but nobody would resume it to post its success
+                    # status — report the outcome through dead_lettered too
+                    # so the worker can post the terminal success status.
+                    if dead_lettered is not None:
                         pending_dead_letters.append(
                             DeadLetter(
                                 _coerce_text(row[0]),
@@ -3377,6 +3412,9 @@ class DeliveryStore:
                                 row[4],
                                 pass_mode=_coerce_text(row[6]),
                                 allow_draft=bool(row[8]),
+                                result_state=(
+                                    result_state if job_state == "complete" else ""
+                                ),
                             )
                         )
                     continue
@@ -3780,12 +3818,7 @@ class DeliveryStore:
         bound only through a benchmark experiment mapped to the cap. A job
         carrying both bindings to the same cap is counted once.
         """
-        rows = conn.execute(
-            "SELECT a.state, a.reserved_usd, a.actual_usd "
-            "FROM spend_attempts a JOIN review_spend_caps j "
-            "ON j.job_id = a.job_id WHERE j.cap_id = ?",
-            (cap_id,),
-        ).fetchall()
+        rows = conn.execute(_CAP_JOINED_ATTEMPTS_SQL, (cap_id,)).fetchall()
         try:
             extra = conn.execute(
                 "SELECT a.state, a.reserved_usd, a.actual_usd "
@@ -4651,7 +4684,7 @@ class DeliveryStore:
             raise KeyError("review result does not exist")
         with closing(self._connect()) as conn:
             row = conn.execute(
-                "SELECT marker, result_json, state, review_id, reason "
+                "SELECT marker, result_json, state, review_id, reason, updated_at "
                 "FROM review_results WHERE job_id = ?",
                 (job_id,),
             ).fetchone()
@@ -4663,6 +4696,7 @@ class DeliveryStore:
             "state": row[2],
             "review_id": row[3],
             "reason": row[4],
+            "updated_at": row[5],
         }
 
     def begin_review_post(self, job_id: str, marker: str) -> bool:

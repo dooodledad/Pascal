@@ -344,14 +344,15 @@ _PINNED_SUBPROCESS_REFS: dict[str, dict[str, int]] = {
     # Popen: 2 references — the run_check call plus the
     # `proc: subprocess.Popen` type annotation on _kill_group (#726).
     "engine/executor.py": {"Popen": 2},
-    # run: exactly 2 references — the runner=subprocess.run defaults in
-    # fetch_diff and _repo_root (the #693 git rev-parse --show-toplevel
-    # probe). Real run CALLS stay pinned by this count: any added third
-    # reference fails.
+    # run: exactly 3 references — the runner=subprocess.run defaults in
+    # fetch_diff, _repo_root (the #693 git rev-parse --show-toplevel
+    # probe) and untracked_files (#559's git ls-files probe, fixed argv,
+    # timeout + DEVNULL stdin). Real run CALLS stay pinned by this count:
+    # any added fourth reference fails.
     # Popen: 3 references — the streaming git diff call (#225), the
     # _run_check_command call, plus the `proc: subprocess.Popen` type
     # annotation on _kill_group.
-    "scripts/review.py": {"run": 2, "Popen": 3},
+    "scripts/review.py": {"run": 3, "Popen": 3},
 }
 
 
@@ -1148,6 +1149,38 @@ def test_ci_smoke_healthz_curls_are_bounded():
         match = re.search(r"--max-time\s+([0-9]+(?:\.[0-9]+)?)", line)
         assert match is not None, line
         assert float(match.group(1)) > 0
+
+
+def test_review_md_lint_docs_match_provisioned_tooling_1582():
+    """Regression #1582: REVIEW.md must not claim ruff is absent from the
+    dev venv or name black as a lint tool; ruff from requirements-dev is
+    what CI enforces."""
+    review = (ROOT / "REVIEW.md").read_text(encoding="utf-8")
+    # Negative claims only: the wording of the lint bullet is free to
+    # change, but it must not regress to the stale claims.
+    assert "not installed in this venv" not in review
+    assert "(black/ruff)" not in review.lower()
+    # The provisioned tooling must match CI and requirements-dev (derived
+    # from those files, not from REVIEW.md wording).
+    ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    for command in ("ruff check .", "ruff format --check ."):
+        assert command in ci, f"ci.yml lacks the documented lint command {command!r}"
+    dev = (ROOT / "requirements-dev.txt").read_text(encoding="utf-8")
+    dev_packages = {
+        line.split("#", 1)[0]
+        .strip()
+        .split("=", 1)[0]
+        .split(">", 1)[0]
+        .split("<", 1)[0]
+        .strip()
+        .lower()
+        for line in dev.splitlines()
+    }
+    assert "ruff" in dev_packages
+    # If the doc claims black is not used, requirements-dev must indeed
+    # not provision it.
+    if "black" in review.lower():
+        assert "black" not in dev_packages
 
 
 def test_security_md_lists_redelivery_post():

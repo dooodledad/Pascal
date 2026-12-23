@@ -213,6 +213,11 @@ _DEFAULT_LEASE_S = 1800.0
 # worker that knows an attempt failed should not leave the job
 # unclaimable for the full lease.
 _RETRY_DELAYS_S = (60.0, 300.0, 900.0, 1800.0)
+# #490: a reclaim that finds a result stuck in `posting` with no remote
+# marker must wait this long after `begin_review_post` before blocking it —
+# the original poster may still be inside create_review (bounded by the
+# client's 10s timeout) and will record the real review id when it returns.
+_POST_RECLAIM_GRACE_S = 120.0
 # Bound run_once's wait for an in-flight renewal write before shortening
 # the retry lease (#2228); if it doesn't finish, leave the full lease.
 _RETRY_SHORTEN_LOCK_WAIT_S = 2.0
@@ -811,6 +816,23 @@ def compose_explain_reply(finding: dict, index: int, total: int) -> str:
     )
 
 
+_ACTOR_LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
+
+
+def _safe_actor_login(value: object) -> str:
+    """Return a well-formed GitHub login, or "" when it is not one (#1443).
+
+    Explain replies interpolate the actor as ``@login``; a newline,
+    whitespace, control char, or leading ``@`` in a stored actor could
+    ping third parties or break the mention. Real logins are ASCII
+    alphanumerics/hyphens (≤39 chars); anything else drops the mention.
+    """
+    if not isinstance(value, str):
+        return ""
+    value = value.strip()
+    return value if _ACTOR_LOGIN_RE.fullmatch(value) else ""
+
+
 def _marker_safe(text: str) -> str:
     """Neutralise forged clean-PR markers in model-supplied text (#807).
 
@@ -826,7 +848,9 @@ def _marker_safe(text: str) -> str:
     return text.replace("<!-- pascal:", "<! -- pascal:")
 
 
-_MD_HEADING_RE = re.compile(r"(?m)^([ \t]{0,3})(#)")
+# ATX (`#`) headings, and the `===`/`---` underline that turns the line
+# above it into a setext heading.
+_MD_HEADING_RE = re.compile(r"(?m)(^|(?<=\r))([ \t]{0,3})(#|(?:=+|-+)[ \t\r]*$)")
 
 
 def _prose_safe(text: str) -> str:
@@ -835,10 +859,11 @@ def _prose_safe(text: str) -> str:
     Intent/proof are rendered verbatim under fixed ``## Intent`` /
     ``## Proof`` headings; a PR author can plant ``\n\n## Proof`` or a
     fake ``## Review details`` in the description for the model to copy
-    into these fields. Escaping the first ``#`` of every line-leading
-    heading run renders it as literal text instead of a sibling section.
+    into these fields. Escaping the first ``#`` of a line-leading heading
+    run, or the first character of a setext underline, renders it as
+    literal text instead of a sibling section.
     """
-    return _MD_HEADING_RE.sub(r"\1\\\2", _marker_safe(text))
+    return _MD_HEADING_RE.sub(r"\2\\\3", _marker_safe(text))
 
 
 def _stored_comments_valid(comments: object) -> bool:
@@ -1142,7 +1167,9 @@ class DeliveryWorker:
             return None
         # Jobs this scan dead-lettered exhausted their attempts without
         # ever finishing; their last posted status is still `pending`.
-        # Post the terminal failure status once per job (#359).
+        # Post the terminal status once per job (#359): failure for
+        # blocked/failed, or success when the stored result was already
+        # posted/dry_run (#516).
         for dead in dead_lettered:
             self._post_dead_letter_status(dead)
         # #2253: offer every dead-lettered head its takeover whenever
@@ -2128,7 +2155,14 @@ class DeliveryWorker:
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return result
         except SpendAttemptUnsettled as exc:
-            attempts = self.store.spend_attempts(claim.job_id)
+            # #489: the handler's whole job is to block or defer a
+            # poisoned job; a transient store failure here (locked DB,
+            # corrupt row) must degrade to retry_later instead of
+            # escaping run_once and killing the worker loop.
+            try:
+                attempts = self.store.spend_attempts(claim.job_id)
+            except (sqlite3.Error, OSError) as store_exc:
+                return self._handler_store_retry(claim, store_exc)
             recoverable = exc.recoverable
             for attempt in attempts:
                 if attempt["state"] == "breach":
@@ -2159,7 +2193,11 @@ class DeliveryWorker:
                 self._post_review_status(
                     claim, "failure", "Pascal review blocked: spend attempt unsettled"
                 )
-                if not self._finish(claim, now=current, state="blocked"):
+                try:
+                    finished = self._finish(claim, now=current, state="blocked")
+                except (sqlite3.Error, OSError) as store_exc:
+                    return self._handler_store_retry(claim, store_exc)
+                if not finished:
                     return {"job_id": claim.job_id, "status": "lease_lost"}
                 return {
                     "job_id": claim.job_id,
@@ -2209,7 +2247,11 @@ class DeliveryWorker:
             self._post_review_status(
                 claim, "failure", f"Pascal review blocked: {reason}"
             )
-            if not self._finish(claim, now=current, state="blocked"):
+            try:
+                finished = self._finish(claim, now=current, state="blocked")
+            except (sqlite3.Error, OSError) as store_exc:
+                return self._handler_store_retry(claim, store_exc)
+            if not finished:
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "blocked", "reason": reason}
         except Exception as exc:  # noqa: BLE001 — retry after a short backoff
@@ -2218,6 +2260,21 @@ class DeliveryWorker:
             # shortens the lease after stopping and joining it.
             self._retry_shorten_pending = True
             return {"job_id": claim.job_id, "status": "retry_later"}
+
+    def _handler_store_retry(self, claim: JobClaim, exc: BaseException) -> dict:
+        """Defer a blocked-job handler whose store call raised (#489).
+
+        The lease is deliberately left in place for reclaim: a transient
+        store failure (locked DB, disk I/O) should not mark the job
+        terminal nor shorten the lease on behalf of a handler that
+        could not read the state it was judging.
+        """
+        logger.warning(
+            "review job %s deferred: blocked-job handler store error (%s)",
+            claim.job_id,
+            _describe(exc),
+        )
+        return {"job_id": claim.job_id, "status": "retry_later"}
 
     def _shorten_lease(self, claim: JobClaim, now: float) -> None:
         """Retry a failed attempt on the backoff schedule (#1219).
@@ -2412,7 +2469,7 @@ class DeliveryWorker:
 
     def _handle_explain(self, command: dict) -> None:
         comments = self.store.latest_review_comments(command["repo"], command["number"])
-        actor = command.get("actor") if isinstance(command.get("actor"), str) else ""
+        actor = _safe_actor_login(command.get("actor"))
         prefix = f"@{actor} " if actor else ""
         argument = command.get("argument")
         # #648: strip surrounding sentence punctuation and markdown so
@@ -2830,6 +2887,11 @@ class DeliveryWorker:
         """
         ready: set[str] = set()
         for dead in dead_letters:
+            # #516: a scan-completed posted/dry_run job already has its
+            # outcome; offering the head again would re-review a PR whose
+            # review was (or would have been) published.
+            if dead.result_state in ("posted", "dry_run"):
+                continue
             # A job reclaimed from an expired lease never reached its
             # send in this incarnation (a live one keeps its lease); the
             # rows it leaves are provably nothing and are retired so the
@@ -3096,16 +3158,28 @@ class DeliveryWorker:
             self._post_review_status(claim, "success", "Pascal review posted")
 
     def _post_dead_letter_status(self, dead: DeadLetter) -> None:
-        """Terminal failure status for a job dead-lettered by a claim
-        scan (#359). DeadLetter is not a JobClaim, so post directly via
-        the same best-effort seam as _post_review_status. Dry-run
-        publishes nothing (#1820)."""
+        """Terminal status for a job retired by a claim scan (#359/#516).
+
+        DeadLetter is not a JobClaim, so post directly via the same
+        best-effort seam as _post_review_status. An exhausted job whose
+        result is already final (posted/dry_run) reports success — the
+        scan stamped it complete and no worker resumed it (#516); other
+        dead letters report failure as before (#359). Dry-run publishes
+        nothing (#1820)."""
         if self.dry_run:
             return
         create_status = getattr(self.github, "create_status", None)
         if create_status is None:
             return
-        description = "Pascal review failed: attempts exhausted"
+        if dead.result_state == "posted":
+            state, description = "success", "Pascal review posted"
+        elif dead.result_state == "dry_run":
+            state, description = "success", "Pascal review complete (dry run)"
+        else:
+            state, description = (
+                "failure",
+                "Pascal review failed: attempts exhausted",
+            )
         queued = False
         try:
             self.store.queue_terminal_status(
@@ -3124,7 +3198,7 @@ class DeliveryWorker:
                 dead.repo,
                 dead.head_sha,
                 dead.installation_id,
-                "failure",
+                state,
                 description,
             )
         except Exception:  # noqa: BLE001 — status feedback is best-effort
@@ -4535,7 +4609,15 @@ class DeliveryWorker:
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "no_comments"}
         event = "APPROVE" if not result.get("comments") else "COMMENT"
-        return self._deliver(claim, prior["marker"], result, state, now, event=event)
+        return self._deliver(
+            claim,
+            prior["marker"],
+            result,
+            state,
+            now,
+            event=event,
+            post_started_at=prior.get("updated_at"),
+        )
 
     def _resolved_bot_login(self) -> str | None:
         """Bot identity for marker ownership checks (#274).
@@ -4560,6 +4642,7 @@ class DeliveryWorker:
         now: float,
         *,
         event: str = "COMMENT",
+        post_started_at: object = None,
     ) -> dict:
         comments = result.get("comments", [])
         if not isinstance(comments, list) or not _stored_comments_valid(comments):
@@ -4740,6 +4823,27 @@ class DeliveryWorker:
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "posted", "review_id": review_id}
         if state == "posting":
+            # #490: the lease can expire while the original poster is
+            # still inside create_review (a forward clock step makes it
+            # instant). Blocking immediately would strand a live review
+            # as "outcome unresolved" and make the original poster's
+            # mark_review_posted conflict when it returns. Defer the
+            # block for one grace period well past the 10s create
+            # timeout so the marker lookup (or the poster's own
+            # mark_review_posted) can settle the outcome first.
+            if (
+                isinstance(post_started_at, (int, float))
+                and not isinstance(post_started_at, bool)
+                and math.isfinite(post_started_at)
+                and now - post_started_at < _POST_RECLAIM_GRACE_S
+            ):
+                logger.warning(
+                    "review job %s: unresolved POST within grace period, "
+                    "deferring block",
+                    claim.job_id,
+                )
+                self._retry_shorten_pending = True
+                return {"job_id": claim.job_id, "status": "retry_later"}
             self.store.block_review_result(
                 claim.job_id,
                 marker,
@@ -4820,8 +4924,8 @@ class DeliveryWorker:
             # before blocking on reclaim with a false "outcome
             # unresolved" reason. Block now with the status
             # persisted; no lease burn, no reclaim cycle. (Distinct
-            # from #411's definite 5xx, which should rearm; 429
-            # rearms below. A bare ValueError is NOT treated here:
+            # from #411's definite 5xx and 429, which both
+            # rearm below. A bare ValueError is NOT treated here:
             # adapters raise it both pre-send (validation) and
             # post-send (malformed response id), and only the
             # worker cannot tell which — that stays uncertain.)
@@ -4892,12 +4996,44 @@ class DeliveryWorker:
                 if rearmed:
                     logger.warning("GitHub rate-limited review POST; retry deferred")
                     return {"job_id": claim.job_id, "status": "retry_later"}
+            if 500 <= exc.code < 600:
+                # #411: a definite 5xx says GitHub's edge answered without
+                # committing a review (nothing was posted). Rearm with a
+                # backoff instead of leaving posting/post_uncertain, which
+                # the reclaim guard would permanently block.
+                rejected_at = time.time()
+                if self.store.rearm_review_post(
+                    claim.job_id,
+                    marker,
+                    claim.lease_token,
+                    now=rejected_at,
+                    retry_after_s=_retry_after_seconds(exc, rejected_at),
+                ):
+                    logger.warning(
+                        "GitHub review POST failed with HTTP %s; retry deferred",
+                        exc.code,
+                    )
+                    return {"job_id": claim.job_id, "status": "retry_later"}
             logger.warning("GitHub review POST outcome uncertain (HTTP %s)", exc.code)
             return {"job_id": claim.job_id, "status": "post_uncertain"}
         except Exception as exc:  # noqa: BLE001 — marker lookup is the only safe recovery
             logger.warning("GitHub review POST outcome uncertain (%s)", _describe(exc))
             return {"job_id": claim.job_id, "status": "post_uncertain"}
-        self.store.mark_review_posted(claim.job_id, marker, review_id)
+        try:
+            self.store.mark_review_posted(claim.job_id, marker, review_id)
+        except (SpendSettlementConflict, KeyError) as exc:
+            # #490: another worker may have blocked the result while
+            # this POST was in flight; the review exists on GitHub, but
+            # the stored state refuses the transition. Degrade to the
+            # existing uncertain-POST outcome instead of raising out of
+            # _deliver (the reconcile path re-reads the remote marker).
+            logger.warning(
+                "review %s posted on GitHub but result state could not be "
+                "recorded (%s)",
+                review_id,
+                exc,
+            )
+            return {"job_id": claim.job_id, "status": "post_uncertain"}
         if not self._finish(claim, now=now, state="complete"):
             return {"job_id": claim.job_id, "status": "lease_lost"}
         return {"job_id": claim.job_id, "status": "posted", "review_id": review_id}

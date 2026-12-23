@@ -256,7 +256,15 @@ DEFAULT_WEBHOOK_PORT = 8765
 
 
 def _env_port() -> int:
-    port = int(os.environ.get("GITHUB_WEBHOOK_PORT", str(DEFAULT_WEBHOOK_PORT)))
+    raw = os.environ.get("GITHUB_WEBHOOK_PORT", str(DEFAULT_WEBHOOK_PORT))
+    # #1448: strict ASCII-decimal only. int() also accepts surrounding
+    # whitespace, a leading '+', and underscore separators, which the
+    # shell probes (entrypoint.sh / Dockerfile HEALTHCHECK) interpolate
+    # raw into a curl URL and reject — killing a healthy server after
+    # the readiness loop. One contract both sides agree on.
+    if not raw or not raw.isascii() or not raw.isdigit():
+        raise ValueError(f"GITHUB_WEBHOOK_PORT must be a decimal integer, got {raw!r}")
+    port = int(raw)
     # Out-of-range values passed straight to the socket bind: 0 binds
     # an ephemeral port the entrypoint/healthcheck never probes (a
     # healthy-looking process that is permanently "unhealthy"), and
@@ -265,6 +273,21 @@ def _env_port() -> int:
     if not 1 <= port <= 65535:
         raise ValueError(f"GITHUB_WEBHOOK_PORT must be in 1..65535, got {port}")
     return port
+
+
+def effective_webhook_host(default: str = "127.0.0.1") -> str:
+    """The bind host the server will listen on, including .env (#526).
+
+    Reads .env through the same loader as main() so the entrypoint can
+    apply its container default (0.0.0.0) only when neither the process
+    environment nor .env sets GITHUB_WEBHOOK_HOST: an explicit loopback
+    host in .env (a co-located reverse proxy) must not be overridden by
+    the entrypoint's export, because the loader's real-env precedence
+    would then pin 0.0.0.0 for the whole run.
+    """
+    load_dotenv()
+    host = (os.environ.get("GITHUB_WEBHOOK_HOST") or "").strip()
+    return host or default
 
 
 def effective_webhook_port() -> int:
