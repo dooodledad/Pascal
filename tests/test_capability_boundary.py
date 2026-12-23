@@ -344,14 +344,15 @@ _PINNED_SUBPROCESS_REFS: dict[str, dict[str, int]] = {
     # Popen: 2 references — the run_check call plus the
     # `proc: subprocess.Popen` type annotation on _kill_group (#726).
     "engine/executor.py": {"Popen": 2},
-    # run: exactly 2 references — the runner=subprocess.run defaults in
-    # fetch_diff and _repo_root (the #693 git rev-parse --show-toplevel
-    # probe). Real run CALLS stay pinned by this count: any added third
-    # reference fails.
+    # run: exactly 3 references — the runner=subprocess.run defaults in
+    # fetch_diff, _repo_root (the #693 git rev-parse --show-toplevel
+    # probe) and untracked_files (#559's git ls-files probe, fixed argv,
+    # timeout + DEVNULL stdin). Real run CALLS stay pinned by this count:
+    # any added fourth reference fails.
     # Popen: 3 references — the streaming git diff call (#225), the
     # _run_check_command call, plus the `proc: subprocess.Popen` type
     # annotation on _kill_group.
-    "scripts/review.py": {"run": 2, "Popen": 3},
+    "scripts/review.py": {"run": 3, "Popen": 3},
 }
 
 
@@ -687,6 +688,32 @@ def test_model_capability_fields_are_inert():
     assert not hasattr(comment, "create_pr") and not hasattr(comment, "dispatch")
 
 
+def test_contributor_pr_template_and_codeowners_cover_boundary_1323():
+    """Regression #1323: the CONTRIBUTING protocol lived only in prose
+    and nothing routed capability-boundary PRs to extra scrutiny. The
+    PR template must carry the tests/lint/review and capability-boundary
+    checkboxes, and CODEOWNERS must name the boundary surfaces."""
+    github = ROOT / ".github"
+    template = (github / "PULL_REQUEST_TEMPLATE.md").read_text(encoding="utf-8")
+    assert "unset PYTHONPATH" in template
+    assert "ruff check ." in template
+    assert "/review" in template
+    assert "Capability boundary" in template
+    assert "untrusted-data" in template
+    assert ".pascal/review.toml" in template
+    assert template.count("- [ ]") >= 6
+    codeowners = (github / "CODEOWNERS").read_text(encoding="utf-8")
+    for path in (
+        "/engine/prompt.py",
+        "/engine/executor.py",
+        "/engine/config.py",
+        "/delivery/github.py",
+        "/delivery/gitlab.py",
+    ):
+        assert path in codeowners
+        assert "@dooodledad" in codeowners
+
+
 def test_model_capability_fields_do_not_vary_output():
     """The same finding with and without capability fields produces
     the identical Comment — there is no dispatch branch to abuse."""
@@ -750,6 +777,20 @@ def test_every_system_prompt_carries_untrusted_banner():
         if BANNER not in text.lower():
             missing.append(f"EXPERT_SYSTEMS[{category!r}]")
     assert not missing, f"system prompts missing the {BANNER!r} banner: {missing}"
+
+
+def test_dockerfile_clears_apt_archive_cache_1325():
+    """Regression #1325: the Dockerfile deleted /var/lib/apt/lists/*
+    but left downloaded .deb archives in /var/cache/apt/archives, so
+    they shipped in the image layer. The apt layer must clear both."""
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    assert "/var/cache/apt/archives" in dockerfile
+    apt_run = (
+        dockerfile.split("RUN apt-get update", 1)[1]
+        .split("\nRUN ", 1)[0]
+        .split("\n\n", 1)[0]
+    )
+    assert "rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*" in apt_run
 
 
 def test_verify_prompt_carries_untrusted_banner():
@@ -1073,6 +1114,23 @@ def test_ci_smoke_healthz_curls_bypass_proxy():
         assert '--noproxy "127.0.0.1"' in line, line
 
 
+def test_ci_docker_smoke_waits_and_asserts_container_running_1616():
+    """Regression #1616: the docker smoke could pass before the
+    entrypoint spawned its worker, so a worker-only startup crash shipped
+    green. The smoke must wait a settle period, assert the container is
+    still Running, and only then make the final health probe."""
+    ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    marker = "Boot image as non-root until healthy"
+    assert marker in ci
+    smoke = ci.split(marker, 1)[1].split("\n  test:", 1)[0]
+    # Bounded poll (not one fixed sleep) checking the container state
+    # repeatedly before the final health probe.
+    assert "for i in $(seq 1 10)" in smoke
+    assert "{{.State.Running}}" in smoke
+    assert smoke.index("for i in $(seq 1 10)") < smoke.index("{{.State.Running}}")
+    assert smoke.index("{{.State.Running}}") < smoke.rindex("healthz")
+
+
 def test_ci_smoke_healthz_curls_are_bounded():
     """Regression #330: the CI docker smoke-test curl calls had no
     --max-time, so an accepted-but-silent listener hung until the
@@ -1091,6 +1149,38 @@ def test_ci_smoke_healthz_curls_are_bounded():
         match = re.search(r"--max-time\s+([0-9]+(?:\.[0-9]+)?)", line)
         assert match is not None, line
         assert float(match.group(1)) > 0
+
+
+def test_review_md_lint_docs_match_provisioned_tooling_1582():
+    """Regression #1582: REVIEW.md must not claim ruff is absent from the
+    dev venv or name black as a lint tool; ruff from requirements-dev is
+    what CI enforces."""
+    review = (ROOT / "REVIEW.md").read_text(encoding="utf-8")
+    # Negative claims only: the wording of the lint bullet is free to
+    # change, but it must not regress to the stale claims.
+    assert "not installed in this venv" not in review
+    assert "(black/ruff)" not in review.lower()
+    # The provisioned tooling must match CI and requirements-dev (derived
+    # from those files, not from REVIEW.md wording).
+    ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    for command in ("ruff check .", "ruff format --check ."):
+        assert command in ci, f"ci.yml lacks the documented lint command {command!r}"
+    dev = (ROOT / "requirements-dev.txt").read_text(encoding="utf-8")
+    dev_packages = {
+        line.split("#", 1)[0]
+        .strip()
+        .split("=", 1)[0]
+        .split(">", 1)[0]
+        .split("<", 1)[0]
+        .strip()
+        .lower()
+        for line in dev.splitlines()
+    }
+    assert "ruff" in dev_packages
+    # If the doc claims black is not used, requirements-dev must indeed
+    # not provision it.
+    if "black" in review.lower():
+        assert "black" not in dev_packages
 
 
 def test_security_md_lists_redelivery_post():

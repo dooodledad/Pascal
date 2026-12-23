@@ -1419,6 +1419,43 @@ def test_backup_model_content_length_statuses_mirror_webhook(tmp_path):
         server.server_close()
 
 
+def test_dashboard_empty_states_render_messages_465(tmp_path):
+    """Regression #465: an empty store / unconfigured routes rendered blank
+    panels (indistinguishable from loading) and an empty backup select."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+        _response, body = _get(server, "/")
+        html = body.decode() if isinstance(body, (bytes, bytearray)) else str(body)
+    finally:
+        server.server_close()
+    # Empty-state copy for all three panels.
+    assert "No jobs yet" in html
+    assert "No model route configured — set a provider API key" in html
+    # Empty checks gate those messages (not just unused strings).
+    assert "jobStates.length === 0" in html
+    assert "status.routes.length === 0" in html
+    assert "data.jobs.length === 0" in html
+    # Backup Save starts disabled and is toggled off when no model exists.
+    assert '<button id="save-backup" class="btn" type="button" disabled>' in html
+    assert "save-backup').disabled = !hasModels" in html
+    assert "hasModels = true" in html
+
+
+def test_dashboard_maps_settings_unavailable_to_human_message_465(tmp_path):
+    """Regression #465: Save on a key-less server showed raw
+    'Failed: settings_unavailable'; map it to actionable text."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+        _response, body = _get(server, "/")
+        html = body.decode() if isinstance(body, (bytes, bytearray)) else str(body)
+    finally:
+        server.server_close()
+    assert "err.message === 'settings_unavailable'" in html
+    assert "Model routes unavailable — configure a provider key first." in html
+
+
 def test_backup_model_malformed_json_depth_and_bigint_return_400_272(tmp_path):
     """Regression #272: deeply nested JSON and >4300-digit ints raise
     RecursionError/ValueError out of json.loads and escaped the route,
@@ -1874,6 +1911,29 @@ def test_create_server_ipv4_host_stays_ipv4(tmp_path):
         assert server.server_address[0] == "127.0.0.1"
     finally:
         server.server_close()
+
+
+def test_effective_webhook_host_reads_dotenv_526(tmp_path, monkeypatch):
+    """Regression #526: effective_webhook_host resolves GITHUB_WEBHOOK_HOST
+    through the same .env loader as main(), falling back to the caller's
+    default only when neither the process env nor .env sets it."""
+    from delivery.server import effective_webhook_host
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("GITHUB_WEBHOOK_HOST", raising=False)
+    (tmp_path / ".env").write_text("GITHUB_WEBHOOK_HOST=127.0.0.1\n")
+    assert effective_webhook_host("0.0.0.0") == "127.0.0.1"
+
+    # Real process env still wins over .env (loader contract, #50).
+    monkeypatch.setenv("GITHUB_WEBHOOK_HOST", "10.0.0.5")
+    assert effective_webhook_host("0.0.0.0") == "10.0.0.5"
+
+    # Neither set: the caller's default (the container's 0.0.0.0) applies;
+    # a blank value is treated as unset rather than as a bind target.
+    monkeypatch.delenv("GITHUB_WEBHOOK_HOST", raising=False)
+    (tmp_path / ".env").write_text("GITHUB_WEBHOOK_HOST=\n")
+    assert effective_webhook_host("0.0.0.0") == "0.0.0.0"
+    assert effective_webhook_host() == "127.0.0.1"
 
 
 def test_main_occupied_port_exits_cleanly_not_traceback(tmp_path, monkeypatch):
@@ -2471,6 +2531,60 @@ def _raw_request_1510(port, data):
     return response.partition(b"\r\n\r\n")
 
 
+def test_access_log_warns_on_error_statuses_752(tmp_path):
+    """Regression #752: every access-log line (200/401/404) was emitted
+    at INFO, so auth failures and path probes were indistinguishable
+    from successful intake by severity. Status >= 400 must log at
+    WARNING while routine 2xx/3xx stays INFO."""
+    import logging
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    records = []
+
+    class Capture(logging.Handler):
+        def emit(self, record):
+            records.append((record.levelno, record.getMessage()))
+
+    handler = Capture(level=logging.INFO)
+    logger = server_module.logger
+    logger.addHandler(handler)
+    old_level = logger.level
+    logger.setLevel(logging.INFO)
+    try:
+        ok, _ = _get(server, "/api/status", secret_header=SECRET)
+        missing, _ = _get(server, "/no-such-path")
+        bad, _ = _get(server, "/api/status", secret_header="wrong-secret")
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(old_level)
+        server.server_close()
+    assert (ok.status, missing.status, bad.status) == (200, 404, 401)
+
+    ok_lines = [
+        (level, message)
+        for level, message in records
+        if "/api/status" in message and "200" in message
+    ]
+    assert ok_lines, records
+    assert all(level == logging.INFO for level, _ in ok_lines), ok_lines
+    for status in ("404", "401"):
+        error_lines = [
+            (level, message)
+            for level, message in records
+            if status in message and "webhook" in message
+        ]
+        assert error_lines, records
+        assert all(level >= logging.WARNING for level, _ in error_lines), (
+            status,
+            error_lines,
+        )
+    assert not any(
+        level == logging.INFO and ("401" in message or "404" in message)
+        for level, message in records
+    ), records
+
+
 def test_post_transfer_encoding_with_content_length_rejected_1510(tmp_path):
     """Regression #1510: TE + CL together was processed (CL wins);
     RFC 7230 §3.3.3 requires 400 + close on both POST routes."""
@@ -2745,6 +2859,32 @@ def test_main_out_of_range_port_keeps_accurate_message_1310(tmp_path, monkeypatc
     with pytest.raises(SystemExit) as excinfo:
         server_module.main()
     assert str(excinfo.value) == "GITHUB_WEBHOOK_PORT must be an integer"
+
+
+def test_webhook_port_rejects_loose_int_spellings_probe_cannot_use_1448(monkeypatch):
+    """Regression #1448: int() accepted whitespace/'+'/'_'/unicode-digit
+    spellings that the shell health probe interpolates raw and fails on,
+    so the server exited healthy-looking then got killed. Strict ASCII
+    decimal is the one contract both sides share."""
+    import pytest
+
+    from delivery.server import _env_port
+
+    for bad in (
+        " 8765",
+        "8765 ",
+        "+8765",
+        "8_765",
+        "8765\n",
+        "\u0668\u0667\u0666\u0665",
+    ):
+        monkeypatch.setenv("GITHUB_WEBHOOK_PORT", bad)
+        with pytest.raises(ValueError, match="decimal integer"):
+            _env_port()
+    monkeypatch.setenv("GITHUB_WEBHOOK_PORT", "08765")
+    assert _env_port() == 8765
+    monkeypatch.setenv("GITHUB_WEBHOOK_PORT", "8765")
+    assert _env_port() == 8765
 
 
 def test_do_get_malformed_absolute_form_target_returns_400_555(tmp_path):

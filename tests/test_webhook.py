@@ -2,6 +2,8 @@ import hashlib
 import hmac
 import json
 
+import pytest
+
 from delivery.store import DeliveryStore
 from delivery.webhook import (
     ALLOWED_INSTALLATIONS_ENV,
@@ -598,6 +600,26 @@ def test_valid_signature_with_deep_json_or_huge_int_is_bad_request_1288(
     assert body["status"] == "invalid_json"
 
 
+@pytest.mark.parametrize("bad_id", [None, "oops", 0, -5, True, 1.5, [555]])
+def test_comment_command_rejects_invalid_source_comment_id_517(tmp_path, bad_id):
+    """Regression #517: an invalid comment.id was silently converted to
+    None, which disables record_command's ON CONFLICT dedupe — a
+    redelivery after a crash-before-response queued the same command
+    twice. Invalid ids must be a strict 400 like the number/installation."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    payload = _comment_payload()
+    if bad_id is None:
+        payload["comment"].pop("id", None)
+    else:
+        payload["comment"]["id"] = bad_id
+    for delivery in ("dup-1", "dup-2"):
+        headers, raw = _request(payload, delivery=delivery, event="issue_comment")
+        status, body = handle_webhook(headers, raw, SECRET, store)
+        assert status == 400, (bad_id, status, body)
+        assert body == {"status": "invalid_payload"}
+    assert store.pending_commands() == []
+
+
 def test_base_branch_edit_queues_fresh_review_1226(tmp_path):
     """Regression #1226: an edited event changing the base branch must
     queue a new review for the same head; title-only edits stay ignored."""
@@ -1179,3 +1201,25 @@ def test_hyphen_glued_verb_suffix_is_ignored_1444(tmp_path):
     # Controls: punctuation/space boundaries still parse.
     assert parse_pascal_command("@pascal review, now") == ("review", None)
     assert parse_pascal_command("@pascal explain 1") == ("explain", "1")
+
+
+def test_comment_actor_login_sanitised_at_record_time_1443(tmp_path):
+    """Regression #1443: malformed logins (newline/@/spaces/overlong)
+    must not be stored as the command actor; a well-formed login is."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+
+    def queue(login, delivery, comment_id):
+        payload = _comment_payload(body="@pascal review")
+        payload["comment"]["id"] = comment_id
+        payload["comment"]["user"] = {"login": login, "type": "User"}
+        headers, raw = _request(payload, delivery=delivery, event="issue_comment")
+        return handle_webhook(headers, raw, SECRET, store)
+
+    for i, login in enumerate(["alice\n@victim", " alice bob ", "@victim", "a" * 40]):
+        assert queue(login, f"bad-login-{i}", 700 + i) == (
+            202,
+            {"status": "command_queued"},
+        )
+    assert queue("good-user", "good-login", 800) == (202, {"status": "command_queued"})
+    actors = [cmd["actor"] for cmd in store.pending_commands()]
+    assert actors == [None, None, None, None, "good-user"]
