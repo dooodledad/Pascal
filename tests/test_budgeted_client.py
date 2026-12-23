@@ -368,6 +368,46 @@ def test_budgeted_invalid_generation_id_settles_at_reservation_maximum_1591(
         budget.cached_response()
 
 
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda r: setattr(r, "choices", []),
+        lambda r: setattr(r, "choices", None),
+        lambda r: setattr(r.choices[0], "message", None),
+    ],
+    ids=["empty-choices", "none-choices", "none-message"],
+)
+def test_budgeted_chat_malformed_response_settles_at_bound_278(
+    tmp_path, monkeypatch, mutate
+):
+    """Regression #278: a malformed 200 response shape (empty choices,
+    missing message) used to escape extraction before
+    record_response and retain a reservation with no recoverable identity,
+    wedging the job forever."""
+    response = _openrouter_inline_response()
+    mutate(response)
+    store, job, budget, settings, sent = _openrouter_harness(
+        monkeypatch,
+        tmp_path,
+        generation_stats=_unavailable_generation_record,
+        response=response,
+    )
+
+    with pytest.raises(SpendAttemptUnsettled, match="malformed shape"):
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], settings, "v5", budget=budget
+        )
+    assert sent["calls"] == 1
+    attempt = store.spend_attempts(job.job_id)[-1]
+    assert attempt["state"] == "settled"
+    assert attempt["details"]["attestation_valid"] is False
+    assert attempt["details"]["cost_basis"] == client_mod.RESERVATION_MAXIMUM_COST_BASIS
+    assert store.spend_state(job.job_id)["reserved_usd"] == "0"
+    # The job is not wedged: a fresh attempt reserves and settles normally.
+    assert budget.reserve("attempt-after", Decimal("0.001200")) is True
+    assert budget.settle("attempt-after", Decimal("0"), details={"x": "ok"}) is True
+
+
 def test_budgeted_chat_refuses_when_neither_source_reports_a_cost(
     tmp_path, monkeypatch
 ):
@@ -640,6 +680,198 @@ def test_recovery_refuses_a_record_that_disagrees_with_the_journalled_response(
     # The larger of the two figures is charged: never under-report.
     assert Decimal(details["actual_cost_usd"]) == Decimal("0.0009")
     assert Decimal(attempt["actual_usd"]) == Decimal("0.0009")
+
+
+@pytest.mark.parametrize(
+    "attempts",
+    [
+        ["junk"],
+        [{"state": "reserved", "attempt_id": "a1", "details": "junk"}],
+        [{"state": "reserved", "details": {"generation_id": "g"}}],
+        [{"state": "reserved", "attempt_id": "a1"}],
+    ],
+)
+def test_recovery_refuses_corrupt_attempt_shape_1373(attempts):
+    """Regression #1373: non-dict attempts/details or a missing
+    attempt_id escaped raw TypeError/AttributeError/KeyError from chat()
+    instead of the typed SpendAttemptUnsettled fail-closed refusal."""
+
+    class _Ledger:
+        def spend_attempts(self, job_id):
+            return attempts
+
+    budget = ReviewBudget(ledger=_Ledger(), job_id="job-1", max_completion_tokens=100)
+    with pytest.raises(SpendAttemptUnsettled) as excinfo:
+        client_mod._recover_budgeted_response(budget, (), [], "v5", None)
+    assert excinfo.value.recoverable is False
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"requested_provider": None},
+        {"requested_model": ["m1"]},
+    ],
+)
+def test_recovery_corrupt_journal_identity_settles_and_refuses_1373(
+    tmp_path, monkeypatch, overrides
+):
+    """Regression #1373: a real-store-reachable corrupt journal
+    (requested_provider=None or requested_model=["m1"]) crashed recovery
+    and wedged the reservation forever. It must settle at the reported
+    cost with attestation_valid=False and refuse the content."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = store.enqueue_review(
+        delivery_id="delivery-1373-corrupt",
+        payload_sha256="c" * 64,
+        repo="owner/repo",
+        number=2,
+        head_sha="d" * 40,
+        installation_id=1,
+        prompt_version="v5",
+    )
+    store.set_review_budget(job.job_id, "0.01")
+    budget = ReviewBudget(ledger=store, job_id=job.job_id, max_completion_tokens=100)
+    route = Route(
+        provider="openrouter",
+        base_url="https://openrouter.ai/api/v1",
+        api_key="key",
+        models=("model-x",),
+        allowed_providers=("ProviderX",),
+    )
+    monkeypatch.setattr(
+        client_mod.providers, "get_generation_stats", _unavailable_generation_record
+    )
+    messages = [{"role": "user", "content": "hi"}]
+    temperature = client_mod.providers.chat_temperature_for_request(
+        "openrouter", route.base_url, "model-x", "medium"
+    )
+    assert budget.reserve("attempt-corrupt", Decimal("0.0012")) is True
+    identity = {
+        "generation_id": "gen-test",
+        "requested_model": "model-x",
+        "requested_provider": "ProviderX",
+        "response_content": "[]",
+        "route_index": 0,
+        "base_url": route.base_url,
+        "request_fingerprint": client_mod._budget_request_fingerprint(
+            "model-x",
+            "v5",
+            "medium",
+            messages,
+            "ProviderX",
+            budget.max_completion_tokens,
+            "max_completion_tokens",
+            temperature,
+        ),
+        "temperature": temperature,
+        "max_prompt_tokens": 1000,
+        "max_completion_tokens": 100,
+        "completion_limit_parameter": "max_completion_tokens",
+        "quantization": "not-reported",
+        "price_policy_id": "test:price-policy",
+        "served_model_names": ["model-x", "model-x-20260826"],
+        "inline_spend_facts": {
+            "total_cost": "0.0003",
+            "provider_name": "ProviderX",
+            "served_models": ["model-x-20260826"],
+            "inline_prompt_tokens": 10,
+            "inline_completion_tokens": 20,
+        },
+    }
+    identity.update(overrides)
+    budget.record_response("attempt-corrupt", identity)
+    with pytest.raises(SpendAttemptUnsettled, match="attestation"):
+        client_mod._recover_budgeted_response(
+            budget, (route,), messages, "v5", "medium"
+        )
+    attempt = store.spend_attempts(job.job_id)[-1]
+    assert attempt["state"] == "settled"
+    assert Decimal(attempt["actual_usd"]) == Decimal("0.0003")
+    assert attempt["details"]["attestation_valid"] is False
+    assert store.spend_state(job.job_id)["reserved_usd"] == "0"
+
+
+def test_recovery_rejects_negative_openai_maxbasis_cost_1373():
+    """Regression #1373: a direct-OpenAI journal with
+    actual_cost_usd="-5" on the max-basis path reached budget.settle
+    with a negative charge before refusing. _finite_cost must reject it
+    before any settle is recorded."""
+    route = Route(
+        provider="openai",
+        base_url="https://api.openai.com/v1",
+        api_key="test-key",
+        models=("gpt-6-luna",),
+    )
+    messages = [{"role": "user", "content": "hi"}]
+    temperature = client_mod.providers.chat_temperature_for_request(
+        "openai", route.base_url, "gpt-6-luna", None
+    )
+    bounds = client_mod.providers.direct_cost_bounds(
+        "openai", route.base_url, "gpt-6-luna", messages
+    )
+    fingerprint = client_mod._budget_request_fingerprint(
+        "gpt-6-luna",
+        "openai-v1",
+        None,
+        messages,
+        "openai",
+        100,
+        bounds.completion_limit_parameter,
+        temperature,
+        "single",
+    )
+    identity = {
+        "generation_id": "chatcmpl-negative",
+        "requested_model": "gpt-6-luna",
+        "requested_provider": "openai",
+        "response_content": "[]",
+        "route_index": 0,
+        "base_url": route.base_url,
+        "request_fingerprint": fingerprint,
+        "temperature": temperature,
+        "max_prompt_tokens": bounds.max_prompt_tokens,
+        "max_completion_tokens": 100,
+        "completion_limit_parameter": bounds.completion_limit_parameter,
+        "quantization": bounds.quantization,
+        "price_policy_id": bounds.price_policy_id,
+        "served_model_names": list(bounds.served_model_names),
+        "truncated": False,
+        "model": "gpt-6-luna",
+        "provider": "openai",
+        "prompt_tokens": None,
+        "completion_tokens": None,
+        "cost_basis": client_mod.RESERVATION_MAXIMUM_COST_BASIS,
+        "actual_cost_usd": "-5",
+        "attestation_valid": False,
+    }
+
+    class _CapturingLedger:
+        def __init__(self):
+            self.settles = []
+
+        def spend_attempts(self, job_id):
+            return [
+                {
+                    "attempt_id": "attempt-negative",
+                    "reserved_usd": "0.05",
+                    "actual_usd": None,
+                    "state": "reserved",
+                    "details": identity,
+                }
+            ]
+
+        def settle_attempt(self, job_id, attempt_id, amount, *, details=None):
+            self.settles.append((attempt_id, amount, details))
+            return True
+
+    ledger = _CapturingLedger()
+    budget = ReviewBudget(ledger=ledger, job_id="job-1", max_completion_tokens=100)
+    with pytest.raises(SpendAttemptUnsettled, match="reconciled"):
+        client_mod._recover_budgeted_response(
+            budget, (route,), messages, "openai-v1", None
+        )
+    assert ledger.settles == []
 
 
 def test_recovery_settles_from_the_journalled_inline_facts_without_the_record(
