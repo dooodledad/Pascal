@@ -6770,6 +6770,50 @@ def test_worker_runs_review_with_queued_prompt_version(tmp_path, monkeypatch):
     assert seen["prompt_version"] == "v15"
 
 
+def test_worker_marks_budget_truncated_context_file_443(tmp_path, monkeypatch):
+    """Regression #443: a context file cut mid-text by the char budget is
+    flagged context_truncated so verify-exec excludes it; a full-context
+    sibling is not flagged."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    monkeypatch.setattr("delivery.worker._CONTEXT_MAX_TOTAL_CHARS", 15)
+    monkeypatch.setattr("delivery.worker._CONTEXT_MAX_FILES", 2)
+
+    class ContextGitHub(FakeGitHub):
+        def get_file_contents(self, repo, path, ref, installation_id):
+            if path == "src/a.py":
+                return "A" * 10
+            return "B" * 10
+
+    github = ContextGitHub()
+    captured = {}
+
+    def context_review(pr, settings, *, budget):
+        captured["files"] = pr["files"]
+        return _fake_review(store)(pr, settings, budget=budget)
+
+    monkeypatch.setattr("delivery.worker.review_pr", context_review)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(repo_context=True),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    files = [
+        {"filename": "src/a.py", "patch": "@@ -1 +1 @@\n" + "a" * 40},
+        {"filename": "src/b.py", "patch": "@@ -1 +1 @@\n" + "b" * 20},
+    ]
+    claim = store.claim_next(worker_id="w")
+    assert claim is not None
+    worker._add_repo_context(claim, files)
+    by_name = {f["filename"]: f for f in files}
+    assert by_name["src/a.py"]["context"] == "A" * 10
+    assert not by_name["src/a.py"].get("context_truncated")
+    assert by_name["src/b.py"]["context"] == "B" * 5
+    assert by_name["src/b.py"]["context_truncated"] is True
+
+
 def test_worker_configured_prompt_version_applies_to_default_stamped_job_2277(
     tmp_path, monkeypatch
 ):
