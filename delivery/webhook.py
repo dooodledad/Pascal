@@ -463,6 +463,17 @@ def handle_webhook(
     return _response(202, "queued")
 
 
+_ACTOR_LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
+
+
+def _actor_login(value: object) -> str | None:
+    """Validate a comment author login at record time (#1443)."""
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    return value if _ACTOR_LOGIN_RE.fullmatch(value) else None
+
+
 def _handle_comment_event(
     event: str,
     delivery_id: str,
@@ -573,7 +584,7 @@ def _handle_comment_event(
             installation_id=installation_id,
             command=verb,
             argument=argument[:50] if argument else None,
-            actor=actor if isinstance(actor, str) else None,
+            actor=_actor_login(actor),
             source_comment_id=(
                 source_comment_id
                 if isinstance(source_comment_id, int)

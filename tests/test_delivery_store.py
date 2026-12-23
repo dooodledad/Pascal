@@ -2225,21 +2225,23 @@ def test_claim_next_dead_letter_unblocks_queue(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "result_kind,expected_job,expected_result,reported",
+    "result_kind,expected_job,expected_result,expected_outcome",
     [
-        ("posted", "complete", "posted", False),
-        ("dry_run", "complete", "dry_run", False),
-        ("blocked", "blocked", "blocked", True),
-        ("posting", "blocked", "blocked", True),
-        ("ready", "blocked", "blocked", True),
-        ("none", "failed", None, True),
+        ("posted", "complete", "posted", "posted"),
+        ("dry_run", "complete", "dry_run", "dry_run"),
+        ("blocked", "blocked", "blocked", ""),
+        ("posting", "blocked", "blocked", ""),
+        ("ready", "blocked", "blocked", ""),
+        ("none", "failed", None, ""),
     ],
 )
 def test_claim_next_exhausted_follows_result_state(
-    tmp_path, result_kind, expected_job, expected_result, reported
+    tmp_path, result_kind, expected_job, expected_result, expected_outcome
 ):
     """Regression #347: exhaustion must not stamp a posted review's job
-    failed, nor strand a posting result forever."""
+    failed, nor strand a posting result forever. #516: a scan-completed
+    posted/dry_run job reports its outcome via dead_lettered so the
+    worker can post the terminal success status."""
     path = tmp_path / "delivery.sqlite3"
     store = DeliveryStore(path)
     job = _enqueue(store)
@@ -2267,7 +2269,8 @@ def test_claim_next_exhausted_follows_result_state(
         )
         is None
     )
-    assert [d.job_id for d in dead_lettered] == ([job.job_id] if reported else [])
+    assert [d.job_id for d in dead_lettered] == [job.job_id]
+    assert [d.result_state for d in dead_lettered] == [expected_outcome]
     with sqlite3.connect(path) as conn:
         job_state = conn.execute(
             "SELECT state FROM review_jobs WHERE job_id = ?", (job.job_id,)
@@ -7835,6 +7838,62 @@ def test_recent_jobs_rejects_nonstandard_result_json_constants_1392(tmp_path, li
     assert store.get_review_result(job.job_id)["result"] is None
 
 
+def test_shared_cap_binding_lookups_use_indexes_739(tmp_path):
+    """Regression #739: reverse cap_id lookups full-scanned the binding
+    tables on every RPC (reserve_attempt's cap JOIN, spend_cap_state, and
+    the benchmark route probe). Both need covering indexes, including on
+    ledgers created before the indexes existed (IF NOT EXISTS migration)."""
+    path = tmp_path / "delivery.sqlite3"
+    DeliveryStore(path)
+    conn = sqlite3.connect(path)
+    try:
+        # Simulate an existing ledger that predates the indexes.
+        conn.execute("DROP INDEX idx_review_spend_caps_cap")
+        conn.execute("DROP INDEX idx_benchmark_spend_experiment_caps_spend_cap")
+        conn.commit()
+    finally:
+        conn.close()
+    # Re-opening the store must migrate the missing indexes back in.
+    store = DeliveryStore(path)
+    conn = store._connect()
+    try:
+        names = {
+            row[1]
+            for row in conn.execute(
+                "SELECT type, name FROM sqlite_master WHERE type = 'index'"
+            )
+        }
+        assert "idx_review_spend_caps_cap" in names
+        assert "idx_benchmark_spend_experiment_caps_spend_cap" in names
+        # #739 review: run EXPLAIN on the exact production SQL (shared
+        # constant used by reserve_attempt/spend_cap_state), not a
+        # hand-written look-alike that could drift from the real query.
+        cap_join = "\n".join(
+            r[-1]
+            for r in conn.execute(
+                "EXPLAIN QUERY PLAN " + _store_module._CAP_JOINED_ATTEMPTS_SQL,
+                ("cap-1",),
+            )
+        )
+        assert "SCAN review_spend_caps" not in cap_join
+        assert "USING COVERING INDEX idx_review_spend_caps_cap" in cap_join
+        route_probe = "\n".join(
+            r[-1]
+            for r in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT 1 FROM benchmark_spend_experiment_caps "
+                "WHERE spend_cap_id = ? LIMIT 1",
+                ("cap-1",),
+            )
+        )
+        assert "SCAN benchmark_spend_experiment_caps" not in route_probe
+        assert (
+            "USING COVERING INDEX idx_benchmark_spend_experiment_caps_spend_cap"
+            in route_probe
+        )
+    finally:
+        conn.close()
+
+
 def test_known_repos_dedupes_across_tables_and_orders_by_newest_activity(tmp_path):
     """Regression #1810: known_repos promises distinct (repo,
     installation_id) pairs, most-recently-active first. Pin both: a pair
@@ -8515,6 +8574,47 @@ def test_parse_reconcile_head_key_rejects_non_ascii_digits(tmp_path):
     assert _parse_reconcile_head_key("reconcile:owner/repo#17:notasha:v16") is None
 
 
+def test_init_opens_pre_source_kind_db_without_index_402(tmp_path):
+    """Regression #402: _SCHEMA created the (repo, source_kind, …)
+    index before init ALTERed a legacy pascal_commands table, so a DB
+    from the pre-source_kind window that lacked the old index raised
+    'no such column: source_kind' and could never open. The index is now
+    created after the column migration; fresh DBs still get it."""
+    path = tmp_path / "prekind.sqlite3"
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "CREATE TABLE pascal_commands ("
+            "command_id TEXT PRIMARY KEY, repo TEXT NOT NULL, "
+            "number INTEGER NOT NULL, installation_id INTEGER NOT NULL, "
+            "command TEXT NOT NULL, argument TEXT, actor TEXT, "
+            "source_comment_id INTEGER, created_at REAL NOT NULL, "
+            "processed_at REAL)"
+        )
+        conn.execute(
+            "INSERT INTO pascal_commands VALUES "
+            "('legacy-1', 'owner/repo', 17, 3, 'review', NULL, 'alice', 555, 1.0, NULL)"
+        )
+        conn.commit()
+    store = DeliveryStore(path)
+    assert [p["source_kind"] for p in store.pending_commands()] == ["issue_comment"]
+    with sqlite3.connect(path) as conn:
+        idx = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='index' "
+            "AND name='idx_pascal_commands_source'"
+        ).fetchone()
+    assert idx is not None and "source_kind" in idx[0]
+
+    # A fresh DB creates the same index on init.
+    fresh = DeliveryStore(tmp_path / "fresh.sqlite3")
+    with sqlite3.connect(tmp_path / "fresh.sqlite3") as conn:
+        idx = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='index' "
+            "AND name='idx_pascal_commands_source'"
+        ).fetchone()
+    assert idx is not None and "source_kind" in idx[0]
+    assert fresh.pending_commands() == []
+
+
 def test_has_other_prompt_version_jobs_reads_executed_result_version_2403(tmp_path):
     """Regression #2403: a sentinel-stamped job executed under the
     configured prompt version recorded it only in the result; the
@@ -9192,6 +9292,8 @@ def test_2101_migration_detects_under_write_lock_2200(tmp_path, monkeypatch):
     assert "received_at" in cols
     assert idx == ["idx_review_jobs_head"]
     assert store is not None
+
+
 def test_huge_int_float_message_avoids_digit_limit_1489(tmp_path):
     """Regression #1489: _to_float's OverflowError handler repr'd the
     offending int, so 10**5000 raised the 4300-digit ValueError instead
@@ -9383,3 +9485,48 @@ def test_release_attempt_caps_proof_and_preserves_fingerprint_265(tmp_path):
     )
     with pytest.raises(SpendSettlementConflict):
         store.release_attempt(job.job_id, "attempt-1", proof="different proof")
+
+
+def _block_with_result(store, job, reason):
+    claim = store.claim_next(worker_id="w")
+    store.save_review_result(
+        job.job_id,
+        f"<!-- pascal:{job.job_id} -->",
+        {"comments": [], "outcome": "blocked"},
+        state="blocked",
+        reason=reason,
+    )
+    assert store.finish(job.job_id, claim.lease_token, state="blocked")
+
+
+@pytest.mark.parametrize(
+    "reason, explicit, spawns",
+    [
+        ("unparseable model output", True, True),
+        ("unparseable model output", False, False),
+        ("GitHub rejected review POST", True, False),
+    ],
+)
+def test_explicit_retry_spawns_fresh_job_for_unparseable_blocked_head(
+    tmp_path, reason, explicit, spawns
+):
+    """The worker saves a blocked result for unparseable output, so the
+    result-less resurrection never applied and @pascal review was a no-op."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    first = _enqueue(store)
+    _block_with_result(store, first, reason)
+    again = store.enqueue_review(
+        delivery_id="command:c1",
+        payload_sha256="c" * 64,
+        repo="owner/repo",
+        number=17,
+        head_sha="a" * 40,
+        installation_id=3,
+        prompt_version="v5",
+        explicit_retry=explicit,
+    )
+    assert again.created is spawns
+    assert (again.job_id != first.job_id) is spawns
+    assert store.get_review_result(first.job_id)["state"] == "blocked"
+    claim = store.claim_next(worker_id="w")
+    assert (claim is not None and claim.job_id == again.job_id) is spawns

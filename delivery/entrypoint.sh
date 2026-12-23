@@ -18,7 +18,18 @@ cd "$_SCRIPT_DIR/.." || exit 1
 
 # In the container the published port must reach the listener, so bind all
 # interfaces by default; local direct runs keep the code's loopback default.
-export GITHUB_WEBHOOK_HOST="${GITHUB_WEBHOOK_HOST:-0.0.0.0}"
+# Resolve the effective host through the same .env loader as the server
+# (#526): an explicit GITHUB_WEBHOOK_HOST in .env (e.g. 127.0.0.1 behind a
+# co-located proxy) must not be overridden by the container default — the
+# loader's real-env precedence would otherwise pin 0.0.0.0 for the whole
+# run. A helper failure keeps the container default so the published port
+# still reaches the listener.
+_EFFECTIVE_HOST="$(python3 -c 'from delivery.server import effective_webhook_host; print(effective_webhook_host("0.0.0.0"))' 2>/dev/null || true)"
+case "$_EFFECTIVE_HOST" in
+    ''|*[!A-Za-z0-9.:_%-]*) _EFFECTIVE_HOST="0.0.0.0" ;;
+esac
+GITHUB_WEBHOOK_HOST="$_EFFECTIVE_HOST"
+export GITHUB_WEBHOOK_HOST
 # Use the interpreter the image installs into (python on PATH), not a local
 # .venv that is gitignored and absent from the image.
 PYTHON="${PYTHON:-python}"
