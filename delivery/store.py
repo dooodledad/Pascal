@@ -37,6 +37,16 @@ _MAX_REVIEW_MARKER_CHARS = 2048
 # rounding. Validated in claim_next/renew_lease and the worker ctor.
 MAX_LEASE_SECONDS = 86400.0
 
+
+class StoreCorruptionError(sqlite3.DatabaseError):
+    """The ledger file failed SQLite's integrity check at startup (#1515).
+
+    A DatabaseError subclass so callers that already handle SQLite
+    failures still catch it; writable construction fails fast with this
+    named error instead of letting corruption surface mid-operation.
+    """
+
+
 # Terminal review-job states: once here a job is never claimed again,
 # so its dedupe row is the only ledger row that becomes safe to
 # prune once it is also older than the retention window (#455).
@@ -924,6 +934,24 @@ def _set_wal_mode(conn: sqlite3.Connection, *, timeout_s: float = 10.0) -> None:
             time.sleep(0.01)
 
 
+def _verify_store_integrity(conn: sqlite3.Connection) -> None:
+    """Fail writable construction on file/page corruption (#1515).
+
+    ``PRAGMA quick_check`` scans every b-tree and index page; without it
+    a corrupt leaf/index passed construction and later raised raw
+    DatabaseError from unrelated reads while enqueues kept succeeding.
+    """
+    try:
+        rows = [row[0] for row in conn.execute("PRAGMA quick_check").fetchall()]
+    except sqlite3.DatabaseError as exc:
+        raise StoreCorruptionError(
+            f"delivery store failed integrity check: {exc}"
+        ) from exc
+    if rows != ["ok"]:
+        detail = rows[0] if rows else "no result"
+        raise StoreCorruptionError(f"delivery store failed integrity check: {detail}")
+
+
 def _rescue_indexed_columns(conn: sqlite3.Connection) -> None:
     """Add legacy-missing columns that _SCHEMA indexes (#1636).
 
@@ -1354,6 +1382,8 @@ class DeliveryStore:
         # SystemExit mirroring their config handling.
         try:
             self._initialize(path, read_only=read_only)
+        except StoreCorruptionError:
+            raise  # already named and explained (#1515)
         except sqlite3.Error as exc:
             raise StoreOpenError(
                 f"cannot open delivery store {Path(path).expanduser()}: {exc}"
@@ -1409,6 +1439,7 @@ class DeliveryStore:
         # IntegrityError in the first transaction and every boot fails.
         with closing(self._connect()) as conn:
             _set_wal_mode(conn)
+            _verify_store_integrity(conn)
             conn.execute("PRAGMA foreign_keys=OFF")
             try:
                 _begin_write(conn, total_s=_INIT_LOCK_TIMEOUT_S)

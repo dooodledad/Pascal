@@ -6851,6 +6851,22 @@ def test_worker_runs_review_with_queued_prompt_version(tmp_path, monkeypatch):
     assert seen["prompt_version"] == "v15"
 
 
+def test_main_corrupt_store_exits_cleanly_1515(monkeypatch, tmp_path):
+    """Regression #1515: a corrupt ledger raises StoreCorruptionError
+    from construction; worker.main must convert it into the clean
+    SystemExit message instead of a traceback."""
+    from delivery.store import StoreCorruptionError
+
+    _main_env(monkeypatch, tmp_path)
+
+    def corrupt(*a, **k):
+        raise StoreCorruptionError("delivery store failed integrity check: bad page")
+
+    monkeypatch.setattr(worker_module, "DeliveryStore", corrupt)
+    with pytest.raises(SystemExit, match="integrity check"):
+        worker_module.main()
+
+
 def test_worker_marks_budget_truncated_context_file_443(tmp_path, monkeypatch):
     """Regression #443: a context file cut mid-text by the char budget is
     flagged context_truncated so verify-exec excludes it; a full-context
