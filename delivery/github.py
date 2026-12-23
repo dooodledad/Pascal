@@ -14,6 +14,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote, urlencode
@@ -81,6 +82,15 @@ def _is_lfs_pointer(text: str) -> bool:
 # response. The token fetch uses the same cap (its body is a few
 # hundred bytes; the cap is a transport bound, not a size estimate).
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+# #1414: a GitHub search qualifier that sets the search scope (`repo:`,
+# `-user:`, quoted forms) is dropped from caller-supplied search terms, so
+# the validated repo: qualifier appended by search_code is the only one.
+# Narrowing qualifiers (`path:`, `language:`) and plain code containing a
+# colon are kept. Not anchored to the token start, so `(repo:evil/x)` and
+# `repo:evil/x,` cannot slip through (Pascal review).
+_SEARCH_QUALIFIER_RE = re.compile(
+    r"""(?<![A-Za-z0-9_])(?:repo|user|org|enterprise|is)["']?:""", re.IGNORECASE
+)
 # #1499: real RSA/EC private-key PEMs are ~1-3 KiB; cap the startup read
 # so an accidentally huge/wrong file is refused cleanly, never buffered.
 MAX_PRIVATE_KEY_BYTES = 64 * 1024
@@ -859,7 +869,7 @@ class GitHubApp:
         repo: str,
         installation_id: int,
         *,
-        on_page=None,
+        on_page: Callable[[], None] | None = None,
     ) -> list[dict]:
         """Fetch every open PR (#1772 reconciliation).
 
@@ -1264,6 +1274,14 @@ class GitHubApp:
         by the caller. Transport/shape errors propagate ValueError for
         malformed payloads; HTTP errors propagate for the caller to
         treat as best-effort.
+
+        Known limitation (#456): GitHub's code-search endpoint does not
+        accept a minted installation access token and the App permission
+        model has no grantable scope for it, so calls with this adapter's
+        token can 403. Cross-repo context (``linked_repos``) is therefore
+        unavailable on GitHub and the worker logs a warning when it
+        degrades; the method remains for a future user-token path and for
+        adapters/tests that support search.
         """
         if not isinstance(query, str) or not query.strip():
             raise ValueError("search query is required")
@@ -1272,7 +1290,28 @@ class GitHubApp:
         # inject extra search qualifiers (e.g. "user:org") or silently
         # search the wrong repo ("None", non-owner/name strings).
         self._repo_path(repo)
-        search_query = f"{query.strip()} repo:{repo}"
+        # #1414: the caller's query was interpolated verbatim into the
+        # GitHub search string, so a query containing `repo:`/`user:`/
+        # `org:` qualifiers (or a newline starting a new qualifier)
+        # widened or redirected the search despite the validated repo=.
+        # Build the query from plain search terms only and let the
+        # adapter append the one authoritative repo: qualifier.
+        # Quoted phrases stay quoted. Quotes that GitHub might pair up
+        # differently (an odd one, an escaped one) are dropped, or the
+        # repo: qualifier appended below could end up inside a phrase.
+        if query.count('"') % 2 or '\\"' in query:
+            query = query.replace('"', " ")
+        raw_terms = re.findall(r'(?:"[^"]*"|[^\s"])+', query)
+        terms = [
+            term
+            for term in raw_terms
+            if term
+            and not _SEARCH_QUALIFIER_RE.search(term)
+            and not any(ch in term for ch in "\r\n\x00")
+        ]
+        if not terms:
+            raise ValueError("search query is required")
+        search_query = " ".join(terms) + f" repo:{repo}"
         # text_matches fragments are only returned with this media type.
         result = self._api_json(
             "GET",

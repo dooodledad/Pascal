@@ -1091,6 +1091,28 @@ def test_docs_do_not_promise_untested_python_versions_329():
     assert ci.count('python-version: "3.12"') == 2
 
 
+def test_ci_descriptions_match_workflow_326():
+    """Regression #326: SECURITY.md claimed Actions ran tests on every
+    push/PR (ci.yml only pushes to main) and omitted lint/docker; REVIEW.md
+    claimed ruff was not installed (it is pinned in requirements-dev.txt and
+    CI enforces ruff check + format --check). Keep docs aligned with
+    .github/workflows/ci.yml."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    security = (root / "SECURITY.md").read_text()
+    review = (root / "REVIEW.md").read_text()
+    ci_section = security.split("## CI / Supply Chain", 1)[1].split("\n## ", 1)[0]
+    assert "runs tests on every push/PR" not in security
+    assert "main" in ci_section
+    assert "pull request" in ci_section.lower()
+    for job in ("lint", "docker", "test"):
+        assert job in ci_section.lower(), job
+    assert "Lint (black/ruff) is not installed" not in review
+    assert "ruff check ." in review
+    assert "ruff format --check ." in review
+
+
 def test_env_example_model_examples_name_served_models():
     """Regression #771: .env.example advertised kimi-k3 / nemotron-3-ultra
     examples that the router refuses as not in the Hermes model set.
