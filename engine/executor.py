@@ -202,7 +202,9 @@ def run_check(
         )
     try:
         argv = tuple(argv)
-    except TypeError:
+    except Exception:  # noqa: BLE001 — iterator may raise anything mid-iteration
+        # #1480: run_check never raises for ordinary failures; an iterator
+        # raising mid-materialization is refused like a non-iterable.
         return ExecutionResult(
             None, "", "", False, "argv must be an iterable of strings"
         )
