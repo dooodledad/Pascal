@@ -1155,6 +1155,33 @@ def test_select_target_none_when_nothing_eligible(monkeypatch):
     assert providers.select_target("https://openrouter.ai/api/v1", [], "k") is None
 
 
+def test_case_variant_duplicate_slug_rows_price_as_one_slug_478():
+    """Regression #478: provider_name casing varies between rows, so
+    grouping by exact slug let a 'Dup' cheap row price the pin while the
+    dearest 'DUP' row remained serveable under the same case-insensitive
+    pin. The group is priced, and spelled, like its dearest row."""
+    eps = [
+        _ep("Dup", "0.0000001", "0.0000001"),  # $0.10/Mtok
+        _ep("DUP", "0.00002", "0.00002"),  # $20/Mtok
+        _ep("Good", "0.000001", "0.000001"),  # $1/Mtok
+    ]
+    candidates = providers._endpoint_candidates(eps)
+    assert [(round(c[0] * 1e6, 2), c[3]) for c in candidates] == [
+        (20.0, "DUP"),
+        (1.0, "Good"),
+    ]
+    cap = 0.30 / 1_000_000
+    with pytest.raises(providers.OverBudgetError):
+        providers.cheapest_provider_slug(eps, max_rate=cap)
+    # Cap above the dearest row passes.
+    dup_only = eps[:2]
+    assert (
+        providers.cheapest_provider_slug(dup_only, max_rate=25.0 / 1_000_000) == "DUP"
+    )
+    # Selection compares the worst-row price, so Good wins.
+    assert providers.cheapest_provider_slug(eps) == "Good"
+
+
 def test_select_target_caches_one_fetch_per_model(monkeypatch):
     calls = []
 
@@ -2055,6 +2082,23 @@ def test_bounded_cache_put_clears_on_overflow():
     assert ("u", "m1") in cache_dict
 
 
+def test_bounded_cache_refresh_moves_entry_to_end_1421():
+    """Regression #1421: updating an existing key kept its original dict
+    position, so the just-refreshed entry was evicted as 'oldest' on the
+    next overflow while stale entries survived. Refreshing moves it to
+    the end (most recent)."""
+    cache_dict: dict = {}
+    for i in range(4):
+        providers._bounded_cache_put(cache_dict, f"k{i}", (float(i), []), 4)
+    # Refresh the oldest key k0 — it is now the freshest (ts 9).
+    providers._bounded_cache_put(cache_dict, "k0", (9.0, []), 4)
+    providers._bounded_cache_put(cache_dict, "k5", (5.0, []), 4)
+    assert len(cache_dict) == 4
+    assert "k0" in cache_dict and cache_dict["k0"] == (9.0, [])
+    assert "k1" not in cache_dict  # true least-recently-refreshed evicted
+    assert {"k2", "k3", "k5"} <= set(cache_dict)
+
+
 def test_provider_pin_single_flights_cold_catalog_fetch(monkeypatch):
     """Regression #606: N concurrent workers on a cold cache each
     issued their own identical fetch_endpoints call. One leader
@@ -2090,6 +2134,77 @@ def test_provider_pin_single_flights_cold_catalog_fetch(monkeypatch):
     assert (
         results == [{"provider": {"only": ["prov-a"], "allow_fallbacks": False}}] * 10
     )
+
+
+def test_transient_empty_catalog_is_not_cached_444(monkeypatch):
+    """Regression #444: a transient empty catalog must not poison the TTL —
+    the next call refetches and succeeds once the catalog recovers."""
+    responses = iter([[], ENDPOINTS["data"]["endpoints"]])
+    calls = []
+
+    def fake_fetch(base_url, model, api_key):
+        calls.append(model)
+        return next(responses)
+
+    monkeypatch.setattr(providers, "fetch_endpoints", fake_fetch)
+    assert providers.provider_pin("https://openrouter.ai/api/v1", "m/x", "k") is None
+    pin = providers.provider_pin("https://openrouter.ai/api/v1", "m/x", "k")
+    assert pin == {"provider": {"only": ["CheapBlend"], "allow_fallbacks": False}}
+    assert calls == ["m/x", "m/x"]
+
+
+def test_select_target_recovers_after_empty_catalog_444(monkeypatch):
+    responses = iter([[], ENDPOINTS["data"]["endpoints"]])
+    calls = []
+
+    def fake_fetch(base_url, model, api_key):
+        calls.append(model)
+        return next(responses)
+
+    monkeypatch.setattr(providers, "fetch_endpoints", fake_fetch)
+    if hasattr(providers, "select_target"):
+        first = providers.select_target("https://openrouter.ai/api/v1", ["m/x"], "k")
+        assert first is None
+        second = providers.select_target("https://openrouter.ai/api/v1", ["m/x"], "k")
+        assert second is not None
+    assert len(calls) == 2
+
+
+def test_empty_catalog_single_flight_does_not_cascade_444(monkeypatch):
+    """Concurrent callers on an empty/hidden catalog share the leader's
+    empty result instead of each refetching in turn."""
+    import threading
+
+    calls = []
+    entered = threading.Event()
+    release = threading.Event()
+
+    def fake_fetch(base_url, model, api_key):
+        calls.append(model)
+        entered.set()
+        assert release.wait(timeout=5)
+        return []
+
+    monkeypatch.setattr(providers, "fetch_endpoints", fake_fetch)
+    results = []
+
+    def call_pin():
+        results.append(
+            providers.provider_pin("https://openrouter.ai/api/v1", "m/x", "k")
+        )
+
+    threads = [threading.Thread(target=call_pin) for _ in range(4)]
+    for t in threads:
+        t.start()
+    assert entered.wait(timeout=3)
+    import time as _time
+
+    _time.sleep(0.1)
+    release.set()
+    for t in threads:
+        t.join(timeout=5)
+    assert results == [None, None, None, None]
+    assert len(calls) == 1, calls
 
 
 def test_catalog_single_flight_does_not_serialize_distinct_models(monkeypatch):
@@ -2875,6 +2990,48 @@ def test_canonical_slug_cache_key_includes_api_key(monkeypatch):
         == "vendor/model-20261201"
     )
     assert len(calls) == 2
+
+
+def test_canonical_model_slug_rejects_traversal_and_quotes_segments_365(monkeypatch):
+    """Regression #365: canonical_model_slug spliced the journalled model
+    id into /model/<model> verbatim, so `../../generation?id=gen-1`
+    escaped the path (with the API-key bearer header attached) or spaces/
+    newlines produced malformed requests. Same validation + per-segment
+    quoting as fetch_endpoints (#333): refuse traversal/empty segments,
+    whitespace/control chars, backslashes, ? and #; quote the rest while
+    preserving `author/model` slashes and `:variant`."""
+    providers._canonical_slug_cache.clear()
+    base = "https://openrouter.ai/api/v1"
+    seen = []
+    payload = json.dumps({"data": {"canonical_slug": "ok/x"}}).encode()
+
+    def fake_open(request, timeout=None):
+        seen.append(request.full_url)
+        return _FakeResp(payload)
+
+    _patch_catalog_open(monkeypatch, fake_open)
+    for bad in (
+        "../../generation?id=gen-1",
+        "a/../b",
+        "a/./b",
+        "a//b",
+        "a b/c",
+        "a\nb",
+        "a\tb",
+        "a?x=1",
+        "a#frag",
+        "a\\b",
+        "author/",
+        "/model",
+        "   ",
+    ):
+        assert providers.canonical_model_slug(base, bad, "k") is None, bad
+    assert seen == []  # no traversal/invalid request was ever issued
+
+    # Valid model: slashes and :variant stay literal, reserved characters
+    # are percent-encoded per segment.
+    assert providers.canonical_model_slug(base, "author/model:free[x]", "k") == "ok/x"
+    assert seen == [f"{base}/model/author/model:free%5Bx%5D"]
 
 
 def test_canonical_model_slug_single_flights_concurrent_lookups(monkeypatch):

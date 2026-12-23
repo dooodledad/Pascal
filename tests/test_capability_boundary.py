@@ -761,6 +761,19 @@ def test_ci_caches_pip_dependencies_1326():
         assert "cache-dependency-path: requirements-dev.txt" in step
 
 
+def test_coverage_tooling_and_ci_report_1319():
+    """Regression #1319: nothing measured code coverage, so uncovered
+    lines were only found by manual mutation audits. Dev deps must
+    include pytest-cov and CI must run pytest with coverage scoped to
+    engine/ and delivery/."""
+    reqs = (ROOT / "requirements-dev.txt").read_text(encoding="utf-8")
+    assert "pytest-cov" in reqs
+    ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    [pytest_run] = [line for line in ci.splitlines() if "python -m pytest" in line]
+    assert "--cov=engine" in pytest_run
+    assert "--cov=delivery" in pytest_run
+
+
 def test_every_system_prompt_carries_untrusted_banner():
     """Every review-variant system prompt must tell the model PR
     input is untrusted data. This is the test that would have
@@ -1149,6 +1162,38 @@ def test_ci_smoke_healthz_curls_are_bounded():
         match = re.search(r"--max-time\s+([0-9]+(?:\.[0-9]+)?)", line)
         assert match is not None, line
         assert float(match.group(1)) > 0
+
+
+def test_review_md_lint_docs_match_provisioned_tooling_1582():
+    """Regression #1582: REVIEW.md must not claim ruff is absent from the
+    dev venv or name black as a lint tool; ruff from requirements-dev is
+    what CI enforces."""
+    review = (ROOT / "REVIEW.md").read_text(encoding="utf-8")
+    # Negative claims only: the wording of the lint bullet is free to
+    # change, but it must not regress to the stale claims.
+    assert "not installed in this venv" not in review
+    assert "(black/ruff)" not in review.lower()
+    # The provisioned tooling must match CI and requirements-dev (derived
+    # from those files, not from REVIEW.md wording).
+    ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    for command in ("ruff check .", "ruff format --check ."):
+        assert command in ci, f"ci.yml lacks the documented lint command {command!r}"
+    dev = (ROOT / "requirements-dev.txt").read_text(encoding="utf-8")
+    dev_packages = {
+        line.split("#", 1)[0]
+        .strip()
+        .split("=", 1)[0]
+        .split(">", 1)[0]
+        .split("<", 1)[0]
+        .strip()
+        .lower()
+        for line in dev.splitlines()
+    }
+    assert "ruff" in dev_packages
+    # If the doc claims black is not used, requirements-dev must indeed
+    # not provision it.
+    if "black" in review.lower():
+        assert "black" not in dev_packages
 
 
 def test_security_md_lists_redelivery_post():
