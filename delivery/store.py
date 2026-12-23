@@ -50,6 +50,9 @@ DEFAULT_MAX_ATTEMPTS = 5
 # 60s is ~12 missed ticks — a detectable stall without false positives
 # on a live-but-idle worker (#568).
 WORKER_HEARTBEAT_STALE_AFTER_S = 60.0
+# Bounded length for a heartbeat worker id (#672): padded/newline/100k
+# variants must not each collect their own immortal-or-stale row.
+_WORKER_ID_MAX_CHARS = 200
 # A reserved spend attempt older than this at job resurrection (#1838)
 # is settled at its reservation bound instead of blocking the
 # resurrected job forever: every provider send is hard-timeout-bounded
@@ -5367,6 +5370,10 @@ class DeliveryStore:
           so a very late redelivery of an old comment re-queues it —
           by then the answer it would recompute has long been
           superseded.
+        * ``worker_heartbeats`` — deleted once older than the
+          liveness staleness threshold (#672) or dated further ahead
+          than that, whatever ``max_age_seconds`` is: liveness ignores
+          both, and heartbeat rows must not grow forever.
 
         ``review_jobs``, ``review_results``, ``spend_attempts`` and
         ``comment_feedback`` are deliberately untouched: jobs are
@@ -5423,6 +5430,14 @@ class DeliveryStore:
                 "AND processed_at < ?",
                 (cutoff,),
             ).rowcount
+            heartbeats = conn.execute(
+                "DELETE FROM worker_heartbeats WHERE last_seen < ? OR last_seen > ?",
+                # Not the caller's window: a stale heartbeat has no use.
+                (
+                    current - WORKER_HEARTBEAT_STALE_AFTER_S,
+                    current + WORKER_HEARTBEAT_STALE_AFTER_S,
+                ),
+            ).rowcount
             # #481: scrub raw model responses from attempts that can no
             # longer be reused (terminal job + past the window). The
             # row itself, its costs, state and attestation fields stay
@@ -5447,7 +5462,11 @@ class DeliveryStore:
                     (_dumps_json(details), job_id, attempt_id),
                 )
             conn.commit()
-        return {"webhook_deliveries": deliveries, "pascal_commands": commands}
+        return {
+            "webhook_deliveries": deliveries,
+            "pascal_commands": commands,
+            "worker_heartbeats": heartbeats,
+        }
 
     def _latest_posted_review_row(self, repo: str, number: int):
         """(result_json, created_at) of the newest POSTED review result."""
@@ -6207,16 +6226,32 @@ class DeliveryStore:
     def record_worker_heartbeat(
         self, worker_id: str, *, now: float | None = None
     ) -> None:
-        """Record a worker liveness tick (#568).
+        """Record a worker liveness tick (#568, #672).
 
         Upserted per worker id; the freshest row across workers is the
-        pipeline's liveness signal. Refuses blank ids and non-finite
-        times so a corrupt tick can never masquerade as fresh.
+        pipeline's liveness signal. Ids are stripped and bounded (no
+        control characters) so padding/newline/oversized variants
+        cannot accumulate separate rows, and `now` must be a real
+        finite number — bool/str/non-finite values are refused instead
+        of coercing (`True` -> 1.0, `"1000"` -> 1000.0) so a corrupt
+        tick can never masquerade as fresh.
         """
         self._ensure_writable()
-        if not isinstance(worker_id, str) or not worker_id.strip():
+        if not isinstance(worker_id, str):
             raise ValueError("worker_id is required")
-        current = time.time() if now is None else _to_float(now)
+        normalized = worker_id.strip()
+        if not normalized:
+            raise ValueError("worker_id is required")
+        if len(normalized) > _WORKER_ID_MAX_CHARS or any(
+            ord(ch) < 0x20 or ord(ch) == 0x7F for ch in normalized
+        ):
+            raise ValueError("worker_id is invalid")
+        if now is None:
+            current = time.time()
+        else:
+            if isinstance(now, bool) or not isinstance(now, (int, float)):
+                raise ValueError("heartbeat time must be a real number")
+            current = _to_float(now)
         if not _is_finite(current):
             raise ValueError("heartbeat time must be finite")
         with closing(self._connect()) as conn:
@@ -6238,19 +6273,29 @@ class DeliveryStore:
                 "AND last_seen > -1e308 AND last_seen < 1e308 "
                 "AND last_seen > excluded.last_seen "
                 "THEN last_seen ELSE excluded.last_seen END",
-                (worker_id, current),
+                (normalized, current),
             )
             conn.commit()
 
     def worker_liveness(self, *, now: float | None = None) -> dict:
-        """Freshest worker heartbeat and its age (#568).
+        """Freshest worker heartbeat and its age (#568, #672).
 
         `worker_alive` is True iff some worker ticked within
         WORKER_HEARTBEAT_STALE_AFTER_S. With no heartbeat ever
         recorded, age/last_seen are None and the worker reads dead —
         a never-started worker must not look healthy.
+
+        Rows dated further ahead than that same window (a backward clock
+        step or a corrupt tick) are ignored: taking MAX(last_seen) at face value let one
+        far-future tick make a genuinely dead worker read alive
+        indefinitely.
         """
-        current = time.time() if now is None else _to_float(now)
+        if now is None:
+            current = time.time()
+        else:
+            if isinstance(now, bool) or not isinstance(now, (int, float)):
+                raise ValueError("liveness time must be a real number")
+            current = _to_float(now)
         if not _is_finite(current):
             raise ValueError("liveness time must be finite")
         # #1389: legacy/corrupt rows can hold non-numeric or non-finite
@@ -6268,8 +6313,13 @@ class DeliveryStore:
                 number = float(value)
             except (TypeError, ValueError, OverflowError):
                 continue
-            if _is_finite(number):
-                numeric.append(number)
+            # A future-dated row (clock step, corrupt tick) must not make a
+            # dead worker read alive; slight clock skew still counts as now.
+            if (
+                _is_finite(number)
+                and number <= current + WORKER_HEARTBEAT_STALE_AFTER_S
+            ):
+                numeric.append(min(number, current))
         if not numeric:
             return {
                 "worker_alive": False,
