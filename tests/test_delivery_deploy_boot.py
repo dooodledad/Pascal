@@ -217,7 +217,7 @@ def test_dev_requirements_are_exact_pinned():
     pins: dict[str, str] = {}
     for line in lines:
         m = re.match(r"^([A-Za-z0-9_.-]+)(.*)$", line)
-        assert m, line
+        assert m, f"unparsable requirements line: {line!r}"
         name = m.group(1).lower()
         assert name not in pins, f"{name} is listed twice"
         pins[name] = m.group(2).strip()

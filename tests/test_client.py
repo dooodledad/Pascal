@@ -2300,3 +2300,31 @@ def test_legacy_openai_client_disables_sdk_internal_retries_344(tmp_path, monkey
         client_mod.chat([{"role": "user", "content": "hi"}], _settings(), "v1") == "[]"
     )
     assert captured.get("max_retries") == 0
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("encoding", ["gzip", "deflate", "identity"])
+def test_capped_response_is_decoded_exactly_once_1493(encoding, stream):
+    """iter_bytes() already undoes every encoding, so the rebuilt response
+    must carry the plain body whatever encoding the server chose."""
+    import gzip
+    import zlib
+
+    import httpx2
+
+    from engine.client import _cap_sdk_response_size
+
+    plain = b'{"ok": true}' * 50
+    encode = {"gzip": gzip.compress, "deflate": zlib.compress, "identity": bytes}
+    headers = {} if encoding == "identity" else {"content-encoding": encoding}
+
+    def handler(request):
+        return httpx2.Response(200, headers=headers, content=encode[encoding](plain))
+
+    with httpx2.Client(transport=httpx2.MockTransport(handler)) as http_client:
+        _cap_sdk_response_size(http_client)
+        request = http_client.build_request("GET", "https://example.test/")
+        response = http_client.send(request, stream=stream)
+        assert response.read() == plain
+        assert "content-encoding" not in response.headers
+        response.close()
