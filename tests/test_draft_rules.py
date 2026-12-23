@@ -350,6 +350,50 @@ def test_draft_rules_cli_out_dir_file_is_clean_error(tmp_path, capsys):
     assert "Traceback" not in err
 
 
+def test_draft_rules_rejects_empty_db_flag_420(capsys):
+    """Regression #420: --db '' must error, not silently use the default."""
+    with pytest.raises(SystemExit) as excinfo:
+        draft_rules.main(["--db", ""])
+    assert excinfo.value.code == 2
+    assert "--db must not be empty" in capsys.readouterr().err
+
+
+def test_worker_and_store_share_finding_title_parser_1263(tmp_path):
+    """Regression #1263: worker._parsed_title and store.finding_clusters
+    must agree on the multiline/invalid header table from the issue."""
+    from delivery.worker import _parsed_title
+
+    bodies = [
+        "**[major/c] l1\nl2**\n\nbody",
+        "**[major/c] a\n\nb**\n\nbody",
+        "**[minor] T**\n\nbody",
+        "**[major/c] T** trailing\n\nbody",
+    ]
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _posted_result(
+        store,
+        delivery="d-parity",
+        head="c" * 40,
+        comments=[
+            {"path": f"src/{i}.py", "line": 1, "body": body}
+            for i, body in enumerate(bodies)
+        ],
+    )
+    clusters = DeliveryStore(
+        tmp_path / "delivery.sqlite3", read_only=True
+    ).finding_clusters(repo="owner/repo", min_occurrences=1)
+    by_path = {c["path"]: c for c in clusters}
+    # Multiline title parses identically in both readers.
+    assert by_path["src/0.py"]["title"] == "l1\nl2"
+    assert _parsed_title({"body": bodies[0]}) == "l1\nl2"
+    # Shapes the store rejects must not manufacture a title in the worker.
+    for i in (1, 2, 3):
+        assert f"src/{i}.py" not in by_path
+        assert _parsed_title({"body": bodies[i]}) == ""
+    # Non-header comment bodies keep the first-line fallback.
+    assert _parsed_title({"body": "plain first line\nrest"}) == "plain first line"
+
+
 @pytest.mark.parametrize(
     "path",
     [
@@ -447,6 +491,37 @@ def test_draft_rules_cli_preserves_existing_hand_edited_draft_unless_force_208(
     assert regenerated != hand_edited
     assert "Never auto-enabled" in regenerated
     assert "wrote 1 draft rule(s)" in capsys.readouterr().err
+
+
+def test_draft_rules_outputs_are_private_536(tmp_path, monkeypatch, capsys):
+    """Regression #536: draft files (PR-derived finding titles/paths)
+    were written 0644 in a 0755 dir even after ledger hardening. The
+    output dir must be 0700 and every draft 0600, independent of umask."""
+    import os
+    import stat
+
+    db_path = _seed(tmp_path)
+    out_dir = tmp_path / "drafts"
+    old_umask = os.umask(0o022)
+    try:
+        rc = draft_rules.main(
+            [
+                "--db",
+                str(db_path),
+                "--repo",
+                "owner/repo",
+                "--out-dir",
+                str(out_dir),
+            ]
+        )
+    finally:
+        os.umask(old_umask)
+    assert rc == 0
+    files = sorted(out_dir.glob("*.md"))
+    assert len(files) == 1
+    assert stat.S_IMODE(out_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE(files[0].stat().st_mode) == 0o600
+    capsys.readouterr()
 
 
 def test_draft_rules_refuses_same_run_slug_collision_and_uses_long_digest_1430(

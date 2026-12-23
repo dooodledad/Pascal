@@ -25,12 +25,13 @@
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23050816'/%3E%3Cpath d='M10 24V8h7a5 5 0 010 10h-7' fill='none' stroke='%2322d3ee' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="preload" as="style" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" onload="this.onload=null;this.rel='stylesheet'">
+<noscript><link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet"></noscript>
 <style>
 /* Theme tokens, taken from assets/pascal-hero.png */
 :root{
   --bg:#f4f8fa; --surface:#ffffff; --line:#d3dee6; --ink:#0a1624; --muted:#4a5c6c;
-  --accent:#0e7490; --accent2:#059669; --accent-ink:#ffffff; --add:#e3f6ec; --del:#fdecea; --code:#eaf1f5;
+  --accent:#0e7490; --accent2:#047857; --accent-ink:#ffffff; --add:#e3f6ec; --del:#fdecea; --code:#eaf1f5;
   --sans:"IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif;
   --mono:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,monospace;
   color-scheme:light;
@@ -157,7 +158,7 @@ footer a:hover{color:var(--ink)}
     <figure class="banner">
       <picture>
         <source type="image/webp" srcset="assets/pascal-hero-600.webp 600w, assets/pascal-hero-1200.webp 1200w" sizes="(max-width: 860px) calc(100vw - 48px), 1032px">
-        <img src="assets/pascal-hero.png" alt="Pascal, the project’s hero image featuring a dog" width="1200" height="600" fetchpriority="high">
+        <img src="assets/pascal-hero.png" alt="Pascal, the project’s hero image featuring a dog" width="1200" height="600" fetchpriority="high" decoding="sync">
       </picture>
     </figure>
 
@@ -189,7 +190,7 @@ footer a:hover{color:var(--ink)}
       <p class="sub">Most review bots comment on everything. Pascal checks each finding before it reaches your PR.</p>
       <ul class="features">
         <li><h3>Precision gates</h3><p>Confidence thresholds, category-aware filtering and a spend cap on every review.</p></li>
-        <li><h3>Local-first</h3><p>Use a model on your own GPU through any OpenAI-compatible endpoint. No API costs and no code leaves your machine.</p></li>
+        <li><h3>Local-first</h3><p>Use a model on your own GPU through any OpenAI-compatible endpoint. No API costs; pin it as primary with <code>REVIEW_MODEL=auto</code>, though keyless Kilo and cloud fallbacks still receive the diff if local fails. For strict no-egress, use the single-route <code>REVIEW_BASE_URL</code> hatch.</p></li>
         <li><h3>Bring your own key</h3><p>OpenRouter, OpenAI, Anthropic, NVIDIA NIM, Nous or Google. Providers without a key are skipped.</p></li>
         <li><h3>GitHub native</h3><p>A real GitHub App that posts inline comments and respects your repository permissions.</p></li>
         <li><h3>Deploy anywhere</h3><p>One Docker image runs the webhook server and the worker together.</p></li>
@@ -215,7 +216,7 @@ footer a:hover{color:var(--ink)}
 
     <section id="start" tabindex="-1">
       <h2>Quick start</h2>
-      <p class="sub">You need Python 3.12+ and a GitHub App with Pull requests: Read &amp; Write, Contents: Read, Commit statuses: Read &amp; Write, Issues: Read &amp; Write, and Webhooks: Active.</p>
+      <p class="sub">You need Python 3.12 (tested; newer 3.x is not covered by CI) and a GitHub App with Pull requests: Read &amp; Write, Contents: Read, Commit statuses: Read &amp; Write, Issues: Read &amp; Write, and Webhooks: Active.</p>
       <div class="term">
         <button class="copy" type="button" data-copy>Copy</button>
 <span id="copy-status" class="sr-only" role="status" aria-live="polite"></span>
@@ -224,9 +225,10 @@ cd Pascal
 python -m venv .venv &amp;&amp; source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env
+# edit .env and set GITHUB_WEBHOOK_SECRET (required at startup)
 python -m delivery.server</code></pre>
       </div>
-      <p class="next">Then run <code>python -m delivery.worker</code> in a second terminal. The README covers <a href="https://github.com/dooodledad/Pascal#github-app-setup-detailed">GitHub App setup</a>, model routing and Docker deployment.</p>
+      <p class="next">Then run <code>python -m delivery.worker</code> in a second terminal. The README covers <a href="https://github.com/dooodledad/Pascal#github-app-setup-detailed">GitHub App setup</a> (app id, private key, and the rest of <code>.env</code>), model routing and Docker deployment.</p>
     </section>
   </main>
 

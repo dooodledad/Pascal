@@ -22,6 +22,27 @@ from urllib.parse import urlsplit
 from .providers import normalize_base_url
 from .safe_repr import bounded_repr
 
+_STRICT_DECIMAL_RE = re.compile(
+    r"^-?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE]-?[0-9]+)?\Z"
+)
+_STRICT_INT_RE = re.compile(r"^-?[0-9]+\Z")
+
+
+def is_strict_decimal(raw: object) -> bool:
+    """True when raw is a plain ASCII decimal spelling (#1278).
+
+    Accepts an optional leading "-", ASCII digits with an optional
+    decimal point, and an optional exponent (no "+" sign). Rejects
+    underscores, surrounding whitespace, "+", and non-ASCII digits, so
+    the enforced value matches what an operator reads in .env/query
+    strings."""
+    return isinstance(raw, str) and bool(_STRICT_DECIMAL_RE.match(raw))
+
+
+def is_strict_int(raw: object) -> bool:
+    """True when raw is a plain ASCII integer spelling (#1278)."""
+    return isinstance(raw, str) and bool(_STRICT_INT_RE.match(raw))
+
 
 class _ObjectPairs(list):
     """Marker list for ``json.loads(object_pairs_hook=...)`` pairs.
@@ -182,6 +203,9 @@ class RouteSpec(NamedTuple):
 # defined to optimize over.
 ROUTES: list[RouteSpec] = [
     # RouteSpec(provider, base_url, model(s), key_env, allowed_providers=())
+    # NOTE: the nous and nvidia entries below are disabled — their keys are
+    # NOT active provider keys; do not advertise them as usable in docs
+    # (.env.example / README) until the RouteSpec is re-enabled (#466).
     # RouteSpec(
     #     "nous",
     #     "https://inference-api.nousresearch.com/v1",
@@ -813,6 +837,14 @@ def load_dotenv(path: str | Path = ".env", *, install_dir: bool = False) -> None
     # the first line.
     normalized = raw_bytes.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
     decoded_lines: list[tuple[int, str | None]] = []
+    # Keys that came from the real process environment before this file
+    # (or an earlier load) was read: those keep precedence (#50). For
+    # every other key, the LAST definition inside the file wins (#578):
+    # appending a corrected line at the bottom of .env is the natural
+    # operator edit, and shell sourcing / python-dotenv both use
+    # last-wins within one file. setdefault for every line silently kept
+    # the stale first value for the whole process lifetime.
+    inherited = set(os.environ)
     for lineno, raw_line in enumerate(normalized.split(b"\n"), start=1):
         try:
             decoded_lines.append(
@@ -930,7 +962,10 @@ def load_dotenv(path: str | Path = ".env", *, install_dir: bool = False) -> None
                 "could not read .env line %d at %s; skipping it", lineno, p
             )
             continue
-        os.environ.setdefault(key, value)
+        if key in inherited:
+            os.environ.setdefault(key, value)
+        else:
+            os.environ[key] = value
 
 
 @dataclass(frozen=True)
@@ -1051,7 +1086,8 @@ class Settings:
                 if not finite or not 0.0 <= thresh <= 1.0:
                     raise ValueError(
                         f"category_thresholds[{bounded_repr(cat)}] must be a finite "
-                        f"number in [0, 1], got {thresh!r}"
+                        f"number in [0, 1], got "
+                        f"{bounded_repr(thresh, limit=40, fallback='<unrepresentable value>')}"
                     )
                 try:
                     key = str(cat).strip().lower()

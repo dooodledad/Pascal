@@ -94,6 +94,8 @@ def main(argv: list[str] | None = None) -> int:
         help="ledger path (default: $REVIEW_DELIVERY_DB or data/delivery.sqlite3)",
     )
     args = parser.parse_args(argv)
+    if args.db is not None and not args.db.strip():
+        parser.error("--db must not be empty")
     if args.since_days is not None and args.since_days < 0:
         parser.error("--since-days must be >= 0")
     # Bound the window before the float arithmetic below: a 400-digit
