@@ -16,9 +16,10 @@ Known v1 limits (follow-ons, not silent gaps):
 - Reaction summaries aren't in discussion payloads (separate award
   endpoint), so feedback polling records nothing on GitLab yet.
 - `create_review` posts the marker summary note first, then
-  discussions best-effort one by one: a failed discussion never
-  loses the marker record (recovery finds it via notes), at the
-  cost of that one comment potentially missing until re-review.
+  discussions and the optional approval; a per-discussion or
+  approve failure raises out of `create_review` after the marker
+  note is posted (#412), so the worker never records a partial
+  post as complete. Recovery finds the marker note via notes.
 """
 
 from __future__ import annotations
@@ -33,12 +34,16 @@ import re
 import sqlite3
 import urllib.error
 import urllib.request
-from urllib.parse import quote, urlencode
+import ipaddress
+from datetime import datetime, timezone
+from urllib.parse import quote, urlencode, urlsplit
 
 from engine.gate import path_skipped
 from engine.prompt import PROMPT_VERSION
+from engine.providers import _NoRedirectHandler
+from engine.safe_repr import log_safe
 
-from .github import MAX_CONTENT_BYTES, _NoRedirectHandler, _read_bounded
+from .github import MAX_CONTENT_BYTES, _read_bounded
 from .platform import PageBoundExceeded
 from .store import RESERVED_DELIVERY_PREFIXES, DeliveryConflict
 from .webhook import MAX_BODY_BYTES
@@ -48,6 +53,36 @@ logger = logging.getLogger(__name__)
 _MAX_PAGES = 30
 _SHA_RE = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})")
 _PROJECT_PART_RE = re.compile(r"[A-Za-z0-9_.-]+")
+
+
+def _first_str(*values: object) -> str:
+    """First non-empty str among `values`, else "" (#310)."""
+    for value in values:
+        if isinstance(value, str) and value:
+            return value
+    return ""
+
+
+def _is_loopback_host(hostname: str | None) -> bool:
+    """Whether ``hostname`` is loopback for the plaintext-http guard (#1501).
+
+    Accepts the ``localhost`` name (with optional trailing dot), any
+    address in 127.0.0.0/8 and ``::1``, and IPv4-mapped IPv6 loopback such
+    as ``[::ffff:127.0.0.1]`` — the literal triple was too narrow and
+    rejected legitimate local-dev URLs.
+    """
+    if not isinstance(hostname, str) or not hostname:
+        return False
+    name = hostname.rstrip(".").lower()
+    if name == "localhost":
+        return True
+    try:
+        addr = ipaddress.ip_address(name)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped.is_loopback
+    return addr.is_loopback
 
 
 class GitLabClient:
@@ -76,9 +111,37 @@ class GitLabClient:
             # escaped the constructor; mirror GitHubApp's guard.
             raise ValueError("timeout_s must be a finite positive number")
         self._token = token.strip()
+        # #309: validate the base URL at construction like the worker's
+        # env check (#1595) — an empty/scheme-less/whitespace value used
+        # to construct fine and then fail every call with a transport
+        # "unknown url type", poisoning every job after a healthy boot.
+        if not isinstance(base_url, str) or any(c.isspace() for c in base_url):
+            raise ValueError("GitLab base_url must be an http(s) URL with a host")
+        try:
+            parts = urlsplit(base_url)
+            parts.port  # noqa: B018 — property raises on a malformed port
+        except ValueError as exc:
+            raise ValueError(
+                "GitLab base_url must be an http(s) URL with a valid host and port"
+            ) from exc
+        if (
+            parts.scheme not in ("http", "https")
+            or not parts.netloc
+            or not parts.hostname
+        ):
+            raise ValueError("GitLab base_url must be an http(s) URL with a host")
         self._base = base_url.rstrip("/")
+        # #1501: never send the instance-wide PRIVATE-TOKEN in plaintext to
+        # a non-loopback http host. Loopback http stays for local dev.
+        parts = urlsplit(self._base)
+        if parts.scheme.lower() == "http" and not _is_loopback_host(parts.hostname):
+            raise ValueError(
+                "GitLab base_url refuses plaintext http on a non-loopback host; "
+                "use https (or http on localhost/loopback for local dev)"
+            )
         self._timeout_s = float(timeout_s)
         self._opener = urllib.request.build_opener(_NoRedirectHandler())
+        self._username: str | None = None
 
     # ── HTTP plumbing ──────────────────────────────────────────────────
 
@@ -93,11 +156,20 @@ class GitLabClient:
                 **({"Content-Type": "application/json"} if payload is not None else {}),
             },
         )
-        with self._opener.open(request, timeout=self._timeout_s) as response:
-            raw = _read_bounded(response)  # capped transport read (#144)
+        try:
+            with self._opener.open(request, timeout=self._timeout_s) as response:
+                raw = _read_bounded(response)  # capped transport read (#144)
+        except urllib.error.HTTPError as exc:
+            exc.close()  # #789
+            raise
         if not raw:
             return None
-        return json.loads(raw)
+        try:
+            return json.loads(raw)
+        except (ValueError, RecursionError) as exc:
+            # #821: deeply nested JSON raises RecursionError; callers
+            # rely on ValueError for malformed API payloads.
+            raise ValueError("GitLab returned invalid JSON") from exc
 
     @staticmethod
     def _project_path(repo: str) -> str:
@@ -175,18 +247,28 @@ class GitLabClient:
         diff_refs = mr.get("diff_refs") if isinstance(mr.get("diff_refs"), dict) else {}
         labels = mr.get("labels") if isinstance(mr.get("labels"), list) else []
         state = mr.get("state") if isinstance(mr.get("state"), str) else ""
+        # #310: keep the protocol field types. A wrong-typed iid (str,
+        # bool, float, non-positive) is an invalid record rather than a
+        # silently wrong `number`, and non-str shas/ref normalize to ""
+        # instead of leaking ints/lists into the worker's strict
+        # equality checks (which would false-block the job).
+        iid = mr.get("iid")
+        if isinstance(iid, bool) or not isinstance(iid, int) or iid <= 0:
+            raise ValueError("GitLab returned an invalid merge request record")
         return {
-            "number": mr.get("iid"),
+            "number": iid,
             "title": mr.get("title") if isinstance(mr.get("title"), str) else "",
             "body": mr.get("description")
             if isinstance(mr.get("description"), str)
             else "",
             "state": {"opened": "open"}.get(state, state),
             "draft": mr.get("draft") is True or mr.get("work_in_progress") is True,
-            "head": {"sha": diff_refs.get("head_sha") or mr.get("sha") or ""},
+            "head": {
+                "sha": _first_str(diff_refs.get("head_sha"), mr.get("sha")),
+            },
             "base": {
-                "sha": diff_refs.get("base_sha") or "",
-                "ref": mr.get("target_branch") or "",
+                "sha": _first_str(diff_refs.get("base_sha")),
+                "ref": _first_str(mr.get("target_branch")),
             },
             "labels": [{"name": label} for label in labels if isinstance(label, str)],
         }
@@ -286,7 +368,7 @@ class GitLabClient:
                     (
                         i
                         for i, line in enumerate(lines)
-                        if line.startswith(("@@ ", "@@@ "))
+                        if re.match(r"@{2,} .+ @{2,}(?: |\r?$)", line)
                     ),
                     None,
                 )
@@ -424,7 +506,10 @@ class GitLabClient:
         try:
             entries = self._paged_dicts(
                 f"/projects/{self._project_path(repo)}/repository/tree",
-                {"path": path, "ref": ref},
+                # #460: pin the non-recursive tree shape (consumer joins
+                # plain basenames under this directory); string "false" —
+                # urlencode renders Python False as "False".
+                {"path": path, "ref": ref, "recursive": "false"},
             )
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
@@ -451,8 +536,11 @@ class GitLabClient:
         )
         if not isinstance(result, dict):
             raise ValueError("GitLab returned an invalid issue record")
+        iid = result.get("iid")
+        if isinstance(iid, bool) or not isinstance(iid, int) or iid <= 0:
+            raise ValueError("GitLab returned an invalid issue record")
         return {
-            "number": result.get("iid"),
+            "number": iid,
             "title": result.get("title")
             if isinstance(result.get("title"), str)
             else "",
@@ -472,18 +560,56 @@ class GitLabClient:
             {"sort": "asc", "order_by": "created_at"},
         )
 
+    def current_username(self) -> str:
+        """Username of the token's own GitLab user (cached, #274).
+
+        The worker needs this identity to tell Pascal's own marker notes
+        from another user's planted marker. Raises ValueError on a
+        malformed /user response; the worker treats a lookup failure as
+        unknown identity (fail closed)."""
+        if self._username is None:
+            user = self._api_json("GET", "/user")
+            username = user.get("username") if isinstance(user, dict) else None
+            if not isinstance(username, str) or not username.strip():
+                raise ValueError("GitLab returned an invalid user record")
+            self._username = username.strip()
+        return self._username
+
     def list_reviews(self, repo: str, number: int, installation_id: int) -> list[dict]:
         self._validate_number(number)
-        return [
-            {
-                "id": note.get("id"),
-                "body": note.get("body") if isinstance(note.get("body"), str) else "",
-            }
-            for note in self._mr_notes(repo, number)
-            if not note.get("system")
-            and isinstance(note.get("id"), int)
-            and not isinstance(note.get("id"), bool)
-        ]
+        reviews: list[dict] = []
+        for note in self._mr_notes(repo, number):
+            if note.get("system"):
+                continue
+            note_id = note.get("id")
+            if (
+                not isinstance(note_id, int)
+                or isinstance(note_id, bool)
+                or note_id <= 0
+            ):
+                continue
+            author = note.get("author")
+            username = author.get("username") if isinstance(author, dict) else None
+            reviews.append(
+                {
+                    "id": note_id,
+                    "body": (
+                        note.get("body") if isinstance(note.get("body"), str) else ""
+                    ),
+                    # #274: surface the note author and a non-dismissed
+                    # state so the worker's marker scan can require
+                    # Pascal's own review (fail closed on malformed
+                    # author data). Notes have no approval state; the
+                    # pre-review LGTM scan stays GitHub-only (#2332).
+                    "user": (
+                        {"login": username.strip()}
+                        if isinstance(username, str) and username.strip()
+                        else None
+                    ),
+                    "state": "COMMENTED",
+                }
+            )
+        return reviews
 
     def create_review(
         self,
@@ -505,6 +631,12 @@ class GitLabClient:
             raise ValueError(
                 "review event must be COMMENT, APPROVE, or REQUEST_CHANGES"
             )
+        # #302: mirror the GitHub container guard. Without it `None`
+        # fell through `if comments:` and posted a marker-only review
+        # the worker marked posted (findings silently lost), while
+        # non-iterables escaped as TypeError/AttributeError.
+        if not isinstance(comments, list):
+            raise ValueError("comments must be a list")
         # Zero inline comments is a legitimate summary-only review (e.g.
         # every diff degraded to an empty patch): the summary note alone
         # carries the idempotency marker, so post it regardless. GitLab
@@ -596,12 +728,19 @@ class GitLabClient:
             f"/projects/{project}/merge_requests/{number}/notes",
             {"body": body},
         )
-        if (
-            not isinstance(note, dict)
-            or not isinstance(note.get("id"), int)
-            or isinstance(note.get("id"), bool)
-        ):
+        # #304: ids <= 0 are refused here; the worker hands this id to
+        # store.mark_review_posted outside its try, so a non-positive
+        # id used to kill the run loop with the job stuck in posting.
+        note_id = note.get("id") if isinstance(note, dict) else None
+        if isinstance(note_id, bool) or not isinstance(note_id, int) or note_id <= 0:
             raise ValueError("GitLab note response has no valid id")
+        # #412: GitLab posts are not atomic (marker note, then one
+        # discussion per finding, then optional approve). Attempt every
+        # piece so one bad position does not drop the later findings,
+        # but never return success when any piece failed — raise the
+        # first failure so the worker records the outcome as incomplete
+        # rather than marking the MR fully reviewed.
+        first_failure: Exception | None = None
         for payload in positions:
             try:
                 self._api_json(
@@ -609,14 +748,14 @@ class GitLabClient:
                     f"/projects/{project}/merge_requests/{number}/discussions",
                     payload,
                 )
-            except Exception as exc:  # noqa: BLE001 — best-effort per comment
+            except Exception as exc:  # noqa: BLE001 — keep posting the rest
                 logger.warning(
-                    "GitLab discussion post failed (%s); continuing",
+                    "GitLab discussion post failed (%s)",
                     type(exc).__name__,
                 )
+                if first_failure is None:
+                    first_failure = exc
         if event == "APPROVE":
-            # Best-effort: the summary note (with marker) is the record;
-            # an approve failure must not lose it.
             try:
                 self._api_json(
                     "POST",
@@ -624,7 +763,11 @@ class GitLabClient:
                 )
             except Exception as exc:  # noqa: BLE001 — note already posted
                 logger.warning("GitLab MR approve failed (%s)", type(exc).__name__)
-        return note["id"]
+                if first_failure is None:
+                    first_failure = exc
+        if first_failure is not None:
+            raise first_failure
+        return note_id
 
     def search_code(self, repo: str, query: str, installation_id: int) -> list[dict]:
         """Blob search in a project for #30 context (best-effort shape).
@@ -677,18 +820,34 @@ class GitLabClient:
             f"/projects/{self._project_path(repo)}/merge_requests/{number}/notes",
             {"body": body},
         )
-        if (
-            not isinstance(result, dict)
-            or not isinstance(result.get("id"), int)
-            or isinstance(result.get("id"), bool)
-        ):
+        note_id = result.get("id") if isinstance(result, dict) else None
+        if isinstance(note_id, bool) or not isinstance(note_id, int) or note_id <= 0:
             raise ValueError("GitLab note response has no valid id")
-        return result["id"]
+        return note_id
 
     def list_review_comments(
-        self, repo: str, number: int, installation_id: int
+        self,
+        repo: str,
+        number: int,
+        installation_id: int,
+        *,
+        since: str | None = None,
     ) -> list[dict]:
         self._validate_number(number)
+        # #369: the discussions endpoint has no server-side filter, so
+        # apply `since` to each note's updated_at locally (notes without
+        # a parseable updated_at are kept: fail-open, never drop valid
+        # feedback context because a field was missing).
+        cutoff: datetime | None = None
+        if since is not None:
+            if not isinstance(since, str) or not since.strip():
+                raise ValueError("since must be a non-empty ISO-8601 timestamp")
+            try:
+                cutoff = datetime.fromisoformat(since.strip().replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise ValueError("since must be an ISO-8601 timestamp") from exc
+            if cutoff.tzinfo is None:
+                cutoff = cutoff.replace(tzinfo=timezone.utc)
         discussions = self._paged_dicts(
             f"/projects/{self._project_path(repo)}/merge_requests/{number}/discussions",
             {},
@@ -703,6 +862,20 @@ class GitLabClient:
             for note in notes:
                 if not isinstance(note, dict) or note.get("system"):
                     continue
+                if cutoff is not None:
+                    updated = note.get("updated_at")
+                    if isinstance(updated, str):
+                        try:
+                            when = datetime.fromisoformat(
+                                updated.replace("Z", "+00:00")
+                            )
+                        except ValueError:
+                            when = None
+                        if when is not None:
+                            if when.tzinfo is None:
+                                when = when.replace(tzinfo=timezone.utc)
+                            if when < cutoff:
+                                continue
                 position = note.get("position")
                 if not isinstance(position, dict):
                     continue
@@ -756,6 +929,13 @@ class GitLabClient:
         # TypeError from the dict lookup below.
         if state not in ("pending", "success", "error", "failure"):
             raise ValueError("status state must be pending, success, error, or failure")
+        # #551: mirror the GitHub twin's pre-flight validation. Without
+        # it an empty/non-string context goes verbatim into `name` /
+        # `context` and the API rejects it (or records an empty name),
+        # so the best-effort status wrapper swallows a malformed POST
+        # instead of the caller getting a local ValueError.
+        if not isinstance(context, str) or not context:
+            raise ValueError("status context is required")
         if not isinstance(description, str):
             raise ValueError("status description must be a string")
         if target_url is not None and not isinstance(target_url, str):
@@ -825,7 +1005,9 @@ def handle_gitlab_webhook(headers, body: bytes, secret: str, store) -> tuple[int
         # A signed/token-valid non-object body is malformed, not an
         # ignorable event kind (#872, mirroring the GitHub twin at
         # delivery/webhook.py): 400 invalid_payload, not 202 ignored.
-        logger.warning("gitlab webhook %s rejected: invalid_payload", delivery_id)
+        logger.warning(
+            "gitlab webhook %s rejected: invalid_payload", log_safe(delivery_id)
+        )
         return 400, {"status": "invalid_payload"}
     if payload.get("object_kind") != "merge_request":
         return 202, {"status": "ignored"}
@@ -845,6 +1027,11 @@ def handle_gitlab_webhook(headers, body: bytes, secret: str, store) -> tuple[int
     # the fail-safe direction is to ignore.
     if attrs.get("draft") or attrs.get("work_in_progress"):
         return 202, {"status": "ignored"}
+    # #414: GitLab `update` fires for closed/merged/locked MRs too
+    # (label/title edits), which could only ever block downstream.
+    state = attrs.get("state")
+    if state is not None and state != "opened":
+        return 202, {"status": "ignored"}
     # Delivery-id check below every ignore path (#806), mirroring the
     # GitHub twin (delivery/webhook.py): unsupported events 202
     # ignored even without a delivery header, while a queueable MR
@@ -854,7 +1041,9 @@ def handle_gitlab_webhook(headers, body: bytes, secret: str, store) -> tuple[int
     if delivery_id.startswith(RESERVED_DELIVERY_PREFIXES):
         # #2234: the UUID header is caller-controlled; never let it
         # impersonate internal reconcile:/command:/takeover: deliveries.
-        logger.warning("gitlab webhook %s rejected: invalid_delivery_id", delivery_id)
+        logger.warning(
+            "gitlab webhook %s rejected: invalid_delivery_id", log_safe(delivery_id)
+        )
         return 400, {"status": "invalid_delivery_id"}
     project = payload.get("project")
     diff_refs = (
