@@ -1066,8 +1066,12 @@ def create_server(
                 self.end_headers()
                 if not head_only:
                     self.wfile.write(raw)
-            except ConnectionError:
-                pass  # peer gone (#987): nothing to report to
+            except (ConnectionError, TimeoutError):
+                # #1383: peer gone (#987) OR a write timeout on a
+                # stalled peer. Narrow on purpose (Pascal review): other
+                # OSErrors (EBADF/EINVAL from a misused wfile, etc.)
+                # are genuine server bugs and must surface.
+                pass
 
         def _send_html(self, status: int, html: str) -> None:
             raw = html.encode("utf-8")
@@ -1083,8 +1087,8 @@ def create_server(
                 self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(raw)
-            except ConnectionError:
-                pass  # peer gone (#987)
+            except (ConnectionError, TimeoutError):
+                pass  # #1383: peer gone or write timeout; other OSErrors surface
 
         def _peer_ip(self) -> str:
             try:
