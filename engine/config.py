@@ -837,6 +837,14 @@ def load_dotenv(path: str | Path = ".env", *, install_dir: bool = False) -> None
     # the first line.
     normalized = raw_bytes.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
     decoded_lines: list[tuple[int, str | None]] = []
+    # Keys that came from the real process environment before this file
+    # (or an earlier load) was read: those keep precedence (#50). For
+    # every other key, the LAST definition inside the file wins (#578):
+    # appending a corrected line at the bottom of .env is the natural
+    # operator edit, and shell sourcing / python-dotenv both use
+    # last-wins within one file. setdefault for every line silently kept
+    # the stale first value for the whole process lifetime.
+    inherited = set(os.environ)
     for lineno, raw_line in enumerate(normalized.split(b"\n"), start=1):
         try:
             decoded_lines.append(
@@ -954,7 +962,10 @@ def load_dotenv(path: str | Path = ".env", *, install_dir: bool = False) -> None
                 "could not read .env line %d at %s; skipping it", lineno, p
             )
             continue
-        os.environ.setdefault(key, value)
+        if key in inherited:
+            os.environ.setdefault(key, value)
+        else:
+            os.environ[key] = value
 
 
 @dataclass(frozen=True)
@@ -1075,7 +1086,8 @@ class Settings:
                 if not finite or not 0.0 <= thresh <= 1.0:
                     raise ValueError(
                         f"category_thresholds[{bounded_repr(cat)}] must be a finite "
-                        f"number in [0, 1], got {thresh!r}"
+                        f"number in [0, 1], got "
+                        f"{bounded_repr(thresh, limit=40, fallback='<unrepresentable value>')}"
                     )
                 try:
                     key = str(cat).strip().lower()

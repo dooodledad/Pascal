@@ -155,7 +155,13 @@ def main(argv: list[str] | None = None) -> int:
 
     out_dir = Path(args.out_dir).expanduser()
     try:
-        out_dir.mkdir(parents=True, exist_ok=True)
+        # #536: drafts carry PR-derived finding titles/paths; private dir
+        # (0700) and files (0600) on a shared host, matching the ledger
+        # hardening (#484).
+        existed = out_dir.exists()
+        out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not existed:
+            os.chmod(out_dir, 0o700)
     except OSError as exc:
         print(f"Error creating output directory {out_dir}: {exc}", file=sys.stderr)
         return 1
@@ -184,7 +190,17 @@ def main(argv: list[str] | None = None) -> int:
                 written.add(target)
                 skipped += 1
                 continue
-            target.write_text(draft_rule_text(cluster), encoding="utf-8")
+            # #536: create/write at 0600 regardless of umask and without
+            # a world-readable window (fchmod before writing).
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    fd = -1
+                    handle.write(draft_rule_text(cluster))
+            finally:
+                if fd != -1:
+                    os.close(fd)
             written.add(target)
             print(target)
     except OSError as exc:

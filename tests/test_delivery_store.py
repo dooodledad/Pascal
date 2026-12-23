@@ -621,6 +621,73 @@ def test_head_sha_and_prompt_version_are_normalized_270(tmp_path):
     assert leftover is not None and leftover["has_reserved"] is True
 
 
+def test_malformed_scalar_types_raise_valueerror_267(tmp_path):
+    """Regression #267: malformed scalar types must surface as the store's
+    ValueError/KeyError contract, not bool coercion, raw TypeError from
+    unhashable membership tests, or Decimal/float arithmetic failures."""
+    from decimal import Decimal
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+
+    # Bool and non-(int, float) clocks/leases are rejected up front.
+    for bad in (True, False, "1000", [], {}, object(), Decimal("10")):
+        with pytest.raises(ValueError):
+            store.claim_next(worker_id="w", now=bad)
+        with pytest.raises(ValueError):
+            store.claim_next(worker_id="w", lease_seconds=bad)
+    with pytest.raises(ValueError):
+        store.claim_next(worker_id="w", now=1000, takeover_not_before=True)
+    # Rejected calls must not have claimed the job.
+    claim = store.claim_next(worker_id="w", now=1000)
+    assert claim is not None and claim.job_id == job.job_id
+
+    # Malformed clocks and enum values raise ValueError, not TypeError.
+    for bad_now in (True, [], {}):
+        with pytest.raises(ValueError):
+            store.finish(job.job_id, claim.lease_token, now=bad_now)
+    for bad in (True, [], {}, 123):
+        with pytest.raises(ValueError):
+            store.finish(job.job_id, claim.lease_token, now=1001, state=bad)
+        with pytest.raises(ValueError):
+            store.record_command(
+                repo="owner/repo", number=17, installation_id=3, command=bad
+            )
+        with pytest.raises(ValueError):
+            store.record_feedback(
+                repo="owner/repo",
+                number=17,
+                comment_id=1,
+                sentiment=bad,
+                reaction_count=1,
+            )
+
+    # Non-bindable ids keep their documented surfaces.
+    with pytest.raises(ValueError):
+        store.spend_state([])
+    with pytest.raises(ValueError):
+        store.spend_state({})
+    with pytest.raises(KeyError):
+        store.get_review_result([])
+    with pytest.raises(KeyError):
+        store.get_review_result({})
+
+    # Non-JSON-serializable details raise ValueError before mutating rows.
+    store.set_review_budget(job.job_id, "5")
+    assert store.reserve_attempt(job.job_id, "attempt-267", "0.10") is True
+    with pytest.raises(ValueError):
+        store.record_attempt_response(job.job_id, "attempt-267", {"x": Decimal("1")})
+    with pytest.raises(ValueError):
+        store.settle_attempt(
+            job.job_id, "attempt-267", "0.05", details={"x": Decimal("1")}
+        )
+    assert (
+        store.settle_attempt(job.job_id, "attempt-267", "0.05", details={"x": "ok"})
+        is True
+    )
+    assert store.finish(job.job_id, claim.lease_token, now=1001, state="complete")
+
+
 def test_previous_review_result_skips_blocked_and_dry_run(tmp_path):
     """Regression #79: undelivered results are not the prior review."""
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
@@ -2158,21 +2225,23 @@ def test_claim_next_dead_letter_unblocks_queue(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "result_kind,expected_job,expected_result,reported",
+    "result_kind,expected_job,expected_result,expected_outcome",
     [
-        ("posted", "complete", "posted", False),
-        ("dry_run", "complete", "dry_run", False),
-        ("blocked", "blocked", "blocked", True),
-        ("posting", "blocked", "blocked", True),
-        ("ready", "blocked", "blocked", True),
-        ("none", "failed", None, True),
+        ("posted", "complete", "posted", "posted"),
+        ("dry_run", "complete", "dry_run", "dry_run"),
+        ("blocked", "blocked", "blocked", ""),
+        ("posting", "blocked", "blocked", ""),
+        ("ready", "blocked", "blocked", ""),
+        ("none", "failed", None, ""),
     ],
 )
 def test_claim_next_exhausted_follows_result_state(
-    tmp_path, result_kind, expected_job, expected_result, reported
+    tmp_path, result_kind, expected_job, expected_result, expected_outcome
 ):
     """Regression #347: exhaustion must not stamp a posted review's job
-    failed, nor strand a posting result forever."""
+    failed, nor strand a posting result forever. #516: a scan-completed
+    posted/dry_run job reports its outcome via dead_lettered so the
+    worker can post the terminal success status."""
     path = tmp_path / "delivery.sqlite3"
     store = DeliveryStore(path)
     job = _enqueue(store)
@@ -2200,7 +2269,8 @@ def test_claim_next_exhausted_follows_result_state(
         )
         is None
     )
-    assert [d.job_id for d in dead_lettered] == ([job.job_id] if reported else [])
+    assert [d.job_id for d in dead_lettered] == [job.job_id]
+    assert [d.result_state for d in dead_lettered] == [expected_outcome]
     with sqlite3.connect(path) as conn:
         job_state = conn.execute(
             "SELECT state FROM review_jobs WHERE job_id = ?", (job.job_id,)
@@ -7196,6 +7266,65 @@ def test_legacy_review_results_index_on_dropped_extra_column_does_not_wedge(tmp_
     assert store.begin_review_post(job.job_id, "marker-1") is True
 
 
+def test_renew_lease_rejection_leaves_lease_until_unchanged_431(tmp_path):
+    """Regression #431: renew_lease's UPDATE requires the matching
+    lease_token and a live (unexpired) lease. Dropping the token predicate
+    let a foreign token extend another worker's lease while all existing
+    tests still passed. This pins wrong-token rejection, expiry
+    rejection, unchanged lease_until on rejection, and success with the
+    matching live token."""
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    job = _enqueue(store, delivery_id="d431", digest="b" * 64)
+    claim = store.claim_next(worker_id="w1", now=100.0, lease_seconds=10.0)
+    assert claim is not None and claim.job_id == job.job_id
+    token = claim.lease_token
+
+    def lease_until():
+        conn = store._connect()
+        try:
+            row = conn.execute(
+                "SELECT lease_until FROM review_jobs WHERE job_id = ?",
+                (job.job_id,),
+            ).fetchone()
+        finally:
+            conn.close()
+        return row[0]
+
+    assert lease_until() == 110.0
+    # Wrong token at a live time: rejected, lease_until unchanged.
+    assert (
+        store.renew_lease(job.job_id, "WRONG-TOKEN", now=105.0, lease_seconds=10.0)
+        is False
+    )
+    assert lease_until() == 110.0
+
+    # Correct token while live: accepted and extends the lease.
+    assert store.renew_lease(job.job_id, token, now=105.0, lease_seconds=10.0) is True
+    assert lease_until() == 115.0
+
+    # At/after expiry both the right and a wrong token are rejected.
+    assert store.renew_lease(job.job_id, token, now=115.0, lease_seconds=10.0) is False
+    assert (
+        store.renew_lease(job.job_id, "WRONG-TOKEN", now=115.0, lease_seconds=10.0)
+        is False
+    )
+    assert lease_until() == 115.0
+
+    # The expired lease is reclaimable by another worker (which rotates
+    # the token), and the old token can no longer renew it.
+    reclaimed = store.claim_next(worker_id="w2", now=115.0, lease_seconds=10.0)
+    assert reclaimed is not None and reclaimed.job_id == job.job_id
+    assert reclaimed.lease_token != token
+    assert store.renew_lease(job.job_id, token, now=116.0, lease_seconds=10.0) is False
+    assert (
+        store.renew_lease(
+            job.job_id, reclaimed.lease_token, now=116.0, lease_seconds=10.0
+        )
+        is True
+    )
+
+
 def test_duplicate_pascal_commands_sources_dedupe_before_unique_index(tmp_path):
     """Regression #1638: on a legacy DB where source_kind exists but the
     unique source index was never created, accumulated duplicate
@@ -7709,6 +7838,62 @@ def test_recent_jobs_rejects_nonstandard_result_json_constants_1392(tmp_path, li
     assert store.get_review_result(job.job_id)["result"] is None
 
 
+def test_shared_cap_binding_lookups_use_indexes_739(tmp_path):
+    """Regression #739: reverse cap_id lookups full-scanned the binding
+    tables on every RPC (reserve_attempt's cap JOIN, spend_cap_state, and
+    the benchmark route probe). Both need covering indexes, including on
+    ledgers created before the indexes existed (IF NOT EXISTS migration)."""
+    path = tmp_path / "delivery.sqlite3"
+    DeliveryStore(path)
+    conn = sqlite3.connect(path)
+    try:
+        # Simulate an existing ledger that predates the indexes.
+        conn.execute("DROP INDEX idx_review_spend_caps_cap")
+        conn.execute("DROP INDEX idx_benchmark_spend_experiment_caps_spend_cap")
+        conn.commit()
+    finally:
+        conn.close()
+    # Re-opening the store must migrate the missing indexes back in.
+    store = DeliveryStore(path)
+    conn = store._connect()
+    try:
+        names = {
+            row[1]
+            for row in conn.execute(
+                "SELECT type, name FROM sqlite_master WHERE type = 'index'"
+            )
+        }
+        assert "idx_review_spend_caps_cap" in names
+        assert "idx_benchmark_spend_experiment_caps_spend_cap" in names
+        # #739 review: run EXPLAIN on the exact production SQL (shared
+        # constant used by reserve_attempt/spend_cap_state), not a
+        # hand-written look-alike that could drift from the real query.
+        cap_join = "\n".join(
+            r[-1]
+            for r in conn.execute(
+                "EXPLAIN QUERY PLAN " + _store_module._CAP_JOINED_ATTEMPTS_SQL,
+                ("cap-1",),
+            )
+        )
+        assert "SCAN review_spend_caps" not in cap_join
+        assert "USING COVERING INDEX idx_review_spend_caps_cap" in cap_join
+        route_probe = "\n".join(
+            r[-1]
+            for r in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT 1 FROM benchmark_spend_experiment_caps "
+                "WHERE spend_cap_id = ? LIMIT 1",
+                ("cap-1",),
+            )
+        )
+        assert "SCAN benchmark_spend_experiment_caps" not in route_probe
+        assert (
+            "USING COVERING INDEX idx_benchmark_spend_experiment_caps_spend_cap"
+            in route_probe
+        )
+    finally:
+        conn.close()
+
+
 def test_known_repos_dedupes_across_tables_and_orders_by_newest_activity(tmp_path):
     """Regression #1810: known_repos promises distinct (repo,
     installation_id) pairs, most-recently-active first. Pin both: a pair
@@ -7759,6 +7944,37 @@ def test_known_repos_dedupes_across_tables_and_orders_by_newest_activity(tmp_pat
         ("cmd/repo", 3),
         ("old/repo", 1),
     ]
+
+
+def test_rearm_review_post_refunds_attempt_count_513(tmp_path):
+    """Regression #513: a definite 429 rearm consumed a job attempt
+    (rearm_review_post left attempt_count incremented by the claim), so
+    after max_attempts respected rate-limit deferrals the next claim
+    dead-lettered the ready review. Rearm must refund the attempt."""
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    job = _enqueue(store)
+    store.save_review_result(job.job_id, "marker-513", {"comments": []}, state="ready")
+
+    # max_attempts=1: the very first claim is allowed; a rearm without
+    # the refund would make the next claim exhaust and block the result.
+    now = 1000.0
+    claim = store.claim_next(worker_id="w", now=now, max_attempts=1)
+    assert claim is not None and claim.attempt == 1
+    assert store.begin_review_post(job.job_id, "marker-513") is True
+    assert store.rearm_review_post(
+        job.job_id, "marker-513", claim.lease_token, now=now + 1, retry_after_s=5.0
+    )
+    with sqlite3.connect(path) as conn:
+        count = conn.execute(
+            "SELECT attempt_count FROM review_jobs WHERE job_id = ?", (job.job_id,)
+        ).fetchone()[0]
+    assert count == 0
+
+    claim2 = store.claim_next(worker_id="w", now=now + 10, max_attempts=1)
+    assert claim2 is not None, "rearmed job must be claimable again"
+    assert claim2.attempt == 1
+    assert store.get_review_result(job.job_id)["state"] == "ready"
 
 
 def test_spawn_queues_a_fresh_job_without_touching_the_blocked_row(tmp_path):
@@ -8356,6 +8572,47 @@ def test_parse_reconcile_head_key_rejects_non_ascii_digits(tmp_path):
     # Digest ids and foreign shapes still stay out.
     assert _parse_reconcile_head_key("delivery-1") is None
     assert _parse_reconcile_head_key("reconcile:owner/repo#17:notasha:v16") is None
+
+
+def test_init_opens_pre_source_kind_db_without_index_402(tmp_path):
+    """Regression #402: _SCHEMA created the (repo, source_kind, …)
+    index before init ALTERed a legacy pascal_commands table, so a DB
+    from the pre-source_kind window that lacked the old index raised
+    'no such column: source_kind' and could never open. The index is now
+    created after the column migration; fresh DBs still get it."""
+    path = tmp_path / "prekind.sqlite3"
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "CREATE TABLE pascal_commands ("
+            "command_id TEXT PRIMARY KEY, repo TEXT NOT NULL, "
+            "number INTEGER NOT NULL, installation_id INTEGER NOT NULL, "
+            "command TEXT NOT NULL, argument TEXT, actor TEXT, "
+            "source_comment_id INTEGER, created_at REAL NOT NULL, "
+            "processed_at REAL)"
+        )
+        conn.execute(
+            "INSERT INTO pascal_commands VALUES "
+            "('legacy-1', 'owner/repo', 17, 3, 'review', NULL, 'alice', 555, 1.0, NULL)"
+        )
+        conn.commit()
+    store = DeliveryStore(path)
+    assert [p["source_kind"] for p in store.pending_commands()] == ["issue_comment"]
+    with sqlite3.connect(path) as conn:
+        idx = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='index' "
+            "AND name='idx_pascal_commands_source'"
+        ).fetchone()
+    assert idx is not None and "source_kind" in idx[0]
+
+    # A fresh DB creates the same index on init.
+    fresh = DeliveryStore(tmp_path / "fresh.sqlite3")
+    with sqlite3.connect(tmp_path / "fresh.sqlite3") as conn:
+        idx = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='index' "
+            "AND name='idx_pascal_commands_source'"
+        ).fetchone()
+    assert idx is not None and "source_kind" in idx[0]
+    assert fresh.pending_commands() == []
 
 
 def test_has_other_prompt_version_jobs_reads_executed_result_version_2403(tmp_path):
@@ -8973,6 +9230,84 @@ def test_review_metrics_skips_non_canonical_settled_money_spellings_1462(tmp_pat
     conn.close()
 
 
+def test_2101_migration_detects_under_write_lock_2200(tmp_path, monkeypatch):
+    """Regression #2200: the #2101 migration read columns/has_partial
+    BEFORE BEGIN IMMEDIATE. A concurrent init committing the column add
+    between that read and the lock made the loser ALTER again and crash
+    with 'duplicate column name: received_at', wedging boot. Simulate
+    the interleaving by applying a winner's ALTER just before this
+    connection's BEGIN IMMEDIATE."""
+    path = tmp_path / "legacy.sqlite3"
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        "CREATE TABLE review_jobs ("
+        "job_id TEXT PRIMARY KEY, repo TEXT NOT NULL, number INTEGER NOT NULL, "
+        "head_sha TEXT NOT NULL, installation_id INTEGER NOT NULL, "
+        "prompt_version TEXT NOT NULL, pass_mode TEXT NOT NULL DEFAULT 'single', "
+        "state TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL, "
+        "attempt_count INTEGER NOT NULL DEFAULT 0, lease_owner TEXT, "
+        "lease_token TEXT, lease_until REAL, allow_draft INTEGER NOT NULL DEFAULT 0, "
+        "UNIQUE (repo, number, head_sha, prompt_version, pass_mode));"
+        "INSERT INTO review_jobs (job_id, repo, number, head_sha, installation_id, "
+        "prompt_version, state, created_at, updated_at) VALUES ('j1', 'owner/repo', "
+        "1, '" + "a" * 40 + "', 3, 'v5', 'queued', 1.0, 2.0);"
+    )
+    conn.commit()
+    conn.close()
+
+    original_connect = DeliveryStore._connect
+    connects = []
+
+    class RaceProxy:
+        def __init__(self, conn, is_migration_conn):
+            self._conn = conn
+            self._is_migration_conn = is_migration_conn
+
+        def execute(self, sql, *args):
+            if self._is_migration_conn and sql.strip().upper() == "BEGIN IMMEDIATE":
+                # The competing init commits its received_at add first.
+                other = sqlite3.connect(path)
+                other.execute("ALTER TABLE review_jobs ADD COLUMN received_at REAL")
+                other.commit()
+                other.close()
+            return self._conn.execute(sql, *args)
+
+        def __getattr__(self, name):
+            return getattr(self._conn, name)
+
+    def tracking_connect(self):
+        conn = original_connect(self)
+        connects.append(conn)
+        return RaceProxy(conn, len(connects) == 3)
+
+    monkeypatch.setattr(DeliveryStore, "_connect", tracking_connect)
+    store = DeliveryStore(path)
+    with sqlite3.connect(path) as check:
+        cols = [r[1] for r in check.execute("PRAGMA table_info(review_jobs)")]
+        idx = [
+            r[1]
+            for r in check.execute("PRAGMA index_list(review_jobs)")
+            if r[1] == "idx_review_jobs_head" and r[4]
+        ]
+    assert "received_at" in cols
+    assert idx == ["idx_review_jobs_head"]
+    assert store is not None
+
+
+def test_huge_int_float_message_avoids_digit_limit_1489(tmp_path):
+    """Regression #1489: _to_float's OverflowError handler repr'd the
+    offending int, so 10**5000 raised the 4300-digit ValueError instead
+    of the documented message. delivery/store.py already imports
+    bounded_repr at module top (from engine.safe_repr import bounded_repr)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    with pytest.raises(ValueError) as excinfo:
+        store.record_worker_heartbeat("w", now=10**5000)
+    msg = str(excinfo.value)
+    assert "value must be finite" in msg
+    assert "Exceeds the limit" not in msg
+    assert len(msg) < 200
+
+
 def test_mark_review_posted_rejects_review_id_beyond_int64(tmp_path):
     """Regression #1402: review_id > INT64_MAX escaped as raw
     OverflowError from the SQLite bind after a successful POST; it must
@@ -9150,3 +9485,48 @@ def test_release_attempt_caps_proof_and_preserves_fingerprint_265(tmp_path):
     )
     with pytest.raises(SpendSettlementConflict):
         store.release_attempt(job.job_id, "attempt-1", proof="different proof")
+
+
+def _block_with_result(store, job, reason):
+    claim = store.claim_next(worker_id="w")
+    store.save_review_result(
+        job.job_id,
+        f"<!-- pascal:{job.job_id} -->",
+        {"comments": [], "outcome": "blocked"},
+        state="blocked",
+        reason=reason,
+    )
+    assert store.finish(job.job_id, claim.lease_token, state="blocked")
+
+
+@pytest.mark.parametrize(
+    "reason, explicit, spawns",
+    [
+        ("unparseable model output", True, True),
+        ("unparseable model output", False, False),
+        ("GitHub rejected review POST", True, False),
+    ],
+)
+def test_explicit_retry_spawns_fresh_job_for_unparseable_blocked_head(
+    tmp_path, reason, explicit, spawns
+):
+    """The worker saves a blocked result for unparseable output, so the
+    result-less resurrection never applied and @pascal review was a no-op."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    first = _enqueue(store)
+    _block_with_result(store, first, reason)
+    again = store.enqueue_review(
+        delivery_id="command:c1",
+        payload_sha256="c" * 64,
+        repo="owner/repo",
+        number=17,
+        head_sha="a" * 40,
+        installation_id=3,
+        prompt_version="v5",
+        explicit_retry=explicit,
+    )
+    assert again.created is spawns
+    assert (again.job_id != first.job_id) is spawns
+    assert store.get_review_result(first.job_id)["state"] == "blocked"
+    claim = store.claim_next(worker_id="w")
+    assert (claim is not None and claim.job_id == again.job_id) is spawns

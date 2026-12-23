@@ -1074,6 +1074,23 @@ def test_readme_documents_expert_categories_fallback_327(monkeypatch):
     assert _parse_expert_categories() == ("security", "performance")
 
 
+def test_docs_do_not_promise_untested_python_versions_329():
+    """Regression #329: README/CONTRIBUTING/index.html promised
+    "Python 3.12+", but every CI job pins python-version 3.12 only
+    (SECURITY.md says 3.12 pinned). Docs must claim 3.12 tested instead
+    of an untested 3.13+ range."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    for name in ("README.md", "CONTRIBUTING.md", "index.html"):
+        text = (root / name).read_text()
+        assert "3.12+" not in text, name
+    assert "Python 3.12" in (root / "README.md").read_text()
+    assert "Python 3.12" in (root / "CONTRIBUTING.md").read_text()
+    ci = (root / ".github/workflows/ci.yml").read_text()
+    assert ci.count('python-version: "3.12"') == 2
+
+
 def test_env_example_model_examples_name_served_models():
     """Regression #771: .env.example advertised kimi-k3 / nemotron-3-ultra
     examples that the router refuses as not in the Hermes model set.
@@ -2629,6 +2646,29 @@ def test_settings_str_and_bool_fields_are_typed_and_stripped_1472(
     assert kilo.api_key == ""
 
 
+def test_category_thresholds_huge_int_value_named_error_1489(tmp_path, monkeypatch):
+    """Regression #1489: a huge-int threshold must raise the documented
+    category_thresholds message, not a raw 4300-digit ValueError from
+    repr() inside the handler."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    route = Settings.from_env().routes[0]
+    base = dict(
+        base_url=route.base_url,
+        api_key=route.api_key,
+        model=route.model,
+        min_confidence=0.7,
+        allow_nits=False,
+        routes=(route,),
+    )
+    with pytest.raises(ValueError, match="category_thresholds") as excinfo:
+        Settings(**base, category_thresholds={"style": 10**5000})
+    msg = str(excinfo.value)
+    assert "finite number in [0, 1]" in msg
+    assert "Exceeds the limit" not in msg
+    assert len(msg) < 300
+
+
 def test_category_thresholds_exact_duplicate_key_uses_higher_threshold_2514(
     monkeypatch,
 ):
@@ -2668,6 +2708,33 @@ def test_category_thresholds_empty_json_array_warns_non_object_2518(
         monkeypatch.setenv("REVIEW_CATEGORY_THRESHOLDS", '{"style": 0.5, "style": 0.3}')
         assert _parse_category_thresholds() == {"style": 0.5}
         assert caplog.records == []
+
+
+def test_load_dotenv_duplicate_keys_last_wins_within_file_578(tmp_path, monkeypatch):
+    """Regression #578: within one .env the LAST definition of a key must
+    win (shell sourcing / python-dotenv semantics), so appending a
+    corrected line at the bottom actually takes effect. Real process
+    environment still wins over the file (#50)."""
+    monkeypatch.chdir(tmp_path)
+    # setenv before delenv so teardown also removes what load_dotenv sets.
+    for name in ("REVIEW_MODEL", "REVIEW_TIMEOUT_S"):
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+    (tmp_path / ".env").write_text(
+        "REVIEW_MODEL=old-model\n"
+        "REVIEW_TIMEOUT_S=10\n"
+        "REVIEW_MODEL=new-model\n"
+        "REVIEW_TIMEOUT_S=99\n",
+        encoding="utf-8",
+    )
+    load_dotenv()
+    assert os.environ["REVIEW_MODEL"] == "new-model"
+    assert os.environ["REVIEW_TIMEOUT_S"] == "99"
+
+    # Real environment keeps precedence over every duplicate in the file.
+    monkeypatch.setenv("REVIEW_MODEL", "from-real-env")
+    load_dotenv()
+    assert os.environ["REVIEW_MODEL"] == "from-real-env"
 
 
 def test_env_positive_int_rejects_over_digit_limit_with_named_error(monkeypatch):
