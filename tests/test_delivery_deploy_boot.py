@@ -181,6 +181,30 @@ def test_dockerfile_app_root_dir_is_pascal_writable_419():
     )
 
 
+def test_dockerfile_pin_comment_and_ci_cover_shipped_python_version():
+    """Regression #741: the Dockerfile pin comment still named 3.12-slim
+    after dependabot bumped FROM to a newer tag, and CI only exercised 3.12
+    while the image shipped another interpreter. The comment must name the
+    FROM tag's version and CI must have a job running lint + tests on it."""
+    import re
+
+    dockerfile = (REPO_ROOT / "Dockerfile").read_text()
+    m = re.search(r"^FROM python:([0-9.]+)-slim@sha256:", dockerfile, re.M)
+    assert m, "Dockerfile FROM python:<version>-slim@sha256: not found"
+    shipped = m.group(1)
+    assert f"verified Python {shipped}." in dockerfile
+    ci = (REPO_ROOT / ".github/workflows/ci.yml").read_text()
+    jobs = re.split(r"\n  (?=[a-z][a-z0-9-]*:\n)", ci)
+    wanted = (
+        f'python-version: "{shipped}"',
+        "python -m pytest -q",
+        "ruff check .",
+    )
+    assert any(all(text in job for text in wanted) for job in jobs), (
+        f"no CI job runs lint + tests on shipped Python {shipped}"
+    )
+
+
 def test_runtime_requirements_are_exact_pinned_203():
     """Regression #203: runtime deps were range-pinned (>=/,<), so a
     Docker rebuild could resolve a brand-new upstream release with no

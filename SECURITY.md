@@ -129,4 +129,4 @@ the GitHub API and an LLM provider.
   (`ruff check .` and `ruff format --check .`), and `docker` (build the
   delivery image and boot it non-root until `/healthz` responds).
 - No secrets in workflow files
-- Shipped image pins `python:3.15-slim` by digest in the `Dockerfile` (CI lint/test run on Python 3.12; the `docker` job builds and boots the pinned image, but does not run the pytest suite on 3.15 — #2208)
+- Shipped image pins `python:3.15-slim` by digest in the `Dockerfile` (CI lint/test run on Python 3.12 and, in the `shipped-python` job, run on Python 3.15; the `docker` job builds and boots the pinned image — #2208, #741)
