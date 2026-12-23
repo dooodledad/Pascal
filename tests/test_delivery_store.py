@@ -9130,6 +9130,68 @@ def test_review_metrics_skips_non_canonical_settled_money_spellings_1462(tmp_pat
     conn.close()
 
 
+def test_2101_migration_detects_under_write_lock_2200(tmp_path, monkeypatch):
+    """Regression #2200: the #2101 migration read columns/has_partial
+    BEFORE BEGIN IMMEDIATE. A concurrent init committing the column add
+    between that read and the lock made the loser ALTER again and crash
+    with 'duplicate column name: received_at', wedging boot. Simulate
+    the interleaving by applying a winner's ALTER just before this
+    connection's BEGIN IMMEDIATE."""
+    path = tmp_path / "legacy.sqlite3"
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        "CREATE TABLE review_jobs ("
+        "job_id TEXT PRIMARY KEY, repo TEXT NOT NULL, number INTEGER NOT NULL, "
+        "head_sha TEXT NOT NULL, installation_id INTEGER NOT NULL, "
+        "prompt_version TEXT NOT NULL, pass_mode TEXT NOT NULL DEFAULT 'single', "
+        "state TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL, "
+        "attempt_count INTEGER NOT NULL DEFAULT 0, lease_owner TEXT, "
+        "lease_token TEXT, lease_until REAL, allow_draft INTEGER NOT NULL DEFAULT 0, "
+        "UNIQUE (repo, number, head_sha, prompt_version, pass_mode));"
+        "INSERT INTO review_jobs (job_id, repo, number, head_sha, installation_id, "
+        "prompt_version, state, created_at, updated_at) VALUES ('j1', 'owner/repo', "
+        "1, '" + "a" * 40 + "', 3, 'v5', 'queued', 1.0, 2.0);"
+    )
+    conn.commit()
+    conn.close()
+
+    original_connect = DeliveryStore._connect
+    connects = []
+
+    class RaceProxy:
+        def __init__(self, conn, is_migration_conn):
+            self._conn = conn
+            self._is_migration_conn = is_migration_conn
+
+        def execute(self, sql, *args):
+            if self._is_migration_conn and sql.strip().upper() == "BEGIN IMMEDIATE":
+                # The competing init commits its received_at add first.
+                other = sqlite3.connect(path)
+                other.execute("ALTER TABLE review_jobs ADD COLUMN received_at REAL")
+                other.commit()
+                other.close()
+            return self._conn.execute(sql, *args)
+
+        def __getattr__(self, name):
+            return getattr(self._conn, name)
+
+    def tracking_connect(self):
+        conn = original_connect(self)
+        connects.append(conn)
+        return RaceProxy(conn, len(connects) == 3)
+
+    monkeypatch.setattr(DeliveryStore, "_connect", tracking_connect)
+    store = DeliveryStore(path)
+    with sqlite3.connect(path) as check:
+        cols = [r[1] for r in check.execute("PRAGMA table_info(review_jobs)")]
+        idx = [
+            r[1]
+            for r in check.execute("PRAGMA index_list(review_jobs)")
+            if r[1] == "idx_review_jobs_head" and r[4]
+        ]
+    assert "received_at" in cols
+    assert idx == ["idx_review_jobs_head"]
+    assert store is not None
 def test_huge_int_float_message_avoids_digit_limit_1489(tmp_path):
     """Regression #1489: _to_float's OverflowError handler repr'd the
     offending int, so 10**5000 raised the 4300-digit ValueError instead
