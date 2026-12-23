@@ -862,6 +862,10 @@ tr:hover td{background:rgba(34,211,238,.05)}
             '\\n' + (comment.body || ''));
           details.appendChild(pre);
         });
+        if (job.comments_count > job.comments.length) {
+          details.appendChild(el('p', 'Showing first ' + job.comments.length +
+            ' of ' + job.comments_count + ' comments.'));
+        }
         history.appendChild(details);
       });
     }).catch(function (err) {
