@@ -81,11 +81,15 @@ finding regardless of what else it improves:
   it cannot measure. A cached answer bills nothing and is never
   discarded for today's price.
 - **Delivery's per-review cap is fail-closed and separate from the legacy
-  blended-rate guard.** A budgeted job requires a pinned OpenRouter
-  provider, complete price/capacity bounds, and a token-limit parameter
-  advertised across every eligible provider variant; missing data refuses
-  the RPC rather than taking the legacy
-  unpriced fallback. Persist a write-ahead reservation before each
+  blended-rate guard.** A budgeted job requires complete price/capacity bounds
+  and a token-limit parameter advertised across every eligible provider
+  variant. OpenRouter routes must resolve to a pinned priced provider; direct
+  non-OpenRouter routes go through the same fail-closed gate via
+  `direct_cost_bounds`, which admits only exact verified provider/endpoint/
+  model entries (OpenAI's verified price policy, free NVIDIA NIM models,
+  Nous's fixed rate, and local `localhost`/`host.docker.internal` endpoints at
+  $0) and raises `UnpriceableRoute` otherwise. Missing data refuses the RPC
+  rather than taking the legacy unpriced fallback. Persist a write-ahead reservation before each
   physical send, disable SDK retries and redirects, and keep ambiguous
   reservations until cost is reconciled. Reuse a settled answer only
   when its request fingerprint and serving attestation still match.
@@ -154,9 +158,11 @@ The shapes that recur here; check every changed surface for each:
   NEW failures against the base commit block a change; prove
   "pre-existing" claims from a worktree at the base commit, never from
   memory of an earlier run.
-- Lint (black/ruff) is not installed in this venv; do not manufacture
-  findings from its absence. Formatting conformance is checked when the
-  tools are available, on added regions only.
+- Lint is `ruff` from `requirements-dev.txt`, installed in the dev venv
+  and enforced in CI (`.github/workflows/ci.yml` runs `ruff check .` and
+  `ruff format --check .`, config in `ruff.toml`); run both before
+  requesting review. `black` is not used or installed. Do not
+  manufacture findings from another linter's absence.
 - Live data: read-only catalog GETs (`GET /models/{id}/endpoints`) are
   free and encouraged where a finding depends on payload shape; chat
   RPCs bill and are never run in a review. Never print or log a key.
