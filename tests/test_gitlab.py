@@ -1082,6 +1082,33 @@ def test_gitlab_client_allows_https_and_loopback_http_1501():
             GitLabClient("tokSECRET", base_url=url)
 
 
+def test_gitlab_client_init_rejects_bad_token_and_base_url_1360():
+    """Regression #1360: GitLabClient.__init__ accepted poison tokens
+    (controls/NUL/non-latin-1) and non-str/query/fragment base_urls,
+    deferring the failure to every request instead of startup."""
+    with pytest.raises(ValueError):
+        GitLabClient("tok\r\nInjected: 1")
+    with pytest.raises(ValueError):
+        GitLabClient("tok\x00")
+    with pytest.raises(ValueError):
+        GitLabClient("\ud800tok")
+    with pytest.raises(ValueError):
+        GitLabClient("tok", base_url=None)
+    with pytest.raises(ValueError):
+        GitLabClient("tok", base_url=123)
+    with pytest.raises(ValueError):
+        GitLabClient("tok", base_url="https://gitlab.example/api/v4?x=1")
+    with pytest.raises(ValueError):
+        GitLabClient("tok", base_url="https://gitlab.example/api/v4#frag")
+    with pytest.raises(ValueError):
+        GitLabClient("tok", base_url="ftp://x/api")
+    # Surrounding whitespace is still trimmed and accepted (#2233).
+    assert GitLabClient("  glpat-abc\n")._token == "glpat-abc"
+    assert GitLabClient("tok", base_url="https://gitlab.example/api/v4/")._base == (
+        "https://gitlab.example/api/v4"
+    )
+
+
 def test_create_status_rejects_non_string_description_and_target_url():
     """Regression #585 (GitLab twin): description/target_url validate
     pre-flight; nothing is posted for malformed values."""

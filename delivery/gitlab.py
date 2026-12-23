@@ -99,7 +99,17 @@ class GitLabClient:
         # #2233: validation stripped surrounding whitespace but the raw
         # token was stored, sending `PRIVATE-TOKEN: <tok>\n` in the
         # request headers (InvalidHeader / 401). Store the trimmed form.
-        self._token = token.strip()
+        trimmed = token.strip()
+        # #1360: interior whitespace/control chars, non-latin-1 chars
+        # (e.g. lone surrogates) and NULs poison every request with a
+        # deferred ValueError/UnicodeEncodeError. Fail at construction.
+        if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in trimmed):
+            raise ValueError("GitLab token contains invalid characters")
+        try:
+            trimmed.encode("latin-1")
+        except UnicodeEncodeError as exc:
+            raise ValueError("GitLab token contains invalid characters") from exc
+        self._token = trimmed
         # #309: validate the base URL at construction like the worker's
         # env check (#1595) — an empty/scheme-less/whitespace value used
         # to construct fine and then fail every call with a transport
@@ -119,6 +129,11 @@ class GitLabClient:
             or not parts.hostname
         ):
             raise ValueError("GitLab base_url must be an http(s) URL with a host")
+        # #1360: a query or fragment would swallow every appended API path.
+        if parts.query or parts.fragment:
+            raise ValueError(
+                "GitLab base_url must be an http(s) URL without query or fragment"
+            )
         self._base = base_url.rstrip("/")
         # #1501: never send the instance-wide PRIVATE-TOKEN in plaintext to
         # a non-loopback http host. Loopback http stays for local dev.
