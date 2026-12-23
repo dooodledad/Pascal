@@ -24,7 +24,6 @@ Known v1 limits (follow-ons, not silent gaps):
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import hmac
 import json
@@ -44,7 +43,15 @@ from engine.prompt import PROMPT_VERSION
 from engine.providers import _NoRedirectHandler
 from engine.safe_repr import log_safe
 
-from .github import MAX_CONTENT_BYTES, _is_lfs_pointer, _read_bounded
+from .adapter_common import (
+    SHA_RE,
+    decode_file_content,
+    plain_names,
+    validate_content_path,
+    validate_number,
+    validate_ref,
+)
+from .github import _is_lfs_pointer, _read_bounded
 from .platform import PageBoundExceeded
 from .store import RESERVED_DELIVERY_PREFIXES, DeliveryConflict
 from .webhook import (
@@ -57,7 +64,6 @@ from .webhook import (
 logger = logging.getLogger(__name__)
 
 _MAX_PAGES = 30
-_SHA_RE = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})")
 _PROJECT_PART_RE = re.compile(r"[A-Za-z0-9_.-]+")
 
 
@@ -202,11 +208,6 @@ class GitLabClient:
             raise ValueError("repo must be a group/project path")
         return quote(repo, safe="")
 
-    @staticmethod
-    def _validate_number(number: int) -> None:
-        if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
-            raise ValueError("PR number must be a positive integer")
-
     def _paged_dicts(self, path: str, params: dict) -> list[dict]:
         results: list[dict] = []
 
@@ -233,7 +234,7 @@ class GitLabClient:
         return results
 
     def _get_mr(self, repo: str, number: int) -> dict:
-        self._validate_number(number)
+        validate_number(number)
         result = self._api_json(
             "GET",
             f"/projects/{self._project_path(repo)}/merge_requests/{number}",
@@ -252,7 +253,7 @@ class GitLabClient:
         payloads and lookup failures yield an empty list so positions
         fall back to ``old_path == new_path``.
         """
-        self._validate_number(number)
+        validate_number(number)
         try:
             return self._paged_dicts(
                 f"/projects/{self._project_path(repo)}/merge_requests/{number}/diffs",
@@ -430,7 +431,7 @@ class GitLabClient:
         installation_id: int,
         skip_globs: tuple[str, ...] = (),
     ) -> list[dict]:
-        self._validate_number(number)
+        validate_number(number)
         diffs = self._paged_dicts(
             f"/projects/{self._project_path(repo)}/merge_requests/{number}/diffs",
             {},
@@ -446,10 +447,9 @@ class GitLabClient:
         head_sha: str,
     ) -> list[dict]:
         """Diffs between two pinned refs (incremental diff, #634)."""
-        self._validate_number(number)
+        validate_number(number)
         for sha in (prev_head_sha, head_sha):
-            if not isinstance(sha, str) or not _SHA_RE.fullmatch(sha):
-                raise ValueError("compare ref must be a 40- or 64-character hex SHA")
+            validate_ref(sha, "compare")
         result = self._api_json(
             "GET",
             f"/projects/{self._project_path(repo)}/repository/compare?"
@@ -485,15 +485,8 @@ class GitLabClient:
     def get_file_contents(
         self, repo: str, path: str, ref: str, installation_id: int
     ) -> str | None:
-        if (
-            not isinstance(path, str)
-            or not path
-            or path.startswith("/")
-            or any(part in (".", "..") for part in path.split("/"))
-        ):
-            raise ValueError("contents path must be repository-relative")
-        if not isinstance(ref, str) or not _SHA_RE.fullmatch(ref):
-            raise ValueError("contents ref must be a 40- or 64-character hex SHA")
+        validate_content_path(path)
+        validate_ref(ref)
         try:
             result = self._api_json(
                 "GET",
@@ -513,49 +506,17 @@ class GitLabClient:
             isinstance(mode, int) and not isinstance(mode, bool) and mode == 0o120000
         ):
             return None
-        size = result.get("size")
-        if (
-            isinstance(size, int)
-            and not isinstance(size, bool)
-            and size > MAX_CONTENT_BYTES
-        ):
-            return None
-        if result.get("encoding") != "base64":
-            return None
-        content = result.get("content")
-        if not isinstance(content, str):
-            return None
-        try:
-            # validate=True (#587): the default silently discards
-            # non-alphabet bytes, turning garbage like "####" into a
-            # phantom empty file. Strip whitespace first (twin of the
-            # GitHub adapter); violations raise -> None.
-            raw = base64.b64decode("".join(content.split()), validate=True)
-        except (ValueError, TypeError):
-            return None
-        if len(raw) > MAX_CONTENT_BYTES or b"\x00" in raw:
-            return None
-        try:
-            text = raw.decode("utf-8")
-        except UnicodeDecodeError:
-            return None
+        text = decode_file_content(result)
         # #459: a Git-LFS pointer stub is not the file's content.
-        if _is_lfs_pointer(text):
+        if text is None or _is_lfs_pointer(text):
             return None
         return text
 
     def list_directory(
         self, repo: str, path: str, ref: str, installation_id: int
     ) -> list[str]:
-        if (
-            not isinstance(path, str)
-            or not path
-            or path.startswith("/")
-            or any(part in (".", "..") for part in path.split("/"))
-        ):
-            raise ValueError("contents path must be repository-relative")
-        if not isinstance(ref, str) or not _SHA_RE.fullmatch(ref):
-            raise ValueError("contents ref must be a 40- or 64-character hex SHA")
+        validate_content_path(path)
+        validate_ref(ref)
         try:
             entries = self._paged_dicts(
                 f"/projects/{self._project_path(repo)}/repository/tree",
@@ -568,21 +529,13 @@ class GitLabClient:
             if exc.code == 404:
                 return []
             raise
-        return [
-            entry["name"]
-            for entry in entries
-            if entry.get("type") == "blob"
-            and isinstance(entry.get("name"), str)
-            and entry["name"]
-            and "/" not in entry["name"]
-            and entry["name"] not in (".", "..")
-        ]
+        return plain_names(entries, "blob")
 
     def get_issue(self, repo: str, number: int, installation_id: int) -> dict:
         # `number` is an ISSUE iid (linked-issue fetch), deliberately
         # not the MR iid every PR-scoped method here takes: GitLab
         # issues and merge requests have independent iid sequences.
-        self._validate_number(number)
+        validate_number(number)
         result = self._api_json(
             "GET",
             f"/projects/{self._project_path(repo)}/issues/{number}",
@@ -629,7 +582,7 @@ class GitLabClient:
         return self._username
 
     def list_reviews(self, repo: str, number: int, installation_id: int) -> list[dict]:
-        self._validate_number(number)
+        validate_number(number)
         reviews: list[dict] = []
         for note in self._mr_notes(repo, number):
             if note.get("system"):
@@ -675,8 +628,8 @@ class GitLabClient:
         comments: list[dict],
         event: str = "COMMENT",
     ) -> int:
-        self._validate_number(number)
-        if not isinstance(commit_id, str) or not _SHA_RE.fullmatch(commit_id):
+        validate_number(number)
+        if not isinstance(commit_id, str) or not SHA_RE.fullmatch(commit_id):
             raise ValueError("commit_id must be a 40- or 64-character hex SHA")
         if not isinstance(body, str) or not body.strip():
             raise ValueError("review body is required for the idempotency marker")
@@ -876,7 +829,7 @@ class GitLabClient:
     def create_issue_comment(
         self, repo: str, number: int, installation_id: int, body: str
     ) -> int:
-        self._validate_number(number)
+        validate_number(number)
         if not isinstance(body, str) or not body.strip():
             raise ValueError("comment body is required")
         result = self._api_json(
@@ -897,7 +850,7 @@ class GitLabClient:
         *,
         since: str | None = None,
     ) -> list[dict]:
-        self._validate_number(number)
+        validate_number(number)
         # #369: the discussions endpoint has no server-side filter, so
         # apply `since` to each note's updated_at locally (notes without
         # a parseable updated_at are kept: fail-open, never drop valid
@@ -979,7 +932,7 @@ class GitLabClient:
         context: str = "pascal/review",
         target_url: str | None = None,
     ) -> None:
-        if not isinstance(sha, str) or not _SHA_RE.fullmatch(sha):
+        if not isinstance(sha, str) or not SHA_RE.fullmatch(sha):
             raise ValueError("status sha must be a 40- or 64-character hex SHA")
         state_map = {
             "pending": "pending",
