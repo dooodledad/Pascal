@@ -1313,7 +1313,14 @@ def review_pr_per_file(pr: dict, settings: Settings, *, budget=None) -> list[Com
     # batch failed, so a total failure still surfaces to the worker.
     all_comments = []
     failures: list[Exception] = []
+    succeeded = 0
     for batch in batches:
+        # #1311: isolate each batch like experts mode (#654) — one
+        # batch's provider/transport/parse failure must not discard
+        # findings already paid for by sibling batches. Spend-integrity
+        # failures still propagate immediately, and a review where
+        # every batch failed propagates the first failure instead of
+        # returning a false-clean empty result.
         try:
             batch_comments = _review_files_batch(
                 pr, batch, settings, budget=batch_budget
@@ -1321,15 +1328,15 @@ def review_pr_per_file(pr: dict, settings: Settings, *, budget=None) -> list[Com
         except SpendAttemptUnsettled:
             raise
         except Exception as exc:  # noqa: BLE001 — one batch down ≠ review down
+            paths = [file_path_key(f) for f in batch if isinstance(f, dict)]
             logger.warning(
-                "per-file batch (%d file(s)) failed (%s)",
-                len(batch),
-                type(exc).__name__,
+                "per-file batch failed (%s) for %s", type(exc).__name__, paths
             )
             failures.append(exc)
             continue
+        succeeded += 1
         all_comments.extend(batch_comments)
-    if failures and len(failures) == len(batches):
+    if succeeded == 0 and failures:
         raise failures[0]
 
     # Union + dedupe by (path, line), keeping highest confidence,

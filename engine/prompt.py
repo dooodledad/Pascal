@@ -716,7 +716,7 @@ def _char_caps(files: list[dict], total_chars: int) -> list[int]:
     return caps
 
 
-_CONTEXT_HUNK_RE = re.compile(r"^@@@? .*?\+(\d+)")
+_CONTEXT_HUNK_RE = re.compile(r"^@@@? (?:-\d+(?:,\d+)? )+\+(\d+)")
 
 
 def _context_anchor_line(patch) -> int:

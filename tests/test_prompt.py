@@ -2575,3 +2575,11 @@ def test_source_context_marks_change_outside_context_1550():
     ctx = out[0]["source_context"]
     assert "changed line 2500 is outside this 2000-line context" in ctx
     assert len(ctx.split("\n")) <= MAX_CONTEXT_LINES
+
+
+def test_deletion_only_combined_diff_anchors_on_new_side_1550():
+    """A combined diff header lists one old range per parent."""
+    from engine.prompt import _context_anchor_line
+
+    assert _context_anchor_line("@@@ -10,2 -20,2 +30,1 @@@ f(1+2)\n--gone") == 30
+    assert _context_anchor_line("@@ -5 +7 @@\n-gone") == 7
