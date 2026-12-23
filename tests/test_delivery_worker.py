@@ -12796,6 +12796,8 @@ def test_worker_retries_unparseable_output_only_when_it_was_free(
 
     def garbage(_pr, _settings, *, budget):
         calls.append(budget.job_id)
+        store.reserve_attempt(budget.job_id, "refused-route", "0.001")
+        assert store.release_attempt(budget.job_id, "refused-route", proof="502")
         store.reserve_attempt(budget.job_id, "model-attempt", "0.001")
         store.settle_attempt(budget.job_id, "model-attempt", cost, details={})
         raise UnparseableReviewError("model returned unparseable review output")

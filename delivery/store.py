@@ -23,6 +23,9 @@ from .finding_text import parse_finding_header
 
 logger = logging.getLogger(__name__)
 
+# Block reason the worker stores and the explicit-retry path matches.
+UNPARSEABLE_OUTPUT_REASON = "unparseable model output"
+
 # Clean-PR LGTM markers interpolate the full repo path, which GitLab does
 # not length-cap (#1561); 2048 matches the store's other text caps and
 # comfortably holds deeply nested group/project paths.
@@ -473,7 +476,7 @@ def _blocked_as_unparseable(conn, job_id: str) -> bool:
         "SELECT reason FROM review_results WHERE job_id = ? AND state = 'blocked'",
         (job_id,),
     ).fetchone()
-    return row is not None and row[0] == "unparseable model output"
+    return row is not None and row[0] == UNPARSEABLE_OUTPUT_REASON
 
 
 def _dumps_json(obj) -> str:

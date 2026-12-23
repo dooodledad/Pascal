@@ -68,6 +68,7 @@ from .store import (
     JobClaim,
     SpendError,
     SpendSettlementConflict,
+    UNPARSEABLE_OUTPUT_REASON,
 )
 
 logger = logging.getLogger(__name__)
@@ -1409,7 +1410,13 @@ class DeliveryWorker:
         answers stay blocked until an explicit ``@pascal review``.
         """
         try:
-            attempts = self.store.spend_attempts(claim.job_id)
+            # A provably-not-sent route fallback cost nothing and
+            # produced no answer; a still-reserved one is unpriced.
+            attempts = [
+                attempt
+                for attempt in self.store.spend_attempts(claim.job_id)
+                if attempt["state"] != "not_sent"
+            ]
             free = bool(attempts) and all(
                 attempt["state"] == "settled" and float(attempt["actual_usd"]) == 0
                 for attempt in attempts
@@ -3646,7 +3653,7 @@ class DeliveryWorker:
         except UnparseableReviewError:
             # #844: garbage or wrong-shape model output must never be
             # delivered as APPROVE — block this head explicitly.
-            reason = "unparseable model output"
+            reason = UNPARSEABLE_OUTPUT_REASON
             marker = f"<!-- pascal:{claim.job_id} -->"
             try:
                 self.store.save_review_result(
