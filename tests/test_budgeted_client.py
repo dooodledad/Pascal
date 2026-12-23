@@ -4371,6 +4371,190 @@ def test_budgeted_openai_completion_over_sent_limit_settles_at_reservation_168(
     assert details["actual_cost_usd"] == attempts[0]["actual_usd"]
 
 
+def test_sdk_response_cap_bounds_decoded_gzip_expansion(monkeypatch):
+    """Regression #1493: the SDK path had no response-size cap, so a
+    gzip-compressed completion expanded to 40M chars in memory before any
+    parse. Drive the cap through the OpenAI SDK (not just the raw httpx
+    client) so the send wrapper is exercised where the SDK calls it."""
+    import gzip
+
+    monkeypatch.setattr(client_mod, "MAX_SDK_RESPONSE_BYTES", 1024)
+    huge_completion = {
+        "id": "c1",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "m",
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": "a" * 4000},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    }
+    huge_json = json.dumps(huge_completion).encode()
+    compressed = gzip.compress(huge_json)
+    assert len(compressed) < 1024  # tiny on the wire, huge decoded
+
+    calls = []
+
+    def respond_huge(request):
+        calls.append(request)
+        return httpx2.Response(
+            200,
+            headers={"Content-Encoding": "gzip"},
+            content=compressed,
+            request=request,
+        )
+
+    http_client = client_mod._cap_sdk_response_size(
+        openai.DefaultHttpxClient(
+            transport=httpx2.MockTransport(respond_huge), follow_redirects=False
+        )
+    )
+    sdk = openai.OpenAI(
+        api_key="test-key",
+        base_url="https://example.test/v1",
+        http_client=http_client,
+        max_retries=0,
+    )
+    try:
+        with pytest.raises(client_mod._ResponseTooLarge) as exc:
+            sdk.chat.completions.create(
+                model="m", messages=[{"role": "user", "content": "hi"}]
+            )
+        assert "byte cap" in str(exc.value)
+        # The refusal is deterministic for the legacy retry loop (#2417).
+        assert isinstance(exc.value, client_mod._DeterministicRefusal)
+        assert len(calls) == 1
+    finally:
+        sdk.close()
+
+    # A normal small gzipped completion still decodes and parses intact.
+    small_completion = {
+        "id": "c2",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "m",
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": "ok"},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    }
+    small_gz = gzip.compress(json.dumps(small_completion).encode())
+
+    def respond_small(request):
+        return httpx2.Response(
+            200,
+            headers={"Content-Encoding": "gzip"},
+            content=small_gz,
+            request=request,
+        )
+
+    ok_client = client_mod._cap_sdk_response_size(
+        openai.DefaultHttpxClient(
+            transport=httpx2.MockTransport(respond_small), follow_redirects=False
+        ),
+        cap=1024,
+    )
+    ok_sdk = openai.OpenAI(
+        api_key="test-key",
+        base_url="https://example.test/v1",
+        http_client=ok_client,
+        max_retries=0,
+    )
+    try:
+        result = ok_sdk.chat.completions.create(
+            model="m", messages=[{"role": "user", "content": "hi"}]
+        )
+        assert result.choices[0].message.content == "ok"
+    finally:
+        ok_sdk.close()
+
+
+def test_sdk_response_cap_streaming_honors_stream_and_caps_decoded_bytes():
+    """#1493 review: bounded_send must honor stream=True instead of
+    buffering an SSE body; the decoded-byte cap applies as the caller
+    consumes the stream."""
+    import gzip
+
+    huge = b'data: {"x":"' + b"a" * 4000 + b'"}\n\n'
+    compressed = gzip.compress(huge)
+    assert len(compressed) < 1024
+
+    def respond_huge(request):
+        return httpx2.Response(
+            200,
+            headers={
+                "Content-Type": "text/event-stream",
+                "Content-Encoding": "gzip",
+            },
+            content=compressed,
+            request=request,
+        )
+
+    http_client = client_mod._cap_sdk_response_size(
+        openai.DefaultHttpxClient(
+            transport=httpx2.MockTransport(respond_huge), follow_redirects=False
+        ),
+        cap=1024,
+    )
+    request = http_client.build_request("GET", "https://example.test/v1/models")
+    response = http_client.send(request, stream=True)
+    try:
+        # Streaming was preserved: the body is not pre-buffered into _content.
+        assert not hasattr(response, "_content")
+        # Decoded bytes are yielded, so the encoding header was stripped.
+        assert "content-encoding" not in {name.lower() for name in response.headers}
+        with pytest.raises(client_mod._ResponseTooLarge):
+            list(response.iter_bytes())
+    finally:
+        response.close()
+        http_client.close()
+
+    # A small gzipped stream still yields its decoded bytes through the
+    # stream wrapper without double-decoding.
+    small = b'data: {"ok":true}\n\n'
+    small_gz = gzip.compress(small)
+
+    def respond_small(request):
+        return httpx2.Response(
+            200,
+            headers={
+                "Content-Type": "text/event-stream",
+                "Content-Encoding": "gzip",
+            },
+            content=small_gz,
+            request=request,
+        )
+
+    ok_client = client_mod._cap_sdk_response_size(
+        openai.DefaultHttpxClient(
+            transport=httpx2.MockTransport(respond_small), follow_redirects=False
+        ),
+        cap=1024,
+    )
+    ok_request = ok_client.build_request("GET", "https://example.test/v1/models")
+    ok_response = ok_client.send(ok_request, stream=True)
+    try:
+        assert not hasattr(ok_response, "_content")
+        assert b"".join(ok_response.iter_bytes()) == small
+    finally:
+        ok_response.close()
+        ok_client.close()
+
+
+def test_sdk_response_cap_ignores_clients_without_send():
+    """Test stubs/FakeHTTPClient objects pass through untouched."""
+    stub = types.SimpleNamespace(follow_redirects=False)
+    assert client_mod._cap_sdk_response_size(stub) is stub
+
+
 def test_budgeted_openai_recovers_journaled_usage_without_resending(
     tmp_path, monkeypatch
 ):

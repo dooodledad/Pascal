@@ -489,6 +489,86 @@ def test_fetch_linked_issues_whole_list_serialization_fits_budget_641():
     assert fetch_linked_issues(GitHub(), "owner/repo", [1], 3, total_chars=2) == []
 
 
+def test_parse_linked_issue_refs_carries_cross_repo_qualifier_366():
+    """Regression #366: GitHub closing keywords accept qualified
+    owner/repo#N references, but the parser required a bare #N and
+    silently ignored them. parse_linked_issue_refs preserves the
+    qualifier (None = the PR's own repo) so the fetcher can target the
+    right repo instead of substituting the PR's same-numbered issue."""
+    from engine.linked_issues import parse_linked_issue_refs
+
+    assert parse_linked_issue_refs("Closes other-org/other-repo#7") == [
+        ("other-org/other-repo", 7)
+    ]
+    assert parse_linked_issue_refs("Fixes my-org/my-repo#7, closes #8") == [
+        ("my-org/my-repo", 7),
+        (None, 8),
+    ]
+    assert parse_linked_issue_refs("Closes #8") == [(None, 8)]
+    # Same number in two different repos are distinct references.
+    assert parse_linked_issue_refs("Closes #7 and other/repo#7") == [
+        (None, 7),
+        ("other/repo", 7),
+    ]
+    # Qualified references no longer vanish from parse_linked_issue_numbers.
+    assert parse_linked_issue_numbers("Closes other-org/other-repo#7") == [7]
+    assert parse_linked_issue_numbers("Fixes my-org/my-repo#7, closes #8") == [7, 8]
+    # Bare mentions without a keyword are still ignored.
+    assert parse_linked_issue_refs("See other-org/other-repo#7") == []
+    # Non-ASCII / oversized digit runs are still rejected.
+    assert parse_linked_issue_refs("Closes o/r#12٣") == []
+    assert parse_linked_issue_refs("Closes o/r#" + "9" * 5000) == []
+    # Cap still applies across qualified and bare refs.
+    many = "Closes " + ", ".join(f"o/r{i}#{i + 1}" for i in range(6))
+    refs = parse_linked_issue_refs(many)
+    assert len(refs) == 5
+    assert refs[0] == ("o/r0", 1)
+    assert parse_linked_issue_numbers(many) == [1, 2, 3, 4, 5]
+
+
+def test_fetch_linked_issues_qualified_ref_uses_its_repo_366():
+    """Regression #366: a qualified (repo, number) ref must fetch from
+    that repo (and report it alongside the issue), never from the PR's
+    repo; plain ints keep fetching from the default repo. Malformed
+    repo qualifiers are skipped, and the same number in different repos
+    is kept distinct."""
+    calls = []
+
+    class Gh:
+        def get_issue(self, repo, number, installation_id):
+            calls.append((repo, number, installation_id))
+            return {"number": number, "title": f"t@{repo}", "body": "b"}
+
+    out = fetch_linked_issues(
+        Gh(),
+        "owner/repo",
+        [("other-org/other-repo", 7), (None, 8), 8, ("other-org/other-repo", 7)],
+        3,
+    )
+    assert calls == [
+        ("other-org/other-repo", 7, 3),
+        ("owner/repo", 8, 3),
+    ]
+    assert out == [
+        {
+            "number": 7,
+            "title": "t@other-org/other-repo",
+            "body": "b",
+            "repo": "other-org/other-repo",
+        },
+        {"number": 8, "title": "t@owner/repo", "body": "b"},
+    ]
+
+    calls.clear()
+    bad = fetch_linked_issues(
+        Gh(),
+        "owner/repo",
+        [("../escape", 9), ("a/b/c", 9), (42, 9), ("other/repo", True)],
+        1,
+    )
+    assert bad == [] and calls == []
+
+
 def test_parse_linked_issue_numbers_tilde_fence_needs_at_least_opener_run_2290():
     """Regression #2290: a closing fence is at least as long as its
     opener for tildes too (CommonMark §4.5), so a 4-tilde line inside a

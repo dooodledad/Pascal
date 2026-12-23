@@ -243,6 +243,51 @@ def changed_right_lines(patch: str | None) -> set[int]:
     return added
 
 
+_OLD_HUNK = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+
+
+def moved_anchor(patch: str | None, line: int, radius: int = 2) -> int | None:
+    """Where old-side `line` sits in the new file, if the patch edited near it.
+
+    Returns None when no added or removed line is within `radius` lines of
+    it: the code there is as it was, so this patch addressed nothing.
+    """
+    if not isinstance(patch, str):
+        return None
+    old = new = position = None
+    offset, touched = 0, False
+    for text in patch.splitlines():
+        if text.startswith("@@"):
+            match = _OLD_HUNK.match(text)
+            if match:
+                try:
+                    old, new = int(match[1]), int(match[2])
+                except ValueError:
+                    old = new = None
+            else:
+                old = new = None
+            continue
+        if old is None or text.startswith("\\"):
+            continue
+        if text.startswith("+"):
+            touched = touched or abs(old - line) <= radius
+            new += 1
+        else:
+            if old == line:
+                position = new
+            if text.startswith("-"):
+                touched = touched or abs(old - line) <= radius
+            else:
+                new += 1
+            old += 1
+        if old <= line:
+            offset = new - old
+    # Hunks below `line` leave offset alone: they do not move it.
+    if not touched:
+        return None
+    return position if position is not None else line + offset
+
+
 def _normalize_relative_path(path: str) -> str:
     """POSIX-normalize a relative repo path: './src/a.py', 'src//a.py'
     and 'src/./a.py' all become 'src/a.py' (#403). Preconditions: the

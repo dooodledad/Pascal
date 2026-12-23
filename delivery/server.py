@@ -16,6 +16,7 @@ import sys
 import tempfile
 import threading
 import time
+from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import ParseResult, parse_qs, urlparse
@@ -30,7 +31,7 @@ from engine.config import (
 from engine.prompt import PROMPT_VERSION
 
 from . import restore_child_signal_dispositions
-from .store import DeliveryStore
+from .store import DeliveryStore, StoreCorruptionError
 from .webhook import MAX_BODY_BYTES, handle_webhook
 
 logger = logging.getLogger(__name__)
@@ -730,17 +731,36 @@ tr:hover td{background:rgba(34,211,238,.05)}
 <script>
 (function () {
   var secretInput = document.getElementById('secret');
-  secretInput.value = sessionStorage.getItem('pascal-secret') || '';
+  // #530: sessionStorage access throws SecurityError where site data is
+  // blocked (sandboxed/third-party contexts). Storage is a convenience
+  // only, so every access is best-effort with an in-memory fallback —
+  // a throw here must never abort the IIFE and leave Load/Save inert.
+  var storedSecret = null;
+  function readSecret() {
+    // The value typed on this page wins: storage may have refused it.
+    if (storedSecret !== null) return storedSecret;
+    try { return sessionStorage.getItem('pascal-secret'); } catch (e) { return null; }
+  }
+  function writeSecret(value) {
+    storedSecret = value;
+    try { sessionStorage.setItem('pascal-secret', value); } catch (e) {}
+  }
+  secretInput.value = readSecret() || '';
   function el(tag, text) {
     var node = document.createElement(tag);
     if (text !== undefined) node.textContent = text;
     return node;
   }
   function api(path, options) {
-    sessionStorage.setItem('pascal-secret', secretInput.value);
+    writeSecret(secretInput.value);
     var headers = Object.assign(
       {'X-Pascal-Secret': secretInput.value}, (options && options.headers) || {});
-    return fetch(path, Object.assign({}, options, {headers: headers}))
+    // #530: fetch() can also throw synchronously (e.g. a malformed
+    // request in a locked-down context); route that through a rejected
+    // promise so the existing .catch handlers still display it.
+    return new Promise(function (resolve) {
+      resolve(fetch(path, Object.assign({}, options, {headers: headers})));
+    })
       .then(function (r) {
         return r.text().then(function (text) {
           var data = null;
@@ -843,6 +863,10 @@ tr:hover td{background:rgba(34,211,238,.05)}
             '\\n' + (comment.body || ''));
           details.appendChild(pre);
         });
+        if (job.comments_count > job.comments.length) {
+          details.appendChild(el('p', 'Showing first ' + job.comments.length +
+            ' of ' + job.comments_count + ' comments.'));
+        }
         history.appendChild(details);
       });
     }).catch(function (err) {
@@ -985,6 +1009,58 @@ def create_server(
             )
             self._header_watchdog.daemon = True
             self._header_watchdog.start()
+
+        def handle_one_request(self) -> None:
+            # RFC 7230 §3.5: a server SHOULD ignore at least one empty
+            # line received before the request-line (clients/proxies may
+            # prepend CRLF on connection reuse). BaseHTTPRequestHandler
+            # treats a blank first line as end-of-request and closes with
+            # no response (#1527). Skip leading CRLF/LF lines before
+            # dispatch; the rest matches the stdlib method, where
+            # parse_request() decides close_connection from the protocol
+            # version. The 65536 request-line bound still applies to the
+            # request line, and the skipped blank lines get the same
+            # cumulative bound so a stream of them cannot be used to
+            # read past it; the setup() header watchdog also covers
+            # their total time.
+            try:
+                skipped = 0
+                while True:
+                    self.raw_requestline = self.rfile.readline(65537)
+                    if len(self.raw_requestline) > 65536:
+                        self.requestline = ""
+                        self.request_version = ""
+                        self.command = ""
+                        self.send_error(HTTPStatus.REQUEST_URI_TOO_LONG)
+                        return
+                    if not self.raw_requestline:
+                        self.close_connection = True
+                        return
+                    if self.raw_requestline not in (b"\r\n", b"\n"):
+                        break
+                    skipped += len(self.raw_requestline)
+                    if skipped > 65536:
+                        self.requestline = ""
+                        self.request_version = ""
+                        self.command = ""
+                        self.send_error(HTTPStatus.REQUEST_URI_TOO_LONG)
+                        return
+                if not self.parse_request():
+                    # parse_request already sent the error response.
+                    return
+                mname = "do_" + self.command
+                if not hasattr(self, mname):
+                    self.send_error(
+                        HTTPStatus.NOT_IMPLEMENTED,
+                        "Unsupported method (%r)" % self.command,
+                    )
+                    return
+                getattr(self, mname)()
+                self.wfile.flush()
+            except TimeoutError as exc:
+                self.log_error("Request timed out: %r", exc)
+                self.close_connection = True
+                return
 
         def finish(self) -> None:
             # #1491: handle_one_request() reads the request line BEFORE
@@ -1294,6 +1370,20 @@ def create_server(
             else:
                 self._send(404, {"status": "not_found"}, head_only=True)
 
+        def _strict_get_path(self, parsed: ParseResult) -> str:
+            """The path GET routes on; "" (answered 404) if not canonical (#1413).
+
+            ``urlparse`` drops ``;params`` and ``#fragment``, and stdlib
+            ``parse_request`` collapses a leading ``//``, so one endpoint
+            answered under several wire paths. Absolute-form targets are
+            legitimate (#1512) and keep their path.
+            """
+            parts = self.requestline.split()
+            target = parts[1] if len(parts) >= 2 else ""
+            if target.startswith("//") or parsed.params or "#" in target:
+                return ""
+            return parsed.path
+
         def do_GET(self) -> None:
             parsed = self._parsed_target()
             if parsed is None:
@@ -1301,11 +1391,12 @@ def create_server(
                 # bad-input paths.
                 self._send(400, {"status": "invalid_path"})
                 return
-            if parsed.path == "/healthz":
+            strict_path = self._strict_get_path(parsed)
+            if strict_path == "/healthz":
                 self._send(200, self._healthz_payload())
-            elif parsed.path == "/":
+            elif strict_path == "/":
                 self._send_html(200, DASHBOARD_HTML)
-            elif parsed.path in ("/api/status", "/api/history"):
+            elif strict_path in ("/api/status", "/api/history"):
                 if not self._authorized():
                     self._reject_unauthorized()
                     return
@@ -1353,6 +1444,10 @@ def create_server(
             if raw_length is None:
                 self._send_early(411, {"status": "content_length_required"})
                 return
+            # #734: RFC 9110 §8.6 permits OWS around the field value;
+            # strip it the way http.client strips leading OWS so a
+            # padded legal value is not a 400.
+            raw_length = raw_length.strip(" \t")
             if not raw_length.isdecimal():
                 self._send_early(400, {"status": "invalid_content_length"})
                 return
@@ -1429,9 +1524,15 @@ def create_server(
             #1510: an intermediary honoring TE and this origin honoring CL
             disagree on the body boundary (request-smuggling desync).
             """
+            # #734: duplicate Content-Length headers are equally
+            # ambiguous (first-wins lets two recipients disagree on the
+            # body boundary, even when the values currently agree).
+            # Transfer-Encoding on its own is refused later, with 411.
+            content_lengths = self.headers.get_all("Content-Length") or []
             if (
-                self.headers.get("Transfer-Encoding") is not None
-                and self.headers.get("Content-Length") is not None
+                (self.headers.get("Transfer-Encoding") is not None and content_lengths)
+                or len(content_lengths) > 1
+                or any("," in v for v in content_lengths)
             ):
                 self.close_connection = True
                 self._send(400, {"status": "ambiguous_framing"})
@@ -1460,6 +1561,8 @@ def create_server(
             if raw_length is None:
                 self._send_early(411, {"status": "content_length_required"})
                 return
+            # #734: strip legal trailing OWS before validation.
+            raw_length = raw_length.strip(" \t")
             if not raw_length.isdecimal():
                 self._send_early(400, {"status": "invalid_content_length"})
                 return
@@ -1631,7 +1734,14 @@ def main(argv=None) -> int:
     platform = os.environ.get("PASCAL_PLATFORM", "github").lower()
     if platform not in ("github", "gitlab"):
         raise SystemExit("PASCAL_PLATFORM must be 'github' or 'gitlab'")
-    store = DeliveryStore(os.environ.get("REVIEW_DELIVERY_DB", "data/delivery.sqlite3"))
+    try:
+        store = DeliveryStore(
+            os.environ.get("REVIEW_DELIVERY_DB", "data/delivery.sqlite3")
+        )
+    except (StoreCorruptionError, ValueError, TypeError, OSError) as exc:
+        # #1514/#1515: a corrupt or unopenable ledger is a clean one-line exit
+        # at startup, not a raw sqlite3 traceback later.
+        raise SystemExit(str(exc)) from exc
     # Dashboard model display (#76) is best-effort: a keyless/misconfigured
     # environment must not stop webhook intake.
     try:
