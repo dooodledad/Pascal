@@ -621,6 +621,44 @@ def test_changed_right_lines_respects_hunk_new_side_count_448():
     assert changed_right_lines("@@ -1,2 +5,2 @@\n-old\n ctx\n+new\n+extra\n") == {6}
 
 
+def test_category_thresholds_lower_effective_floor_uniformly_338():
+    """Regression #338: passes_gate applied the global min_confidence
+    floor and the 0.9 style/formatting hardcode BEFORE the per-category
+    threshold, so explicit thresholds could only raise the bar — the
+    documented example {"style": 0.3, "correctness": 0.5} changed
+    nothing for confidences below the defaults. An explicit threshold is
+    now the single effective floor for that category; categories without
+    one keep the current defaults (0.9 for style/formatting and nit
+    severity, else min_confidence)."""
+    from engine.gate import passes_gate
+
+    # Lowered style threshold beats the 0.9 style hardcode.
+    style = _c(category="style", confidence=0.5)
+    assert passes_gate(style, 0.3, True, {"style": 0.3}) is True
+    assert passes_gate(style, 0.3, True, None) is False
+
+    # Lowered formatting threshold likewise.
+    formatting = _c(category="formatting", confidence=0.45)
+    assert passes_gate(formatting, 0.3, True, {"formatting": 0.4}) is True
+    assert passes_gate(formatting, 0.3, True, None) is False
+
+    # Lowered correctness threshold beats the global min_confidence floor.
+    correctness = _c(category="correctness", confidence=0.6)
+    assert passes_gate(correctness, 0.7, True, {"correctness": 0.5}) is True
+    assert passes_gate(correctness, 0.7, True, None) is False
+
+    # Other categories still use the global floor; the explicit bar
+    # still rejects below it.
+    security = _c(category="security", confidence=0.6)
+    assert passes_gate(security, 0.7, True, {"correctness": 0.5}) is False
+    assert passes_gate(correctness, 0.7, True, {"correctness": 0.65}) is False
+
+    # Nit suppression (allow_nits) stays independent of thresholds.
+    nit_style = _c(severity="nit", category="style", confidence=0.5)
+    assert passes_gate(nit_style, 0.3, False, {"style": 0.3}) is False
+    assert passes_gate(nit_style, 0.3, True, {"style": 0.3}) is True
+
+
 def test_changed_right_lines_combined_respects_new_side_count_448():
     assert changed_right_lines("@@@ -1,1 -1,1 +10,1 @@@\n++one\n++two\n") == {10}
     assert changed_right_lines("@@@ -1,1 -1,1 +10,0 @@@\n++one\n") == set()
@@ -809,9 +847,12 @@ def test_nit_gate_applies_per_category_threshold():
     # Control: threshold satisfied -> nit passes as before.
     assert passes_gate(nit, 0.7, True, {"correctness": 0.9}) is True
     assert passes_gate(nit, 0.7, True, None) is True
-    # A LOWER category threshold does not admit a sub-0.9 nit.
+    # #338: an explicit category threshold is the effective floor for that
+    # category, so a LOWER threshold now admits a sub-0.9 nit when nits
+    # are allowed; without an explicit threshold the 0.9 nit floor holds.
     weak_nit = _c(severity="nit", category="correctness", confidence=0.85)
-    assert passes_gate(weak_nit, 0.7, True, {"correctness": 0.5}) is False
+    assert passes_gate(weak_nit, 0.7, True, {"correctness": 0.5}) is True
+    assert passes_gate(weak_nit, 0.7, True, None) is False
     # allow_nits=False still blocks regardless of thresholds.
     assert passes_gate(nit, 0.7, False, {"correctness": 0.9}) is False
 
@@ -1314,3 +1355,12 @@ def test_changed_right_lines_full_diff_headers_not_counted_1416():
         changed_right_lines("@@ -1 +0,0 @@\n-a\n+++ b/other.py\n--- a/other.py\n")
         == set()
     )
+
+
+def test_strict_global_floor_still_applies_to_style_and_nits_338():
+    """A min_confidence above the fixed 0.9 bar must not be loosened by it."""
+    from engine.gate import passes_gate
+
+    assert passes_gate(_c(category="style", confidence=0.92), 0.95, True) is False
+    assert passes_gate(_c(severity="nit", confidence=0.92), 0.95, True) is False
+    assert passes_gate(_c(category="style", confidence=0.96), 0.95, True) is True

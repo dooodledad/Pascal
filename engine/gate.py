@@ -453,22 +453,30 @@ def _passes_gate_validated(
     allow_nits: bool,
     category_thresholds: dict[str, float] | None,
 ) -> bool:
-    if not is_well_formed(comment) or comment.confidence < min_confidence:
+    if not is_well_formed(comment):
         return False
-    # Per-category confidence thresholds (e.g., style/formatting can
-    # be lower) — applied BEFORE the nit branch below (#156): the nit
-    # early-return used to skip this check, so an operator's stricter
-    # category bar silently did not apply to nits. A threshold stricter
-    # than the fixed bars rejects; a looser one never lowers them.
-    if category_thresholds is not None:
-        cat_thresh = category_thresholds.get(comment.category)
-        if cat_thresh is not None and comment.confidence < cat_thresh:
-            return False
-    if comment.severity == "nit":
-        return allow_nits and comment.confidence >= 0.9
-    if comment.category in NIT_CATEGORIES and comment.confidence < 0.9:
+    # #338: an explicit per-category threshold IS the effective floor for
+    # that category — it can lower the bar as well as raise it (the
+    # documented example {"style": 0.3, "correctness": 0.5} exists so
+    # style/formatting and low-priority categories can be admitted below
+    # the defaults). Categories without an explicit threshold keep the
+    # current defaults: 0.9 for style/formatting and nit-severity
+    # findings (or min_confidence, if stricter), else min_confidence. Nit suppression
+    # (allow_nits) remains an independent gate.
+    if comment.severity == "nit" and not allow_nits:
         return False
-    return True
+    explicit = (
+        category_thresholds.get(comment.category)
+        if category_thresholds is not None
+        else None
+    )
+    if explicit is not None:
+        floor = explicit
+    elif comment.category in NIT_CATEGORIES or comment.severity == "nit":
+        floor = max(0.9, min_confidence)
+    else:
+        floor = min_confidence
+    return comment.confidence >= floor
 
 
 def passes_gate(

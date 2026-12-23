@@ -551,6 +551,73 @@ def test_definite_429_rejection_rearms_post_after_retry_after(tmp_path, monkeypa
     assert review_calls == [1]
 
 
+def test_definite_5xx_review_post_failure_rearms_instead_of_uncertain_411(
+    tmp_path, monkeypatch
+):
+    """Regression #411: a definite HTTP 5xx says GitHub rejected the POST
+    without committing a review; rearm with backoff like 429 instead of
+    leaving posting/post_uncertain (which blocks the reclaim)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    rejected_at = []
+
+    class EdgeErrorGitHub(FakeGitHub):
+        def create_review(
+            self,
+            repo,
+            number,
+            installation_id,
+            *,
+            commit_id,
+            body,
+            comments,
+            event="COMMENT",
+        ) -> int:
+            self.create_count += 1
+            if self.create_count == 1:
+                rejected_at.append(time.time())
+                raise HTTPError(
+                    "https://api.github.com/reviews",
+                    502,
+                    "bad gateway",
+                    Message(),
+                    None,
+                )
+            self.reviews.append({"id": 44, "body": body, "commit_id": commit_id})
+            return 44
+
+    github = EdgeErrorGitHub()
+    review_calls = []
+
+    def fake_review(*args, **kwargs):
+        review_calls.append(1)
+        return _fake_review(store)(*args, **kwargs)
+
+    monkeypatch.setattr("delivery.worker.review_pr", fake_review)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+        lease_seconds=10,
+    )
+
+    first = worker.run_once(worker_id="first")
+
+    assert first == {"job_id": job.job_id, "status": "retry_later"}
+    assert store.get_review_result(job.job_id)["state"] == "ready"
+    assert store.claim_next(worker_id="early", now=rejected_at[0] + 1.0) is None
+
+    second = worker.run_once(worker_id="second", now=rejected_at[0] + 61.0)
+
+    assert second == {"job_id": job.job_id, "status": "posted", "review_id": 44}
+    assert store.get_review_result(job.job_id)["state"] == "posted"
+    assert github.create_count == 2
+    assert review_calls == [1]
+
+
 def test_definite_403_rate_limit_with_retry_after_rearms_post_246(
     tmp_path, monkeypatch
 ):
@@ -7714,6 +7781,36 @@ def test_followup_compare_failure_falls_back_to_full_summary(tmp_path, monkeypat
     assert "update_files" not in stored["result"]
 
 
+def test_followup_compare_behind_degrades_to_full_summary_745(tmp_path, monkeypatch):
+    """Regression #745: a non-forward (behind) compare is refused by the
+    adapter; the worker must degrade to full-PR scope and never feed the
+    reverse diff or list removed files as changes since last review."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    _seed_prior_posted(store)
+    github = _UpdateFakeGitHub(
+        update_files=[
+            {"filename": "src/risky_new_code.py", "patch": "@@ -1 +0,0 @@\n-x"}
+        ],
+        compare_error=ValueError("GitHub compare is not forward (status='behind')"),
+    )
+    seen = []
+    monkeypatch.setattr("delivery.worker.review_pr", _capturing_review(store, seen))
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "dry_run"
+    assert seen and "update_diff" not in seen[0]
+    stored = store.get_review_result(job.job_id)
+    assert "previous_head_sha" not in stored["result"]
+    assert "update_files" not in stored["result"]
+
+
 def test_first_round_review_has_no_update_scope(tmp_path, monkeypatch):
     """Regression #634: no prior posted review means no compare
     call, no update_diff, and no stored update metadata."""
@@ -8172,6 +8269,63 @@ def test_label_skipped_pr_pays_only_for_the_config_fetch(tmp_path, monkeypatch):
             "CONTRACT.md": "Contract text.\n",
         },
         labels=["skip-review"],
+    )
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "skipped"
+    assert fetched == [".pascal/review.toml"]
+    assert listed == []
+
+
+def test_all_paths_skipped_pr_pays_only_for_the_config_and_file_listing_1543(
+    tmp_path, monkeypatch
+):
+    """Regression #1543: rules/contracts were fetched before
+    list_pull_files and the skip_paths filter, so a PR whose every path
+    is skipped paid the full rules + auto-file + contract fetch. They
+    must be fetched only after the path-skip gate."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+
+    def fail_review(pr, settings, *, budget):
+        raise AssertionError("fully-skipped PR must not be reviewed")
+
+    monkeypatch.setattr("delivery.worker.review_pr", fail_review)
+    fetched = []
+    listed = []
+
+    class RecordingGitHub(RepoRulesGitHub):
+        def get_file_contents(self, repo, path, ref, installation_id):
+            fetched.append(path)
+            return super().get_file_contents(repo, path, ref, installation_id)
+
+        def list_directory(self, repo, path, ref, installation_id):
+            listed.append(path)
+            return super().list_directory(repo, path, ref, installation_id)
+
+    github = RecordingGitHub(
+        files={
+            ".pascal/review.toml": (
+                'skip_paths = ["docs/**"]\ncontext_files = ["CONTRACT.md"]\n'
+            ),
+            ".pascal/rules/db.md": "Never raw SQL.\n",
+            "AGENTS.md": "Always add tests.\n",
+            "CONTRACT.md": "Contract text.\n",
+            "docs/readme.md": "doc change\n",
+        },
+        pull_files=[
+            {
+                "filename": "docs/readme.md",
+                "patch": "@@ -1 +1 @@\n+doc",
+                "status": "modified",
+            }
+        ],
     )
     worker = DeliveryWorker(
         store,
