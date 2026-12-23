@@ -21,6 +21,7 @@ import logging
 import os
 import stat
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -272,6 +273,10 @@ def _prune_cache_dir(
 # bounds are restored by the next pass.
 _PRUNE_INTERVAL_S = 30.0
 _PRUNE_THROTTLE: dict[Path, float] = {}
+# write() is called from worker threads (batch filing), so the throttle
+# bookkeeping (get, bounded clear, set) is guarded; the prune scan itself
+# stays outside the lock because it touches the filesystem only.
+_PRUNE_THROTTLE_LOCK = threading.Lock()
 _MAX_PRUNE_THROTTLE_DIRS = 256
 
 _MAX_CACHE_KEY_VISITS = 10_000
@@ -491,7 +496,8 @@ def write(key: str, content: str) -> bool:
             finally:
                 os.close(dir_fd)
         now = time.monotonic()
-        last_prune = _PRUNE_THROTTLE.get(directory)
+        with _PRUNE_THROTTLE_LOCK:
+            last_prune = _PRUNE_THROTTLE.get(directory)
         if (
             last_prune is None
             or now - last_prune >= _PRUNE_INTERVAL_S
@@ -504,9 +510,11 @@ def write(key: str, content: str) -> bool:
             except Exception:  # noqa: BLE001 — pruning must never break a write
                 pass
             else:
-                if len(_PRUNE_THROTTLE) >= _MAX_PRUNE_THROTTLE_DIRS:
-                    _PRUNE_THROTTLE.clear()  # worst case: one extra prune each
-                _PRUNE_THROTTLE[directory] = now
+                with _PRUNE_THROTTLE_LOCK:
+                    if len(_PRUNE_THROTTLE) >= _MAX_PRUNE_THROTTLE_DIRS:
+                        # worst case: one extra prune each
+                        _PRUNE_THROTTLE.clear()
+                    _PRUNE_THROTTLE[directory] = now
     finally:
         try:
             os.unlink(temp_path)
