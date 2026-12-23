@@ -778,6 +778,20 @@ def test_every_system_prompt_carries_untrusted_banner():
     assert not missing, f"system prompts missing the {BANNER!r} banner: {missing}"
 
 
+def test_dockerfile_clears_apt_archive_cache_1325():
+    """Regression #1325: the Dockerfile deleted /var/lib/apt/lists/*
+    but left downloaded .deb archives in /var/cache/apt/archives, so
+    they shipped in the image layer. The apt layer must clear both."""
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    assert "/var/cache/apt/archives" in dockerfile
+    apt_run = (
+        dockerfile.split("RUN apt-get update", 1)[1]
+        .split("\nRUN ", 1)[0]
+        .split("\n\n", 1)[0]
+    )
+    assert "rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*" in apt_run
+
+
 def test_verify_prompt_carries_untrusted_banner():
     from engine.verify import VERIFY_SYSTEM
 
