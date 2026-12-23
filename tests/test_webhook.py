@@ -940,8 +940,8 @@ def test_webhook_logs_sanitize_untrusted_headers_486(tmp_path, caplog):
 
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     headers = {
-        "X-GitHub-Event": "pull_request\r\n2027-01-01 FAKE INFO event",
-        "X-GitHub-Delivery": "abc\x1b[31mRED-ALERT\x1b[0m\r\nFAKE delivery",
+        "X-GitHub-Event": "pull_request\x1b[2K2027-01-01 FAKE INFO event",
+        "X-GitHub-Delivery": "abc\x1b[31mRED-ALERT\x1b[0m\x85FAKE delivery",
         "X-Hub-Signature-256": "sha256=bad",
     }
     with caplog.at_level(logging.WARNING, logger="delivery.webhook"):
@@ -952,9 +952,17 @@ def test_webhook_logs_sanitize_untrusted_headers_486(tmp_path, caplog):
     ]
     assert msgs
     msg = msgs[-1]
-    for ch in ("\r", "\n", "\x1b"):
+    for ch in ("\r", "\n", "\x1b", "\x85"):
         assert ch not in msg
     assert "RED-ALERT" in msg and "FAKE" in msg
+
+    # #1412: a line break is refused before anything is logged about it.
+    caplog.clear()
+    headers["X-GitHub-Event"] = "pull_request\r\nFAKE INFO event"
+    with caplog.at_level(logging.WARNING, logger="delivery.webhook"):
+        code, _ = handle_webhook(headers, b"{}", SECRET, store)
+    assert code == 400
+    assert "FAKE" not in caplog.text
 
 
 def test_comment_event_ignores_missing_or_nondict_comment(tmp_path):
@@ -1130,6 +1138,32 @@ def test_webhook_missing_delivery_id_rejected_and_not_queued_430(tmp_path):
         {"status": "missing_delivery_id"},
     )
     assert store.claim_next(worker_id="worker") is None
+
+
+def test_trailing_ows_trimmed_and_obs_fold_rejected_on_singleton_headers_1412(tmp_path):
+    """Regression #1412: legal trailing OWS on signature/event headers
+    dropped otherwise-valid deliveries (401 / 202 ignored); an obs-folded
+    security header was neither normalized nor rejected. Trailing SP/HTAB
+    must be trimmed and an embedded CR/LF rejected with 400."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    headers, raw = _request(_payload(), delivery="ows-valid")
+    headers = {
+        k: (v + " ") if k != "X-GitHub-Event" else (v + "\t")
+        for k, v in headers.items()
+    }
+    assert handle_webhook(headers, raw, SECRET, store) == (202, {"status": "queued"})
+    headers, raw = _request(_payload(), delivery="fold-event")
+    headers["X-GitHub-Event"] = "pull_request\r\n X-Ignored: 1"
+    assert handle_webhook(headers, raw, SECRET, store) == (
+        400,
+        {"status": "invalid_header"},
+    )
+    headers, raw = _request(_payload(), delivery="fold-sig")
+    headers["X-Hub-Signature-256"] = headers["X-Hub-Signature-256"] + "\r\n tail"
+    assert handle_webhook(headers, raw, SECRET, store) == (
+        400,
+        {"status": "invalid_header"},
+    )
 
 
 def test_webhook_invalid_payload_type_guards_430(tmp_path):

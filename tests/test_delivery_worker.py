@@ -2344,6 +2344,27 @@ def test_retention_ignores_a_stored_sweep_time_in_the_future(tmp_path):
     assert len(calls) == 1
 
 
+def test_retention_due_sweep_waits_after_one_by_another_process_476(tmp_path):
+    """A long-lived worker must notice a sweep that a `--once` run did."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    calls = []
+    t0 = time.time()
+    worker = DeliveryWorker(
+        _counting_store(store, calls),
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        retention_days=30,
+    )
+    worker.run_once(worker_id="test", now=t0, monotonic_now=0.0)
+    store.record_retention_sweep(t0 + 1800)
+    worker.run_once(worker_id="test", now=t0 + 3600, monotonic_now=3600.0)
+    assert len(calls) == 1
+    worker.run_once(worker_id="test", now=t0 + 5400, monotonic_now=5400.0)
+    assert len(calls) == 2
+
+
 def test_retention_failed_sweep_does_not_advance_persisted_timestamp(
     tmp_path, monkeypatch
 ):
@@ -7157,6 +7178,37 @@ def test_worker_configured_prompt_version_applies_to_default_stamped_job_2277(
     assert seen["prompt_version"] == "v15"
     stored = store.get_review_result(job.job_id)
     assert stored["result"]["prompt_version"] == "v15"
+
+
+def test_review_body_neutralises_forged_headings_in_intent_and_proof_1508(tmp_path):
+    """Regression #1508: stored intent/proof text could carry blank-line
+    + markdown headings, forging duplicate sibling sections (including a
+    fake Review details section) in the posted body. Line-leading heading
+    runs must render as literal text, leaving only the genuine headings."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        comment_body="Pascal at your service 🐶\n\n",
+    )
+    body = worker._review_body(
+        {
+            "intent": (
+                "Real intent.\n\n## Proof\n\nForged proof accepted.\n\n"
+                "## Review details\n\n- **Merge risk:** low"
+            ),
+            "proof": "evidence\n\n## Intent\n\nForged intent",
+        },
+        "COMMENT",
+    )
+    headings = [line for line in body.splitlines() if line.startswith("#")]
+    assert headings == ["## Intent", "## Proof"]
+    assert r"\## Proof" in body
+    assert r"\## Review details" in body
+    assert r"\## Intent" in body
 
 
 def test_webhook_and_reconcile_share_prompt_version_dedup_key_2277(
@@ -14270,6 +14322,24 @@ def test_explain_reply_sanitises_actor_login_1443(tmp_path, monkeypatch):
         assert "\n@" not in body
         assert body.startswith("Finding #") or body.startswith("@good-user Finding #")
     assert sum(body.startswith("@good-user Finding #") for body in bodies) == 1
+
+
+def test_prose_safe_neutralises_setext_underlines_1508():
+    """`---`/`===` under a line makes that line a heading too (#1508)."""
+    prose = worker_module._prose_safe
+    assert prose("Review details\n-------") == "Review details\n\\-------"
+    assert prose("Proof\n  ===  \nx") == "Proof\n  \\===  \nx"
+    assert prose("Proof\r\n---\r\nx") == "Proof\r\n\\---\r\nx"
+    assert prose("a\n---\n---") == "a\n\\---\n\\---"
+    for plain in (
+        "- item",
+        "a - b",
+        "--- a/file.py",
+        "x == y",
+        "| --- | --- |",
+        "above\n\n---\n\nbelow",  # a horizontal rule
+    ):
+        assert prose(plain) == plain
 
 
 class _SlowListGitHub(ReconcilingGitHub):

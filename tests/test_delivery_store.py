@@ -4735,6 +4735,60 @@ def test_release_attempt_refuses_settled_attempt(tmp_path):
     assert store.release_attempt(job.job_id, "attempt-2", proof="never sent") is True
 
 
+def test_review_metrics_and_finding_clusters_stream_rows_462(tmp_path, monkeypatch):
+    """Regression #462: review_metrics and finding_clusters must iterate
+    the cursor instead of fetchall() on every posted result_json."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    comments = [
+        {
+            "path": "src/a.py",
+            "line": i + 1,
+            "body": "**[major/correctness] Repeated bug**\nDetails",
+        }
+        for i in range(3)
+    ]
+    store.save_review_result(job.job_id, "marker-462", {"comments": comments})
+    assert store.begin_review_post(job.job_id, "marker-462") is True
+    assert store.mark_review_posted(job.job_id, "marker-462", 42) is True
+
+    real_connect = store._connect
+
+    class NoFetchAllCursor:
+        def __init__(self, cur):
+            self._cur = cur
+
+        def fetchall(self):
+            raise AssertionError("materialized every result_json with fetchall()")
+
+        def __iter__(self):
+            return iter(self._cur)
+
+        def __getattr__(self, name):
+            return getattr(self._cur, name)
+
+    class NoFetchAllConn:
+        def __init__(self, conn):
+            self._conn = conn
+
+        def execute(self, *args, **kwargs):
+            return NoFetchAllCursor(self._conn.execute(*args, **kwargs))
+
+        def close(self):
+            self._conn.close()
+
+        def __getattr__(self, name):
+            return getattr(self._conn, name)
+
+    monkeypatch.setattr(store, "_connect", lambda: NoFetchAllConn(real_connect()))
+    metrics = store.review_metrics()
+    assert metrics["posted_reviews"] == 1
+    assert metrics["findings_total"] == 3
+    clusters = store.finding_clusters(min_occurrences=3)
+    assert len(clusters) == 1
+    assert clusters[0]["occurrences"] == 3
+
+
 def test_construction_fails_fast_on_corrupt_pages_1515(tmp_path):
     """Regression #1515: page-level corruption passed DeliveryStore()
     construction and only surfaced as raw DatabaseError mid-operation.

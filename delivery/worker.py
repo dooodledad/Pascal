@@ -873,6 +873,29 @@ def _marker_safe(text: str) -> str:
     return text.replace("<!-- pascal:", "<! -- pascal:")
 
 
+# ATX (`#`) headings.
+_MD_HEADING_RE = re.compile(r"(?m)(^|(?<=\r))([ \t]{0,3})#")
+# The `===`/`---` underline that turns the line above it into a setext
+# heading. After a blank line `---` is only a horizontal rule.
+_MD_UNDERLINE_RE = re.compile(
+    r"(\S[ \t]*(?:\r\n|\r|\n)[ \t]{0,3})(?=(?:=+|-+)[ \t]*(?:[\r\n]|\Z))"
+)
+
+
+def _prose_safe(text: str) -> str:
+    """Neutralise forged markers and markdown headings in prose (#807, #1508).
+
+    Intent/proof are rendered verbatim under fixed ``## Intent`` /
+    ``## Proof`` headings; a PR author can plant ``\n\n## Proof`` or a
+    fake ``## Review details`` in the description for the model to copy
+    into these fields. Escaping the first ``#`` of a line-leading heading
+    run, or the first character of a setext underline, renders it as
+    literal text instead of a sibling section.
+    """
+    text = _MD_HEADING_RE.sub(r"\2\\#", _marker_safe(text))
+    return _MD_UNDERLINE_RE.sub(r"\1\\", text)
+
+
 def _stored_comments_valid(comments: object) -> bool:
     """True when every stored inline comment is safe to post (#1386).
 
@@ -1030,6 +1053,7 @@ class DeliveryWorker:
         self.bot_login = f"{slug}[bot]" if slug else None
         self._next_retention_at: float | None = None
         self._retention_failures = 0
+        self._saved_sweep_at: float | None = None
         # Takeovers a tick left undelivered for a later one (#2101/#2329).
         # A list (not a single slot) so one failed enqueue cannot strand
         # another head's mark.
@@ -1552,17 +1576,18 @@ class DeliveryWorker:
         if self.retention_days is None:
             return
         mono = time.monotonic() if monotonic_now is None else monotonic_now
-        if self._next_retention_at is None:
-            # #476: a fresh process (`worker --once` from cron) takes over the
-            # schedule from the last sweep saved in the store.
+        if self._next_retention_at is None or mono >= self._next_retention_at:
+            # #476: when due, first look for a newer sweep by another process
+            # (`worker --once` from cron) and take over its schedule.
             try:
                 last = self.store.retention_last_swept()
             except Exception as exc:  # noqa: BLE001 — sweep must not block the drain
                 logger.warning("ledger retention throttle check failed: %s", exc)
                 last = None
-            # A time ahead of the clock (a clock step, a corrupt row) would hold
-            # the sweep back until the clock catches up.
-            if last is not None and last <= now:
+            # Ignore a time ahead of the clock (a clock step, a corrupt row): it
+            # would hold the sweep back until the clock catches up. Ignore this
+            # process's own sweep too: the monotonic clock times that (#488).
+            if last is not None and last <= now and last != self._saved_sweep_at:
                 self._next_retention_at = mono + _RETENTION_INTERVAL_S - (now - last)
         if self._next_retention_at is not None and mono < self._next_retention_at:
             return
@@ -1585,6 +1610,7 @@ class DeliveryWorker:
         self._next_retention_at = mono + _RETENTION_INTERVAL_S
         try:
             self.store.record_retention_sweep(now)
+            self._saved_sweep_at = now
         except Exception as exc:  # noqa: BLE001 — sweep must not block the drain
             logger.warning("ledger retention sweep timestamp write failed: %s", exc)
         if (
@@ -4511,9 +4537,9 @@ class DeliveryWorker:
             else ""
         )
         if intent_text:
-            segments.append(f"## Intent\n\n{_marker_safe(intent_text)}")
+            segments.append(f"## Intent\n\n{_prose_safe(intent_text)}")
         if proof_text:
-            segments.append(f"## Proof\n\n{_marker_safe(proof_text)}")
+            segments.append(f"## Proof\n\n{_prose_safe(proof_text)}")
         elif intent_text:
             segments.append(f"## Proof\n\n{_NO_PROOF_LINE}")
         # Follow-up rounds (#634): name the files that changed since

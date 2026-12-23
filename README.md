@@ -467,6 +467,7 @@ pascal/
 │   ├── github.py     # GitHub App auth, PR fetch, review post
 │   ├── gitlab.py     # GitLab MR/issue client, webhook handling
 │   ├── webhook.py    # Authenticated GitHub pull-request webhook intake
+│   ├── adapter_common.py # Input checks shared by the GitHub and GitLab clients
 │   ├── platform.py   # Platform (GitHub/GitLab) dispatch selected by PASCAL_PLATFORM
 │   ├── review_payload.py # Validate findings against changed lines before review creation
 │   ├── store.py      # SQLite queue, leases, spend ledger
