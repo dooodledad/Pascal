@@ -2055,6 +2055,23 @@ def test_bounded_cache_put_clears_on_overflow():
     assert ("u", "m1") in cache_dict
 
 
+def test_bounded_cache_refresh_moves_entry_to_end_1421():
+    """Regression #1421: updating an existing key kept its original dict
+    position, so the just-refreshed entry was evicted as 'oldest' on the
+    next overflow while stale entries survived. Refreshing moves it to
+    the end (most recent)."""
+    cache_dict: dict = {}
+    for i in range(4):
+        providers._bounded_cache_put(cache_dict, f"k{i}", (float(i), []), 4)
+    # Refresh the oldest key k0 — it is now the freshest (ts 9).
+    providers._bounded_cache_put(cache_dict, "k0", (9.0, []), 4)
+    providers._bounded_cache_put(cache_dict, "k5", (5.0, []), 4)
+    assert len(cache_dict) == 4
+    assert "k0" in cache_dict and cache_dict["k0"] == (9.0, [])
+    assert "k1" not in cache_dict  # true least-recently-refreshed evicted
+    assert {"k2", "k3", "k5"} <= set(cache_dict)
+
+
 def test_provider_pin_single_flights_cold_catalog_fetch(monkeypatch):
     """Regression #606: N concurrent workers on a cold cache each
     issued their own identical fetch_endpoints call. One leader
@@ -2220,6 +2237,22 @@ def test_local_route_cost_bounds_cover_docker_hostnames():
         bounds = providers.direct_cost_bounds("local", base_url, "model-a", messages)
         assert bounds.maximum_charge(1024) == 0
         assert bounds.price_policy_id == "local-free-local-model"
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "http://localhost:8080@evil.example/v1",
+        "http://host.docker.internal@evil.example/v1",
+        "https://localhost:8080/v1",
+        "http://evil.example/v1",
+    ],
+)
+def test_local_free_bound_rejects_nonlocal_url_authorities(base_url):
+    with pytest.raises(providers.UnpriceableRoute):
+        providers.direct_cost_bounds(
+            "local", base_url, "model-a", [{"role": "user", "content": "hi"}]
+        )
 
 
 def test_local_free_bound_requires_the_local_provider_conjunct_829():
@@ -2554,6 +2587,52 @@ def test_upper_charge_rejects_out_of_bounds_usage():
     assert bounds.upper_charge(0, 0) == Decimal("0.000000")
 
 
+def test_provider_pin_refuses_disallowed_only_catalog_1399(monkeypatch):
+    """Regression #1399: a non-empty allowlist with a readable catalog
+    whose providers are all disallowed returned None (send unpinned);
+    it must refuse instead. Blank-only allowlists and an unavailable
+    catalog keep the unpinned degradation."""
+    eps = [_ep("Bad", "0.0000001", "0.0000001")]
+    monkeypatch.setattr(providers, "fetch_endpoints", lambda *a: eps)
+    providers._catalog_cache.clear()
+
+    with pytest.raises(providers.UnpriceableRoute, match="allowlist"):
+        providers.provider_pin(
+            "https://openrouter.ai/api/v1",
+            "m/x",
+            "k",
+            allowed_providers=("Good",),
+            max_rate=0.3,
+        )
+    # Control: an allowed provider still pins.
+    providers._catalog_cache.clear()
+    assert providers.provider_pin(
+        "https://openrouter.ai/api/v1",
+        "m/x",
+        "k",
+        allowed_providers=("bad",),
+        max_rate=0.3,
+    ) == {"provider": {"only": ["Bad"], "allow_fallbacks": False}}
+    # Control: a blank-only allowlist selects nothing (#290 on main) and
+    # keeps the unpinned degradation here.
+    providers._catalog_cache.clear()
+    assert (
+        providers.provider_pin(
+            "https://openrouter.ai/api/v1", "m/x", "k", allowed_providers=("", "  ")
+        )
+        is None
+    )
+    # Control: unavailable catalog still degrades to unpinned.
+    monkeypatch.setattr(providers, "fetch_endpoints", lambda *a: [])
+    providers._catalog_cache.clear()
+    assert (
+        providers.provider_pin(
+            "https://openrouter.ai/api/v1", "m/x", "k", allowed_providers=("Good",)
+        )
+        is None
+    )
+
+
 def test_endpoint_candidates_rejects_string_allowed_providers():
     """Regression #865: allowed_providers="StreamLake" iterated
     char-by-char into the approved set {'s','t','r',...} — no
@@ -2813,6 +2892,48 @@ def test_canonical_slug_cache_key_includes_api_key(monkeypatch):
         == "vendor/model-20261201"
     )
     assert len(calls) == 2
+
+
+def test_canonical_model_slug_rejects_traversal_and_quotes_segments_365(monkeypatch):
+    """Regression #365: canonical_model_slug spliced the journalled model
+    id into /model/<model> verbatim, so `../../generation?id=gen-1`
+    escaped the path (with the API-key bearer header attached) or spaces/
+    newlines produced malformed requests. Same validation + per-segment
+    quoting as fetch_endpoints (#333): refuse traversal/empty segments,
+    whitespace/control chars, backslashes, ? and #; quote the rest while
+    preserving `author/model` slashes and `:variant`."""
+    providers._canonical_slug_cache.clear()
+    base = "https://openrouter.ai/api/v1"
+    seen = []
+    payload = json.dumps({"data": {"canonical_slug": "ok/x"}}).encode()
+
+    def fake_open(request, timeout=None):
+        seen.append(request.full_url)
+        return _FakeResp(payload)
+
+    _patch_catalog_open(monkeypatch, fake_open)
+    for bad in (
+        "../../generation?id=gen-1",
+        "a/../b",
+        "a/./b",
+        "a//b",
+        "a b/c",
+        "a\nb",
+        "a\tb",
+        "a?x=1",
+        "a#frag",
+        "a\\b",
+        "author/",
+        "/model",
+        "   ",
+    ):
+        assert providers.canonical_model_slug(base, bad, "k") is None, bad
+    assert seen == []  # no traversal/invalid request was ever issued
+
+    # Valid model: slashes and :variant stay literal, reserved characters
+    # are percent-encoded per segment.
+    assert providers.canonical_model_slug(base, "author/model:free[x]", "k") == "ok/x"
+    assert seen == [f"{base}/model/author/model:free%5Bx%5D"]
 
 
 def test_canonical_model_slug_single_flights_concurrent_lookups(monkeypatch):

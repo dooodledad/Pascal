@@ -97,8 +97,19 @@ from email.utils import parsedate_to_datetime
 from . import batch, cache, providers
 from .budget import ReviewBudget, SpendAttemptUnsettled, SpendBreachError
 from .config import Route, Settings
+from .safe_repr import log_safe
 
 logger = logging.getLogger(__name__)
+
+
+def _safe_close(client, label: str) -> None:
+    """Close a model client without letting a cleanup error replace the
+    outcome (#422): closing cannot undo a settled or failed request."""
+    try:
+        client.close()
+    except Exception as e:  # noqa: BLE001 — best-effort cleanup
+        logger.warning("%s close failed (%s)", label, e)
+
 
 MAX_ATTEMPTS = 6
 
@@ -201,6 +212,27 @@ def _is_server_error_status(status: int | None) -> bool:
     )
 
 
+def _is_transient_legacy_error(exc: Exception) -> bool:
+    """True for legacy provider errors resending the same request may fix (#176).
+
+    Only timeouts, connection failures, 408, 429 and 5xx are transient. A
+    permanent refusal (400/401/403/404/422, malformed request, local bug)
+    must fail the route immediately instead of burning MAX_ATTEMPTS sends
+    and backoff sleeps before falling through.
+    """
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int) and not isinstance(status, bool):
+        return status in (408, 429) or _is_server_error_status(status)
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return True
+    return any(
+        "Timeout" in cls.__name__
+        or "ConnectionError" in cls.__name__
+        or cls.__name__ in ("ConnectError", "NetworkError")
+        for cls in type(exc).__mro__
+    )
+
+
 # The cost basis of a spend settled without a verifiable usage report: the
 # conservative reservation maximum for that exact request, which bounds the
 # real charge from above. Used when a provider bills a response whose usage
@@ -282,7 +314,7 @@ def _resolve_target(
         logger.warning(
             "route group on %s failed to rank (%s) — running %s unpinned",
             route.base_url,
-            e,
+            log_safe(e),
             route.model,
         )
         return route.model, None, None
@@ -302,6 +334,30 @@ def _resolve_target(
         rate * 1e6,
     )
     return model, slug, rate
+
+
+def _pin_slug_lenient(route, model: str, messages: list[dict]) -> str:
+    """Best-effort pin slug for a legacy cache sweep (#1400).
+
+    Mirrors ``_pin_slug`` but resolves the cheapest slug WITHOUT the
+    price cap, so an over-cap catalog flip does not erase the pin and
+    strand a paid cached answer. Returns "" on any catalog/allowlist
+    failure (the strict send path decides)."""
+    if model.endswith(":free") or not providers.is_openrouter(route.base_url):
+        return ""
+    try:
+        pin = providers.provider_pin(
+            route.base_url,
+            model,
+            route.api_key or "",
+            providers.estimate_prompt_tokens(messages),
+            allowed_providers=route.allowed_providers,
+            max_rate=None,
+        )
+    except Exception:  # noqa: BLE001 — sweep is cache-only; send gate refuses
+        return ""
+    only = (pin.get("provider") or {}).get("only") or []
+    return only[0] if only else ""
 
 
 def _pin_slug(
@@ -446,7 +502,10 @@ def _call_route(
     of re-resolving, so sweep/write/send all agree on one pin. ""
     means deliberately unpinned."""
 
-    from openai import OpenAI  # lazy: unit tests never need the SDK installed
+    from openai import (
+        DefaultHttpxClient,
+        OpenAI,
+    )  # lazy: unit tests never need the SDK installed
 
     # Cap gate: after the cache check in chat(), so a cached answer is
     # never discarded for today's price. Known over-cap rate → refuse —
@@ -498,7 +557,7 @@ def _call_route(
             try:
                 batch.reconcile(or_route.base_url, or_route.api_key)
             except Exception as e:  # noqa: BLE001 — ledger housekeeping never blocks
-                logger.warning("batch reconcile failed (%s) — continuing", e)
+                logger.warning("batch reconcile failed (%s) — continuing", log_safe(e))
 
         # chat() owns cross-route fallback iteration for budgeted calls
         # (#2264): this helper executes only the single route it was
@@ -546,7 +605,7 @@ def _call_route(
                     provably_not_sent
                     and exc.status_code in _DETERMINISTIC_REFUSAL_STATUSES
                 )
-                retryable = (
+                retryable = exc.free_resend or (
                     provably_not_sent
                     and not deterministic_not_sent
                     and (
@@ -565,12 +624,17 @@ def _call_route(
 
     client = None
     try:
+        # #483: match the budgeted path's deliberate refusal to follow
+        # redirects — a redirecting endpoint would otherwise forward the
+        # full prompt body to the redirect target.
         # #344: disable the SDK's own retries (default 2) so they do not
-        # multiply the manual MAX_ATTEMPTS loop; mirrors the budgeted path.
+        # multiply the manual MAX_ATTEMPTS loop.
+        http_client = DefaultHttpxClient(follow_redirects=False)
         client = OpenAI(
             base_url=route.base_url,
             api_key=route.api_key or "missing-key",
             max_retries=0,
+            http_client=http_client,
         )
         is_direct_openai = (
             route.provider == "openai"
@@ -620,7 +684,24 @@ def _call_route(
                 resp = client.chat.completions.create(
                     **kwargs, timeout=settings.timeout_s
                 )
-                content = _normalize_message_content(resp.choices[0].message.content)
+                # #332: a malformed 200 (no choices, missing message, or
+                # non-string content) is deterministic provider garbage —
+                # refuse it once with a typed error instead of letting an
+                # IndexError/AttributeError be retried MAX_ATTEMPTS times.
+                choices = getattr(resp, "choices", None)
+                if not isinstance(choices, (list, tuple)) or not choices:
+                    raise _MalformedResponse(
+                        "provider returned malformed completion: missing choices"
+                    )
+                choice = choices[0]
+                message = getattr(choice, "message", None)
+                try:
+                    raw_content = message.content
+                except AttributeError as e:
+                    raise _MalformedResponse(
+                        "provider returned malformed completion: missing message"
+                    ) from e
+                content = _normalize_message_content(raw_content)
                 if content is None:
                     raise _MalformedResponse(
                         "provider returned non-text message content"
@@ -628,7 +709,7 @@ def _call_route(
                 # Legacy path never read finish_reason (#995): a
                 # length-truncated partial must be retried/refused, never
                 # returned or cached for 30 days like a clean review.
-                finish = getattr(resp.choices[0], "finish_reason", None)
+                finish = getattr(choice, "finish_reason", None)
                 if finish == "length":
                     raise _TruncatedCompletion(
                         "completion truncated (finish_reason=length); "
@@ -658,6 +739,10 @@ def _call_route(
                     f"provider returned malformed JSON: {e}"
                 ) from e
             except Exception as e:  # noqa: BLE001 — transient provider errors, retried
+                # #176: only retry transient failures (408/429/5xx/timeout/
+                # connection); a permanent error fails this route at once.
+                if not _is_transient_legacy_error(e):
+                    raise
                 last_err = e
                 if attempt == attempts - 1:
                     raise
@@ -673,7 +758,7 @@ def _call_route(
         )
     finally:
         if client is not None:
-            client.close()
+            _safe_close(client, "legacy model client")
 
 
 def _record_token_count(value) -> int | None:
@@ -1129,10 +1214,13 @@ def _call_budgeted_route(
                     "matching request was already recorded without a reusable response",
                     recoverable=False,
                 )
-            client.close()
+            # #422: closing cannot undo a settled response; a close failure
+            # on this $0 cached answer must not discard it.
+            _safe_close(client, "budgeted model client")
             return cached
     except Exception:
-        client.close()
+        # #422: guard the close so it cannot mask the original reserve error.
+        _safe_close(client, "budgeted model client")
         raise
 
     kwargs = {
@@ -1282,7 +1370,7 @@ def _call_budgeted_route(
                     "generation record not yet visible for %s (%s); using the "
                     "completion response's own cost and identity",
                     generation_id,
-                    type(exc).__name__,
+                    log_safe(type(exc).__name__),
                 )
             actual_cost, details = _openrouter_spend_attestation(
                 inline_facts=inline,
@@ -1391,6 +1479,11 @@ def _call_budgeted_route(
             # resurrected by cached_response/recovery as a valid review.
             details = dict(details)
             details["attestation_valid"] = False
+            if maximum_charge == 0:
+                # Nothing was billed, so this answer need not stand for the
+                # job: superseded rows are skipped by recovery and attestation,
+                # allow a resend, and let the sweep revive an aged block.
+                details["resurrection_superseded"] = True
         budget.settle(attempt_id, actual_cost, details=details)
         if unusable:
             if truncated:
@@ -1405,6 +1498,7 @@ def _call_budgeted_route(
             raise SpendAttemptUnsettled(
                 f"{reason}; spend settled, review refused",
                 recoverable=False,
+                free_resend=maximum_charge == 0,
             )
         if not details["attestation_valid"]:
             if details.get("cost_basis") == COST_SOURCES_DISAGREE_BASIS:
@@ -1453,6 +1547,7 @@ def _call_budgeted_route(
             status in _PROVABLY_NOT_SENT_STATUSES or server_error or maximum_charge == 0
         )
         not_sent_proof = None
+        release_failed = False
         if release:
             not_sent_proof = _safe_provider_error_context(e)
             reasons = []
@@ -1476,7 +1571,11 @@ def _call_budgeted_route(
                 # (#2287 review) — the blocked head this fix removes.
                 # A proof may only ever mean "the reservation is released".
                 not_sent_proof = None
-            recoverable = True
+                release_failed = True
+            # #425: a failed release leaves the attempt reserved, so the
+            # error must not be recoverable — the route chain would
+            # burn every later route against that reservation.
+            recoverable = not release_failed
         else:
             recoverable = status != 402
         outcome = (
@@ -1496,7 +1595,7 @@ def _call_budgeted_route(
         try:
             client.close()
         except Exception as e:  # noqa: BLE001 — closing cannot undo a settled response
-            logger.warning("budgeted model client close failed (%s)", e)
+            logger.warning("budgeted model client close failed (%s)", log_safe(e))
 
 
 def _journalled_inline_spend_facts(identity: dict) -> dict:
@@ -1642,7 +1741,7 @@ def _recover_budgeted_response(
                         "generation record not yet visible for %s (%s); settling "
                         "from the journalled response facts",
                         generation_id,
-                        type(exc).__name__,
+                        log_safe(type(exc).__name__),
                     )
                 price_policy_id, quantization = (
                     providers.openrouter_attestation_identity()
@@ -2005,7 +2104,7 @@ def chat(
         try:
             batch.reconcile(or_route.base_url, or_route.api_key)
         except Exception as e:  # noqa: BLE001 — ledger housekeeping never blocks
-            logger.warning("batch reconcile failed (%s) — continuing", e)
+            logger.warning("batch reconcile failed (%s) — continuing", log_safe(e))
     last_err: Exception | None = None
     # #2098: the chain's transient failure (a route that proved NOT
     # SENT — nothing billed) outranks a later route's deterministic
@@ -2029,7 +2128,7 @@ def chat(
                     route, messages, None
                 )
             except Exception as e:  # noqa: BLE001 — degrade, send path decides
-                logger.debug("pre-sweep target resolution failed (%s)", e)
+                logger.debug("pre-sweep target resolution failed (%s)", log_safe(e))
             # Sweep every member: the winner under its resolved pin,
             # other members under their own would-be pin (unpinned ""
             # when the catalog cannot price them). A flipped pin thus
@@ -2051,7 +2150,15 @@ def chat(
                             route, member, settings, messages, probe_slug
                         )
                     except Exception:  # noqa: BLE001 — defer to send gate
-                        member_pin = ""
+                        # #1400: an over-cap price flip on a single-model
+                        # route (probe_slug=None) raised inside the sweep
+                        # and erased the pin to "", missing a cached
+                        # answer filed under the priced slug. The cap
+                        # gates the RPC, not the cache: learn the slug
+                        # ignoring max_rate so the cached entry still
+                        # serves; the strict send path re-raises if
+                        # uncached.
+                        member_pin = _pin_slug_lenient(route, member, messages)
                     resolved_pin = member_pin
                 else:
                     try:
@@ -2116,8 +2223,8 @@ def chat(
                     "route %s@%s provably-not-sent %s (%s) — trying next route",
                     route.model,
                     route.provider,
-                    exc.status_code,
-                    exc.not_sent_proof,
+                    log_safe(exc.status_code),
+                    log_safe(exc.not_sent_proof),
                 )
                 last_err = exc
                 not_sent_err = exc
@@ -2134,7 +2241,7 @@ def chat(
                 "route %s@%s failed (%s) — trying next route",
                 route.model,
                 route.provider,
-                e,
+                log_safe(e),
             )
             continue
         if budget is None:
@@ -2148,7 +2255,16 @@ def chat(
             # is durable via the budget ledger's attested response
             # (_recover_budgeted_response), which never touches this
             # cache; unkeyable messages simply never cache (#1243).
-            write_pin = sweep_pin or _pin_slug(route, model, settings, messages, slug)
+            # #1371: the send used sweep_pin as the pin (including the
+            # deliberately-unpinned ""). Re-resolving after the billed
+            # RPC both risked raising OverBudgetError on an expired
+            # catalog (discarding the paid answer) and filed the answer
+            # under a pin that was never sent. Reuse the send pin.
+            write_pin = (
+                sweep_pin
+                if sweep_pin is not None
+                else _pin_slug(route, model, settings, messages, slug)
+            )
             try:
                 cache.write(
                     cache.cache_key(

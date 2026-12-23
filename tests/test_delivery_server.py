@@ -5,6 +5,9 @@ import json
 import os
 import socket
 import threading
+from urllib.parse import quote
+
+import pytest
 
 from delivery import server as server_module
 from delivery.server import create_server
@@ -892,6 +895,68 @@ def test_set_env_model_preserves_line_terminators_byte_for_byte(tmp_path):
     assert env_path.read_bytes() == b"A=1\nREVIEW_MODEL=model-b\n"
 
 
+def test_entrypoint_children_restore_int_and_quit_dispositions_1504(monkeypatch):
+    """Regression #1504: async shell children inherit SIGINT/SIGQUIT as
+    SIG_IGN, so the server/worker mains' KeyboardInterrupt cleanup was
+    dead code in the container deployment. The helper must restore
+    Python's SIGINT default handler and SIG_DFL for SIGQUIT, and both
+    mains must call it."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from delivery import server as server_mod
+    from delivery import worker as worker_mod
+
+    root = Path(__file__).resolve().parent.parent
+    probe = (
+        "import signal\n"
+        "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+        "signal.signal(signal.SIGQUIT, signal.SIG_IGN)\n"
+        "from delivery import restore_child_signal_dispositions\n"
+        "restore_child_signal_dispositions()\n"
+        "print(signal.getsignal(signal.SIGINT) is signal.default_int_handler, "
+        "signal.getsignal(signal.SIGQUIT) == signal.SIG_DFL)\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        capture_output=True,
+        text=True,
+        cwd=root,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "True True"
+
+    calls = []
+
+    def record():
+        calls.append(True)
+
+    monkeypatch.setattr(server_mod, "restore_child_signal_dispositions", record)
+    monkeypatch.setattr(worker_mod, "restore_child_signal_dispositions", record)
+    # Both mains call the helper first, before configuration validation
+    # can raise SystemExit.
+    monkeypatch.delenv("GITHUB_WEBHOOK_SECRET", raising=False)
+    import pytest
+
+    with pytest.raises(SystemExit):
+        server_mod.main([])
+    assert len(calls) == 1
+    for var in (
+        "GITHUB_APP_ID",
+        "GITHUB_APP_PRIVATE_KEY_PATH",
+        "REVIEW_MAX_REVIEW_COST_USD",
+        "REVIEW_MAX_COMPLETION_TOKENS",
+        "GITLAB_TOKEN",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("PASCAL_PLATFORM", "github")
+    with pytest.raises(SystemExit):
+        worker_mod.main([])
+    assert len(calls) == 2
+
+
 def test_set_env_model_round_trips_through_load_dotenv(tmp_path, monkeypatch):
     """#1873: for every separator shape, the model _set_env_model
     persists is the model load_dotenv reads back. Exotic separators
@@ -1048,6 +1113,30 @@ def test_access_log_includes_request_line_and_splits_error_path(tmp_path):
         r.strip() == "webhook HTTP Unsupported method ('PUT')" for r in records
     ), records
     assert "PUT /healthz" in joined, records
+
+
+def test_zero_byte_connections_do_not_orphan_header_watchdogs_1491(tmp_path):
+    """Regression #1491: the header-deadline Timer was cancelled only in
+    parse_request()'s finally, but handle_one_request reads the request
+    line before parse_request — a connect-then-close (FIN, empty readline)
+    exited the handler without cancelling, orphaning a 10s Timer thread
+    per connection. finish() must cancel the watchdog too."""
+    import socket
+    import time
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+        before = sum(1 for t in threading.enumerate() if isinstance(t, threading.Timer))
+        for _ in range(30):
+            with socket.create_connection(("127.0.0.1", server.server_port), timeout=2):
+                pass  # connect then close: FIN with zero request bytes
+        time.sleep(0.5)
+        after = sum(1 for t in threading.enumerate() if isinstance(t, threading.Timer))
+        assert after - before <= 2, f"{after - before} orphaned header watchdog timers"
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def test_history_limit_is_clamped_to_bounds(tmp_path):
@@ -1330,6 +1419,43 @@ def test_backup_model_content_length_statuses_mirror_webhook(tmp_path):
         server.server_close()
 
 
+def test_dashboard_empty_states_render_messages_465(tmp_path):
+    """Regression #465: an empty store / unconfigured routes rendered blank
+    panels (indistinguishable from loading) and an empty backup select."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+        _response, body = _get(server, "/")
+        html = body.decode() if isinstance(body, (bytes, bytearray)) else str(body)
+    finally:
+        server.server_close()
+    # Empty-state copy for all three panels.
+    assert "No jobs yet" in html
+    assert "No model route configured — set a provider API key" in html
+    # Empty checks gate those messages (not just unused strings).
+    assert "jobStates.length === 0" in html
+    assert "status.routes.length === 0" in html
+    assert "data.jobs.length === 0" in html
+    # Backup Save starts disabled and is toggled off when no model exists.
+    assert '<button id="save-backup" class="btn" type="button" disabled>' in html
+    assert "save-backup').disabled = !hasModels" in html
+    assert "hasModels = true" in html
+
+
+def test_dashboard_maps_settings_unavailable_to_human_message_465(tmp_path):
+    """Regression #465: Save on a key-less server showed raw
+    'Failed: settings_unavailable'; map it to actionable text."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+        _response, body = _get(server, "/")
+        html = body.decode() if isinstance(body, (bytes, bytearray)) else str(body)
+    finally:
+        server.server_close()
+    assert "err.message === 'settings_unavailable'" in html
+    assert "Model routes unavailable — configure a provider key first." in html
+
+
 def test_backup_model_malformed_json_depth_and_bigint_return_400_272(tmp_path):
     """Regression #272: deeply nested JSON and >4300-digit ints raise
     RecursionError/ValueError out of json.loads and escaped the route,
@@ -1364,6 +1490,37 @@ def test_backup_model_malformed_json_depth_and_bigint_return_400_272(tmp_path):
             assert json.loads(body) == {"status": "invalid_json"}
         assert env_path.read_text() == "REVIEW_MODEL=model-a\n"
     finally:
+        server.server_close()
+
+
+def test_error_pages_and_json_responses_carry_hardening_headers_535(tmp_path):
+    """Regression #535: default send_error HTML (e.g. 501 for an
+    unsupported method) lacked nosniff/frame-denial, and authenticated
+    dashboard JSON lacked Cache-Control: no-store."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET, settings=_dashboard_settings())
+    try:
+        # JSON path: /healthz and the authenticated dashboard status.
+        response, _ = _get(server, "/healthz")
+        assert response.getheader("X-Content-Type-Options") == "nosniff"
+        assert response.getheader("Cache-Control") == "no-store"
+        response, _ = _get(server, "/api/status", secret_header=SECRET)
+        assert response.status == 200
+        assert response.getheader("Cache-Control") == "no-store"
+        assert response.getheader("X-Content-Type-Options") == "nosniff"
+
+        # send_error path (TRACE unsupported -> 501 HTML).
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_port)
+        conn.request("TRACE", "/healthz")
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        assert resp.status == 501
+        assert resp.getheader("X-Content-Type-Options") == "nosniff"
+        assert resp.getheader("X-Frame-Options") == "DENY"
+        assert resp.getheader("Content-Security-Policy") == "frame-ancestors 'none'"
+    finally:
+        server.shutdown()
         server.server_close()
 
 
@@ -1537,6 +1694,70 @@ def test_slow_drip_bodies_are_closed_at_total_deadline(tmp_path, monkeypatch):
         server.server_close()
 
 
+def test_server_level_gitlab_dispatch_on_shared_webhook_path_324(tmp_path):
+    """Regression #324: server-level GitLab dispatch (platform='gitlab'
+    through create_server) was untested and the shared webhook URL path
+    was undocumented. GitLab posts to the same /github/webhook path;
+    /gitlab/webhook is 404."""
+    from pathlib import Path
+
+    store = DeliveryStore(tmp_path / "gitlab.sqlite3")
+    server, _thread = _serve(store, SECRET, platform="gitlab")
+    payload = {
+        "object_kind": "merge_request",
+        "project": {"id": 42, "path_with_namespace": "group/proj"},
+        "object_attributes": {
+            "iid": 7,
+            "action": "open",
+            "draft": False,
+            "work_in_progress": False,
+            "diff_refs": {"head_sha": "a" * 40, "base_sha": "b" * 40},
+        },
+    }
+    body = json.dumps(payload).encode()
+
+    def post(path, token):
+        connection = http.client.HTTPConnection(
+            "127.0.0.1", server.server_port, timeout=5
+        )
+        connection.request(
+            "POST",
+            path,
+            body,
+            headers={
+                "X-Gitlab-Token": token,
+                "X-Gitlab-Event-UUID": "evt-324",
+                "Content-Type": "application/json",
+            },
+        )
+        response = connection.getresponse()
+        parsed = json.loads(response.read())
+        status = response.status
+        connection.close()
+        return status, parsed
+
+    try:
+        assert post("/gitlab/webhook", SECRET) == (404, {"status": "not_found"})
+        assert post("/github/webhook", "wrong") == (401, {"status": "invalid_token"})
+        assert post("/github/webhook", SECRET) == (202, {"status": "queued"})
+        claim = store.claim_next(worker_id="w")
+        assert claim is not None
+        assert (claim.repo, claim.number, claim.head_sha, claim.installation_id) == (
+            "group/proj",
+            7,
+            "a" * 40,
+            42,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    readme = (Path(__file__).resolve().parent.parent / "README.md").read_text()
+    section = readme.split("### GitLab mode", 1)[1].split("\n### ", 1)[0]
+    assert "/github/webhook" in section
+    assert "/gitlab/webhook" in section
+
+
 def test_watchdog_killed_connection_logs_one_line_no_traceback(
     tmp_path, monkeypatch, capsys
 ):
@@ -1692,6 +1913,29 @@ def test_create_server_ipv4_host_stays_ipv4(tmp_path):
         server.server_close()
 
 
+def test_effective_webhook_host_reads_dotenv_526(tmp_path, monkeypatch):
+    """Regression #526: effective_webhook_host resolves GITHUB_WEBHOOK_HOST
+    through the same .env loader as main(), falling back to the caller's
+    default only when neither the process env nor .env sets it."""
+    from delivery.server import effective_webhook_host
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("GITHUB_WEBHOOK_HOST", raising=False)
+    (tmp_path / ".env").write_text("GITHUB_WEBHOOK_HOST=127.0.0.1\n")
+    assert effective_webhook_host("0.0.0.0") == "127.0.0.1"
+
+    # Real process env still wins over .env (loader contract, #50).
+    monkeypatch.setenv("GITHUB_WEBHOOK_HOST", "10.0.0.5")
+    assert effective_webhook_host("0.0.0.0") == "10.0.0.5"
+
+    # Neither set: the caller's default (the container's 0.0.0.0) applies;
+    # a blank value is treated as unset rather than as a bind target.
+    monkeypatch.delenv("GITHUB_WEBHOOK_HOST", raising=False)
+    (tmp_path / ".env").write_text("GITHUB_WEBHOOK_HOST=\n")
+    assert effective_webhook_host("0.0.0.0") == "0.0.0.0"
+    assert effective_webhook_host() == "127.0.0.1"
+
+
 def test_main_occupied_port_exits_cleanly_not_traceback(tmp_path, monkeypatch):
     """Regression #1622: a second instance on an occupied port must
     exit cleanly (SystemExit naming host:port), not traceback a raw
@@ -1747,6 +1991,27 @@ def test_main_loads_dotenv_before_resolving_log_file(tmp_path, monkeypatch):
     with pytest.raises(SystemExit):
         server_module.main()
     assert seen["log_to"] == tmp_path / "envdb" / "logs" / "server.log"
+
+
+@pytest.mark.parametrize(
+    "raw_limit", ["1_0", "\u0661\u0662", "+5", " 20", "20 ", "20\n"]
+)
+def test_history_limit_rejects_non_strict_integer_spellings_1278(tmp_path, raw_limit):
+    """Regression #1278: /api/history?limit= accepts only strict ASCII
+    integer spellings (optional leading -); underscores, Unicode digits,
+    + signs and padding all return 400 invalid_limit."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+        response, body = _get(
+            server, f"/api/history?limit={quote(raw_limit, safe='')}", SECRET
+        )
+        assert response.status == 400, (raw_limit, body)
+        assert json.loads(body) == {"status": "invalid_limit"}
+        response, body = _get(server, "/api/history?limit=20", SECRET)
+        assert response.status == 200
+    finally:
+        server.server_close()
 
 
 def test_main_dashboard_settings_default_to_prompt_version(tmp_path, monkeypatch):
@@ -2173,6 +2438,29 @@ def test_content_length_with_many_leading_zeros_accepted_both_post_routes_1385(
         server.server_close()
 
 
+@pytest.mark.parametrize("raw", ["", "   ", " 127.0.0.1 "])
+def test_main_empty_host_falls_back_to_loopback_default_417(tmp_path, monkeypatch, raw):
+    """Regression #417: present-but-empty GITHUB_WEBHOOK_HOST must not
+    bind 0.0.0.0; it falls back to the documented loopback default."""
+    import delivery.server as server_module
+
+    monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", "test-secret-for-main")
+    monkeypatch.setenv("GITHUB_WEBHOOK_HOST", raw)
+    monkeypatch.setenv("REVIEW_DELIVERY_DB", str(tmp_path / "delivery.sqlite3"))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(server_module, "load_dotenv", lambda: None)
+    seen = {}
+
+    def capture(**kwargs):
+        seen.update(kwargs)
+        raise OSError(98, "Address already in use")
+
+    monkeypatch.setattr(server_module, "create_server", capture)
+    with pytest.raises(SystemExit):
+        server_module.main()
+    assert seen["host"] == "127.0.0.1"
+
+
 def test_set_env_model_preserves_symlinked_env(tmp_path):
     """Regression #2176: os.replace replaced a symlinked .env with a
     regular file and left the link target's REVIEW_MODEL stale; the save
@@ -2243,6 +2531,60 @@ def _raw_request_1510(port, data):
     return response.partition(b"\r\n\r\n")
 
 
+def test_access_log_warns_on_error_statuses_752(tmp_path):
+    """Regression #752: every access-log line (200/401/404) was emitted
+    at INFO, so auth failures and path probes were indistinguishable
+    from successful intake by severity. Status >= 400 must log at
+    WARNING while routine 2xx/3xx stays INFO."""
+    import logging
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    records = []
+
+    class Capture(logging.Handler):
+        def emit(self, record):
+            records.append((record.levelno, record.getMessage()))
+
+    handler = Capture(level=logging.INFO)
+    logger = server_module.logger
+    logger.addHandler(handler)
+    old_level = logger.level
+    logger.setLevel(logging.INFO)
+    try:
+        ok, _ = _get(server, "/api/status", secret_header=SECRET)
+        missing, _ = _get(server, "/no-such-path")
+        bad, _ = _get(server, "/api/status", secret_header="wrong-secret")
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(old_level)
+        server.server_close()
+    assert (ok.status, missing.status, bad.status) == (200, 404, 401)
+
+    ok_lines = [
+        (level, message)
+        for level, message in records
+        if "/api/status" in message and "200" in message
+    ]
+    assert ok_lines, records
+    assert all(level == logging.INFO for level, _ in ok_lines), ok_lines
+    for status in ("404", "401"):
+        error_lines = [
+            (level, message)
+            for level, message in records
+            if status in message and "webhook" in message
+        ]
+        assert error_lines, records
+        assert all(level >= logging.WARNING for level, _ in error_lines), (
+            status,
+            error_lines,
+        )
+    assert not any(
+        level == logging.INFO and ("401" in message or "404" in message)
+        for level, message in records
+    ), records
+
+
 def test_post_transfer_encoding_with_content_length_rejected_1510(tmp_path):
     """Regression #1510: TE + CL together was processed (CL wins);
     RFC 7230 §3.3.3 requires 400 + close on both POST routes."""
@@ -2281,6 +2623,51 @@ def test_post_transfer_encoding_with_content_length_rejected_1510(tmp_path):
         assert b" 400 " in head, head
         assert json.loads(body) == {"status": "ambiguous_framing"}
         assert store.recent_jobs(limit=5) == []
+    finally:
+        server.server_close()
+
+
+def _raw_request_1511(port, data):
+    with socket.create_connection(("127.0.0.1", port)) as sock:
+        sock.sendall(data)
+        sock.shutdown(socket.SHUT_WR)
+        response = b""
+        while chunk := sock.recv(4096):
+            response += chunk
+    return response.partition(b"\r\n\r\n")
+
+
+def test_http11_requests_require_one_valid_host_header_1511(tmp_path):
+    """Regression #1511: HTTP/1.1 requests with missing, duplicate, empty
+    or invalid Host were accepted; RFC 7230 §5.4 requires 400."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+        port = server.server_port
+        bad_requests = [
+            b"GET /healthz HTTP/1.1\r\nConnection: close\r\n\r\n",
+            b"GET /healthz HTTP/1.1\r\nHost: a\r\nHost: b\r\nConnection: close\r\n\r\n",
+            b"GET /healthz HTTP/1.1\r\nHost:\r\nConnection: close\r\n\r\n",
+            b"GET /healthz HTTP/1.1\r\nHost: bad host_name\r\nConnection: close\r\n\r\n",
+            b"GET /healthz HTTP/1.1\r\nHost: a:99999\r\nConnection: close\r\n\r\n",
+            b"GET /healthz HTTP/1.1\r\nHost: a:0\r\nConnection: close\r\n\r\n",
+            b"GET /healthz HTTP/1.1\r\nHost: [....]\r\nConnection: close\r\n\r\n",
+            b"GET /healthz HTTP/1.1\r\nHost: [12345::1]\r\nConnection: close\r\n\r\n",
+            b"GET /healthz HTTP/1.1\r\nHost: [1:2:3:4:5:6:7:8:9]\r\nConnection: close\r\n\r\n",
+        ]
+        for raw in bad_requests:
+            head, _, body = _raw_request_1511(port, raw)
+            assert b" 400 " in head, (raw, head)
+            assert json.loads(body) == {"status": "invalid_host"}
+        for good in (
+            b"Host: 127.0.0.1\r\n",
+            b"Host: localhost:8080\r\n",
+            b"Host: [::1]\r\n",
+            b"Host: [::1]:8080\r\n",
+        ):
+            raw = b"GET /healthz HTTP/1.1\r\n" + good + b"Connection: close\r\n\r\n"
+            head, _, body = _raw_request_1511(port, raw)
+            assert b" 200 " in head, (good, head)
     finally:
         server.server_close()
 
@@ -2472,3 +2859,64 @@ def test_main_out_of_range_port_keeps_accurate_message_1310(tmp_path, monkeypatc
     with pytest.raises(SystemExit) as excinfo:
         server_module.main()
     assert str(excinfo.value) == "GITHUB_WEBHOOK_PORT must be an integer"
+
+
+def test_webhook_port_rejects_loose_int_spellings_probe_cannot_use_1448(monkeypatch):
+    """Regression #1448: int() accepted whitespace/'+'/'_'/unicode-digit
+    spellings that the shell health probe interpolates raw and fails on,
+    so the server exited healthy-looking then got killed. Strict ASCII
+    decimal is the one contract both sides share."""
+    import pytest
+
+    from delivery.server import _env_port
+
+    for bad in (
+        " 8765",
+        "8765 ",
+        "+8765",
+        "8_765",
+        "8765\n",
+        "\u0668\u0667\u0666\u0665",
+    ):
+        monkeypatch.setenv("GITHUB_WEBHOOK_PORT", bad)
+        with pytest.raises(ValueError, match="decimal integer"):
+            _env_port()
+    monkeypatch.setenv("GITHUB_WEBHOOK_PORT", "08765")
+    assert _env_port() == 8765
+    monkeypatch.setenv("GITHUB_WEBHOOK_PORT", "8765")
+    assert _env_port() == 8765
+
+
+def test_do_get_malformed_absolute_form_target_returns_400_555(tmp_path):
+    """Regression #555: a malformed absolute-form request-target makes
+    urlparse raise Invalid IPv6 URL before dispatch; do_GET must answer a
+    structured 400 instead of letting the exception drop the connection
+    with zero bytes (and must not take /healthz down with it)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+        with socket.create_connection(("127.0.0.1", server.server_port)) as sock:
+            sock.sendall(b"GET http://[::1/api/status HTTP/1.1\r\nHost: x\r\n\r\n")
+            sock.settimeout(5)
+            data = b""
+            while True:
+                try:
+                    chunk = sock.recv(4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                data += chunk
+        assert data, "server dropped the connection with no response"
+        head, _, body = data.partition(b"\r\n\r\n")
+        assert b"400" in head.split(b"\r\n")[0], data
+        assert json.loads(body) == {"status": "invalid_path"}
+        # A valid request on the same server still works.
+        with socket.create_connection(("127.0.0.1", server.server_port)) as sock:
+            sock.sendall(b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")
+            sock.settimeout(5)
+            ok = sock.recv(4096)
+        assert b"200" in ok.split(b"\r\n")[0], ok
+    finally:
+        server.shutdown()
+        server.server_close()
