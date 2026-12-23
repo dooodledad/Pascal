@@ -341,13 +341,18 @@ _ALLOWED_SUBPROCESS: dict[str, frozenset[str]] = {
 }
 
 _PINNED_SUBPROCESS_REFS: dict[str, dict[str, int]] = {
-    "engine/executor.py": {"Popen": 1},
-    # run: exactly 1 reference — the runner=subprocess.run default
-    # in fetch_diff. Real run CALLS are pinned at 0 by this count:
-    # any added call makes it 2 and fails.
-    # Popen: 2 references — the _run_check_command call plus the
-    # `proc: subprocess.Popen` type annotation on _kill_group.
-    "scripts/review.py": {"run": 1, "Popen": 2},
+    # Popen: 2 references — the run_check call plus the
+    # `proc: subprocess.Popen` type annotation on _kill_group (#726).
+    "engine/executor.py": {"Popen": 2},
+    # run: exactly 3 references — the runner=subprocess.run defaults in
+    # fetch_diff, _repo_root (the #693 git rev-parse --show-toplevel
+    # probe) and untracked_files (#559's git ls-files probe, fixed argv,
+    # timeout + DEVNULL stdin). Real run CALLS stay pinned by this count:
+    # any added fourth reference fails.
+    # Popen: 3 references — the streaming git diff call (#225), the
+    # _run_check_command call, plus the `proc: subprocess.Popen` type
+    # annotation on _kill_group.
+    "scripts/review.py": {"run": 3, "Popen": 3},
 }
 
 
@@ -433,6 +438,36 @@ def test_no_dangerous_execution_primitives():
                         f"{path.relative_to(ROOT)}:{node.lineno}: os.{node.attr}"
                     )
     assert not offenders, "\n".join(sorted(offenders))
+
+
+def test_local_privacy_claims_qualify_cloud_fallbacks_1580():
+    """Regression #1580: the README and landing page claimed local runs
+    mean no code leaves the machine, but keyless Kilo/cloud routes stay
+    in the fallback chain and receive the diff if the local route fails
+    (and unpinned LOCAL_API_KEY runs Kilo first). Both claims must
+    qualify that and point at the single-route REVIEW_BASE_URL hatch
+    for strict no-egress."""
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    page = (ROOT / "index.html").read_text(encoding="utf-8")
+    assert "zero data leaves your machine" not in readme
+    assert "No API costs and no code leaves your machine" not in page
+    assert "REVIEW_BASE_URL" in readme and "strict no-egress" in readme.lower()
+    assert "REVIEW_BASE_URL" in page and "no-egress" in page.lower()
+    assert "fallback" in readme.lower()
+    assert "keyless Kilo" in readme
+
+
+def test_ci_docker_smoke_asserts_container_healthcheck_status():
+    """Regression #505: the docker smoke job polled /healthz by hand but
+    never read Docker's own Health.Status, so a broken HEALTHCHECK shipped
+    green. It must wait for and assert healthy."""
+    import re
+
+    ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert "{{.State.Health.Status}}" in ci
+    # Bounded wait loop ending in an assertion that the status is healthy.
+    assert re.search(r"\.State\.Health\.Status.*?=\s*\"healthy\"", ci, re.S)
+    assert "reported unhealthy" in ci
 
 
 def _subprocess_attr_counts(tree: ast.AST) -> dict[str, int]:
@@ -653,6 +688,32 @@ def test_model_capability_fields_are_inert():
     assert not hasattr(comment, "create_pr") and not hasattr(comment, "dispatch")
 
 
+def test_contributor_pr_template_and_codeowners_cover_boundary_1323():
+    """Regression #1323: the CONTRIBUTING protocol lived only in prose
+    and nothing routed capability-boundary PRs to extra scrutiny. The
+    PR template must carry the tests/lint/review and capability-boundary
+    checkboxes, and CODEOWNERS must name the boundary surfaces."""
+    github = ROOT / ".github"
+    template = (github / "PULL_REQUEST_TEMPLATE.md").read_text(encoding="utf-8")
+    assert "unset PYTHONPATH" in template
+    assert "ruff check ." in template
+    assert "/review" in template
+    assert "Capability boundary" in template
+    assert "untrusted-data" in template
+    assert ".pascal/review.toml" in template
+    assert template.count("- [ ]") >= 6
+    codeowners = (github / "CODEOWNERS").read_text(encoding="utf-8")
+    for path in (
+        "/engine/prompt.py",
+        "/engine/executor.py",
+        "/engine/config.py",
+        "/delivery/github.py",
+        "/delivery/gitlab.py",
+    ):
+        assert path in codeowners
+        assert "@dooodledad" in codeowners
+
+
 def test_model_capability_fields_do_not_vary_output():
     """The same finding with and without capability fields produces
     the identical Comment — there is no dispatch branch to abuse."""
@@ -685,6 +746,21 @@ _SYSTEM_PROMPT_ATTRS = (
 )
 
 
+def test_ci_caches_pip_dependencies_1326():
+    """Regression #1326: every setup-python step cold-installed
+    requirements-dev.txt with no pip cache, so each PR paid full
+    dependency resolution and a transient PyPI failure could fail the
+    merge gate. Both lint and test setup-python steps must enable
+    cache: pip keyed on requirements-dev.txt."""
+    ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    blocks = ci.split("actions/setup-python")[1:]
+    assert len(blocks) == 2
+    for block in blocks:
+        step = block.split("\n      - ", 1)[0]
+        assert "cache: pip" in step
+        assert "cache-dependency-path: requirements-dev.txt" in step
+
+
 def test_every_system_prompt_carries_untrusted_banner():
     """Every review-variant system prompt must tell the model PR
     input is untrusted data. This is the test that would have
@@ -701,6 +777,20 @@ def test_every_system_prompt_carries_untrusted_banner():
         if BANNER not in text.lower():
             missing.append(f"EXPERT_SYSTEMS[{category!r}]")
     assert not missing, f"system prompts missing the {BANNER!r} banner: {missing}"
+
+
+def test_dockerfile_clears_apt_archive_cache_1325():
+    """Regression #1325: the Dockerfile deleted /var/lib/apt/lists/*
+    but left downloaded .deb archives in /var/cache/apt/archives, so
+    they shipped in the image layer. The apt layer must clear both."""
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    assert "/var/cache/apt/archives" in dockerfile
+    apt_run = (
+        dockerfile.split("RUN apt-get update", 1)[1]
+        .split("\nRUN ", 1)[0]
+        .split("\n\n", 1)[0]
+    )
+    assert "rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*" in apt_run
 
 
 def test_verify_prompt_carries_untrusted_banner():
@@ -822,6 +912,26 @@ def test_installation_token_requests_only_minimum_permissions(tmp_path, monkeypa
     assert body.get("permissions") == _ALLOWED_TOKEN_PERMISSIONS, body
 
 
+def test_security_doc_python_pin_matches_dockerfile_2208():
+    """Regression #2208: SECURITY.md advertised a Python 3.12 image pin
+    while the Dockerfile shipped python:3.15-slim, and CI only tests
+    3.12. The doc must name the Dockerfile's tag and say CI runs 3.12."""
+    security = (ROOT / "SECURITY.md").read_text(encoding="utf-8")
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    match = re.search(r"^FROM python:([0-9.]+)-slim@sha256:", dockerfile, re.M)
+    assert match, "Dockerfile must pin python by digest"
+    tag = f"{match.group(1)}-slim"
+    assert tag in security, f"SECURITY.md must name the shipped image pin {tag}"
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    ci_versions = set(re.findall(r'python-version:\s*"([0-9.]+)"', ci))
+    assert ci_versions, "ci.yml must declare python-version"
+    for version in ci_versions:
+        assert f"run on Python {version}" in security, (
+            f"SECURITY.md must state the CI-tested Python version {version}"
+        )
+    assert "Python 3.12 pinned" not in security
+
+
 def test_gitlab_token_expectation_documented():
     """The GitLab side has no in-code scope request (operator token);
     the SECURITY.md expectation must stay documented so a future
@@ -844,6 +954,15 @@ def test_gitlab_token_expectation_documented():
 # engine/client.py), and pin SECURITY.md's list to name them.
 _PINNED_SDK_CHAT_COMPLETIONS_CREATE: dict[str, int] = {
     # engine/client.py: legacy chat() retry loop + _call_budgeted_route.
+    "engine/client.py": 2,
+}
+# #1655: every SDK resource `.create(...)` call site in the review path,
+# not just chat.completions. A future `client.batches.create(...)` would
+# submit billed batches bypassing engine/batch.py's O_EXCL claim (the
+# SECURITY.md never-two-submissions invariant) while a chat-only pin
+# stayed green. Pin the full set by (file, count); today it is exactly
+# the two chat.completions sites.
+_PINNED_SDK_CREATE: dict[str, int] = {
     "engine/client.py": 2,
 }
 
@@ -899,6 +1018,72 @@ def test_only_pinned_sdk_chat_completions_sites_exist():
     assert not problems, "\n".join(sorted(problems))
 
 
+def _sdk_any_create_sites(tree: ast.AST) -> list[int]:
+    """Linenos of every `….create(...)` attribute call site (any SDK
+    resource: chat.completions, batches, embeddings, files, images,
+    audio, moderations, ...). Structural, so prose mentions never count."""
+    sites: list[int] = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "create"
+        ):
+            sites.append(node.lineno)
+    return sites
+
+
+def test_only_pinned_sdk_create_sites_exist():
+    """Regression #1655: every SDK `.create` POST — not only
+    chat.completions — must be pinned by (file, count). A new
+    `client.batches.create(...)` / `client.embeddings.create(...)` (or
+    any other resource) fails here until deliberately re-pinned, so
+    billed batch submission cannot bypass engine/batch.py's O_EXCL
+    claim unnoticed."""
+    problems = []
+    seen_by_file: dict[str, list[int]] = {}
+    for path in _source_files():
+        tree = ast.parse(_read(path), filename=str(path))
+        sites = _sdk_any_create_sites(tree)
+        if sites:
+            seen_by_file[str(path.relative_to(ROOT))] = sites
+    for rel, pinned in _PINNED_SDK_CREATE.items():
+        seen = seen_by_file.get(rel, [])
+        if len(seen) != pinned:
+            problems.append(
+                f"{rel}: {len(seen)} SDK .create site(s) at {seen}, pinned {pinned}"
+            )
+    for rel, sites in seen_by_file.items():
+        if rel not in _PINNED_SDK_CREATE:
+            problems.append(
+                f"{rel}:{sites}: SDK .create site(s) in a file with no pin — "
+                "add a justified entry to _PINNED_SDK_CREATE"
+            )
+    assert not problems, "\n".join(sorted(problems))
+
+
+def test_sdk_create_scanner_catches_non_chat_resources():
+    """Regression #1655: the resource-agnostic scanner must catch the
+    resources the old chat-only predicate missed (batches, embeddings,
+    files, images, audio, moderations), while `.create()` on a
+    non-Attribute callable stays out."""
+    import ast as _ast
+
+    tree = _ast.parse(
+        """
+client.batches.create(input=[])
+client.embeddings.create(input="x")
+client.files.create(file=f)
+client.images.generate()
+client.audio.speech.create(input="x")
+client.moderations.create(input="x")
+client.chat.completions.create(model="m")
+"""
+    )
+    assert len(_sdk_any_create_sites(tree)) == 6
+    assert _sdk_create_sites(tree) == [8]
+
+
 def test_security_md_lists_sdk_chat_completions_post():
     """SECURITY.md's POST inventory must name the SDK
     chat-completions POST to the configured route endpoint — the
@@ -927,3 +1112,73 @@ def test_ci_smoke_healthz_curls_bypass_proxy():
     assert curls, "expected at least one CI smoke healthz curl"
     for line in curls:
         assert '--noproxy "127.0.0.1"' in line, line
+
+
+def test_ci_docker_smoke_waits_and_asserts_container_running_1616():
+    """Regression #1616: the docker smoke could pass before the
+    entrypoint spawned its worker, so a worker-only startup crash shipped
+    green. The smoke must wait a settle period, assert the container is
+    still Running, and only then make the final health probe."""
+    ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    marker = "Boot image as non-root until healthy"
+    assert marker in ci
+    smoke = ci.split(marker, 1)[1].split("\n  test:", 1)[0]
+    # Bounded poll (not one fixed sleep) checking the container state
+    # repeatedly before the final health probe.
+    assert "for i in $(seq 1 10)" in smoke
+    assert "{{.State.Running}}" in smoke
+    assert smoke.index("for i in $(seq 1 10)") < smoke.index("{{.State.Running}}")
+    assert smoke.index("{{.State.Running}}") < smoke.rindex("healthz")
+
+
+def test_ci_smoke_healthz_curls_are_bounded():
+    """Regression #330: the CI docker smoke-test curl calls had no
+    --max-time, so an accepted-but-silent listener hung until the
+    15-minute job timeout instead of failing in ~30s. Every healthz
+    curl in the workflow must bound the request."""
+    import re
+
+    ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    curls = [
+        line.strip()
+        for line in ci.splitlines()
+        if "curl" in line and "127.0.0.1" in line and "healthz" in line
+    ]
+    assert len(curls) == 2, curls
+    for line in curls:
+        match = re.search(r"--max-time\s+([0-9]+(?:\.[0-9]+)?)", line)
+        assert match is not None, line
+        assert float(match.group(1)) > 0
+
+
+def test_security_md_lists_redelivery_post():
+    """Regression #1449: SECURITY.md's exhaustive POST inventory
+    omitted the redelivery POST its own capability allowlist pins
+    (scripts/redeliver.py)."""
+    security = (ROOT / "SECURITY.md").read_text(encoding="utf-8")
+    flat = " ".join(security.split())
+    # Derive the endpoint from the capability allowlist itself (#1449
+    # Pascal review): if scripts/redeliver.py's allowed POSTs change,
+    # the doc must name the same path, not a hand-copied literal.
+    redeliver_posts = _ALLOWED_POSTS["scripts/redeliver.py"]
+    assert redeliver_posts
+    for endpoint in sorted(redeliver_posts):
+        assert endpoint in flat
+    assert "scripts/redeliver.py" in flat
+
+
+def test_ci_test_job_pins_node_for_index_html_probes_1559():
+    """Regression #1559: seven copy-script probes in test_index_html.py
+    shell out to `node` and skip wholesale when it is missing. The CI
+    test job set up only Python, relying on runner-image trivia for
+    node; it must pin actions/setup-node at a full SHA and a node
+    version so the probes run by contract, not by accident."""
+    import re
+
+    ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    test_job = ci.split("\n  test:\n", 1)[1]
+    pins = re.findall(r"uses:\s*actions/setup-node@([0-9a-f]{40})\s*#\s*v\S+", test_job)
+    assert pins, "CI test job must pin actions/setup-node at a full commit SHA"
+    assert re.search(r"node-version:\s*['\"]?[\d.]+", test_job), (
+        "CI test job must pin a node-version for the index.html probes"
+    )

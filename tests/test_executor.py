@@ -19,6 +19,35 @@ def test_evidence_text_never_includes_argv(tmp_path):
     assert "exit 0" in result.evidence_text()
 
 
+def test_ephemeral_workspace_rejects_bad_content_as_valueerror_up_front_1273(
+    tmp_path, monkeypatch
+):
+    """Regression #1273: non-str or lone-surrogate content must raise the
+    documented ValueError before anything is written (no temp dir is even
+    created, so a regression to mid-write validation fails)."""
+    import tempfile
+
+    from engine import executor as executor_mod
+
+    created = []
+    real_mkdtemp = tempfile.mkdtemp
+
+    def tracking_mkdtemp(*args, **kwargs):
+        path = real_mkdtemp(*args, **kwargs)
+        created.append(path)
+        return path
+
+    monkeypatch.setattr(executor_mod.tempfile, "mkdtemp", tracking_mkdtemp)
+    for bad in (123, "x\ud800"):
+        with pytest.raises(ValueError, match="workspace content"):
+            with ephemeral_workspace({"a.py": "ok", "b.py": bad}):
+                pass
+    assert created == []
+    # Control: valid content still populates the workspace.
+    with ephemeral_workspace({"a.py": "ok"}) as root:
+        assert (root / "a.py").read_text() == "ok"
+
+
 def test_run_check_executes_and_captures(tmp_path):
     result = run_check(
         [sys.executable, "-c", "print(sum(range(10)))"],
@@ -69,6 +98,32 @@ def test_run_check_timeout_preserves_stderr_evidence(tmp_path):
     assert "pre-hang-diag" in result.stderr_tail
     assert "stderr (tail before timeout):" in result.evidence_text()
     assert "pre-hang-diag" in result.evidence_text()
+
+
+def test_run_check_without_killpg_still_kills_and_returns(tmp_path, monkeypatch):
+    """Regression #726: run_check called os.killpg unguarded on both the
+    timeout and clean-exit kill paths. On Windows os.killpg does not
+    exist, so every invocation raised AttributeError (breaking the
+    never-raises contract on both paths). Simulate a build without
+    killpg: both paths must fall back to killing the child and return a
+    normal ExecutionResult."""
+    from engine import executor as executor_mod
+
+    monkeypatch.delattr(executor_mod.os, "killpg", raising=False)
+    ok = run_check(
+        [sys.executable, "-c", "print('ok')"], workspace=tmp_path, timeout_s=10
+    )
+    assert ok.returncode == 0
+    assert ok.timed_out is False
+    assert ok.error is None
+    assert ok.stdout_tail.strip() == "ok"
+    slow = run_check(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        workspace=tmp_path,
+        timeout_s=0.3,
+    )
+    assert slow.timed_out is True
+    assert slow.returncode is None
 
 
 def test_run_check_env_is_scrubbed(tmp_path, monkeypatch):
@@ -195,6 +250,41 @@ def test_run_check_forces_readers_off_pipes_held_by_escaped_descendant(tmp_path)
                 pass
 
 
+def test_run_check_close_is_bounded_by_escapee_1469(tmp_path):
+    """Regression #1469: a silently-held pipe made stream.close() block
+    in the reader's buffer lock for the escaped descendant's lifetime,
+    so run_check was unbounded despite the join ladder. A long-lived
+    (60s) escapee must not hold run_check past its ladder."""
+    import subprocess
+    import time
+
+    marker = tmp_path / "escapee.pid"
+    script = (
+        "import subprocess, sys\n"
+        f"subprocess.Popen([sys.executable, '-c', "
+        f"\"import os, time; open({str(marker)!r}, 'w').write(str(os.getpid())); time.sleep(60)\"], "
+        "start_new_session=True)\n"
+        "print('child-done', flush=True)\n"
+    )
+    started = time.time()
+    result = run_check([sys.executable, "-c", script], workspace=tmp_path, timeout_s=20)
+    elapsed = time.time() - started
+    try:
+        assert result.returncode == 0
+        assert result.capture_incomplete is True
+        assert marker.exists()
+        # 5s first join + ~0.1s stop poll + close/re-join; nowhere near
+        # the 60s escapee (pre-fix this blocked the full 60s).
+        assert elapsed < 15, f"run_check took {elapsed:.1f}s (unbounded close)"
+    finally:
+        if marker.exists():
+            try:
+                pid = int(marker.read_text().strip())
+                subprocess.run(["kill", "-9", str(pid)], capture_output=True)
+            except (OSError, ValueError):
+                pass
+
+
 def test_run_check_stdin_is_devnull(tmp_path):
     """A stdin-reading check gets EOF immediately, not the worker's stdin."""
     result = run_check(
@@ -221,6 +311,42 @@ def test_run_check_spawn_failure_is_result_not_raise(tmp_path):
     result = run_check(["/definitely/not/a/real/binary-xyz"], workspace=tmp_path)
     assert result.returncode is None
     assert result.error
+
+
+def test_drain_stream_evicts_chunks_in_flight_779():
+    """Regression #779: _drain_stream must evict chunks while reading so
+    a chatty child's whole output is never buffered in memory; the final
+    [-MAX_OUTPUT_CHARS:] slice alone would hide an unbounded buffer.
+    Mutation-verified: deleting the while-eviction loop raises the
+    tracemalloc peak from a few KB to ~20 MB."""
+    import os
+    import threading
+    import tracemalloc
+
+    from engine import executor as executor_mod
+
+    # The reader polls a real descriptor, so feed it through a pipe.
+    read_fd, write_fd = os.pipe()
+    chunk = b"abcdefgh" * 512
+
+    def _feed():
+        with open(write_fd, "wb", buffering=0) as pipe:
+            for _ in range(5120):  # ~20 MB total
+                pipe.write(chunk)
+
+    feeder = threading.Thread(target=_feed, daemon=True)
+    sink: dict = {}
+    tracemalloc.start()
+    try:
+        with open(read_fd, "rb", buffering=0) as stream:
+            feeder.start()
+            executor_mod._drain_stream(stream, sink, "out")
+            feeder.join(timeout=10)
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert sink["out"] == ("abcdefgh" * 500)[:4000]
+    assert peak < 2_000_000, f"in-flight capture peak {peak} bytes"
 
 
 def test_run_check_output_is_capped(tmp_path):
@@ -332,6 +458,27 @@ def test_ephemeral_workspace_prefix_collision_raises_valueerror_before_write():
                 pass
 
 
+def test_ephemeral_workspace_rejects_case_folded_collisions_235(tmp_path):
+    """Regression #235: on case-insensitive filesystems (APFS/NTFS)
+    A.txt and a.txt are the same target, so write_text silently
+    overwrote one file's content. Detect case-folded duplicates and
+    file/dir prefix collisions up front as ValueError."""
+    with pytest.raises(ValueError, match="collides"):
+        with ephemeral_workspace({"A.txt": "one", "a.txt": "two"}):
+            pass
+    with pytest.raises(ValueError, match="collides"):
+        with ephemeral_workspace({"pkg/Mod.py": "one", "PKG/mod.py": "two"}):
+            pass
+    # File/dir prefix collisions that differ only by case also collide.
+    with pytest.raises(ValueError, match="collides"):
+        with ephemeral_workspace({"Src/x.py": "one", "src": "two"}):
+            pass
+    # Distinct case-insensitive paths still work.
+    with ephemeral_workspace({"A.txt": "one", "b.txt": "two"}) as root:
+        assert (root / "A.txt").read_text() == "one"
+        assert (root / "b.txt").read_text() == "two"
+
+
 def test_ephemeral_workspace_collision_check_is_not_quadratic():
     """Regression #2257: collision validation used to compare every
     path against every prior path with startswith (O(N^2)). It must
@@ -377,6 +524,28 @@ def test_non_iterable_argv_is_refused(tmp_path):
     result = run_check(42, workspace=tmp_path)  # type: ignore[arg-type]
     assert result.returncode is None
     assert result.error == "argv must be an iterable of strings"
+
+
+def test_fraction_timeout_is_accepted_1481(tmp_path):
+    """Regression #1481: Fraction timeouts worked pre-whitelist; accept
+    numbers.Rational while keeping the finite/>0/overflow guards."""
+    from fractions import Fraction
+
+    result = run_check(
+        [sys.executable, "-c", "print('ok')"],
+        workspace=tmp_path,
+        timeout_s=Fraction(5, 1),
+    )
+    assert result.returncode == 0 and result.stdout_tail.strip() == "ok"
+    refused = run_check(["true"], workspace=tmp_path, timeout_s=Fraction(0, 1))
+    assert refused.returncode is None
+    assert "finite number above zero" in refused.error
+    huge = run_check(["true"], workspace=tmp_path, timeout_s=Fraction(10**5000, 1))
+    assert huge.returncode is None
+    assert huge.error.startswith("timeout_s must be a finite number above zero")
+    # The message embeds _describe(timeout_s) (bounded_repr limit=40),
+    # never the 5000-digit Fraction repr.
+    assert len(huge.error) < 200
 
 
 @pytest.mark.parametrize(
@@ -485,36 +654,65 @@ def test_run_check_decodes_child_output_as_utf8_under_ascii_locale_1484(tmp_path
     assert out.stdout.strip() == "caf\\xe9-\\xfc"
 
 
-def test_run_check_close_is_bounded_by_escapee_1469(tmp_path):
-    """Regression #1469: a silently-held pipe made stream.close() block
-    in the reader's buffer lock for the escaped descendant's lifetime,
-    so run_check was unbounded despite the join ladder. A long-lived
-    (60s) escapee must not hold run_check past its ladder."""
-    import subprocess
-    import time
+def test_run_check_rejects_invalid_workspace_shape_and_absolutises_home_1437(
+    tmp_path, monkeypatch
+):
+    """Regression #1437: workspace=None silently ran in the worker cwd;
+    int escaped the never-raises contract; bytes corrupted HOME/cwd;
+    a relative Path made HOME resolve inside the child's cwd. All must
+    be clean error results and HOME/cwd must be the resolved workspace."""
+    import sys
+    from pathlib import Path
 
-    marker = tmp_path / "escapee.pid"
-    script = (
-        "import subprocess, sys\n"
-        f"subprocess.Popen([sys.executable, '-c', "
-        f"\"import os, time; open({str(marker)!r}, 'w').write(str(os.getpid())); time.sleep(60)\"], "
-        "start_new_session=True)\n"
-        "print('child-done', flush=True)\n"
+    py = sys.executable
+    for bad in (None, 123, b"/tmp"):
+        result = run_check([py, "-c", "print('ran')"], workspace=bad)
+        assert result.returncode is None, bad
+        assert "workspace" in (result.error or ""), bad
+    (tmp_path / "ws").mkdir()
+    monkeypatch.chdir(tmp_path)
+    result = run_check(
+        [py, "-c", "import os;print(os.getcwd());print(os.environ['HOME'])"],
+        workspace=Path("ws"),
     )
-    started = time.time()
-    result = run_check([sys.executable, "-c", script], workspace=tmp_path, timeout_s=20)
-    elapsed = time.time() - started
-    try:
-        assert result.returncode == 0
-        assert result.capture_incomplete is True
-        assert marker.exists()
-        # 5s first join + ~0.1s stop poll + close/re-join; nowhere near
-        # the 60s escapee (pre-fix this blocked the full 60s).
-        assert elapsed < 20, f"run_check took {elapsed:.1f}s (unbounded close)"
-    finally:
-        if marker.exists():
-            try:
-                pid = int(marker.read_text().strip())
-                subprocess.run(["kill", "-9", str(pid)], capture_output=True)
-            except (OSError, ValueError):
-                pass
+    assert result.error is None and result.returncode == 0
+    lines = result.stdout_tail.strip().splitlines()
+    assert lines == [str((tmp_path / "ws").resolve())] * 2, lines
+
+
+def test_run_check_post_kill_wait_is_bounded_566(tmp_path, monkeypatch):
+    """Regression #566: a refused SIGKILL (PermissionError against a
+    uid-dropping check) must not leave the post-timeout wait unbounded —
+    the scripts/review.py twin already caps it, the engine copy did not."""
+    import io
+    import subprocess
+
+    from engine import executor as executor_mod
+
+    class _StubProc:
+        def __init__(self):
+            self.pid = 999999
+            self.returncode = None
+            self.stdout = io.StringIO("")
+            self.stderr = io.StringIO("")
+            self.wait_calls: list[float | None] = []
+
+        def wait(self, timeout=None):
+            self.wait_calls.append(timeout)
+            raise subprocess.TimeoutExpired("cmd", timeout)
+
+    stub = _StubProc()
+    monkeypatch.setattr(executor_mod.subprocess, "Popen", lambda *a, **k: stub)
+    monkeypatch.setattr(
+        executor_mod.os,
+        "killpg",
+        lambda *a, **k: (_ for _ in ()).throw(PermissionError("uid-dropping")),
+    )
+    result = executor_mod.run_check(["x"], workspace=tmp_path, timeout_s=0.5)
+    assert result.timed_out is True
+    assert result.returncode is None
+    # The second wait (after the kill attempt) must carry a finite bound,
+    # never None (the old unbounded `proc.wait()`).
+    assert stub.wait_calls[0] == 0.5
+    assert stub.wait_calls[1] is not None
+    assert 0 < stub.wait_calls[1] <= executor_mod.KILL_WAIT_TIMEOUT_S
