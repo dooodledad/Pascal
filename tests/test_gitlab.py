@@ -127,6 +127,27 @@ MR = {
 }
 
 
+def test_gitlab_client_validates_timeout_252():
+    """Regression #252: GitLabClient stored float(timeout_s) unvalidated,
+    accepting NaN/inf/negative/zero and raising raw TypeError/ValueError
+    for None/str instead of the constructor's named error."""
+    for bad in (
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        -5,
+        0,
+        True,
+        False,
+        None,
+        "10",
+    ):
+        with pytest.raises(ValueError, match="timeout_s"):
+            GitLabClient("tok", timeout_s=bad)
+    ok = GitLabClient("tok", timeout_s=2)
+    assert ok._timeout_s == 2.0
+
+
 def test_api_json_refuses_oversized_response():
     """#144: GitLab _api_json must refuse an over-cap body."""
     import pytest
