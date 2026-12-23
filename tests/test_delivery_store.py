@@ -2225,21 +2225,23 @@ def test_claim_next_dead_letter_unblocks_queue(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "result_kind,expected_job,expected_result,reported",
+    "result_kind,expected_job,expected_result,expected_outcome",
     [
-        ("posted", "complete", "posted", False),
-        ("dry_run", "complete", "dry_run", False),
-        ("blocked", "blocked", "blocked", True),
-        ("posting", "blocked", "blocked", True),
-        ("ready", "blocked", "blocked", True),
-        ("none", "failed", None, True),
+        ("posted", "complete", "posted", "posted"),
+        ("dry_run", "complete", "dry_run", "dry_run"),
+        ("blocked", "blocked", "blocked", ""),
+        ("posting", "blocked", "blocked", ""),
+        ("ready", "blocked", "blocked", ""),
+        ("none", "failed", None, ""),
     ],
 )
 def test_claim_next_exhausted_follows_result_state(
-    tmp_path, result_kind, expected_job, expected_result, reported
+    tmp_path, result_kind, expected_job, expected_result, expected_outcome
 ):
     """Regression #347: exhaustion must not stamp a posted review's job
-    failed, nor strand a posting result forever."""
+    failed, nor strand a posting result forever. #516: a scan-completed
+    posted/dry_run job reports its outcome via dead_lettered so the
+    worker can post the terminal success status."""
     path = tmp_path / "delivery.sqlite3"
     store = DeliveryStore(path)
     job = _enqueue(store)
@@ -2267,7 +2269,8 @@ def test_claim_next_exhausted_follows_result_state(
         )
         is None
     )
-    assert [d.job_id for d in dead_lettered] == ([job.job_id] if reported else [])
+    assert [d.job_id for d in dead_lettered] == [job.job_id]
+    assert [d.result_state for d in dead_lettered] == [expected_outcome]
     with sqlite3.connect(path) as conn:
         job_state = conn.execute(
             "SELECT state FROM review_jobs WHERE job_id = ?", (job.job_id,)
@@ -6753,6 +6756,93 @@ def test_legacy_duplicate_marker_prefers_already_posted_row_over_newer_in_flight
     assert newer["reason"] == "duplicate legacy review marker"
 
 
+def test_legacy_narrow_checks_open_with_pending_rescue_and_marker_dedupe_2201(
+    tmp_path,
+):
+    """Regression #2201: the #1637 CHECK-widening rebuild ran after
+    _rescue_indexed_columns and _dedupe_review_result_markers, so legacy
+    narrow CHECKs rejected the 'breach'/'blocked' startup repairs with raw
+    IntegrityError and every boot failed. Both shapes must open."""
+
+    # 1) legacy spend_attempts CHECK lacks 'breach': a reserved row with
+    # actual_usd > reserved_usd is repaired to 'breach' at startup.
+    path = tmp_path / "spend.sqlite3"
+    store = DeliveryStore(path)
+    job = _enqueue(store)
+    store.set_review_budget(job.job_id, "0.50")
+    store.reserve_attempt(job.job_id, "attempt-1", "0.10")
+    conn = sqlite3.connect(path)
+    conn.execute("PRAGMA foreign_keys=OFF")
+    conn.executescript(
+        "CREATE TABLE spend_attempts_legacy ("
+        "job_id TEXT NOT NULL REFERENCES review_jobs(job_id), "
+        "attempt_id TEXT NOT NULL, reserved_usd TEXT NOT NULL, "
+        "actual_usd TEXT, "
+        "state TEXT NOT NULL CHECK (state IN ('reserved', 'settled', 'not_sent')), "
+        "details_json TEXT NOT NULL, created_at REAL NOT NULL, settled_at REAL, "
+        "PRIMARY KEY (job_id, attempt_id));"
+        "INSERT INTO spend_attempts_legacy SELECT job_id, attempt_id, "
+        "reserved_usd, '0.50', 'reserved', details_json, created_at, settled_at "
+        "FROM spend_attempts;"
+        "DROP TABLE spend_attempts;"
+        "ALTER TABLE spend_attempts_legacy RENAME TO spend_attempts;"
+    )
+    conn.commit()
+    conn.close()
+    reopened = DeliveryStore(path)
+    conn = sqlite3.connect(path)
+    state = conn.execute(
+        "SELECT state FROM spend_attempts WHERE attempt_id = 'attempt-1'"
+    ).fetchone()
+    conn.close()
+    assert state == ("breach",)
+    assert reopened is not None
+
+    # 2) legacy review_results CHECK lacks 'blocked': two duplicate-marker
+    # ready rows force the marker dedupe to write state='blocked' at startup.
+    path2 = tmp_path / "results.sqlite3"
+    store2 = DeliveryStore(path2)
+    first = _enqueue(store2)
+    second = _enqueue(
+        store2, delivery_id="delivery-2", digest="b" * 64, head_sha="b" * 40
+    )
+    conn = sqlite3.connect(path2)
+    conn.execute("PRAGMA foreign_keys=OFF")
+    conn.executescript(
+        "CREATE TABLE review_results_legacy ("
+        "job_id TEXT PRIMARY KEY REFERENCES review_jobs(job_id), "
+        "marker TEXT NOT NULL, "
+        "result_json TEXT NOT NULL, "
+        "state TEXT NOT NULL CHECK (state IN ('dry_run', 'ready', 'posted')), "
+        "review_id INTEGER, reason TEXT, "
+        "created_at REAL NOT NULL, updated_at REAL NOT NULL);"
+        "DROP TABLE review_results;"
+        "ALTER TABLE review_results_legacy RENAME TO review_results;"
+    )
+    conn.execute(
+        "INSERT INTO review_results (job_id, marker, result_json, state, "
+        "reason, created_at, updated_at) VALUES (?, 'm1', '{}', 'ready', NULL, 1, 1)",
+        (first.job_id,),
+    )
+    conn.execute(
+        "INSERT INTO review_results (job_id, marker, result_json, state, "
+        "reason, created_at, updated_at) VALUES (?, 'm1', '{}', 'ready', NULL, 1, 1)",
+        (second.job_id,),
+    )
+    conn.commit()
+    conn.close()
+    reopened2 = DeliveryStore(path2)
+    conn = sqlite3.connect(path2)
+    rows = conn.execute(
+        "SELECT job_id, marker, state FROM review_results ORDER BY job_id"
+    ).fetchall()
+    conn.close()
+    assert len(rows) == 2
+    assert len({r[1] for r in rows}) == 2, rows
+    assert any(r[2] == "blocked" for r in rows), rows
+    assert reopened2 is not None
+
+
 def test_legacy_duplicate_blob_review_markers_converge_on_init(tmp_path):
     """Regression #2125: a legacy ledger holding two rows with the same
     BLOB marker reached _dedupe_review_result_markers with bytes and
@@ -7835,6 +7925,62 @@ def test_recent_jobs_rejects_nonstandard_result_json_constants_1392(tmp_path, li
     assert store.get_review_result(job.job_id)["result"] is None
 
 
+def test_shared_cap_binding_lookups_use_indexes_739(tmp_path):
+    """Regression #739: reverse cap_id lookups full-scanned the binding
+    tables on every RPC (reserve_attempt's cap JOIN, spend_cap_state, and
+    the benchmark route probe). Both need covering indexes, including on
+    ledgers created before the indexes existed (IF NOT EXISTS migration)."""
+    path = tmp_path / "delivery.sqlite3"
+    DeliveryStore(path)
+    conn = sqlite3.connect(path)
+    try:
+        # Simulate an existing ledger that predates the indexes.
+        conn.execute("DROP INDEX idx_review_spend_caps_cap")
+        conn.execute("DROP INDEX idx_benchmark_spend_experiment_caps_spend_cap")
+        conn.commit()
+    finally:
+        conn.close()
+    # Re-opening the store must migrate the missing indexes back in.
+    store = DeliveryStore(path)
+    conn = store._connect()
+    try:
+        names = {
+            row[1]
+            for row in conn.execute(
+                "SELECT type, name FROM sqlite_master WHERE type = 'index'"
+            )
+        }
+        assert "idx_review_spend_caps_cap" in names
+        assert "idx_benchmark_spend_experiment_caps_spend_cap" in names
+        # #739 review: run EXPLAIN on the exact production SQL (shared
+        # constant used by reserve_attempt/spend_cap_state), not a
+        # hand-written look-alike that could drift from the real query.
+        cap_join = "\n".join(
+            r[-1]
+            for r in conn.execute(
+                "EXPLAIN QUERY PLAN " + _store_module._CAP_JOINED_ATTEMPTS_SQL,
+                ("cap-1",),
+            )
+        )
+        assert "SCAN review_spend_caps" not in cap_join
+        assert "USING COVERING INDEX idx_review_spend_caps_cap" in cap_join
+        route_probe = "\n".join(
+            r[-1]
+            for r in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT 1 FROM benchmark_spend_experiment_caps "
+                "WHERE spend_cap_id = ? LIMIT 1",
+                ("cap-1",),
+            )
+        )
+        assert "SCAN benchmark_spend_experiment_caps" not in route_probe
+        assert (
+            "USING COVERING INDEX idx_benchmark_spend_experiment_caps_spend_cap"
+            in route_probe
+        )
+    finally:
+        conn.close()
+
+
 def test_known_repos_dedupes_across_tables_and_orders_by_newest_activity(tmp_path):
     """Regression #1810: known_repos promises distinct (repo,
     installation_id) pairs, most-recently-active first. Pin both: a pair
@@ -8515,6 +8661,47 @@ def test_parse_reconcile_head_key_rejects_non_ascii_digits(tmp_path):
     assert _parse_reconcile_head_key("reconcile:owner/repo#17:notasha:v16") is None
 
 
+def test_init_opens_pre_source_kind_db_without_index_402(tmp_path):
+    """Regression #402: _SCHEMA created the (repo, source_kind, …)
+    index before init ALTERed a legacy pascal_commands table, so a DB
+    from the pre-source_kind window that lacked the old index raised
+    'no such column: source_kind' and could never open. The index is now
+    created after the column migration; fresh DBs still get it."""
+    path = tmp_path / "prekind.sqlite3"
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "CREATE TABLE pascal_commands ("
+            "command_id TEXT PRIMARY KEY, repo TEXT NOT NULL, "
+            "number INTEGER NOT NULL, installation_id INTEGER NOT NULL, "
+            "command TEXT NOT NULL, argument TEXT, actor TEXT, "
+            "source_comment_id INTEGER, created_at REAL NOT NULL, "
+            "processed_at REAL)"
+        )
+        conn.execute(
+            "INSERT INTO pascal_commands VALUES "
+            "('legacy-1', 'owner/repo', 17, 3, 'review', NULL, 'alice', 555, 1.0, NULL)"
+        )
+        conn.commit()
+    store = DeliveryStore(path)
+    assert [p["source_kind"] for p in store.pending_commands()] == ["issue_comment"]
+    with sqlite3.connect(path) as conn:
+        idx = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='index' "
+            "AND name='idx_pascal_commands_source'"
+        ).fetchone()
+    assert idx is not None and "source_kind" in idx[0]
+
+    # A fresh DB creates the same index on init.
+    fresh = DeliveryStore(tmp_path / "fresh.sqlite3")
+    with sqlite3.connect(tmp_path / "fresh.sqlite3") as conn:
+        idx = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='index' "
+            "AND name='idx_pascal_commands_source'"
+        ).fetchone()
+    assert idx is not None and "source_kind" in idx[0]
+    assert fresh.pending_commands() == []
+
+
 def test_has_other_prompt_version_jobs_reads_executed_result_version_2403(tmp_path):
     """Regression #2403: a sentinel-stamped job executed under the
     configured prompt version recorded it only in the result; the
@@ -9130,91 +9317,68 @@ def test_review_metrics_skips_non_canonical_settled_money_spellings_1462(tmp_pat
     conn.close()
 
 
-def test_legacy_narrow_checks_open_with_pending_rescue_and_marker_dedupe_2201(
-    tmp_path,
-):
-    """Regression #2201: the #1637 CHECK-widening rebuild ran after
-    _rescue_indexed_columns and _dedupe_review_result_markers, so legacy
-    narrow CHECKs rejected the 'breach'/'blocked' startup repairs with raw
-    IntegrityError and every boot failed. Both shapes must open."""
+def test_2101_migration_detects_under_write_lock_2200(tmp_path, monkeypatch):
+    """Regression #2200: the #2101 migration read columns/has_partial
+    BEFORE BEGIN IMMEDIATE. A concurrent init committing the column add
+    between that read and the lock made the loser ALTER again and crash
+    with 'duplicate column name: received_at', wedging boot. Simulate
+    the interleaving by applying a winner's ALTER just before this
+    connection's BEGIN IMMEDIATE."""
+    path = tmp_path / "legacy.sqlite3"
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        "CREATE TABLE review_jobs ("
+        "job_id TEXT PRIMARY KEY, repo TEXT NOT NULL, number INTEGER NOT NULL, "
+        "head_sha TEXT NOT NULL, installation_id INTEGER NOT NULL, "
+        "prompt_version TEXT NOT NULL, pass_mode TEXT NOT NULL DEFAULT 'single', "
+        "state TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL, "
+        "attempt_count INTEGER NOT NULL DEFAULT 0, lease_owner TEXT, "
+        "lease_token TEXT, lease_until REAL, allow_draft INTEGER NOT NULL DEFAULT 0, "
+        "UNIQUE (repo, number, head_sha, prompt_version, pass_mode));"
+        "INSERT INTO review_jobs (job_id, repo, number, head_sha, installation_id, "
+        "prompt_version, state, created_at, updated_at) VALUES ('j1', 'owner/repo', "
+        "1, '" + "a" * 40 + "', 3, 'v5', 'queued', 1.0, 2.0);"
+    )
+    conn.commit()
+    conn.close()
 
-    # 1) legacy spend_attempts CHECK lacks 'breach': a reserved row with
-    # actual_usd > reserved_usd is repaired to 'breach' at startup.
-    path = tmp_path / "spend.sqlite3"
+    original_connect = DeliveryStore._connect
+    connects = []
+
+    class RaceProxy:
+        def __init__(self, conn, is_migration_conn):
+            self._conn = conn
+            self._is_migration_conn = is_migration_conn
+
+        def execute(self, sql, *args):
+            if self._is_migration_conn and sql.strip().upper() == "BEGIN IMMEDIATE":
+                # The competing init commits its received_at add first.
+                other = sqlite3.connect(path)
+                other.execute("ALTER TABLE review_jobs ADD COLUMN received_at REAL")
+                other.commit()
+                other.close()
+            return self._conn.execute(sql, *args)
+
+        def __getattr__(self, name):
+            return getattr(self._conn, name)
+
+    def tracking_connect(self):
+        conn = original_connect(self)
+        connects.append(conn)
+        return RaceProxy(conn, len(connects) == 3)
+
+    monkeypatch.setattr(DeliveryStore, "_connect", tracking_connect)
     store = DeliveryStore(path)
-    job = _enqueue(store)
-    store.set_review_budget(job.job_id, "0.50")
-    store.reserve_attempt(job.job_id, "attempt-1", "0.10")
-    conn = sqlite3.connect(path)
-    conn.execute("PRAGMA foreign_keys=OFF")
-    conn.executescript(
-        "CREATE TABLE spend_attempts_legacy ("
-        "job_id TEXT NOT NULL REFERENCES review_jobs(job_id), "
-        "attempt_id TEXT NOT NULL, reserved_usd TEXT NOT NULL, "
-        "actual_usd TEXT, "
-        "state TEXT NOT NULL CHECK (state IN ('reserved', 'settled', 'not_sent')), "
-        "details_json TEXT NOT NULL, created_at REAL NOT NULL, settled_at REAL, "
-        "PRIMARY KEY (job_id, attempt_id));"
-        "INSERT INTO spend_attempts_legacy SELECT job_id, attempt_id, "
-        "reserved_usd, '0.50', 'reserved', details_json, created_at, settled_at "
-        "FROM spend_attempts;"
-        "DROP TABLE spend_attempts;"
-        "ALTER TABLE spend_attempts_legacy RENAME TO spend_attempts;"
-    )
-    conn.commit()
-    conn.close()
-    reopened = DeliveryStore(path)
-    conn = sqlite3.connect(path)
-    state = conn.execute(
-        "SELECT state FROM spend_attempts WHERE attempt_id = 'attempt-1'"
-    ).fetchone()
-    conn.close()
-    assert state == ("breach",)
-    assert reopened is not None
-
-    # 2) legacy review_results CHECK lacks 'blocked': two duplicate-marker
-    # ready rows force the marker dedupe to write state='blocked' at startup.
-    path2 = tmp_path / "results.sqlite3"
-    store2 = DeliveryStore(path2)
-    first = _enqueue(store2)
-    second = _enqueue(
-        store2, delivery_id="delivery-2", digest="b" * 64, head_sha="b" * 40
-    )
-    conn = sqlite3.connect(path2)
-    conn.execute("PRAGMA foreign_keys=OFF")
-    conn.executescript(
-        "CREATE TABLE review_results_legacy ("
-        "job_id TEXT PRIMARY KEY REFERENCES review_jobs(job_id), "
-        "marker TEXT NOT NULL, "
-        "result_json TEXT NOT NULL, "
-        "state TEXT NOT NULL CHECK (state IN ('dry_run', 'ready', 'posted')), "
-        "review_id INTEGER, reason TEXT, "
-        "created_at REAL NOT NULL, updated_at REAL NOT NULL);"
-        "DROP TABLE review_results;"
-        "ALTER TABLE review_results_legacy RENAME TO review_results;"
-    )
-    conn.execute(
-        "INSERT INTO review_results (job_id, marker, result_json, state, "
-        "reason, created_at, updated_at) VALUES (?, 'm1', '{}', 'ready', NULL, 1, 1)",
-        (first.job_id,),
-    )
-    conn.execute(
-        "INSERT INTO review_results (job_id, marker, result_json, state, "
-        "reason, created_at, updated_at) VALUES (?, 'm1', '{}', 'ready', NULL, 1, 1)",
-        (second.job_id,),
-    )
-    conn.commit()
-    conn.close()
-    reopened2 = DeliveryStore(path2)
-    conn = sqlite3.connect(path2)
-    rows = conn.execute(
-        "SELECT job_id, marker, state FROM review_results ORDER BY job_id"
-    ).fetchall()
-    conn.close()
-    assert len(rows) == 2
-    assert len({r[1] for r in rows}) == 2, rows
-    assert any(r[2] == "blocked" for r in rows), rows
-    assert reopened2 is not None
+    with sqlite3.connect(path) as check:
+        cols = [r[1] for r in check.execute("PRAGMA table_info(review_jobs)")]
+        idx = [
+            r[1]
+            for r in check.execute("PRAGMA index_list(review_jobs)")
+            if r[1] == "idx_review_jobs_head" and r[4]
+        ]
+    assert "received_at" in cols
+    assert idx == ["idx_review_jobs_head"]
+    assert store is not None
 
 
 def test_huge_int_float_message_avoids_digit_limit_1489(tmp_path):
@@ -9408,3 +9572,48 @@ def test_release_attempt_caps_proof_and_preserves_fingerprint_265(tmp_path):
     )
     with pytest.raises(SpendSettlementConflict):
         store.release_attempt(job.job_id, "attempt-1", proof="different proof")
+
+
+def _block_with_result(store, job, reason):
+    claim = store.claim_next(worker_id="w")
+    store.save_review_result(
+        job.job_id,
+        f"<!-- pascal:{job.job_id} -->",
+        {"comments": [], "outcome": "blocked"},
+        state="blocked",
+        reason=reason,
+    )
+    assert store.finish(job.job_id, claim.lease_token, state="blocked")
+
+
+@pytest.mark.parametrize(
+    "reason, explicit, spawns",
+    [
+        ("unparseable model output", True, True),
+        ("unparseable model output", False, False),
+        ("GitHub rejected review POST", True, False),
+    ],
+)
+def test_explicit_retry_spawns_fresh_job_for_unparseable_blocked_head(
+    tmp_path, reason, explicit, spawns
+):
+    """The worker saves a blocked result for unparseable output, so the
+    result-less resurrection never applied and @pascal review was a no-op."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    first = _enqueue(store)
+    _block_with_result(store, first, reason)
+    again = store.enqueue_review(
+        delivery_id="command:c1",
+        payload_sha256="c" * 64,
+        repo="owner/repo",
+        number=17,
+        head_sha="a" * 40,
+        installation_id=3,
+        prompt_version="v5",
+        explicit_retry=explicit,
+    )
+    assert again.created is spawns
+    assert (again.job_id != first.job_id) is spawns
+    assert store.get_review_result(first.job_id)["state"] == "blocked"
+    claim = store.claim_next(worker_id="w")
+    assert (claim is not None and claim.job_id == again.job_id) is spawns
