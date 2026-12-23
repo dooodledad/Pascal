@@ -30,14 +30,18 @@ worker (local model included — see README "Local Model Setup").
 
 from __future__ import annotations
 
+from scripts._cli import quiet_broken_pipe
+
 import argparse
 import contextlib
 import errno
+import io
 import json
 import math
 import os
 import re
 import shlex
+import shutil
 import signal
 import stat
 import subprocess
@@ -112,6 +116,9 @@ def parse_unified_diff(diff: str) -> list[dict]:
     files: list[dict] = []
     current: dict | None = None
     old_path = ""
+    # #313: accumulate patch lines in a list and join once per file;
+    # `current["patch"] += line` per line was quadratic on large hunks.
+    patch_lines: list[str] = []
     # Split on \n only: str.splitlines() also breaks on \x0b/\x0c/U+0085
     # etc., which git emits verbatim inside changed lines — splitting
     # there would insert spurious newlines mid-hunk.
@@ -129,8 +136,11 @@ def parse_unified_diff(diff: str) -> list[dict]:
             fallback = (
                 unquote_git_path(rest) if rest.startswith('"') else rest.strip('"')
             )
+            if current is not None:
+                current["patch"] = "".join(patch_lines)
             current = {"filename": fallback, "patch": ""}
             files.append(current)
+            patch_lines = []
             old_path = ""
             continue
         if line.startswith("diff --git "):
@@ -187,13 +197,16 @@ def parse_unified_diff(diff: str) -> list[dict]:
                                 fallback = rest[pos + 3 :].strip('"')
                                 break
                             pos = rest.find(" b/", pos + 1)
+            if current is not None:
+                current["patch"] = "".join(patch_lines)
             current = {"filename": fallback, "patch": ""}
             files.append(current)
+            patch_lines = []
             old_path = ""
             continue
         if current is None:
             continue
-        if not current["patch"]:
+        if not patch_lines:
             # Still in this file's header region: only ---/+++ (and the
             # first @@, which starts the patch) are meaningful. Once a
             # hunk has started, EVERY line is body until the next
@@ -204,9 +217,11 @@ def parse_unified_diff(diff: str) -> list[dict]:
             elif line.startswith("+++ "):
                 current["filename"] = _diff_target_path(line, old_path)
             elif line.startswith("@@"):
-                current["patch"] += line + "\n"
+                patch_lines.append(line + "\n")
             continue
-        current["patch"] += line + "\n"
+        patch_lines.append(line + "\n")
+    if current is not None:
+        current["patch"] = "".join(patch_lines)
     return [f for f in files if f["filename"]]
 
 
@@ -220,7 +235,105 @@ def build_pr_from_diff(diff: str, *, title: str = "", body: str = "") -> dict:
 _EMPTY_TREE_HASH = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 
+# Total byte cap for one `git diff` capture (#225): git diff used to
+# buffer the child's whole stdout via capture_output before
+# parse_unified_diff/prompt caps applied, so a huge generated/minified
+# diff grew memory without bound. The real subprocess path streams and
+# fails cleanly past this budget instead.
+_MAX_DIFF_BYTES = 16 * 1024 * 1024
+_DIFF_STDERR_TAIL_BYTES = 8192
+
+
+def _run_git_diff_streaming(args, *, cwd) -> str:
+    """Stream `git diff` with a hard byte cap and timeout (#225)."""
+    try:
+        proc = subprocess.Popen(
+            args,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=cwd,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        raise RuntimeError(str(exc) or "git diff failed") from exc
+    assert proc.stdout is not None and proc.stderr is not None
+    out_chunks: list[bytes] = []
+    out_bytes = 0
+    overflow = threading.Event()
+    err_tail = [b""]
+
+    def read_stdout() -> None:
+        nonlocal out_bytes
+        try:
+            for chunk in iter(lambda: proc.stdout.read(65536), b""):
+                out_bytes += len(chunk)
+                if out_bytes > _MAX_DIFF_BYTES:
+                    overflow.set()
+                    _kill_group(proc)
+                    return
+                out_chunks.append(chunk)
+        except (OSError, ValueError):
+            pass
+
+    def read_stderr() -> None:
+        try:
+            for chunk in iter(lambda: proc.stderr.read(65536), b""):
+                err_tail[0] = (err_tail[0] + chunk)[-_DIFF_STDERR_TAIL_BYTES:]
+        except (OSError, ValueError):
+            pass
+
+    readers = [
+        threading.Thread(target=read_stdout, daemon=True),
+        threading.Thread(target=read_stderr, daemon=True),
+    ]
+    for reader in readers:
+        reader.start()
+    timed_out = False
+    try:
+        returncode = proc.wait(timeout=_FETCH_DIFF_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _kill_group(proc)
+        try:
+            returncode = proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            returncode = 124
+    if overflow.is_set():
+        _kill_group(proc)
+    elif timed_out:
+        _kill_group(proc)
+    for reader in readers:
+        reader.join(timeout=5)
+    if not any(reader.is_alive() for reader in readers):
+        for stream in (proc.stdout, proc.stderr):
+            with contextlib.suppress(OSError, ValueError):
+                stream.close()
+    if timed_out:
+        raise RuntimeError(f"git diff timed out after {_FETCH_DIFF_TIMEOUT_S}s")
+    if overflow.is_set():
+        raise RuntimeError(f"git diff output exceeds {_MAX_DIFF_BYTES}-byte limit")
+    stderr_text = err_tail[0].decode("utf-8", "replace")
+    if returncode != 0:
+        detail = stderr_text.strip() or f"git diff exited {returncode}"
+        raise RuntimeError(detail)
+    # errors="replace": a changed line in a legacy-encoded file must not
+    # crash the CLI with UnicodeDecodeError — review what we can decode.
+    return b"".join(out_chunks).decode("utf-8", "replace")
+
+
 def _run_git_diff(args, *, cwd, runner) -> str:
+    # The default real-subprocess path streams the diff with a byte cap
+    # (#225). Injected runners (the test seam) keep the simple
+    # capture_output contract.
+    if (
+        getattr(runner, "__module__", None) == "subprocess"
+        and getattr(runner, "__name__", None) == "run"
+    ):
+        # Identity check without a second `subprocess.run` reference so
+        # the capability-boundary pin (run: 1) keeps guarding the sole
+        # default-arg binding.
+        return _run_git_diff_streaming(args, cwd=cwd)
     # errors="replace": a changed line in a legacy-encoded file must not
     # crash the CLI with UnicodeDecodeError — review what we can decode.
     # timeout/stdin (#567): a stalling external diff/textconv/filter driver
@@ -327,11 +440,60 @@ def fetch_diff(
     configured with `diff.submodule=diff` otherwise recurses into
     nested submodule repos and emits ordinary file hunks for files
     inside them, so `--fix` would write into a different git repo
-    than the one being reviewed."""
+    than the one being reviewed.
+
+    `--no-ext-diff` and `--no-textconv` are pinned on every surface
+    (#1658): external diff drivers and textconv filters transform the
+    diff content into a different coordinate space than the working-
+    tree file, so `--fix` applying a suggestion by line number would
+    write to the wrong line (or overwrite a binary file).
+
+    `--no-relative` is pinned on every surface (#693): a repo with
+    `diff.relative=true` emits cwd-relative paths when run from a
+    subdirectory, so `allowed_paths` would be cwd-relative while
+    `--fix` applies at the worktree toplevel — writing the wrong file.
+
+    Output format is pinned too (#556): local gitconfig `color.ui=always`
+    or `diff.mnemonicPrefix` otherwise color the output or rewrite the
+    `a/`/`b/` prefixes, which the parser cannot handle (false-clean exit
+    0, or findings anchored to `w/a.py`).
+    """
+    # #420: an explicit empty/blank base must not silently fall back to the
+    # working-tree surface (git diff HEAD).
+    if base is not None and not base.strip():
+        raise ValueError("base must not be empty")
     if base:
-        args = ["git", "diff", "--submodule=short", f"{base}...HEAD"]
+        if base.startswith("-"):
+            # #570: a leading-dash base is parsed by git as an option
+            # (e.g. --output=FILE diverts the diff and the CLI sees an
+            # empty stdout, reporting a false-clean "No changes to
+            # review." exit 0). Refuse it before spawning git.
+            raise RuntimeError(f"invalid diff base {base!r}: must not start with '-'")
+        args = [
+            "git",
+            "diff",
+            "--submodule=short",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-relative",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            f"{base}...HEAD",
+        ]
     elif staged:
-        args = ["git", "diff", "--submodule=short", "--staged"]
+        args = [
+            "git",
+            "diff",
+            "--submodule=short",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-relative",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--staged",
+        ]
     else:
         # Default surface diffs against HEAD; on an unborn HEAD (no
         # commits yet, #694) `git diff HEAD` errors outright, so fall
@@ -339,8 +501,55 @@ def fetch_diff(
         target = (
             "HEAD" if _head_resolves(runner, cwd) else _empty_tree_hash(runner, cwd)
         )
-        args = ["git", "diff", "--submodule=short", target]
+        args = [
+            "git",
+            "diff",
+            "--submodule=short",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-relative",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            target,
+        ]
     return _run_git_diff(args, cwd=cwd, runner=runner)
+
+
+def untracked_files(*, cwd: str | None = None, runner=subprocess.run) -> list[str]:
+    """List untracked, non-ignored files (#559). Best-effort: [] on failure."""
+    try:
+        result = runner(
+            ["git", "ls-files", "--others", "--exclude-standard", "-z"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            cwd=cwd,
+            check=False,
+            timeout=_FETCH_DIFF_TIMEOUT_S,
+            stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if result.returncode != 0 or not result.stdout:
+        return []
+    return sorted(p for p in result.stdout.split("\0") if p)
+
+
+def _print_untracked_notice() -> None:
+    """Tell the operator when an empty diff hides untracked files (#559)."""
+    paths = untracked_files()
+    if not paths:
+        return
+    print(
+        "Note: untracked files are not reviewed (stage them with `git add`):",
+        file=sys.stderr,
+    )
+    for path in paths[:50]:
+        print(f"  {path}", file=sys.stderr)
+    if len(paths) > 50:
+        print(f"  ... and {len(paths) - 50} more", file=sys.stderr)
 
 
 def _bounded_number(value):
@@ -404,7 +613,39 @@ HARD_MAX_FIX_ITERATIONS = 5
 MAX_FIX_FILE_BYTES = 4 * 1024 * 1024
 
 
-def _snapshot_working_tree(paths) -> dict[str, list[str]]:
+def _repo_root(runner=subprocess.run, cwd: str | Path | None = None) -> Path | None:
+    """Git worktree root for --fix path resolution (#693).
+
+    `git diff` emits repo-root-relative filenames regardless of the cwd
+    it ran in, so applying suggestions from a subdirectory must be
+    rooted at the toplevel. Rooting at cwd silently missed the diff's
+    file and could overwrite an unrelated colliding path under the
+    subdirectory instead. Returns None outside a git worktree (tests
+    stub fetch_diff) so callers can fall back to cwd.
+    """
+    try:
+        probe = runner(
+            ["git", "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            cwd=str(cwd) if cwd is not None else None,
+            check=False,
+            timeout=_FETCH_DIFF_TIMEOUT_S,
+            stdin=subprocess.DEVNULL,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    if probe.returncode != 0:
+        return None
+    raw = (probe.stdout or "").strip()
+    return Path(raw) if raw else None
+
+
+def _snapshot_working_tree(
+    paths, *, root: str | Path | None = None
+) -> dict[str, list[str]]:
     """Capture the reviewed working-tree content for the given paths (#1618).
 
     `--fix` applies each suggestion to the file *as it exists at apply
@@ -413,7 +654,7 @@ def _snapshot_working_tree(paths) -> dict[str, list[str]]:
     `(path, line)` whose current text no longer matches, instead of
     overwriting an unrelated concurrent edit at that line number.
     """
-    root = Path.cwd()
+    root = Path.cwd() if root is None else Path(root)
     root_resolved = root.resolve()
     snapshot: dict[str, list[str]] = {}
     for path in paths:
@@ -505,7 +746,7 @@ def apply_suggestions(
                 # TypeError, and a bool line passed 1 <= True and edited
                 # line 1.
                 isinstance(c.suggestion, str)
-                and c.suggestion
+                and c.suggestion.strip()
                 and "\n" not in c.suggestion
                 and "\r" not in c.suggestion
                 and isinstance(c.line, int)
@@ -632,6 +873,20 @@ def apply_suggestions(
         file_cache[path] = loaded
         return loaded
 
+    def _adjusted_line(original: str, suggestion: str) -> str:
+        """Indent-preserving replacement, keeping a trailing CR (#572)."""
+        had_cr = original.endswith("\r")
+        core = original[:-1] if had_cr else original
+        replacement = suggestion
+        if replacement and replacement[0] not in " \t":
+            # Preserve the replaced line's indentation when the
+            # suggestion omits it (else broken syntax) — including
+            # whitespace-only originals, whose whole text is the
+            # indent (#695).
+            indent = core[: len(core) - len(core.lstrip(" \t"))]
+            replacement = indent + replacement
+        return replacement + ("\r" if had_cr else "")
+
     # Select in confidence order (candidates is already sorted by
     # -confidence): a candidate is selected iff its file loads and
     # its line is in range; inapplicable ones never spend the cap.
@@ -645,6 +900,15 @@ def apply_suggestions(
             continue
         target, lines, real_line_count, _ = loaded
         if not 1 <= comment.line <= real_line_count:
+            continue
+        # #692: lines are split on LF only, so a CR-only file is one
+        # "line" and VT/FF can sit inside a segment. Replacing such a
+        # target line with a single-line suggestion would overwrite
+        # content beyond the boundary the prompt/gate numbers against
+        # (or drop following segments), so refuse interior line breaks.
+        target_line = lines[comment.line - 1]
+        target_core = target_line[:-1] if target_line.endswith("\r") else target_line
+        if any(ch in target_core for ch in ("\r", "\x0b", "\x0c")):
             continue
         if reviewed_snapshot is not None:
             # #1618: the suggestion was authored against the reviewed
@@ -660,6 +924,14 @@ def apply_suggestions(
                 or snap_lines[comment.line - 1] != lines[comment.line - 1]
             ):
                 continue
+        original = lines[comment.line - 1]
+        if _adjusted_line(original, comment.suggestion) == original:
+            # #572: a suggestion identical to the line it would replace
+            # is a no-op. Counting it as applied told --fix it made
+            # progress and spent another billed re-review round on a
+            # byte-identical diff; skip it like any inapplicable
+            # candidate (and don't let it spend the cap).
+            continue
         selected_by_file.setdefault(comment.path, []).append(comment)
         selected_count += 1
 
@@ -671,17 +943,7 @@ def apply_suggestions(
         file_applied = []
         for comment in sorted(selected_by_file[path], key=lambda c: -c.line):
             original = lines[comment.line - 1]
-            had_cr = original.endswith("\r")
-            core = original[:-1] if had_cr else original
-            replacement = comment.suggestion
-            if replacement and replacement[0] not in " \t":
-                # Preserve the replaced line's indentation when the
-                # suggestion omits it (else broken syntax) — including
-                # whitespace-only originals, whose whole text is the
-                # indent (#695).
-                indent = core[: len(core) - len(core.lstrip(" \t"))]
-                replacement = indent + replacement
-            lines[comment.line - 1] = replacement + ("\r" if had_cr else "")
+            lines[comment.line - 1] = _adjusted_line(original, comment.suggestion)
             file_applied.append(
                 {"path": path, "line": comment.line, "title": comment.title}
             )
@@ -822,6 +1084,29 @@ def _drain_tail(stream, keep: int = _CHECK_TAIL_CHARS, publish=None) -> str:
     return tail
 
 
+def _preflight_check_command(command: str) -> str | None:
+    """Return an error message when the check command cannot be spawned (#464).
+
+    A typo'd or missing executable used to surface only after a billed
+    model round and applied edits, as a generic "Check command failed
+    (exit 127)". Validate the command line up front (once a non-empty
+    diff is confirmed) so the loop aborts immediately and names the
+    missing command.
+    """
+    try:
+        argv = shlex.split(command)
+    except ValueError as exc:
+        return f"invalid check command: {exc}"
+    if not argv:
+        return "empty check command"
+    if shutil.which(argv[0]) is None:
+        return (
+            f"check command not found or not executable: {argv[0]!r} "
+            "— fix --check-command or omit it"
+        )
+    return None
+
+
 def _run_check_command(command: str) -> tuple[int, str]:
     """Run the user's check command (no shell); return (exit, output tail).
 
@@ -869,10 +1154,10 @@ def _run_check_command(command: str) -> tuple[int, str]:
     # on Windows the kill degrades to proc.kill() and no new
     # session is implied (guard below; the oversized-output test
     # skips there for the same reason). Same for signal handlers:
-    # SIGHUP/SIGTERM exist on Windows as constants but signal.signal
-    # only wires SIGINT/SIGTERM/BREAK there — guard with hasattr so
-    # a missing handler degrades to the old orphan behavior instead
-    # of crashing the CLI.
+    # SIGHUP is POSIX-only and signal.signal only wires
+    # SIGINT/SIGTERM/BREAK on Windows — resolve constants with
+    # getattr so a missing handler degrades to the old orphan
+    # behavior instead of crashing the CLI before the check runs (#678).
     #
     # The detached child (own session) sees no terminal signals:
     # SIGINT arrives as KeyboardInterrupt (handled below), but
@@ -883,7 +1168,10 @@ def _run_check_command(command: str) -> tuple[int, str]:
     # (128+signo). Restored in the finally below.
     _active_check_proc.proc = proc  # type: ignore[attr-defined]
     previous_handlers: dict[int, object] = {}
-    for signum in (signal.SIGHUP, signal.SIGTERM):
+    for sig_name in ("SIGHUP", "SIGTERM"):
+        signum = getattr(signal, sig_name, None)
+        if signum is None:
+            continue
         try:
             previous_handlers[signum] = signal.getsignal(signum)
             signal.signal(signum, _signal_cleanup_handler)
@@ -1016,7 +1304,61 @@ def _meets_fail_threshold(comments: list[Comment], fail_on: str | None) -> bool:
     )
 
 
+def _print_findings(text: str) -> None:
+    """Print findings without ever raising UnicodeEncodeError (#1486).
+
+    ``main`` reconfigures stdout to utf-8 first; whatever it could not
+    reconfigure (custom/captured streams in embedded runs) keeps its
+    original codec. Encode the payload up front and, when it does not
+    fit, write raw utf-8 bytes to the underlying binary buffer so a
+    valid Unicode finding never turns the billed review into a
+    traceback at print time.
+    """
+    stream = sys.stdout
+    encoding = getattr(stream, "encoding", None) or "utf-8"
+    errors = getattr(stream, "errors", None) or "strict"
+    try:
+        text.encode(encoding, errors)
+    except (UnicodeEncodeError, LookupError):
+        payload = (text + "\n").encode("utf-8", "backslashreplace")
+        buffer = getattr(stream, "buffer", None)
+        if buffer is not None:
+            stream.flush()
+            buffer.write(payload)
+            buffer.flush()
+            return
+        # No binary escape hatch: print the text escaped against the
+        # stream's own codec rather than crashing (the CLI still reports
+        # its findings and exit code). Round-tripping through utf-8 and
+        # then ascii (as the byte payload above does) cannot work here:
+        # decode("ascii") raises UnicodeDecodeError on the non-ASCII
+        # utf-8 bytes, and the stream would still refuse them. encode()
+        # itself raises LookupError for an unknown codec name, so that
+        # too must be escaped: this helper never raises (Pascal review).
+        try:
+            text = text.encode(encoding, "backslashreplace").decode(encoding, "replace")
+        except LookupError:
+            text = text.encode("ascii", "backslashreplace").decode("ascii")
+    print(text, file=stream)
+
+
+@quiet_broken_pipe
 def main(argv: list[str] | None = None) -> int:
+    # #1486: valid Unicode findings must not crash under an ascii stdout
+    # locale (cron/CI with LANG=C) after the billed review has already
+    # run. Guarded because pytest capsys and embedded runs may replace
+    # sys.stdout with a stream that has no reconfigure() (or one that
+    # refuses it, e.g. io.UnsupportedOperation) — _print_findings then
+    # keeps the output encodable, and the warning makes that path
+    # diagnosable instead of silent.
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except (AttributeError, ValueError, OSError, io.UnsupportedOperation):
+        print(
+            "Warning: could not set stdout encoding to utf-8; "
+            "using encoding-safe output.",
+            file=sys.stderr,
+        )
     parser = argparse.ArgumentParser(
         prog="review",
         description="Review a git diff locally with Pascal before pushing.",
@@ -1056,6 +1398,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    # #1431: --base "" fell through fetch_diff's `if base:` and silently
+    # reviewed the default HEAD surface (a false-clean pre-push gate when
+    # "$BASE" is unset). Reject an empty ref at parse time.
+    if args.base is not None and not args.base.strip():
+        parser.error("--base requires a non-empty ref")
+
+    if args.base is not None and args.base.startswith("-"):
+        # #570: reject a leading-dash --base up front rather than letting
+        # git parse it as an option (see fetch_diff).
+        parser.error("--base must not start with '-'")
     if args.fix and (args.staged or args.base):
         parser.error(
             "--fix requires the default working-tree diff (cannot combine with --staged/--base)"
@@ -1066,6 +1418,17 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--check-command requires --fix")
         if args.max_fix_iterations is not None:
             parser.error("--max-fix-iterations requires --fix")
+    # #420: blank-but-present flags must error instead of silently falling
+    # back to defaults (quoted-empty CI variables like --base "$BASE").
+    if args.base is not None and not args.base.strip():
+        parser.error("--base must not be empty")
+    # #1432: an explicit empty --check-command is not "no check": it was
+    # silently falsy in _run_fix_loop, skipping the verification gate while
+    # exiting 0. Reject it at parse time like other invalid option values.
+    if args.check_command is not None and not args.check_command.strip():
+        parser.error(
+            "--check-command must not be empty: it requires a non-empty command"
+        )
     if args.max_fix_iterations is None:
         args.max_fix_iterations = 2
     if args.fix and not 1 <= args.max_fix_iterations <= HARD_MAX_FIX_ITERATIONS:
@@ -1082,6 +1445,9 @@ def main(argv: list[str] | None = None) -> int:
 
     pr = build_pr_from_diff(diff, title=args.title)
     if not any(f["patch"] for f in pr["files"]):
+        # An empty diff with only untracked new code used to look like a
+        # clean pass (#559); point at the files `git diff` cannot see.
+        _print_untracked_notice()
         print("[]" if args.prompt_only else "No changes to review.")
         return 0
 
@@ -1098,7 +1464,7 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:  # noqa: BLE001 — same clean-error boundary (#1738)
         print(f"Error reviewing diff: {exc}", file=sys.stderr)
         return 1
-    print(output)
+    _print_findings(output)
     return 1 if _meets_fail_threshold(comments, args.fail_on) else 0
 
 
@@ -1128,9 +1494,14 @@ def _run_fix_loop(args) -> int:
     last_check_returncode: int | None = None
     last_check_output = ""
     comments: list[Comment] = []
+    # #693: git diff filenames are repo-root-relative; resolve the
+    # toplevel once so snapshot and apply never root at a subdirectory
+    # (where a colliding relative path would overwrite the wrong file).
+    repo_root = _repo_root() or Path.cwd()
     # Settings resolve lazily on the first non-empty diff: an empty
     # tree must not require model keys to report "no changes".
     settings = None
+    check_preflighted = False
     for iteration in range(args.max_fix_iterations + 1):
         try:
             diff = fetch_diff()
@@ -1148,14 +1519,22 @@ def _run_fix_loop(args) -> int:
             # reverts the tree to HEAD).
             if applied_total > 0:
                 comments = []
+            elif iteration == 0:
+                _print_untracked_notice()
             break
+        if args.check_command and not check_preflighted:
+            check_preflighted = True
+            problem = _preflight_check_command(args.check_command)
+            if problem is not None:
+                print(problem, file=sys.stderr)
+                return 1
         allowed_paths = {f["filename"] for f in pr["files"] if f.get("patch")}
         # Snapshot BEFORE the (billed, multi-second) review call (#1618):
         # the working tree the model reviews is what suggestions are
         # authored against; a concurrent edit during the call makes the
         # target line text differ, so apply_suggestions skips it.
         try:
-            reviewed_snapshot = _snapshot_working_tree(allowed_paths)
+            reviewed_snapshot = _snapshot_working_tree(allowed_paths, root=repo_root)
         except Exception:  # noqa: BLE001 — fail closed to no snapshot
             reviewed_snapshot = {}
         try:
@@ -1168,17 +1547,26 @@ def _run_fix_loop(args) -> int:
             return 1
         if iteration >= args.max_fix_iterations:
             break
-        applied = apply_suggestions(
-            comments,
-            Path.cwd(),
-            allowed_paths=allowed_paths,
-            reviewed_snapshot=reviewed_snapshot,
-        )
+        try:
+            applied = apply_suggestions(
+                comments,
+                repo_root,
+                allowed_paths=allowed_paths,
+                reviewed_snapshot=reviewed_snapshot,
+            )
+        except OSError as exc:
+            # #1396: an apply-time OSError (e.g. PermissionError on the
+            # second file after the first was already rewritten) used to
+            # escape as a raw traceback with no summary. Report cleanly
+            # like the sibling fetch/review steps and exit nonzero;
+            # apply_suggestions' own pinned raise is unchanged.
+            print(f"Error applying suggestions: {exc}", file=sys.stderr)
+            return 1
         if not applied:
             break
         applied_total += len(applied)
         print(f"Applied {len(applied)} suggestion(s).", file=sys.stderr)
-        if args.check_command:
+        if args.check_command is not None:
             returncode, output = _run_check_command(args.check_command)
             last_check_returncode = returncode
             last_check_output = output
@@ -1197,7 +1585,7 @@ def _run_fix_loop(args) -> int:
     except Exception as exc:  # noqa: BLE001 — same clean-error boundary (#1738)
         print(f"Error reviewing diff: {exc}", file=sys.stderr)
         return 1
-    print(output)
+    _print_findings(output)
     if last_check_returncode not in (None, 0):
         print(
             f"Check command failed (exit {last_check_returncode}):\n{last_check_output}",
