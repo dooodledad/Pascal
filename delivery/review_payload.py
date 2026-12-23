@@ -32,7 +32,11 @@ def build_inline_comments(
         # a non-string category degrades to the same fallback the
         # producer uses rather than stringifying junk into the header.
         category = comment.category
-        if not isinstance(category, str):
+        # #1358: any whitespace character — including every Python
+        # splitlines separator (\r, \x0b, \x85, U+2028/U+2029) — would
+        # split the header line and break _parsed_title finding
+        # identity; degrade to the default like a non-string instead.
+        if not isinstance(category, str) or any(ch.isspace() for ch in category):
             category = "correctness"
         # Sanitise markdown-active characters at the emitter (#2053,
         # #991): a `]` terminates the header early, and `*`, `_`,
@@ -61,6 +65,11 @@ def build_inline_comments(
         if not isinstance(suggestion, str):
             suggestion = ""
         elif suggestion and "```" in suggestion:
+            suggestion = ""
+        # A whitespace-only suggestion is not a fix: emitting it as an
+        # applyable block would blank/space the line on apply (#1522).
+        # Do not strip non-blank suggestions — indentation is meaningful.
+        if suggestion and not suggestion.strip():
             suggestion = ""
         if suggestion:
             body += f"\n\n```suggestion\n{suggestion}\n```"

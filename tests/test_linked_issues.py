@@ -3,6 +3,8 @@
 import json
 import time
 
+import pytest
+
 from engine.linked_issues import (
     MAX_ISSUE_BODY_CHARS,
     MAX_LINKED_TOTAL_CHARS,
@@ -23,12 +25,41 @@ def test_parse_linked_issue_numbers_keywords_and_lists():
     assert parse_linked_issue_numbers("Closes #1 and fixes #1 again") == [1]
 
 
+def test_parse_linked_issue_numbers_colon_and_amp_semicolon_separators_297():
+    """Regression #297: the tail regex allowed only [ \t], #N, ',' and
+    'and', so 'Closes: #12', 'Closes #12 & #13', 'Closes #12; #13' and
+    singular 'Reference #12' silently dropped linked issues."""
+    assert parse_linked_issue_numbers("Closes: #12") == [12]
+    assert parse_linked_issue_numbers("Closes: #12, #13") == [12, 13]
+    assert parse_linked_issue_numbers("Closes:#12") == [12]
+    assert parse_linked_issue_numbers("Closes #12 & #13") == [12, 13]
+    assert parse_linked_issue_numbers("Closes #12; #13") == [12, 13]
+    assert parse_linked_issue_numbers("Fixes #1, #2, and #3") == [1, 2, 3]
+    assert parse_linked_issue_numbers("Reference #12") == [12]
+    assert parse_linked_issue_numbers("Referenced #14, referenced #15") == [14, 15]
+    assert parse_linked_issue_numbers("Ref #16") == [16]
+    # Control: separators still stay on the keyword's line.
+    assert parse_linked_issue_numbers("Closes #12 &\n#13") == [12]
+    assert parse_linked_issue_numbers("Closes #12 android #13") == [12]
+
+
 def test_linked_issues_require_ascii_digits():
     assert parse_linked_issue_numbers("Closes #١٢٣") == []
     assert parse_linked_issue_numbers("Fixes #१२३") == []
     assert parse_linked_issue_numbers("Refs #１２３") == []
     # Discard the whole mixed token, not just its non-ASCII suffix.
     assert parse_linked_issue_numbers("Fixes #1, #12٣ and #4") == [1, 4]
+
+
+def test_parse_linked_issue_numbers_oxford_comma_231():
+    """Regression #231: the list separator accepted `,` or `and` but not
+    `, and`, so references after an Oxford-comma conjunction were
+    silently dropped."""
+    assert parse_linked_issue_numbers("Closes #1, and #2") == [1, 2]
+    assert parse_linked_issue_numbers("Fixes #1, #2, and #3") == [1, 2, 3]
+    assert parse_linked_issue_numbers("Closes #1, #2 and #3") == [1, 2, 3]
+    assert parse_linked_issue_numbers("Closes #1 and #2") == [1, 2]
+    assert parse_linked_issue_numbers("Closes #1, and #2, and #3") == [1, 2, 3]
 
 
 def test_parse_linked_issue_numbers_ignores_bare_mentions():
@@ -404,6 +435,60 @@ def test_parse_linked_issue_numbers_container_prefixed_fences_2321():
         assert parse_linked_issue_numbers(f"{indent}```\nCloses #42") == []
 
 
+def test_parse_linked_issue_numbers_accepts_unicode_horizontal_whitespace_1417():
+    """Regression #1417: keyword references separated by Unicode
+    horizontal whitespace (NBSP/em-space from web/Word paste) were
+    missed and list items lost; newlines still must not continue a list."""
+    assert parse_linked_issue_numbers("Closes\u00a0#5") == [5]
+    assert parse_linked_issue_numbers("Closes\u2003#5") == [5]
+    assert parse_linked_issue_numbers("Closes #1,\u00a0#2") == [1, 2]
+    assert parse_linked_issue_numbers("Fixes #1\u00a0and\u00a0#2") == [1, 2]
+    # Same-line only: a next-line reference is not swept in.
+    assert parse_linked_issue_numbers("Closes #1\n#2") == [1]
+    # Every Unicode line boundary splitlines() recognizes is excluded
+    # from the horizontal class, not just \r/\n (#1417 Pascal review).
+    for sep in ("\u2028", "\u2029", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85"):
+        assert parse_linked_issue_numbers(f"Closes #1{sep}#2") == [1], repr(sep)
+        assert parse_linked_issue_numbers(f"Closes{sep}#7") == [], repr(sep)
+
+
+def test_parse_linked_issue_numbers_singular_ref_reference_446():
+    """Regression #446: singular ref/reference keywords link like plurals."""
+    from engine.linked_issues import parse_linked_issue_numbers
+
+    assert parse_linked_issue_numbers("ref #7") == [7]
+    assert parse_linked_issue_numbers("reference #8") == [8]
+    assert parse_linked_issue_numbers("refs #9") == [9]
+    assert parse_linked_issue_numbers("references #10") == [10]
+    assert parse_linked_issue_numbers("Ref #11 and References #12") == [11, 12]
+
+
+def test_fetch_linked_issues_whole_list_serialization_fits_budget_641():
+    """Regression #641: the fetcher charged each entry's serialized size
+    but not the JSON list envelope ("[]" plus one "," per separator), so
+    the serialized payload returned to the prompt could exceed the
+    documented total by a few bytes. The whole json.dumps(list) must fit."""
+    import json
+
+    from engine.linked_issues import _utf8_len
+
+    class GitHub:
+        def get_issue(self, repo, number, installation_id):
+            return {
+                "number": number,
+                "title": "T" * 100,
+                "body": "B" * 4000,
+                "state": "open",
+            }
+
+    fetched = fetch_linked_issues(GitHub(), "owner/repo", [1, 2, 3, 4, 5], 3)
+    assert len(fetched) >= 1
+    assert _utf8_len(json.dumps(fetched, ensure_ascii=False)) <= MAX_LINKED_TOTAL_CHARS
+    # A budget too small for the brackets yields nothing, never a 2-byte
+    # overrun.
+    assert fetch_linked_issues(GitHub(), "owner/repo", [1], 3, total_chars=2) == []
+
+
 def test_parse_linked_issue_numbers_tilde_fence_needs_at_least_opener_run_2290():
     """Regression #2290: a closing fence is at least as long as its
     opener for tildes too (CommonMark §4.5), so a 4-tilde line inside a
@@ -580,3 +665,156 @@ def test_fetch_linked_issues_multibyte_shrink_terminates_2094():
             assert fetched and fetched[0]["title"]
         for entry in fetched:
             assert _utf8_len(json.dumps(entry, ensure_ascii=False)) <= total_chars
+
+
+def test_fetch_linked_issues_deadline_threads_are_daemon(monkeypatch):
+    """Regression #1436: deadline-expired fetches stranded non-daemon
+    ThreadPoolExecutor workers that accumulated per call and blocked
+    interpreter exit. Workers must be daemon threads."""
+    import threading
+    import time
+
+    import engine.linked_issues as linked_mod
+
+    monkeypatch.setattr(linked_mod, "_FETCH_DEADLINE_S", 0.2)
+    release = threading.Event()
+    entered = threading.Event()
+
+    class HungGitHub:
+        def get_issue(self, repo, number, installation_id):
+            entered.set()
+            release.wait(2.0)
+            return {"number": number, "title": "t", "body": "b"}
+
+    started = time.time()
+    try:
+        fetched = fetch_linked_issues(HungGitHub(), "o/r", [1, 2, 3], 3)
+        elapsed = time.time() - started
+        assert fetched == []
+        assert elapsed < 1.0
+        workers = [
+            t for t in threading.enumerate() if t.name.startswith("linked-issue-")
+        ]
+        assert workers, "expected an in-flight fetch after the deadline"
+        assert all(t.daemon for t in workers), "fetch workers must be daemon"
+    finally:
+        release.set()
+
+
+def test_fetch_linked_issues_caps_concurrent_workers_and_late_results(monkeypatch):
+    """Regression #2683: raising max_issues must not spawn one thread per
+    number — at most MAX_LINKED_ISSUES fetches run concurrently — and a
+    worker that finishes after the caller returned must not mutate the
+    returned snapshot."""
+    import threading
+
+    import engine.linked_issues as linked_mod
+
+    class SlowGitHub:
+        def __init__(self):
+            self.active = 0
+            self.peak = 0
+            self.guard = threading.Lock()
+
+        def get_issue(self, repo, number, installation_id):
+            with self.guard:
+                self.active += 1
+                self.peak = max(self.peak, self.active)
+            threading.Event().wait(0.05)
+            with self.guard:
+                self.active -= 1
+            return {"number": number, "title": "t", "body": "b"}
+
+    gh = SlowGitHub()
+    fetched = fetch_linked_issues(gh, "o/r", list(range(1, 13)), 3, max_issues=12)
+    assert [i["number"] for i in fetched] == list(range(1, 13))
+    assert gh.peak <= linked_mod.MAX_LINKED_ISSUES
+
+
+def test_parse_linked_issue_numbers_ignores_html_comments_1418():
+    """Regression #1418: Closes #N inside an HTML comment (PR-template
+    boilerplate, non-rendered) was parsed, fetched, and injected into
+    the prompt ahead of real references."""
+    assert parse_linked_issue_numbers("<!-- Closes #5 -->") == []
+    assert parse_linked_issue_numbers(
+        "<!-- template: Closes #123 -->\nReal fix. Closes #9"
+    ) == [9]
+    assert parse_linked_issue_numbers("<!--\nFixes #44\n-->Closes #3") == [3]
+
+
+def test_fetch_linked_issues_rejects_bad_budget_params_1370():
+    """Regression #1370: budget params were unvalidated — floats/strings
+    raised TypeError and negative max_issues silently mis-sliced."""
+    calls = []
+
+    class Gh:
+        def get_issue(self, repo, number, installation_id):
+            calls.append(number)
+            return {"number": number, "title": "t", "body": "b"}
+
+    for name in ("max_issues", "per_issue_chars", "total_chars"):
+        for bad in (-1, 2.5, "2", True, None):
+            with pytest.raises(ValueError, match=name):
+                fetch_linked_issues(Gh(), "o/r", [1, 2], 3, **{name: bad})
+    assert calls == []
+    # Zero is valid and degrades to no results.
+    assert fetch_linked_issues(Gh(), "o/r", [1, 2], 3, max_issues=0) == []
+    assert fetch_linked_issues(Gh(), "o/r", [1, 2], 3, total_chars=0) == []
+
+
+def test_fetch_linked_issues_non_iterable_numbers_container_1439():
+    """Regression #1439: a non-iterable numbers container (int/None/
+    object/str/bytes) degrades to [] instead of raising raw TypeError."""
+
+    class FakeGitHub:
+        def get_issue(self, repo, number, installation_id):
+            raise AssertionError("must not fetch for a non-container")
+
+    github = FakeGitHub()
+    for bad in (123, None, object(), "12", b"12"):
+        assert fetch_linked_issues(github, "o/r", bad, 1) == []
+
+
+def test_fetch_linked_issues_accepts_general_iterables_1439():
+    """Regression #1439 (Pascal review): the guard must not narrow the
+    accepted container set to four concrete types; generators, ranges,
+    dict_keys and custom sequences still fetch."""
+
+    class GitHub:
+        def get_issue(self, repo, number, installation_id):
+            return {"number": number, "title": "t", "body": "b", "state": "open"}
+
+    github = GitHub()
+    for container in (range(1, 3), {1: "a", 2: "b"}.keys(), iter([1, 2])):
+        fetched = fetch_linked_issues(github, "o/r", container, 1)
+        assert [entry["number"] for entry in fetched] == [1, 2]
+
+    class Seq:
+        def __iter__(self):
+            return iter([1, 2])
+
+    fetched = fetch_linked_issues(github, "o/r", Seq(), 1)
+    assert [entry["number"] for entry in fetched] == [1, 2]
+
+
+def test_parse_linked_issue_numbers_ignores_comment_openers_inside_code_3059():
+    """Regression #3059: an unmatched `<!--` inside a fenced/indented code
+    block or inline code span must not pair with a later `-->` and swallow
+    real closing keywords in prose between them."""
+    fenced = (
+        "How we write docs:\n\n"
+        "```\n<!--\n```\n\n"
+        "Closes #42\n\n"
+        "Some note: use --> to close a comment.\n"
+    )
+    assert parse_linked_issue_numbers(fenced) == [42]
+
+    indented = (
+        "Example of a comment start:\n\n"
+        "    <!--\n\n"
+        "Closes #42 and later a close marker --> appears in the doc."
+    )
+    assert parse_linked_issue_numbers(indented) == [42]
+
+    inline = "Start with `<!--`, then Closes #42, end with `-->`."
+    assert parse_linked_issue_numbers(inline) == [42]

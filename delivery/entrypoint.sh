@@ -10,12 +10,33 @@
 # with -15 and orphans the server child.
 set -e
 
+# Run from the repository root derived from this script's own location
+# (#319): `python -m delivery.*` and the default relative ledger path
+# require the repo root, whatever cwd the caller/container `-w` chose.
+_SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+cd "$_SCRIPT_DIR/.." || exit 1
+
 # In the container the published port must reach the listener, so bind all
 # interfaces by default; local direct runs keep the code's loopback default.
 export GITHUB_WEBHOOK_HOST="${GITHUB_WEBHOOK_HOST:-0.0.0.0}"
 # Use the interpreter the image installs into (python on PATH), not a local
 # .venv that is gitignored and absent from the image.
 PYTHON="${PYTHON:-python}"
+
+# Resolve the effective port through the same .env loader as the server
+# (#415): a port set only in .env must be exported to the server child and
+# used by the readiness probe. A helper failure leaves the environment
+# untouched so the server itself reports the bad configuration.
+# python3 (the image's python has the python3 alias) is used for this tiny
+# stdlib query so a test/custom PYTHON shim is never invoked for it.
+_EFFECTIVE_PORT="$(python3 -c 'from delivery.server import effective_webhook_port; print(effective_webhook_port())' 2>/dev/null || true)"
+case "$_EFFECTIVE_PORT" in
+    ''|*[!0-9]*) ;;
+    *)
+        GITHUB_WEBHOOK_PORT="$_EFFECTIVE_PORT"
+        export GITHUB_WEBHOOK_PORT
+        ;;
+esac
 
 SERVER_PID=""
 WORKER_PID=""
@@ -26,17 +47,93 @@ WORKER_PID=""
 # the request instead; the script honors it right after capturing the PID.
 _SPAWNING=""
 _SHUTDOWN_PENDING=""
+# Set once a child death has committed the supervision branch to exiting
+# with that child's code (#1505). A TERM/INT landing while _reap drains
+# the sibling must defer to the in-progress teardown, not preempt it with
+# a clean exit 0 that hides the failure and abandons KILL escalation.
+_TEARING_DOWN=""
+
+# True if PID $1 is gone or a zombie. A zombie still answers kill -0,
+# and shells differ in how promptly they reap background children
+# (dash reaps opportunistically; bash waits for `wait`), so check the
+# process state too: procfs on Linux, ps elsewhere.
+_pid_exited() {
+    kill -0 "$1" 2>/dev/null || return 0
+    if [ -r "/proc/$1/stat" ]; then
+        read -r _stat_line < "/proc/$1/stat" || return 1
+        _after_comm=${_stat_line##*) }
+        [ "${_after_comm%% *}" = "Z" ] && return 0
+    else
+        _state=$(ps -o state= -p "$1" 2>/dev/null | tr -d '[:space:]')
+        [ "$_state" = "Z" ] && return 0
+    fi
+    return 1
+}
+
+# TERM_GRACE_S (seconds) bounds the TERM->KILL escalation per child.
+# Production default 10; env-overridable so the entrypoint test can
+# shrink it instead of burning the real 10s in every CI run (#838).
+# Anything that is not a non-negative integer falls back to 10 —
+# an operator typo must never silently zero the grace (immediate
+# SIGKILL of a mid-review worker) or hang teardown unboundedly.
+# Parsed BEFORE any child spawns/the health loop so _shutdown and the
+# health-timeout path get the same bounded grace+KILL escalation
+# (#1000, #318).
+case "${TERM_GRACE_S:-10}" in
+    ''|*[!0-9]*) TERM_GRACE_S=10 ;;
+    ?????*) TERM_GRACE_S=10 ;;
+    *) TERM_GRACE_S="${TERM_GRACE_S:-10}" ;;
+esac
+# Magnitude bound (#851): all-digit values passed the case above at any
+# size — moderate-huge made the grace loop effectively unbounded
+# (teardown hang: the exact #588 harm); overflow-huge made test error
+# rc=2, exiting the loop immediately and zeroing the grace. A grace
+# over 3600s is never legitimate here, so clamp anything above it to
+# the default rather than trusting the typo.
+if [ "$TERM_GRACE_S" -gt 3600 ]; then
+    TERM_GRACE_S=10
+fi
 
 # Reap any spawned children and exit 0 on a shutdown signal. Guard every kill
-# so an empty (not-yet-spawned) PID is harmless; `exit 0` after the kill gives
-# orchestrators a clean stop even if the signal lands mid-startup.
+# so an empty (not-yet-spawned) PID is harmless. After TERM, wait a bounded
+# shared grace for children to exit (escalating to SIGKILL for survivors)
+# before exit 0: as PID 1 the container namespace is torn down on exit, so
+# exiting immediately SIGKILLed children mid-cleanup (#318).
 _shutdown() {
     if [ -n "$_SPAWNING" ]; then
         _SHUTDOWN_PENDING=1
         return 0
     fi
+    if [ -n "$_TEARING_DOWN" ]; then
+        return 0
+    fi
+    if [ -n "$_SHUTTING_DOWN" ]; then
+        return 0
+    fi
+    _SHUTTING_DOWN=1
     [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null || true
     [ -n "$WORKER_PID" ] && kill "$WORKER_PID" 2>/dev/null || true
+    _i=0
+    while [ "$_i" -lt "$TERM_GRACE_S" ]; do
+        _alive=""
+        if [ -n "$SERVER_PID" ] && ! _pid_exited "$SERVER_PID"; then
+            _alive=1
+        fi
+        if [ -n "$WORKER_PID" ] && ! _pid_exited "$WORKER_PID"; then
+            _alive=1
+        fi
+        [ -z "$_alive" ] && break
+        sleep 1
+        _i=$((_i + 1))
+    done
+    if [ -n "$SERVER_PID" ]; then
+        _pid_exited "$SERVER_PID" || kill -9 "$SERVER_PID" 2>/dev/null || true
+        wait "$SERVER_PID" 2>/dev/null || true
+    fi
+    if [ -n "$WORKER_PID" ]; then
+        _pid_exited "$WORKER_PID" || kill -9 "$WORKER_PID" 2>/dev/null || true
+        wait "$WORKER_PID" 2>/dev/null || true
+    fi
     exit 0
 }
 trap '_shutdown' TERM INT
@@ -56,23 +153,6 @@ _spawn_server
 # against a healthy server — #701, same flaw class as #531.)
 # A server that died at startup can never answer /healthz: stop waiting
 # immediately and surface its exit code instead of spinning 30s (#94).
-# True if PID $1 is gone or a zombie. A zombie still answers kill -0,
-# and shells differ in how promptly they reap background children
-# (dash reaps opportunistically; bash waits for `wait`), so check the
-# process state too: procfs on Linux, ps elsewhere.
-_pid_exited() {
-    kill -0 "$1" 2>/dev/null || return 0
-    if [ -r "/proc/$1/stat" ]; then
-        read -r _stat_line < "/proc/$1/stat" || return 1
-        _after_comm=${_stat_line##*) }
-        [ "${_after_comm%% *}" = "Z" ] && return 0
-    else
-        _state=$(ps -o state= -p "$1" 2>/dev/null | tr -d '[:space:]')
-        [ "$_state" = "Z" ] && return 0
-    fi
-    return 1
-}
-
 _server_exited() {
     _pid_exited "$SERVER_PID"
 }
@@ -81,27 +161,18 @@ _server_exited() {
 # grace to exit, then SIGKILL — a worker mid-review can defer TERM for
 # minutes (#561), and an unbounded wait would hang container exit with
 # /healthz down and the restart policy never firing.
-# TERM_GRACE_S (seconds) bounds the TERM->KILL escalation per child.
-# Production default 10; env-overridable so the entrypoint test can
-# shrink it instead of burning the real 10s in every CI run (#838).
-# Anything that is not a non-negative integer falls back to 10 —
-# an operator typo must never silently zero the grace (immediate
-# SIGKILL of a mid-review worker) or hang teardown unboundedly.
-# Parsed BEFORE the health loop so the health-timeout path gets the
-# same bounded grace+KILL escalation (#1000).
-case "${TERM_GRACE_S:-10}" in
-    ''|*[!0-9]*) TERM_GRACE_S=10 ;;
-    ?????*) TERM_GRACE_S=10 ;;
-    *) TERM_GRACE_S="${TERM_GRACE_S:-10}" ;;
+# HEALTH_WAIT_TRIES bounds startup health polling (one probe per second).
+# Production default 30; env-overridable so the entrypoint tests can
+# shrink it instead of burning the real 30s in every CI run (#1563).
+# Anything that is not a positive integer, or is absurdly large, falls
+# back to 30 — a typo must neither fail startup instantly (0) nor hang
+# it unboundedly.
+case "${HEALTH_WAIT_TRIES:-30}" in
+    ''|*[!0-9]*|?????*) HEALTH_WAIT_TRIES=30 ;;
+    *) HEALTH_WAIT_TRIES="${HEALTH_WAIT_TRIES:-30}" ;;
 esac
-# Magnitude bound (#851): all-digit values passed the case above at any
-# size — moderate-huge made _reap's [ -lt ] loop effectively unbounded
-# (teardown hang: the exact #588 harm); overflow-huge made test error
-# rc=2, exiting the loop immediately and zeroing the grace. A grace
-# over 3600s is never legitimate here, so clamp anything above it to
-# the default rather than trusting the typo.
-if [ "$TERM_GRACE_S" -gt 3600 ]; then
-    TERM_GRACE_S=10
+if [ "$HEALTH_WAIT_TRIES" -lt 1 ] || [ "$HEALTH_WAIT_TRIES" -gt 3600 ]; then
+    HEALTH_WAIT_TRIES=30
 fi
 _reap() {
     # _reap PID — TERM, bounded grace (zombie counts as exited), KILL, reap.
@@ -130,7 +201,10 @@ case "${GITHUB_WEBHOOK_HOST:-0.0.0.0}" in
 esac
 
 i=0
-while ! curl -fsS --noproxy "*" "http://${_PROBE_HOST}:${GITHUB_WEBHOOK_PORT:-8765}/healthz" >/dev/null 2>&1; do
+# --connect-timeout/--max-time (#201): a server that accepts the
+# connection but never answers must not block curl past the
+# HEALTH_WAIT_TRIES cap (the counter only advances after curl returns).
+while ! curl -fsS --noproxy "*" --connect-timeout 2 --max-time 3 "http://${_PROBE_HOST}:${GITHUB_WEBHOOK_PORT:-8765}/healthz" >/dev/null 2>&1; do
     if _server_exited; then
         SERVER_RC=0
         wait "$SERVER_PID" || SERVER_RC=$?
@@ -146,7 +220,7 @@ while ! curl -fsS --noproxy "*" "http://${_PROBE_HOST}:${GITHUB_WEBHOOK_PORT:-87
         exit "$SERVER_RC"
     fi
     i=$((i + 1))
-    if [ "$i" -ge 30 ]; then
+    if [ "$i" -ge "$HEALTH_WAIT_TRIES" ]; then
         echo "webhook server did not become healthy; exiting" >&2
         _reap "$SERVER_PID"
         exit 1
@@ -173,8 +247,10 @@ DEAD=""
 while [ -z "$DEAD" ]; do
     if _pid_exited "$SERVER_PID"; then
         DEAD=server
+        _TEARING_DOWN=1
     elif _pid_exited "$WORKER_PID"; then
         DEAD=worker
+        _TEARING_DOWN=1
     else
         sleep 1
         continue
@@ -196,4 +272,6 @@ fi
 # 143/130 here can only be a signal delivered to the child alone —
 # the same event the pre-health branch calls a failure. Masking it
 # as a graceful exit 0 would stop restart=on-failure supervisors.
+# A TERM/INT landing during the _reap window defers here (#1505), so
+# this exit code and its diagnostic are still the ones observed.
 exit "$CHILD_RC"

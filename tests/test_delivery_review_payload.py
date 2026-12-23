@@ -370,3 +370,67 @@ def test_reasoning_only_finding_never_posts_bare_header():
     assert comment is None
     valid, _rejected = build_inline_comments([comment] if comment else [], files)
     assert valid == []
+
+
+def test_whitespace_only_suggestion_is_dropped_1522():
+    """Regression #1522: a whitespace-only suggestion must not emit an
+    applyable suggestion block that blanks the line; non-blank leading
+    indentation is preserved verbatim."""
+    files = [
+        {"filename": "src/a.py", "patch": "@@ -1,3 +1,4 @@\n context\n+added\n+added2"}
+    ]
+    for blank in ("   ", "\n\n", "\t \n"):
+        c = _comment(line=2)
+        c = Comment(
+            path=c.path,
+            line=c.line,
+            severity=c.severity,
+            category=c.category,
+            title=c.title,
+            body=c.body,
+            confidence=c.confidence,
+            suggestion=blank,
+        )
+        valid, _ = build_inline_comments([c], files)
+        assert "```suggestion" not in valid[0]["body"]
+    indented = _comment(line=3)
+    indented = Comment(
+        path=indented.path,
+        line=indented.line,
+        severity=indented.severity,
+        category=indented.category,
+        title=indented.title,
+        body=indented.body,
+        confidence=indented.confidence,
+        suggestion="    fixed = True",
+    )
+    valid, _ = build_inline_comments([indented], files)
+    assert valid[0]["body"].endswith("\n\n```suggestion\n    fixed = True\n```")
+
+
+def test_build_inline_comments_category_line_breaks_fall_back_1358():
+    """Regression #1358: a category containing a line-break separator
+    split the bold finding header so _parsed_title returned a fragment.
+    Every splitlines whitespace separator falls back to correctness."""
+    from dataclasses import replace
+
+    from delivery.worker import _parsed_title
+
+    seps = ["\n", "\r", "\x0b", "\x85", "\u2028", "\u2029"]
+    files = [
+        {
+            "filename": "src/a.py",
+            "patch": "@@ -1 +1,7 @@\n+1\n+2\n+3\n+4\n+5\n+6\n+7",
+        }
+    ]
+    comments = [
+        replace(
+            _comment(line=i + 1, title="RealTitle"), category=f"correctness{sep}forged"
+        )
+        for i, sep in enumerate(seps)
+    ]
+    valid, _ = build_inline_comments(comments, files)
+    assert len(valid) == len(seps)
+    for row in valid:
+        assert row["body"].splitlines()[0] == "**[major/correctness] RealTitle**"
+        assert _parsed_title(row) == "RealTitle"

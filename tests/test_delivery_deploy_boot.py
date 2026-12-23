@@ -25,7 +25,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 def _serve(store):
     server = create_server(store=store, secret=SECRET, port=0)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    )
     thread.start()
     return server, thread
 
@@ -49,7 +51,9 @@ def test_create_server_padded_secret_matches_stripped_hmac(tmp_path):
 
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     server = create_server(store=store, secret="  webhook-secret-for-tests  ", port=0)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    )
     thread.start()
     try:
         body = _json.dumps(
@@ -98,23 +102,104 @@ def test_dockerfile_runs_nonroot_with_deps_split():
         "COPY scripts/ scripts/",
     ):
         assert needed in dockerfile
-    assert (
-        "--chown=pascal"
-        not in dockerfile.split("RUN mkdir -p data")[0].split("# Copy only")[1]
-        if "# Copy only" in dockerfile
-        else True
-    )
+    # #1558: the marker must be present (a reworded comment must fail,
+    # not flip the guard to unconditional True), then check the whole
+    # pre-data segment unconditionally.
+    assert "# Copy only" in dockerfile
+    pre_data = dockerfile.split("RUN mkdir -p data")[0]
+    assert "--chown=pascal" not in pre_data.split("# Copy only", 1)[1]
     assert "chown pascal:pascal data" in dockerfile
     lines = [line.strip() for line in dockerfile.splitlines()]
     assert "USER pascal" in lines
     assert lines.index("USER pascal") < lines.index(
-        'ENTRYPOINT ["sh", "delivery/entrypoint.sh"]'
+        'ENTRYPOINT ["sh", "/app/delivery/entrypoint.sh"]'
     )
     assert "pytest" not in (REPO_ROOT / "requirements.txt").read_text()
     assert "pytest" in (REPO_ROOT / "requirements-dev.txt").read_text()
-    # httpx2 is likewise test-only (#112): fakes in test_budgeted_client.
-    assert "httpx2" not in (REPO_ROOT / "requirements.txt").read_text()
+    # httpx2 has no direct runtime pin: it is a test fake provider
+    # (test_budgeted_client). It still reaches the runtime image
+    # transitively via openai 3.x's SDK-3 transport (#1656).
+    runtime_reqs = (REPO_ROOT / "requirements.txt").read_text()
+    assert "httpx2" not in runtime_reqs
     assert "httpx2" in (REPO_ROOT / "requirements-dev.txt").read_text()
+    # #1656: every direct runtime requirement must carry a next-major
+    # upper bound so a breaking major cannot enter the image silently.
+    req_lines = [
+        line.strip()
+        for line in runtime_reqs.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    assert req_lines
+
+    def _specifier_parts(line: str) -> list[str]:
+        # Strip any inline comment and environment marker, then split the
+        # requirement specifier on commas: a marker like
+        # `; python_version<"3.12"` or a trailing `# ...<...` comment must
+        # not satisfy (or defeat) the upper-bound check.
+        spec = line.split("#", 1)[0].split(";", 1)[0].strip()
+        if " @ " in spec:
+            return []
+        name = spec
+        for sep in ("==", ">=", "<=", "!=", "~=", ">", "<"):
+            name = name.split(sep, 1)[0]
+        rest = spec[len(name) :]
+        return [name.strip()] + [
+            part.strip() for part in rest.split(",") if part.strip()
+        ]
+
+    for line in req_lines:
+        parts = _specifier_parts(line)
+        assert parts, f"unparseable runtime requirement: {line}"
+        # An exact pin (#203) bounds the major as tightly as `<N` does.
+        assert any(
+            part.startswith("==")
+            or (part.startswith("<") and not part.startswith("<="))
+            for part in parts[1:]
+        ), f"runtime dependency lacks an upper bound: {line}"
+    openai_specs = [
+        _specifier_parts(line) for line in req_lines if line.startswith("openai")
+    ]
+    assert len(openai_specs) == 1
+    assert openai_specs[0][0] == "openai"
+    # openai stays on major 3, the SDK generation the image is built for.
+    assert any(part.startswith("==3.") for part in openai_specs[0][1:])
+
+
+def test_dockerfile_app_root_dir_is_pascal_writable_419():
+    """Regression #419: dashboard backup-model save writes a temp file in
+    the parent of .env (/app), so /app itself must be pascal-owned while
+    the code trees stay root-owned."""
+    dockerfile = (REPO_ROOT / "Dockerfile").read_text()
+    assert "chown pascal:pascal /app" in dockerfile
+    # still no recursive chown of the code trees (#988)
+    assert (
+        "--chown=pascal"
+        not in dockerfile.split("RUN mkdir -p data")[0].split("# Copy only", 1)[1]
+    )
+    assert dockerfile.index("chown pascal:pascal /app") < dockerfile.index(
+        "USER pascal"
+    )
+
+
+def test_runtime_requirements_are_exact_pinned_203():
+    """Regression #203: runtime deps were range-pinned (>=/,<), so a
+    Docker rebuild could resolve a brand-new upstream release with no
+    repo change while SECURITY.md claims pinned versions."""
+    raw = (REPO_ROOT / "requirements.txt").read_text()
+    lines = [
+        line.split("#", 1)[0].strip()
+        for line in raw.splitlines()
+        if line.split("#", 1)[0].strip()
+    ]
+    assert lines
+    for line in lines:
+        assert line.count("==") == 1, f"runtime dep not exact-pinned: {line!r}"
+        name, version = line.split("==", 1)
+        assert name and name.strip() == name
+        assert version and not any(
+            operator in name + version
+            for operator in ("<", ">", "~", "!", "*", ",", " ")
+        ), f"runtime dep not exact-pinned: {line!r}"
 
 
 def _dockerignore_ignored(path: str, patterns: list[str]) -> bool:
@@ -184,6 +269,30 @@ def test_dockerignore_excludes_nested_secrets_and_sqlite_sidecars():
         assert not _dockerignore_ignored(path, patterns), path
 
 
+def test_dockerignore_excludes_nested_pycache_and_egg_info():
+    """Regression #763: bare `__pycache__/` and `*.egg-info/` only match at
+    the build-context root, so nested bytecode/build artifacts inside the
+    explicitly COPYed trees (engine/, delivery/, scripts/) still entered the
+    image. The any-depth forms must exclude them while leaving source
+    files in-context."""
+    patterns = (REPO_ROOT / ".dockerignore").read_text().splitlines()
+    ignored = [
+        "__pycache__",
+        "__pycache__/x.pyc",
+        "engine/__pycache__",
+        "engine/__pycache__/reviewer.cpython-312.pyc",
+        "delivery/nested/__pycache__/store.cpython-312.pyc",
+        "scripts/__pycache__/review.cpython-312.pyc",
+        "engine/pascal.egg-info",
+        "delivery/pascal.egg-info/PKG-INFO",
+        "engine/nested/pkg.egg-info/SOURCES.txt",
+    ]
+    for path in ignored:
+        assert _dockerignore_ignored(path, patterns), path
+    for path in ("engine/config.py", "delivery/server.py", "scripts/review.py"):
+        assert not _dockerignore_ignored(path, patterns), path
+
+
 def test_both_loopback_curls_bypass_proxy():
     """Regression #701 (+ #531 follow-up): both loopback curl probes —
     the Dockerfile HEALTHCHECK and the entrypoint's readiness wait —
@@ -191,14 +300,12 @@ def test_both_loopback_curls_bypass_proxy():
     deployment routes the health probe to the proxy and fails
     against a healthy server."""
     dockerfile = (REPO_ROOT / "Dockerfile").read_text()
-    assert (
-        'curl -fsS --noproxy "*" "http://$probe:${GITHUB_WEBHOOK_PORT:-8765}/healthz"'
-        in dockerfile
-    )
+    assert 'curl -fsS --noproxy "*" "http://$probe:$port/healthz"' in dockerfile
+    assert "effective_webhook_port" in dockerfile
     entrypoint = (REPO_ROOT / "delivery/entrypoint.sh").read_text()
     assert (
-        'curl -fsS --noproxy "*" "http://${_PROBE_HOST}:${GITHUB_WEBHOOK_PORT:-8765}/healthz"'
-        in entrypoint
+        'curl -fsS --noproxy "*" --connect-timeout 2 --max-time 3 '
+        '"http://${_PROBE_HOST}:${GITHUB_WEBHOOK_PORT:-8765}/healthz"' in entrypoint
     )
 
 
@@ -236,3 +343,41 @@ def test_worker_once_empty_queue_exits_cleanly(tmp_path, monkeypatch):
     )
     result = worker.run_once(worker_id="boot-check")
     assert result is None
+
+
+def test_gitignore_and_dockerignore_cover_keys_and_artifacts_325(tmp_path):
+    """Regression #325: SECURITY.md promises private keys are never
+    committed and draft_rules outputs go to ./draft-rules/, but
+    .gitignore did not cover *.pem, .env.*, draft-rules/, or sqlite
+    databases/WAL sidecars; .dockerignore lacked an explicit root-level
+    *.pem/.env.* pattern. .gitignore also had a duplicated /.tmp/ line
+    and a dead !.hermes/plans/ negation overridden by /.hermes/plans/."""
+    import shutil
+    import subprocess
+
+    lines = (REPO_ROOT / ".gitignore").read_text().splitlines()
+    assert lines.count("/.tmp/") == 1
+    assert "!.hermes/plans/" not in lines
+    assert "/.hermes/plans/" not in lines
+
+    repo = tmp_path / "ignorecheck"
+    repo.mkdir()
+    shutil.copy(REPO_ROOT / ".gitignore", repo / ".gitignore")
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    for ignored in (
+        "private-key.pem",
+        ".env.local",
+        "draft-rules/x.md",
+        "delivery.sqlite3",
+        "data.sqlite3-wal",
+        "data.sqlite3-shm",
+    ):
+        result = subprocess.run(["git", "check-ignore", "-q", ignored], cwd=repo)
+        assert result.returncode == 0, ignored
+    # The documented template must stay committable.
+    template = subprocess.run(["git", "check-ignore", "-q", ".env.example"], cwd=repo)
+    assert template.returncode != 0
+
+    docker_lines = (REPO_ROOT / ".dockerignore").read_text().splitlines()
+    assert "*.pem" in docker_lines
+    assert ".env.*" in docker_lines

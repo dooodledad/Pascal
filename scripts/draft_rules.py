@@ -7,12 +7,18 @@ an output directory for human review/import into `.pascal/rules/`
 (the #14 mechanism) — this tool only proposes, humans dispose.
 
     python -m scripts.draft_rules [--repo owner/repo] \
-        [--min-occurrences 3] [--out-dir draft-rules] [--db PATH]
+        [--min-occurrences 3] [--out-dir draft-rules] [--db PATH] \
+        [--force]
+
+Existing files in the output directory are hand-editable drafts, so
+they are skipped with a notice unless --force is given (#208).
 
 The ledger is opened read-only; a missing DB is a clean exit-1 error.
 """
 
 from __future__ import annotations
+
+from scripts._cli import quiet_broken_pipe
 
 import argparse
 import glob
@@ -35,9 +41,12 @@ def _clean(value) -> str:
 
 def _slug(cluster: dict) -> str:
     title = re.sub(r"[^a-z0-9]+", "-", _clean(cluster["title"]).lower()).strip("-")
+    # #1430: 8 hex chars (32 bits) collided on legal paths/titles and
+    # silently overwrote a draft. 16 hex (64 bits) makes that remote,
+    # and main() additionally refuses same-run duplicates below.
     digest = hashlib.sha256(
         _clean(f"{cluster['repo']}\n{cluster['path']}\n{cluster['title']}").encode()
-    ).hexdigest()[:8]
+    ).hexdigest()[:16]
     return f"{(title or 'finding')[:60]}-{digest}.md"
 
 
@@ -62,7 +71,15 @@ def draft_rule_text(cluster: dict) -> str:
     )
 
 
+@quiet_broken_pipe
 def main(argv: list[str] | None = None) -> int:
+    # #1487: a Unicode --out-dir path must not crash the per-file print
+    # under an ascii stdout locale after earlier drafts were written;
+    # guarded for streams without reconfigure() (pytest capsys).
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except (AttributeError, ValueError):
+        pass
     parser = argparse.ArgumentParser(
         prog="draft_rules",
         description="Generate DRAFT review rules from posted-finding history.",
@@ -86,15 +103,27 @@ def main(argv: list[str] | None = None) -> int:
         help="max draft rules to write, strongest clusters first (default 20)",
     )
     parser.add_argument(
+        "--force",
+        action="store_true",
+        help="overwrite existing draft files (default: skip them)",
+    )
+    parser.add_argument(
         "--db",
         default=None,
         help="ledger path (default: $REVIEW_DELIVERY_DB or data/delivery.sqlite3)",
     )
     args = parser.parse_args(argv)
+    if args.db is not None and not args.db.strip():
+        parser.error("--db must not be empty")
     if args.min_occurrences < 1:
         parser.error("--min-occurrences must be >= 1")
     if args.limit < 1:
         parser.error("--limit must be >= 1")
+    # #573: an explicitly blank --out-dir (e.g. --out-dir "$OUT" with OUT
+    # unset) silently became Path("") == Path(".") and scattered draft
+    # files into the CWD. Reject blank-but-present values instead.
+    if not args.out_dir.strip():
+        parser.error("--out-dir must not be empty")
 
     # The worker and the server read .env (delivery/worker.py, delivery/server.py);
     # without this, a REVIEW_DELIVERY_DB set there is ignored and these tools
@@ -130,18 +159,43 @@ def main(argv: list[str] | None = None) -> int:
     except OSError as exc:
         print(f"Error creating output directory {out_dir}: {exc}", file=sys.stderr)
         return 1
+    written: set[Path] = set()
+    skipped = 0
     try:
         for cluster in clusters:
             target = out_dir / _slug(cluster)
+            if target in written:
+                # #1430: never silently lose a cluster by overwriting a
+                # draft written earlier in this same run.
+                print(
+                    f"Error: draft slug collision for {target.name}; "
+                    "refusing to overwrite an earlier draft",
+                    file=sys.stderr,
+                )
+                return 1
+            if target.exists() and not args.force:
+                # #208: drafts live in the repo for a human to edit before
+                # import; re-running the generator must not clobber those
+                # edits unless the operator explicitly asks with --force.
+                print(
+                    f"skipped existing draft {target} (use --force to overwrite)",
+                    file=sys.stderr,
+                )
+                written.add(target)
+                skipped += 1
+                continue
             target.write_text(draft_rule_text(cluster), encoding="utf-8")
+            written.add(target)
             print(target)
     except OSError as exc:
         print(f"Error writing draft rule: {exc}", file=sys.stderr)
         return 1
     summary = (
-        f"wrote {len(clusters)} draft rule(s) to {out_dir} "
+        f"wrote {len(clusters) - skipped} draft rule(s) to {out_dir} "
         "(review and move under .pascal/rules/ to enable; never auto-enabled)"
     )
+    if skipped:
+        summary += f" — skipped {skipped} existing draft(s); use --force to overwrite"
     if truncated:
         summary += " — more qualifying clusters omitted; raise --limit"
     print(summary, file=sys.stderr)
