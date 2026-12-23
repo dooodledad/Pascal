@@ -46,9 +46,15 @@ Run the full suite:
 unset PYTHONPATH && .venv/bin/python -m pytest -q
 ```
 
+<<<<<<< HEAD
 The 25 slowest tests are printed at the end of every run (`--durations=25`
 in `pytest.ini`, also summarized in the CI job summary) so slow-test
 regressions stay visible.
+=======
+Coverage is reported for `engine/` and `delivery/` (dependencies from
+`requirements-dev.txt`): add `--cov=engine --cov=delivery --cov-report=term-missing`
+to the command. CI runs the same report-only (no threshold gate yet).
+>>>>>>> origin/main
 
 Key test modules:
 - `tests/test_delivery_*.py` — webhook, worker, GitHub API, payload, store

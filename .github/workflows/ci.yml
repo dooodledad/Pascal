@@ -126,6 +126,7 @@ jobs:
       - run: pip install -r requirements-dev.txt
       - name: Run tests
         # Pascal engine + delivery suite (offline: fakes/mocks only).
+<<<<<<< HEAD
         # Tee the output so the --durations table can be summarized below.
         # pipefail: the default `bash -e` shell would report tee's exit code,
         # so a failing suite would pass.
@@ -146,3 +147,9 @@ jobs:
             fi
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+=======
+        # #1319: report coverage for engine + delivery (dashboard JS and
+        # entrypoint shell measure 0% by construction, so they are out
+        # of scope); report-only — no threshold gate yet.
+        run: python -m pytest -q --cov=engine --cov=delivery --cov-report=term-missing
+>>>>>>> origin/main

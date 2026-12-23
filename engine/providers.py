@@ -85,6 +85,7 @@ import re
 import threading
 import time
 import urllib.error
+import zlib
 import urllib.request
 from collections.abc import Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -396,6 +397,60 @@ def _validate_deadline(value, name: str) -> float:
     return result
 
 
+class ContentEncodingError(ValueError):
+    """The response body could not be decoded per its Content-Encoding (#1495).
+
+    A ValueError so existing oversize/malformed-body degrade paths still
+    catch it, but named so callers can tell a deterministic encoding
+    failure from a transient transport blip.
+    """
+
+
+def decode_content_encoding(
+    raw: bytes, content_encoding: str | None, *, cap: int, label: str = "provider"
+) -> bytes:
+    """Decode ``raw`` according to its Content-Encoding header (#1495).
+
+    urllib does not decode compressed transfer payloads and our request
+    headers advertise ``Accept-Encoding: identity``, yet servers (and
+    proxies) still send gzip: callers then parsed compressed bytes as
+    UTF-8 and died with raw UnicodeDecodeError. Decode gzip/x-gzip
+    explicitly with a decompressed-size cap (gzip-bomb bounded), accept
+    ``identity``, and reject any other encoding with a typed
+    ContentEncodingError instead of silently accepting or crashing raw.
+    """
+    encodings = [
+        part.strip().lower()
+        for part in (content_encoding or "").split(",")
+        if part.strip()
+    ]
+    encodings = [enc for enc in encodings if enc != "identity"]
+    out = raw
+    for enc in reversed(encodings):
+        if enc not in ("gzip", "x-gzip"):
+            raise ContentEncodingError(f"unsupported Content-Encoding: {enc}")
+        if not out:
+            out = b""
+            continue
+        decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        try:
+            decoded = decoder.decompress(out, cap + 1)
+        except zlib.error as exc:
+            raise ContentEncodingError(f"invalid gzip body: {exc}") from exc
+        if len(decoded) > cap:
+            raise ValueError(
+                f"{label} response exceeds {cap} byte cap after {enc} decode"
+            )
+        if not decoder.eof:
+            raise ContentEncodingError(f"truncated {enc} body")
+        if decoder.unused_data:
+            # A second gzip member (or junk): refuse it rather than return
+            # only the first part of the body.
+            raise ContentEncodingError(f"trailing data after {enc} body")
+        out = decoded
+    return out
+
+
 def read_bounded(
     response, *, cap: int = MAX_FETCH_BYTES, timeout_s: float | None = None
 ) -> bytes:
@@ -457,7 +512,11 @@ def read_bounded(
             raise TimeoutError(
                 f"provider response exceeded {timeout_s}s total read deadline"
             )
-    return b"".join(chunks)
+    headers = getattr(response, "headers", None)
+    encoding = headers.get("Content-Encoding") if headers is not None else None
+    return decode_content_encoding(
+        b"".join(chunks), encoding, cap=cap, label="provider"
+    )
 
 
 # Upper bound on the parallel endpoints burst for a route group's cold

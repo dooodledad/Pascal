@@ -761,6 +761,7 @@ def test_ci_caches_pip_dependencies_1326():
         assert "cache-dependency-path: requirements-dev.txt" in step
 
 
+<<<<<<< HEAD
 def test_pytest_records_test_durations_1318():
     """Regression #1318: pytest's durations were never recorded — no
     --durations in pytest.ini addopts and no CI summary — so slow-test
@@ -771,6 +772,19 @@ def test_pytest_records_test_durations_1318():
     ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     assert "GITHUB_STEP_SUMMARY" in ci
     assert "pytest-output.txt" in ci
+=======
+def test_coverage_tooling_and_ci_report_1319():
+    """Regression #1319: nothing measured code coverage, so uncovered
+    lines were only found by manual mutation audits. Dev deps must
+    include pytest-cov and CI must run pytest with coverage scoped to
+    engine/ and delivery/."""
+    reqs = (ROOT / "requirements-dev.txt").read_text(encoding="utf-8")
+    assert "pytest-cov" in reqs
+    ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    [pytest_run] = [line for line in ci.splitlines() if "python -m pytest" in line]
+    assert "--cov=engine" in pytest_run
+    assert "--cov=delivery" in pytest_run
+>>>>>>> origin/main
 
 
 def test_every_system_prompt_carries_untrusted_banner():

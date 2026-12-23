@@ -24,7 +24,10 @@ from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
 from engine.gate import path_skipped
 from engine.git_path import unquote_git_path
-from engine.providers import _NoRedirectHandler  # noqa: F401 — re-exported for gitlab
+from engine.providers import (  # noqa: F401
+    _NoRedirectHandler,  # noqa: F401 — re-exported for gitlab
+    decode_content_encoding,
+)
 
 from .platform import PageBoundExceeded
 
@@ -140,7 +143,9 @@ def _read_bounded(
             raise TimeoutError(
                 f"API response exceeded {timeout_s}s total read deadline"
             )
-    return b"".join(chunks)
+    headers = getattr(response, "headers", None)
+    encoding = headers.get("Content-Encoding") if headers is not None else None
+    return decode_content_encoding(b"".join(chunks), encoding, cap=cap, label="API")
 
 
 def _stripped_copy(exc: BaseException) -> BaseException:
