@@ -1,5 +1,6 @@
 import base64
 import json
+from pathlib import Path
 import pytest
 from datetime import datetime, timezone
 from urllib.parse import unquote, parse_qs, urlsplit
@@ -1509,6 +1510,52 @@ def test_get_file_contents_validates_path_and_ref(tmp_path):
         app.get_file_contents("o/r", "a.py", "not-a-sha", 3)
 
 
+def test_github_app_rejects_invalid_private_key_at_init_307(tmp_path):
+    """Regression #307: construction only checked non-empty bytes, so a
+    garbage/truncated key or a public-key mix-up constructed fine and
+    failed on the first token mint with a PyJWT InvalidKeyError. Parse
+    the PEM (and require RSA) at init with a named ValueError."""
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    path = tmp_path / "garbage.pem"
+    path.write_bytes(b"not a pem at all")
+    with pytest.raises(ValueError, match="not a valid PEM private key"):
+        GitHubApp(app_id="12345", private_key_path=path)
+
+    path.write_bytes(b"")
+    with pytest.raises(ValueError, match="empty"):
+        GitHubApp(app_id="12345", private_key_path=path)
+
+    _, public_key = _key_file(tmp_path)
+    pub_path = tmp_path / "pub.pem"
+    pub_path.write_bytes(
+        public_key.public_bytes(
+            serialization.Encoding.PEM,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+    )
+    with pytest.raises(ValueError, match="not a valid PEM private key"):
+        GitHubApp(app_id="12345", private_key_path=pub_path)
+
+    ec_key = ec.generate_private_key(ec.SECP256R1())
+    ec_path = tmp_path / "ec.pem"
+    ec_path.write_bytes(
+        ec_key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    with pytest.raises(ValueError, match="must be an RSA private key"):
+        GitHubApp(app_id="12345", private_key_path=ec_path)
+
+    # A valid RSA key still constructs and mints.
+    valid_dir = tmp_path / "valid"
+    valid_dir.mkdir()
+    rsa_path, _ = _key_file(valid_dir)
+    assert GitHubApp(app_id="12345", private_key_path=rsa_path).app_id == "12345"
+
+
 def test_get_file_contents_rejects_alphabet_free_garbage_base64(tmp_path, monkeypatch):
     """Regression #587: b64decode(validate=False) discards non-alphabet
     bytes, so '####' decoded to a phantom empty file instead of None.
@@ -1662,10 +1709,11 @@ def test_github_app_expands_tilde_in_private_key_path(tmp_path, monkeypatch):
     startup because the tilde was never expanded."""
     home = tmp_path / "home"
     home.mkdir()
-    (home / "key.pem").write_bytes(b"fake-key-bytes")
+    # #307: the key is parsed at construction, so use a real RSA PEM.
+    _key_file(home)
     monkeypatch.setenv("HOME", str(home))
-    app = GitHubApp(app_id="123", private_key_path="~/key.pem")
-    assert app._private_key == b"fake-key-bytes"
+    app = GitHubApp(app_id="123", private_key_path="~/app.pem")
+    assert app._private_key == (home / "app.pem").read_bytes()
 
 
 def test_github_compare_pull_files_maps_and_validates(tmp_path, monkeypatch):
@@ -2743,6 +2791,34 @@ def test_split_diff_patches_keys_combined_diff_sections(header):
     }
 
 
+def test_list_review_comments_passes_since_filter_369(tmp_path, monkeypatch):
+    """Regression #369: an optional `since` keyword is forwarded as the
+    GitHub `since` query parameter so reaction-feedback polling only
+    fetches comments updated since the stored review instead of paging
+    through the PR's entire history. Without `since` the URL is
+    unchanged; malformed timestamps are rejected."""
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    urls = []
+
+    def fake_api(method, api_path, installation_id, payload=None):
+        urls.append(api_path)
+        return [{"id": 99, "body": "b"}]
+
+    monkeypatch.setattr(app, "_api_json", fake_api)
+    app.list_review_comments("owner/repo", 17, 3)
+    assert "since=" not in urls[-1]
+
+    app.list_review_comments("owner/repo", 17, 3, since="2026-01-02T03:04:05Z")
+    assert "since=2026-01-02T03%3A04%3A05Z" in urls[-1]
+    assert "per_page=100" in urls[-1]
+
+    with pytest.raises(ValueError, match="since"):
+        app.list_review_comments("owner/repo", 17, 3, since="")
+    with pytest.raises(ValueError, match="since"):
+        app.list_review_comments("owner/repo", 17, 3, since=123)
+
+
 def test_create_review_rejects_blank_inline_comment_body_1577(tmp_path, monkeypatch):
     """Regression #1577: empty/whitespace-only inline bodies were the only
     inline field without a strip check, sinking the atomic review POST
@@ -2794,6 +2870,56 @@ def test_github_app_directory_key_path_raises_valueerror_1500(tmp_path):
         GitHubApp(app_id="12345", private_key_path=key_dir)
 
 
+def test_github_app_warns_on_loose_private_key_mode_1503(tmp_path, caplog):
+    """Regression #1503: a group/world-readable private key constructed
+    silently. Construction now logs a warning naming the path (never
+    refuses: #416 depends on 0644 keys still working)."""
+    import logging
+
+    key_file, _public_key = _key_file(tmp_path)
+    key_file.chmod(0o644)
+    with caplog.at_level(logging.WARNING, logger="delivery.github"):
+        GitHubApp(app_id="12345", private_key_path=key_file)
+    assert any(
+        "group/world-accessible" in rec.getMessage()
+        and str(key_file) in rec.getMessage()
+        for rec in caplog.records
+    )
+
+    caplog.clear()
+    key_file.chmod(0o600)
+    with caplog.at_level(logging.WARNING, logger="delivery.github"):
+        GitHubApp(app_id="12345", private_key_path=key_file)
+    assert not any(
+        "group/world-accessible" in rec.getMessage() for rec in caplog.records
+    )
+
+
+def test_github_app_stat_failure_has_distinct_permission_warning_1503(
+    tmp_path, caplog, monkeypatch
+):
+    """A failed stat must not claim the key has mode 0000."""
+    import logging
+
+    key_file, _public_key = _key_file(tmp_path)
+    key_file.chmod(0o600)
+    original_stat = Path.stat
+
+    def fail_key_stat(path, *args, **kwargs):
+        if path == key_file:
+            raise OSError("permission denied")
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", fail_key_stat)
+    with caplog.at_level(logging.WARNING, logger="delivery.github"):
+        GitHubApp(app_id="12345", private_key_path=key_file)
+    message = " ".join(rec.getMessage() for rec in caplog.records)
+    assert "Could not stat" in message
+    assert "permission denied" in message
+    assert "group/world-accessible" not in message
+    assert "mode 0000" not in message
+
+
 def test_single_no_redirect_handler_definition_1456():
     """Regression #1456: _NoRedirectHandler was duplicated in delivery.github
     and engine.providers (and imported by gitlab through delivery.github).
@@ -2803,6 +2929,35 @@ def test_single_no_redirect_handler_definition_1456():
 
     assert github._NoRedirectHandler is providers._NoRedirectHandler
     assert gitlab._NoRedirectHandler is providers._NoRedirectHandler
+
+
+def test_github_app_private_key_read_is_capped_1499(tmp_path):
+    """Regression #1499: the startup key read had no bound, buffering a
+    32MiB file and retaining it for process life; it is now capped at
+    64 KiB with a named ValueError (exact cap still accepted)."""
+    cap = github.MAX_PRIVATE_KEY_BYTES
+    # A real PEM (#307 parses the key at construction); the accepted
+    # case must retain the parsed key, not a size-capped blob.
+    ok, _public_key = _key_file(tmp_path)
+    app = GitHubApp(app_id="123", private_key_path=ok)
+    assert app._private_key == ok.read_bytes()
+    # The boundary is `> cap`, not `>= cap`: a real PEM padded with
+    # trailing newlines to exactly the cap must still be accepted (and
+    # parsed), so a future off-by-one cannot pass unnoticed.
+    pem = ok.read_bytes()
+    exact = tmp_path / "exact.pem"
+    exact.write_bytes(pem + b"\n" * (cap - len(pem)))
+    # #1503 warns (never refuses) on a group/world-accessible key, but the
+    # fixture is a real credential: keep it 0600 so the boundary case
+    # exercises only the size cap.
+    exact.chmod(0o600)
+    assert exact.stat().st_size == cap
+    exact_app = GitHubApp(app_id="123", private_key_path=exact)
+    assert exact_app._private_key == exact.read_bytes()
+    huge = tmp_path / "huge.pem"
+    huge.write_bytes(b"k" * (cap + 1))
+    with pytest.raises(ValueError, match="exceeds"):
+        GitHubApp(app_id="123", private_key_path=huge)
 
 
 def test_installation_token_cache_expires_on_monotonic_clock_after_backward_step_492(
@@ -2849,9 +3004,11 @@ def test_make_jwt_normalizes_key_parse_failures_to_valueerror_1498(tmp_path):
     """Regression #1498: a garbage/unsupported key surfaced raw
     InvalidKeyError/TypeError/AttributeError from jwt.encode, escaping
     the worker's ValueError blocked path; it is now a chained ValueError."""
-    bad = tmp_path / "garbage.pem"
-    bad.write_bytes(b"not a pem key")
-    app = GitHubApp(app_id="123", private_key_path=bad)
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="123", private_key_path=path)
+    # #307 rejects a garbage file at construction; corrupt the loaded key
+    # so the signing-time guard is still exercised.
+    app._private_key = b"not a pem key"
     with pytest.raises(ValueError, match="not usable") as excinfo:
         app._make_jwt()
     assert excinfo.value.__cause__ is not None
@@ -2862,9 +3019,8 @@ def test_make_jwt_does_not_masquerade_unrelated_exceptions_1498(tmp_path, monkey
     ValueError; unrelated encode errors keep their retry semantics."""
     import delivery.github as github_mod
 
-    key = tmp_path / "garbage.pem"
-    key.write_bytes(b"not a pem key")
-    app = github_mod.GitHubApp(app_id="123", private_key_path=key)
+    path, _ = _key_file(tmp_path)
+    app = github_mod.GitHubApp(app_id="123", private_key_path=path)
 
     def boom(*_args, **_kwargs):
         raise RuntimeError("transient signer failure")

@@ -6,7 +6,9 @@ import base64
 import copy
 import http.client
 import json
+import logging
 import re
+import stat
 import threading
 import time
 import urllib.error
@@ -16,6 +18,9 @@ from pathlib import Path
 from urllib.parse import quote, urlencode
 
 import jwt
+from cryptography.exceptions import UnsupportedAlgorithm
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
 from engine.gate import path_skipped
 from engine.git_path import unquote_git_path
@@ -72,6 +77,9 @@ def _is_lfs_pointer(text: str) -> bool:
 # response. The token fetch uses the same cap (its body is a few
 # hundred bytes; the cap is a transport bound, not a size estimate).
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+# #1499: real RSA/EC private-key PEMs are ~1-3 KiB; cap the startup read
+# so an accidentally huge/wrong file is refused cleanly, never buffered.
+MAX_PRIVATE_KEY_BYTES = 64 * 1024
 
 
 def _read_bounded(
@@ -195,16 +203,57 @@ class GitHubApp:
             raise ValueError("timeout_s must be positive")
         # expanduser (#583): the README suggests saving the key under
         # ~/.config/... — a leading ~/ must resolve, not crash startup.
+        key_path = Path(private_key_path).expanduser()
+        # #1499: bounded read; real PEM keys are a few KiB, so cap the
+        # startup read at MAX_PRIVATE_KEY_BYTES (+1 to detect overflow)
+        # instead of buffering an arbitrarily large file for process life.
         try:
-            key = Path(private_key_path).expanduser().read_bytes()
+            with key_path.open("rb") as key_file:
+                key = key_file.read(MAX_PRIVATE_KEY_BYTES + 1)
         except OSError as exc:
             # #1500: a directory or unreadable key path is a config error;
             # map the OSError to the documented ValueError cleanly.
             raise ValueError(
                 f"GitHub App private key file could not be read: {exc}"
             ) from exc
+        if len(key) > MAX_PRIVATE_KEY_BYTES:
+            raise ValueError(
+                f"GitHub App private key file exceeds {MAX_PRIVATE_KEY_BYTES} byte cap"
+            )
         if not key:
             raise ValueError("GitHub App private key file is empty")
+        # #1503: a group/world-readable signing key is a credential leak
+        # on a shared box. Warn (never refuse: #416 — a 0600 host key is
+        # unreadable by the container uid and GitHub downloads land 0644).
+        try:
+            mode = stat.S_IMODE(key_path.stat().st_mode)
+        except OSError as exc:
+            logging.getLogger(__name__).warning(
+                "Could not stat GitHub App private key %s to verify "
+                "permissions (%s); ensure it is mode 0600",
+                key_path,
+                exc,
+            )
+        else:
+            if mode & 0o077:
+                logging.getLogger(__name__).warning(
+                    "GitHub App private key %s is group/world-accessible "
+                    "(mode %04o); chmod 600 it so other local users cannot "
+                    "read the signing credential",
+                    key_path,
+                    mode,
+                )
+        # #307: parse the key at construction so a garbage, truncated or
+        # public-key file fails fast with a named ValueError instead of
+        # crashing the first token mint with a PyJWT InvalidKeyError.
+        try:
+            parsed_key = load_pem_private_key(key, password=None)
+        except (ValueError, TypeError, UnsupportedAlgorithm) as exc:
+            raise ValueError(
+                "GitHub App private key is not a valid PEM private key"
+            ) from exc
+        if not isinstance(parsed_key, rsa.RSAPrivateKey):
+            raise ValueError("GitHub App private key must be an RSA private key")
         self.app_id = app_id
         self._private_key = key
         self._timeout_s = float(timeout_s)
@@ -1368,7 +1417,12 @@ class GitHubApp:
         return comment_id
 
     def list_review_comments(
-        self, repo: str, number: int, installation_id: int
+        self,
+        repo: str,
+        number: int,
+        installation_id: int,
+        *,
+        since: str | None = None,
     ) -> list[dict]:
         """List review (inline) comments, incl. reaction summaries.
 
@@ -1377,13 +1431,23 @@ class GitHubApp:
         31 after 30 full pages so exactly 3000 comments succeeds (#1966):
         only an EMPTY probe page confirms "exactly at the bound"; a
         partial probe page means >3000 comments and raises instead of
-        overshooting (#1806, #2039).
+        overshooting (#1806, #2039). ``since`` (#369) is forwarded to
+        GitHub's own ``since`` filter so feedback polling only fetches
+        comments updated since the stored review instead of the whole
+        history.
         """
         self._validate_pr_number(number)
+        if since is not None:
+            if not isinstance(since, str) or not since.strip():
+                raise ValueError("since must be a non-empty ISO-8601 timestamp")
+            since = since.strip()
         base = f"{self._repo_path(repo)}/pulls/{number}/comments"
 
         def fetch(page: int) -> list[dict]:
-            query = urlencode({"per_page": 100, "page": page})
+            params = {"per_page": 100, "page": page}
+            if since is not None:
+                params["since"] = since
+            query = urlencode(params)
             result = self._api_json("GET", f"{base}?{query}", installation_id)
             if not isinstance(result, list) or any(
                 not isinstance(c, dict) for c in result
