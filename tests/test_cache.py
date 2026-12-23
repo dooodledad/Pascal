@@ -73,6 +73,25 @@ def test_write_prunes_overflow(tmp_path, monkeypatch):
     assert cache.read(k2) == "v2"
 
 
+def test_write_prune_exception_is_swallowed_800(tmp_path, monkeypatch):
+    """Regression #800: a prune failure after the entry was stored must
+    never break write(). Mutation-verified: unwrapping the
+    _prune_cache_dir try/except lets this OverflowError escape after a
+    successful os.replace, losing the caller's billed answer."""
+    monkeypatch.setenv("REVIEW_CACHE_DIR", str(tmp_path))
+    k = cache.cache_key("m", "v6", None, [{"role": "user", "content": "1"}])
+    calls = []
+
+    def boom(*args, **kwargs):
+        calls.append((args, kwargs))
+        raise OverflowError("int too large to convert to float")
+
+    monkeypatch.setattr(cache, "_prune_cache_dir", boom)
+    assert cache.write(k, "hello") is True
+    assert cache.read(k) == "hello"
+    assert calls
+
+
 def test_write_directory_destination_degrades_without_raising(tmp_path, monkeypatch):
     """#1892: a directory at the entry path (or a file where the cache dir
     belongs) must not crash write() nor leak the temp file."""
@@ -81,13 +100,14 @@ def test_write_directory_destination_degrades_without_raising(tmp_path, monkeypa
     cache.write("a" * 40, "hello")
     assert not list(tmp_path.glob(".*.tmp"))
     # Control: a normal entry still writes and reads.
-    cache.write("other", "world")
-    assert cache.read("other") == "world"
+    other_key = "b" * 40
+    cache.write(other_key, "world")
+    assert cache.read(other_key) == "world"
     # Unwritable destination: a regular file where the cache dir belongs.
     blocker = tmp_path / "not-a-dir"
     blocker.write_text("x")
     monkeypatch.setenv("REVIEW_CACHE_DIR", str(blocker))
-    cache.write("k", "v")
+    cache.write("c" * 40, "v")
 
 
 def test_dotenv_values_take_effect_after_import(tmp_path, monkeypatch):
@@ -110,9 +130,10 @@ def test_dotenv_values_take_effect_after_import(tmp_path, monkeypatch):
         load_dotenv()
         assert cache.cache_dir() == target
         assert cache.max_cache_files() == 7
-        cache.write("k-dotenv", "v")
-        assert cache.read("k-dotenv") == "v"
-        assert (target / "k-dotenv.json").exists()
+        dotenv_key = "d" * 40
+        cache.write(dotenv_key, "v")
+        assert cache.read(dotenv_key) == "v"
+        assert (target / f"{dotenv_key}.json").exists()
     finally:
         for key, value in saved.items():
             if value is None:
@@ -182,22 +203,46 @@ def test_write_prune_never_evicts_just_written_entry(tmp_path, monkeypatch):
         # sorts oldest and used to be the eviction victim.
         os.utime(p, (2_000_000_000, 2_000_000_000))
 
-    cache.write("newkey", "hello")
+    newkey = "d" * 40
+    cache.write(newkey, "hello")
 
-    assert (tmp_path / "newkey.json").exists()
-    assert cache.read("newkey") == "hello"
+    assert (tmp_path / f"{newkey}.json").exists()
+    assert cache.read(newkey) == "hello"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [[1, 2], {"content": 123}, {"content": None}, {"content": ["x"]}],
+)
+def test_read_rejects_non_dict_payload_and_non_string_content_777(
+    tmp_path, monkeypatch, payload
+):
+    """Regression #777: a cache file holding a JSON list (or other non-dict)
+    must read as a miss, not crash chat() with AttributeError; and a dict
+    whose content is not a string (123, null, list) must also miss rather
+    than return a non-str from the str-returning reader. Mutation-verified:
+    deleting either the isinstance(payload, dict) or the isinstance(content,
+    str) guard returns the bad value and fails."""
+    import json as _json
+
+    monkeypatch.setenv("REVIEW_CACHE_DIR", str(tmp_path))
+    key = "a" * 40
+    (tmp_path / f"{key}.json").write_text(_json.dumps(payload))
+    assert cache.read(key) is None
 
 
 def test_read_directory_entry_is_a_miss(tmp_path, monkeypatch):
     """#180: an entry path that is a directory (or otherwise unreadable)
     is a cache miss instead of raising out of read()."""
     monkeypatch.setenv("REVIEW_CACHE_DIR", str(tmp_path))
-    (tmp_path / "dirkey.json").mkdir()
-    assert cache.read("dirkey") is None
+    dirkey = "e" * 40
+    (tmp_path / f"{dirkey}.json").mkdir()
+    assert cache.read(dirkey) is None
     # Control: missing key stays a miss and a regular entry still reads.
-    assert cache.read("missing") is None
-    cache.write("good", "hello")
-    assert cache.read("good") == "hello"
+    assert cache.read("f" * 40) is None
+    goodkey = "1" * 40
+    cache.write(goodkey, "hello")
+    assert cache.read(goodkey) == "hello"
 
 
 def test_write_fsyncs_parent_directory_after_replace(tmp_path, monkeypatch):
@@ -211,10 +256,11 @@ def test_write_fsyncs_parent_directory_after_replace(tmp_path, monkeypatch):
         return real_fsync(fd)
 
     monkeypatch.setattr(os, "fsync", spy)
-    cache.write("abc123", "hello")
+    fsync_key = "2" * 40
+    cache.write(fsync_key, "hello")
     # File fsync + directory fsync = at least 2 calls.
     assert len(seen) >= 2
-    assert cache.read("abc123") == "hello"
+    assert cache.read(fsync_key) == "hello"
 
 
 def test_prune_protected_entry_does_not_consume_an_eviction_slot(tmp_path):
@@ -302,6 +348,47 @@ def test_prune_skips_stat_for_non_owned_json(tmp_path, monkeypatch):
     assert statted == []
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "[" * 5000 + "]" * 5000,
+        '{"content": ' + "9" * 5000 + "}",
+        "{not json",
+        "null",
+    ],
+    ids=["deep", "huge-int", "invalid", "null"],
+)
+def test_read_corrupt_entries_are_misses_1291(tmp_path, monkeypatch, raw):
+    """Regression #1291: deep nesting, huge ints and other corrupt cache
+    entries must read as a miss instead of raising out of read()."""
+    monkeypatch.setenv("REVIEW_CACHE_DIR", str(tmp_path))
+    key = "a" * 40
+    (tmp_path / f"{key}.json").write_text(raw)
+    assert cache.read(key) is None
+
+
+def test_prune_sweeps_aged_cache_tmp_orphans_only_788(tmp_path):
+    """Regression #788: a crash between mkstemp and replace leaves
+    .<40hex>.<random>.tmp orphans that pruning never saw (it only
+    matched *.json). Aged cache-owned temps are swept; fresh temps
+    (possibly from an in-flight write) and unrelated files survive."""
+    now = 1_000_000.0
+    key = "a" * 40
+    aged_tmp = _write_file(tmp_path, f".{key}.abc12345.tmp", now - 7200)
+    fresh_tmp = _write_file(tmp_path, f".{key}.def67890.tmp", now - 10)
+    unrelated_tmp = _write_file(tmp_path, "operator.tmp", now - 7200)
+    other_dot_tmp = _write_file(tmp_path, ".settings.abc12345.tmp", now - 7200)
+    fresh_json = _write_file(tmp_path, "b" * 40 + ".json", now)
+
+    cache._prune_cache_dir(tmp_path, max_files=10, max_age_s=10**9, now=now)
+
+    assert not aged_tmp.exists()
+    assert fresh_tmp.exists()
+    assert unrelated_tmp.exists()
+    assert other_dot_tmp.exists()
+    assert fresh_json.exists()
+
+
 def test_cache_key_lone_surrogates_raise_unkeyable_not_encode_error():
     """Regression #1347: with ensure_ascii=False a lone surrogate
     passes json.dumps untouched and exploded at seed.encode() —
@@ -359,6 +446,20 @@ def test_cache_key_shared_dag_hits_visit_budget_fast_1277():
     )
 
 
+def test_cache_read_write_reject_non_40_hex_keys_1296(tmp_path, monkeypatch):
+    """Regression #1296: read/write validate the 40-hex ownership rule
+    at the module boundary before touching the filesystem."""
+    monkeypatch.setenv("REVIEW_CACHE_DIR", str(tmp_path))
+    valid = "a" * 40
+    cache.write(valid, "ok")
+    for bad in ("../evil", "../../etc/passwd", "abc123", "A" * 40, "g" * 40, "a" * 39):
+        assert cache.read(bad) is None
+        with pytest.raises(ValueError):
+            cache.write(bad, "x")
+    assert cache.read(valid) == "ok"
+    assert sorted(p.name for p in tmp_path.iterdir()) == [f"{valid}.json"]
+
+
 def test_cache_key_seed_has_no_field_boundary_collisions():
     """#1301: the old "::"-joined seed let values containing "::"
     shift a field boundary and collide with a different request,
@@ -403,12 +504,13 @@ def test_write_rejects_non_str_content_1523(tmp_path, monkeypatch):
     False, writes no file, and read() stays a miss."""
     directory = tmp_path / "cache"
     monkeypatch.setattr(cache, "cache_dir", lambda: directory)
+    key = "a" * 40
     for value in (123, ["x"], {"a": 1}, b"x", None):
-        assert cache.write("k", value) is False
-        assert not (directory / "k.json").exists()
-        assert cache.read("k") is None
-    assert cache.write("k", "ok") is True
-    assert cache.read("k") == "ok"
+        assert cache.write(key, value) is False
+        assert not (directory / f"{key}.json").exists()
+        assert cache.read(key) is None
+    assert cache.write(key, "ok") is True
+    assert cache.read(key) == "ok"
 
 
 def test_concurrent_cache_writes_same_key_never_corrupt_1309(tmp_path, monkeypatch):
@@ -428,3 +530,86 @@ def test_concurrent_cache_writes_same_key_never_corrupt_1309(tmp_path, monkeypat
         readings = list(pool.map(write_and_read, range(16)))
     assert all(isinstance(r, str) and r.startswith("value-") for r in readings)
     assert cache.read(key) in {f"value-{n}" for n in range(16)}
+
+
+def test_read_huge_int_and_deep_nesting_json_are_misses_426(tmp_path, monkeypatch):
+    """Regression #426: int-digit ValueError and deep-nesting RecursionError
+    from json.loads must be cache misses, not crashes."""
+    monkeypatch.setenv("REVIEW_CACHE_DIR", str(tmp_path))
+    huge_key = "c" * 40
+    deep_key = "d" * 40
+    (tmp_path / f"{huge_key}.json").write_text('{"content": ' + "1" * 5000 + "}")
+    assert cache.read(huge_key) is None
+    (tmp_path / f"{deep_key}.json").write_text(
+        '{"content": ' + "[" * 5000 + "]" * 5000 + "}"
+    )
+    assert cache.read(deep_key) is None
+    # control
+    ok_key = "e" * 40
+    assert cache.write(ok_key, "answer") is True
+    assert cache.read(ok_key) == "answer"
+
+
+def test_prune_grace_protects_just_written_entry_across_processes_690(tmp_path):
+    """Regression #690: `keep` only protected the writing process's own
+    entry; another worker pruning concurrently evicted a just-written
+    answer under clock-skew/future-mtime ordering. Entries younger than
+    the small grace window must survive any process's prune."""
+    now = 1000.0
+    just_written = _write_file(tmp_path, "a" * 40 + ".json", now)
+    future1 = _write_file(tmp_path, "b" * 40 + ".json", now + 1000)
+    future2 = _write_file(tmp_path, "c" * 40 + ".json", now + 2000)
+
+    # Another process prunes with its own keep entry (a future file).
+    cache._prune_cache_dir(
+        tmp_path, max_files=2, max_age_s=10**9, now=now, keep=future2
+    )
+
+    assert just_written.exists()
+    assert future2.exists()
+    assert not future1.exists()
+    assert len(list(tmp_path.glob("*.json"))) == 2
+
+
+def test_prune_grace_protects_entry_whose_mtime_is_ahead_of_the_pruner_690(tmp_path):
+    """Regression #690 review: the grace window required
+    0.0 <= now - mtime, so an entry written by a process whose clock is
+    slightly ahead of this pruner's was NOT young and was evicted by
+    excess eviction — the very cross-process skew case the window is for.
+    The window must be symmetric: small future skew protected, far-future
+    / restored mtimes not."""
+    now = 1000.0
+    ahead = _write_file(tmp_path, "a" * 40 + ".json", now + 0.25)
+    far = _write_file(tmp_path, "b" * 40 + ".json", now + 1000)
+
+    cache._prune_cache_dir(tmp_path, max_files=1, max_age_s=10**9, now=now)
+
+    assert ahead.exists()
+    assert not far.exists()
+    assert len(list(tmp_path.glob("*.json"))) == 1
+
+
+def test_prune_skips_candidate_replaced_after_scan_690(tmp_path, monkeypatch):
+    """Regression #690 TOCTOU: a victim that was aged at scan time but
+    replaced with fresh content before unlink must not be deleted on the
+    stale snapshot (re-stat via open+fstat immediately before unlink)."""
+    now = 1000.0
+    victim = _write_file(tmp_path, "a" * 40 + ".json", 0)
+    real_open = os.open
+    replaced = []
+
+    def swap_before_open(path, flags, *args, **kwargs):
+        if str(path) == str(victim) and not replaced:
+            replaced.append(True)
+            fresh = tmp_path / "new.tmp"
+            fresh.write_text('{"content": "fresh"}')
+            os.utime(fresh, (now, now))
+            os.replace(fresh, victim)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(cache.os, "open", swap_before_open)
+    cache._prune_cache_dir(tmp_path, max_files=10, max_age_s=100, now=now)
+
+    assert replaced
+    assert victim.exists()
+    assert victim.read_text() == '{"content": "fresh"}'
