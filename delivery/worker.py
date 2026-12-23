@@ -1410,15 +1410,12 @@ class DeliveryWorker:
         answers stay blocked until an explicit ``@pascal review``.
         """
         try:
-            # A provably-not-sent route fallback cost nothing and
-            # produced no answer; a still-reserved one is unpriced.
-            attempts = [
-                attempt
-                for attempt in self.store.spend_attempts(claim.job_id)
-                if attempt["state"] != "not_sent"
-            ]
+            attempts = self.store.spend_attempts(claim.job_id)
+            # A provably-not-sent route fallback cost nothing; a
+            # still-reserved one is unpriced.
             free = bool(attempts) and all(
-                attempt["state"] == "settled" and float(attempt["actual_usd"]) == 0
+                attempt["state"] == "not_sent"
+                or (attempt["state"] == "settled" and float(attempt["actual_usd"]) == 0)
                 for attempt in attempts
             )
         except Exception as exc:  # noqa: BLE001 — the block already stands
