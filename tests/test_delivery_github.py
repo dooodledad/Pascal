@@ -1,5 +1,6 @@
 import base64
 import json
+from pathlib import Path
 import pytest
 from datetime import datetime, timezone
 from urllib.parse import unquote, parse_qs, urlsplit
@@ -2532,10 +2533,14 @@ def test_list_pull_files_fills_trailing_space_filename_from_diff(tmp_path, monke
     ]
 
 
-def test_list_installation_repos_uses_jwt_and_paginates_1780(tmp_path, monkeypatch):
-    """Regression #1780: repos with zero ledger history need app-JWT
-    discovery — GET /app/installations then each installation's
-    /repositories (paginated 100/page), returning (full_name, id)."""
+def test_list_installation_repos_uses_installation_tokens_and_paginates_1780(
+    tmp_path, monkeypatch
+):
+    """Regression #1780: repos with zero ledger history need discovery —
+    GET /app/installations (app JWT), then GET /installation/repositories
+    with each installation's own token (paginated 100/page), returning
+    (full_name, id). GitHub has no /app/installations/{id}/repositories:
+    calling it 404s and discovery silently never worked."""
     path, _ = _key_file(tmp_path)
     requests = []
 
@@ -2544,37 +2549,40 @@ def test_list_installation_repos_uses_jwt_and_paginates_1780(tmp_path, monkeypat
             requests.append(request)
             url = urlsplit(request.full_url)
             page = int(parse_qs(url.query)["page"][0])
+            auth = request.get_header("Authorization")
             if url.path == "/app/installations":
                 assert page == 1
+                assert auth == "Bearer app-jwt"
                 return _Response([{"id": 7}, {"id": 9}])
-            if url.path == "/app/installations/7/repositories":
+            if url.path == "/installation/repositories":
+                if auth == "Bearer token-9":
+                    return _Response(
+                        {
+                            "total_count": 1,
+                            "repositories": [{"full_name": "other/repo"}],
+                        }
+                    )
+                assert auth == "Bearer token-7"
                 if page == 1:
                     repos = [{"full_name": f"owner/r{i}"} for i in range(100)]
                     return _Response({"total_count": 101, "repositories": repos})
                 return _Response(
                     {"total_count": 101, "repositories": [{"full_name": "owner/last"}]}
                 )
-            if url.path == "/app/installations/9/repositories":
-                return _Response(
-                    {"total_count": 1, "repositories": [{"full_name": "other/repo"}]}
-                )
-            raise AssertionError(url.path)
+            raise github.urllib.error.HTTPError(
+                request.full_url, 404, "Not Found", {}, None
+            )
 
     monkeypatch.setattr(github.urllib.request, "build_opener", lambda *_: FakeOpener())
     app = GitHubApp(app_id="12345", private_key_path=path)
-    # Discovery must use the app JWT, never an installation token.
-    monkeypatch.setattr(
-        app, "installation_token", lambda _id: (_ for _ in ()).throw(AssertionError())
-    )
+    monkeypatch.setattr(app, "_make_jwt", lambda: "app-jwt")
+    monkeypatch.setattr(app, "installation_token", lambda i: f"token-{i}")
     pairs = app.list_installation_repos()
     assert len(pairs) == 102
     assert pairs[0] == ("owner/r0", 7)
     assert pairs[100] == ("owner/last", 7)
     assert pairs[101] == ("other/repo", 9)
-    assert all(
-        r.headers.get("Authorization", "").startswith("Bearer ") for r in requests
-    )
-    assert requests[0].method == "GET"
+    assert all(r.method == "GET" for r in requests)
 
 
 def test_list_installation_repos_rejects_malformed_pages_1780(tmp_path, monkeypatch):
@@ -2601,6 +2609,7 @@ def test_list_installation_repos_rejects_malformed_pages_1780(tmp_path, monkeypa
         github.urllib.request, "build_opener", lambda *_: BadRepoOpener()
     )
     app = GitHubApp(app_id="12345", private_key_path=path)
+    monkeypatch.setattr(app, "installation_token", lambda i: f"token-{i}")
     with pytest.raises(ValueError, match="invalid installation repositories"):
         app.list_installation_repos()
 
@@ -2621,6 +2630,7 @@ def test_list_installation_repos_rejects_malformed_envelope_1780(tmp_path, monke
         github.urllib.request, "build_opener", lambda *_: BadEnvelopeOpener()
     )
     app = GitHubApp(app_id="12345", private_key_path=path)
+    monkeypatch.setattr(app, "installation_token", lambda i: f"token-{i}")
     with pytest.raises(ValueError, match="invalid installation repositories"):
         app.list_installation_repos()
 
@@ -2841,6 +2851,56 @@ def test_github_app_directory_key_path_raises_valueerror_1500(tmp_path):
         GitHubApp(app_id="12345", private_key_path=key_dir)
 
 
+def test_github_app_warns_on_loose_private_key_mode_1503(tmp_path, caplog):
+    """Regression #1503: a group/world-readable private key constructed
+    silently. Construction now logs a warning naming the path (never
+    refuses: #416 depends on 0644 keys still working)."""
+    import logging
+
+    key_file, _public_key = _key_file(tmp_path)
+    key_file.chmod(0o644)
+    with caplog.at_level(logging.WARNING, logger="delivery.github"):
+        GitHubApp(app_id="12345", private_key_path=key_file)
+    assert any(
+        "group/world-accessible" in rec.getMessage()
+        and str(key_file) in rec.getMessage()
+        for rec in caplog.records
+    )
+
+    caplog.clear()
+    key_file.chmod(0o600)
+    with caplog.at_level(logging.WARNING, logger="delivery.github"):
+        GitHubApp(app_id="12345", private_key_path=key_file)
+    assert not any(
+        "group/world-accessible" in rec.getMessage() for rec in caplog.records
+    )
+
+
+def test_github_app_stat_failure_has_distinct_permission_warning_1503(
+    tmp_path, caplog, monkeypatch
+):
+    """A failed stat must not claim the key has mode 0000."""
+    import logging
+
+    key_file, _public_key = _key_file(tmp_path)
+    key_file.chmod(0o600)
+    original_stat = Path.stat
+
+    def fail_key_stat(path, *args, **kwargs):
+        if path == key_file:
+            raise OSError("permission denied")
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", fail_key_stat)
+    with caplog.at_level(logging.WARNING, logger="delivery.github"):
+        GitHubApp(app_id="12345", private_key_path=key_file)
+    message = " ".join(rec.getMessage() for rec in caplog.records)
+    assert "Could not stat" in message
+    assert "permission denied" in message
+    assert "group/world-accessible" not in message
+    assert "mode 0000" not in message
+
+
 def test_single_no_redirect_handler_definition_1456():
     """Regression #1456: _NoRedirectHandler was duplicated in delivery.github
     and engine.providers (and imported by gitlab through delivery.github).
@@ -2850,6 +2910,35 @@ def test_single_no_redirect_handler_definition_1456():
 
     assert github._NoRedirectHandler is providers._NoRedirectHandler
     assert gitlab._NoRedirectHandler is providers._NoRedirectHandler
+
+
+def test_github_app_private_key_read_is_capped_1499(tmp_path):
+    """Regression #1499: the startup key read had no bound, buffering a
+    32MiB file and retaining it for process life; it is now capped at
+    64 KiB with a named ValueError (exact cap still accepted)."""
+    cap = github.MAX_PRIVATE_KEY_BYTES
+    # A real PEM (#307 parses the key at construction); the accepted
+    # case must retain the parsed key, not a size-capped blob.
+    ok, _public_key = _key_file(tmp_path)
+    app = GitHubApp(app_id="123", private_key_path=ok)
+    assert app._private_key == ok.read_bytes()
+    # The boundary is `> cap`, not `>= cap`: a real PEM padded with
+    # trailing newlines to exactly the cap must still be accepted (and
+    # parsed), so a future off-by-one cannot pass unnoticed.
+    pem = ok.read_bytes()
+    exact = tmp_path / "exact.pem"
+    exact.write_bytes(pem + b"\n" * (cap - len(pem)))
+    # #1503 warns (never refuses) on a group/world-accessible key, but the
+    # fixture is a real credential: keep it 0600 so the boundary case
+    # exercises only the size cap.
+    exact.chmod(0o600)
+    assert exact.stat().st_size == cap
+    exact_app = GitHubApp(app_id="123", private_key_path=exact)
+    assert exact_app._private_key == exact.read_bytes()
+    huge = tmp_path / "huge.pem"
+    huge.write_bytes(b"k" * (cap + 1))
+    with pytest.raises(ValueError, match="exceeds"):
+        GitHubApp(app_id="123", private_key_path=huge)
 
 
 def test_installation_token_cache_expires_on_monotonic_clock_after_backward_step_492(

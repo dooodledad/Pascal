@@ -6,7 +6,9 @@ import base64
 import copy
 import http.client
 import json
+import logging
 import re
+import stat
 import threading
 import time
 import urllib.error
@@ -66,6 +68,9 @@ MAX_CONTENT_BYTES = 65536
 # response. The token fetch uses the same cap (its body is a few
 # hundred bytes; the cap is a transport bound, not a size estimate).
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+# #1499: real RSA/EC private-key PEMs are ~1-3 KiB; cap the startup read
+# so an accidentally huge/wrong file is refused cleanly, never buffered.
+MAX_PRIVATE_KEY_BYTES = 64 * 1024
 
 
 def _read_bounded(
@@ -189,16 +194,46 @@ class GitHubApp:
             raise ValueError("timeout_s must be positive")
         # expanduser (#583): the README suggests saving the key under
         # ~/.config/... — a leading ~/ must resolve, not crash startup.
+        key_path = Path(private_key_path).expanduser()
+        # #1499: bounded read; real PEM keys are a few KiB, so cap the
+        # startup read at MAX_PRIVATE_KEY_BYTES (+1 to detect overflow)
+        # instead of buffering an arbitrarily large file for process life.
         try:
-            key = Path(private_key_path).expanduser().read_bytes()
+            with key_path.open("rb") as key_file:
+                key = key_file.read(MAX_PRIVATE_KEY_BYTES + 1)
         except OSError as exc:
             # #1500: a directory or unreadable key path is a config error;
             # map the OSError to the documented ValueError cleanly.
             raise ValueError(
                 f"GitHub App private key file could not be read: {exc}"
             ) from exc
+        if len(key) > MAX_PRIVATE_KEY_BYTES:
+            raise ValueError(
+                f"GitHub App private key file exceeds {MAX_PRIVATE_KEY_BYTES} byte cap"
+            )
         if not key:
             raise ValueError("GitHub App private key file is empty")
+        # #1503: a group/world-readable signing key is a credential leak
+        # on a shared box. Warn (never refuse: #416 — a 0600 host key is
+        # unreadable by the container uid and GitHub downloads land 0644).
+        try:
+            mode = stat.S_IMODE(key_path.stat().st_mode)
+        except OSError as exc:
+            logging.getLogger(__name__).warning(
+                "Could not stat GitHub App private key %s to verify "
+                "permissions (%s); ensure it is mode 0600",
+                key_path,
+                exc,
+            )
+        else:
+            if mode & 0o077:
+                logging.getLogger(__name__).warning(
+                    "GitHub App private key %s is group/world-accessible "
+                    "(mode %04o); chmod 600 it so other local users cannot "
+                    "read the signing credential",
+                    key_path,
+                    mode,
+                )
         # #307: parse the key at construction so a garbage, truncated or
         # public-key file fails fast with a named ValueError instead of
         # crashing the first token mint with a PyJWT InvalidKeyError.
@@ -437,8 +472,8 @@ class GitHubApp:
     def _app_api_json(self, path: str):
         """GET an app-level endpoint with the app JWT, not an installation token.
 
-        #1780: /app/installations endpoints are JWT-only — installation
-        tokens are rejected there. Same response cap/deadline as _api_json.
+        #1780: GET /app/installations is JWT-only — installation tokens
+        are rejected there. Same response cap/deadline as _api_json.
         """
         request = urllib.request.Request(
             f"{GITHUB_API}{path}",
@@ -456,9 +491,17 @@ class GitHubApp:
         return json.loads(raw)
 
     def _app_paged_list(
-        self, base: str, *, what: str, envelope_key: str | None = None
+        self,
+        base: str,
+        *,
+        what: str,
+        envelope_key: str | None = None,
+        installation_id: int | None = None,
     ) -> list[dict]:
-        """Paginate an app-JWT endpoint (100/page, 30-page bound, probe 31).
+        """Paginate a discovery endpoint (100/page, 30-page bound, probe 31).
+
+        Authenticates with the app JWT, or with an installation's token
+        when ``installation_id`` is given.
 
         Any malformed page (non-list, non-dict entry) raises ValueError so
         the worker's reconciliation sweep falls back to its ledger repos.
@@ -470,7 +513,11 @@ class GitHubApp:
 
         def fetch(page: int) -> list[dict]:
             query = urlencode({"per_page": 100, "page": page})
-            result = self._app_api_json(f"{base}?{query}")
+            path = f"{base}?{query}"
+            if installation_id is None:
+                result = self._app_api_json(path)
+            else:
+                result = self._api_json("GET", path, installation_id)
             if envelope_key is not None and isinstance(result, dict):
                 result = result.get(envelope_key)
             if not isinstance(result, list) or any(
@@ -496,9 +543,11 @@ class GitHubApp:
         pairs (#1780).
 
         Lets the reconciliation sweep reach repos with ZERO ledger history
-        (fresh install whose first webhook was lost). JWT-only app
-        endpoints: GET /app/installations then each installation's
-        /repositories, both paginated. Malformed responses raise ValueError.
+        (fresh install whose first webhook was lost). GET /app/installations
+        with the app JWT, then GET /installation/repositories with each
+        installation's own token, both paginated. The JWT cannot list
+        repositories: /app/installations/{id}/repositories is a 404.
+        Malformed responses raise ValueError.
         """
         installations = self._app_paged_list(
             "/app/installations", what="app installations"
@@ -514,9 +563,10 @@ class GitHubApp:
             ):
                 raise ValueError("GitHub returned invalid app installations")
             repos = self._app_paged_list(
-                f"/app/installations/{installation_id}/repositories",
+                "/installation/repositories",
                 what="installation repositories",
                 envelope_key="repositories",
+                installation_id=installation_id,
             )
             for repo in repos:
                 full_name = repo.get("full_name")

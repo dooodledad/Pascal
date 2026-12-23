@@ -842,7 +842,9 @@ def _mr_payload(action="open", draft=False):
             "action": action,
             "draft": draft,
             "work_in_progress": draft,
-            "diff_refs": {"head_sha": "a" * 40, "base_sha": "b" * 40},
+            # Real GitLab MR webhooks have no diff_refs; the head commit
+            # arrives as last_commit.id (#1217).
+            "last_commit": {"id": "a" * 40},
         },
     }
 
@@ -918,9 +920,7 @@ def test_gitlab_webhook_non_scalar_action_is_ignored_not_500(tmp_path):
     ) == (202, {"status": "ignored"})
 
     dict_payload = _mr_payload(action={"action": "open"})
-    dict_payload["object_attributes"].update(
-        diff_refs={"head_sha": "c" * 40, "base_sha": "b" * 40}
-    )
+    dict_payload["object_attributes"].update(last_commit={"id": "c" * 40})
     assert handle_gitlab_webhook(
         headers, json.dumps(dict_payload).encode(), "secret", store
     ) == (202, {"status": "ignored"})
@@ -977,7 +977,7 @@ def test_gitlab_webhook_update_same_head_dedups_new_head_enqueues(tmp_path):
     assert send(_mr_payload(action="update"), "e2") == (202, {"status": "duplicate"})
     # Push: new head SHA -> queued.
     pushed = _mr_payload(action="update")
-    pushed["object_attributes"]["diff_refs"] = {"head_sha": "e" * 40}
+    pushed["object_attributes"]["last_commit"] = {"id": "e" * 40}
     assert send(pushed, "e3") == (202, {"status": "queued"})
     claim = store.claim_next(worker_id="w")
     assert claim.head_sha == "a" * 40
@@ -1675,6 +1675,40 @@ def test_gitlab_webhook_ignores_closed_merged_mrs_414(tmp_path, action, state):
     assert store.claim_next(worker_id="w") is None
 
 
+def test_gitlab_webhook_real_payload_last_commit_without_diff_refs_1217(tmp_path):
+    """Regression #1217: GitLab MR webhooks never include diff_refs;
+    the head SHA is object_attributes.last_commit.id. A payload without
+    diff_refs must queue, not 400 invalid_payload."""
+    store = DeliveryStore(tmp_path / "s.sqlite3")
+    payload = _mr_payload()
+    assert "diff_refs" not in payload["object_attributes"]
+    headers, body = _gitlab_request(payload)
+    assert handle_gitlab_webhook(headers, body, "secret", store) == (
+        202,
+        {"status": "queued"},
+    )
+    claim = store.claim_next(worker_id="w")
+    assert claim is not None and claim.head_sha == "a" * 40
+
+
+def test_gitlab_webhook_last_commit_missing_or_non_dict_is_invalid_payload_1217(
+    tmp_path,
+):
+    store = DeliveryStore(tmp_path / "s.sqlite3")
+    for bad in (None, "a" * 40, {"id": 123}, {"id": ""}):
+        payload = _mr_payload()
+        if bad is None:
+            payload["object_attributes"].pop("last_commit", None)
+        else:
+            payload["object_attributes"]["last_commit"] = bad
+        headers, body = _gitlab_request(payload)
+        assert handle_gitlab_webhook(headers, body, "secret", store) == (
+            400,
+            {"status": "invalid_payload"},
+        )
+    assert store.claim_next(worker_id="w") is None
+
+
 def test_gitlab_webhook_queues_opened_mr_414(tmp_path):
     store = DeliveryStore(tmp_path / "s.sqlite3")
     payload = _mr_payload(action="update")
@@ -2018,6 +2052,59 @@ def test_gitlab_webhook_whitespace_secret_rejected_and_padded_stripped_1363(tmp_
         202,
         {"status": "queued"},
     )
+
+
+def test_list_pull_files_keeps_octopus_combined_diff_hunks_1490():
+    """Regression #1490: octopus (3+-parent) combined hunks begin with
+    @@@@; the adapter only matched '@@ '/'@@@ ', erasing the patch."""
+    octopus = (
+        "diff --cc a.py\nindex 1,2,3..4\n--- a/a.py\n+++ b/a.py\n"
+        "@@@@ -1,3 -1,3 -1,3 +1,3 @@@@\n+++x\n +++x\n  y\n"
+    )
+    client = _client(
+        [
+            (
+                "/diffs",
+                [
+                    {"new_path": "a.py", "old_path": "a.py", "diff": octopus},
+                ],
+            )
+        ]
+    )
+    files = client.list_pull_files("g/p", 7, 1)
+    expected_patch = "@@@@ -1,3 -1,3 -1,3 +1,3 @@@@\n+++x\n +++x\n  y\n"
+    assert files == [{"filename": "a.py", "patch": expected_patch}]
+
+
+def test_list_pull_files_keeps_hunk_headers_with_section_headings_2458():
+    """Pascal review of #2458: git appends the enclosing function/section
+    after the closing @@ marker (and CRLF lines carry a trailing \\r).
+    Matching endswith("@@") erased those patches; the header must allow a
+    trailing section heading for both ordinary and octopus hunks."""
+    patch = (
+        "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n"
+        "@@ -1,3 +1,3 @@ def foo():\n-x\n+y\n"
+        "@@@@ -2,3 -2,3 -2,3 +2,3 @@@@ def bar():\n--z\n++w\n"
+    )
+    crlf = (
+        "diff --git a/b.py b/b.py\r\n--- a/b.py\r\n+++ b/b.py\r\n"
+        "@@ -1 +1 @@ class C:\r\n-x\r\n+y\r\n"
+    )
+    client = _client(
+        [
+            (
+                "/diffs",
+                [
+                    {"new_path": "a.py", "old_path": "a.py", "diff": patch},
+                    {"new_path": "b.py", "old_path": "b.py", "diff": crlf},
+                ],
+            )
+        ]
+    )
+    files = client.list_pull_files("g/p", 7, 1)
+    assert files[0]["patch"].startswith("@@ -1,3 +1,3 @@ def foo():\n")
+    assert files[0]["patch"] == "\n".join(patch.split("\n")[3:])
+    assert files[1]["patch"] == ("@@ -1 +1 @@ class C:\n-x\n+y\n")
 
 
 def test_gitlab_webhook_accepts_subgroup_project_195(tmp_path):

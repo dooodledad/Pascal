@@ -212,6 +212,27 @@ def _is_server_error_status(status: int | None) -> bool:
     )
 
 
+def _is_transient_legacy_error(exc: Exception) -> bool:
+    """True for legacy provider errors resending the same request may fix (#176).
+
+    Only timeouts, connection failures, 408, 429 and 5xx are transient. A
+    permanent refusal (400/401/403/404/422, malformed request, local bug)
+    must fail the route immediately instead of burning MAX_ATTEMPTS sends
+    and backoff sleeps before falling through.
+    """
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int) and not isinstance(status, bool):
+        return status in (408, 429) or _is_server_error_status(status)
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return True
+    return any(
+        "Timeout" in cls.__name__
+        or "ConnectionError" in cls.__name__
+        or cls.__name__ in ("ConnectError", "NetworkError")
+        for cls in type(exc).__mro__
+    )
+
+
 # The cost basis of a spend settled without a verifiable usage report: the
 # conservative reservation maximum for that exact request, which bounds the
 # real charge from above. Used when a provider bills a response whose usage
@@ -481,7 +502,10 @@ def _call_route(
     of re-resolving, so sweep/write/send all agree on one pin. ""
     means deliberately unpinned."""
 
-    from openai import OpenAI  # lazy: unit tests never need the SDK installed
+    from openai import (
+        DefaultHttpxClient,
+        OpenAI,
+    )  # lazy: unit tests never need the SDK installed
 
     # Cap gate: after the cache check in chat(), so a cached answer is
     # never discarded for today's price. Known over-cap rate → refuse —
@@ -581,7 +605,7 @@ def _call_route(
                     provably_not_sent
                     and exc.status_code in _DETERMINISTIC_REFUSAL_STATUSES
                 )
-                retryable = (
+                retryable = exc.free_resend or (
                     provably_not_sent
                     and not deterministic_not_sent
                     and (
@@ -600,12 +624,17 @@ def _call_route(
 
     client = None
     try:
+        # #483: match the budgeted path's deliberate refusal to follow
+        # redirects — a redirecting endpoint would otherwise forward the
+        # full prompt body to the redirect target.
         # #344: disable the SDK's own retries (default 2) so they do not
-        # multiply the manual MAX_ATTEMPTS loop; mirrors the budgeted path.
+        # multiply the manual MAX_ATTEMPTS loop.
+        http_client = DefaultHttpxClient(follow_redirects=False)
         client = OpenAI(
             base_url=route.base_url,
             api_key=route.api_key or "missing-key",
             max_retries=0,
+            http_client=http_client,
         )
         is_direct_openai = (
             route.provider == "openai"
@@ -655,7 +684,24 @@ def _call_route(
                 resp = client.chat.completions.create(
                     **kwargs, timeout=settings.timeout_s
                 )
-                content = _normalize_message_content(resp.choices[0].message.content)
+                # #332: a malformed 200 (no choices, missing message, or
+                # non-string content) is deterministic provider garbage —
+                # refuse it once with a typed error instead of letting an
+                # IndexError/AttributeError be retried MAX_ATTEMPTS times.
+                choices = getattr(resp, "choices", None)
+                if not isinstance(choices, (list, tuple)) or not choices:
+                    raise _MalformedResponse(
+                        "provider returned malformed completion: missing choices"
+                    )
+                choice = choices[0]
+                message = getattr(choice, "message", None)
+                try:
+                    raw_content = message.content
+                except AttributeError as e:
+                    raise _MalformedResponse(
+                        "provider returned malformed completion: missing message"
+                    ) from e
+                content = _normalize_message_content(raw_content)
                 if content is None:
                     raise _MalformedResponse(
                         "provider returned non-text message content"
@@ -663,7 +709,7 @@ def _call_route(
                 # Legacy path never read finish_reason (#995): a
                 # length-truncated partial must be retried/refused, never
                 # returned or cached for 30 days like a clean review.
-                finish = getattr(resp.choices[0], "finish_reason", None)
+                finish = getattr(choice, "finish_reason", None)
                 if finish == "length":
                     raise _TruncatedCompletion(
                         "completion truncated (finish_reason=length); "
@@ -693,6 +739,10 @@ def _call_route(
                     f"provider returned malformed JSON: {e}"
                 ) from e
             except Exception as e:  # noqa: BLE001 — transient provider errors, retried
+                # #176: only retry transient failures (408/429/5xx/timeout/
+                # connection); a permanent error fails this route at once.
+                if not _is_transient_legacy_error(e):
+                    raise
                 last_err = e
                 if attempt == attempts - 1:
                     raise
@@ -1429,6 +1479,11 @@ def _call_budgeted_route(
             # resurrected by cached_response/recovery as a valid review.
             details = dict(details)
             details["attestation_valid"] = False
+            if maximum_charge == 0:
+                # Nothing was billed, so this answer need not stand for the
+                # job: superseded rows are skipped by recovery and attestation,
+                # allow a resend, and let the sweep revive an aged block.
+                details["resurrection_superseded"] = True
         budget.settle(attempt_id, actual_cost, details=details)
         if unusable:
             if truncated:
@@ -1443,6 +1498,7 @@ def _call_budgeted_route(
             raise SpendAttemptUnsettled(
                 f"{reason}; spend settled, review refused",
                 recoverable=False,
+                free_resend=maximum_charge == 0,
             )
         if not details["attestation_valid"]:
             if details.get("cost_basis") == COST_SOURCES_DISAGREE_BASIS:

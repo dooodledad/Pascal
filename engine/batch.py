@@ -367,14 +367,45 @@ def _record(key: str, batch_id: str, owner: str = "") -> None:
     _fsync_dir(ledger)
 
 
-def _clear(key: str) -> None:
-    """Drop a claim file. FS faults are logged, never raised (#657):
-    a stuck claim is recoverable by reconcile (which drops claims
-    whose answer is already cached), whereas a raw OSError escaping
-    call() mid-completion would discard a filed answer and trigger
-    a second synchronous spend on fallthrough."""
+def _clear(key: str, expect_batch_id: str | None = None) -> None:
+    """Drop OUR claim file, never a fresh one for the same key (#637).
+
+    The claim is the never-two-submissions invariant, so a clear must
+    prove it is still the claim the caller worked on: re-read the file
+    and unlink only when its ``batch_id`` equals ``expect_batch_id``
+    (None for a claim this caller just created and never recorded). A
+    slow reconcile poll of b1 that returns after another caller cleared
+    the key and re-claimed it with b2 must not delete b2's claim — the
+    next call() would then CREATE + POST a second billed batch.
+
+    FS faults are logged, never raised (#657): a stuck claim is
+    recoverable by reconcile (which drops claims whose answer is already
+    cached), whereas a raw OSError escaping call() mid-completion would
+    discard a filed answer and trigger a second synchronous spend on
+    fallthrough.
+    """
+    path = _claim_path(key)
     try:
-        _claim_path(key).unlink()
+        claim = json.loads(path.read_text())
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError):
+        # Unreadable/corrupt claim: we cannot prove it is ours, and
+        # deleting blind is the very race this guards (reconcile skips
+        # corrupt files too).
+        return
+    if not isinstance(claim, dict) or claim.get("batch_id") != expect_batch_id:
+        logger.info(
+            "batch claim clear skipped for %s — claim now holds %s, not %s",
+            key,
+            _describe(
+                (claim or {}).get("batch_id") if isinstance(claim, dict) else None
+            ),
+            _describe(expect_batch_id),
+        )
+        return
+    try:
+        path.unlink()
     except FileNotFoundError:
         pass
     except OSError as e:
@@ -739,7 +770,7 @@ def call(
             try:
                 content = _extract(body, batch_id, custom_id)
             except BatchRequestError:
-                _clear(custom_id)  # no answer produced — retry ok
+                _clear(custom_id, batch_id)  # no answer produced — retry ok
                 raise
             # #2113: only clear the claim when the answer was actually
             # persisted — a silently skipped write (unusable cache dir)
@@ -760,7 +791,7 @@ def call(
                 )
                 return content
             if written:
-                _clear(custom_id)
+                _clear(custom_id, batch_id)
             else:
                 logger.warning(
                     "batch %s answered %s but the response cache write was "
@@ -770,7 +801,7 @@ def call(
                 )
             return content
         if s in _FINAL_DEAD:
-            _clear(custom_id)  # no answer will ever come
+            _clear(custom_id, batch_id)  # no answer will ever come
             raise BatchError(f"batch {batch_id} {s}")
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -874,7 +905,7 @@ def reconcile(base_url: str, api_key: str) -> list[str]:
         ):
             continue  # #983: another route's batch — its reconcile owns it
         if cache.read(key) is not None:
-            _clear(key)  # already filed — drop the claim
+            _clear(key, batch_id)  # already filed — drop the claim
             continue
         if claim.get("dead") is True:
             # #179: a purged (410) claim tombstoned earlier can never
@@ -903,7 +934,7 @@ def reconcile(base_url: str, api_key: str) -> list[str]:
         s = _status_of(status, body)
         if s in _FINAL_DEAD:
             logger.warning("batch %s %s — claim cleared", batch_id, log_safe(s))
-            _clear(key)
+            _clear(key, batch_id)
             continue
         if s != "completed":
             continue
@@ -911,7 +942,7 @@ def reconcile(base_url: str, api_key: str) -> list[str]:
             content = _extract(body, batch_id, key)
         except BatchRequestError as e:
             logger.warning("batch %s: %s — claim cleared", batch_id, log_safe(e))
-            _clear(key)
+            _clear(key, batch_id)
             continue
         except BatchError as e:
             logger.warning("batch %s: %s — claim kept", batch_id, log_safe(e))
@@ -939,7 +970,7 @@ def reconcile(base_url: str, api_key: str) -> list[str]:
                 key,
             )
             continue
-        _clear(key)
+        _clear(key, batch_id)
         filed.append(key)
         logger.info(
             "batch %s answered %s — filed into the response cache", batch_id, key

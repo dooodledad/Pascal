@@ -106,11 +106,20 @@ def _command_re(app_slug: object = None) -> re.Pattern[str]:
         slug = "pascal"  # unusable slug: plain mention only
     alternatives = "pascal" if slug == "pascal" else rf"(?:pascal|{re.escape(slug)})"
     mention = rf"{alternatives}(?:\[bot\])?"
+    # #1488: same-line Unicode horizontal whitespace (NBSP/em-space) for
+    # the argument separator; mention-to-verb may wrap onto the next line.
+    # #2459 (Pascal review): \s also matches the Unicode line separators
+    # NEL (U+0085), LS (U+2028) and PS (U+2029), and the separator class
+    # is also bounded to exclude the other str.splitlines() boundaries
+    # (VT, FF, FS/GS/RS) — an argument on a new line must stay unparsed.
     # #1444: the verb boundary must reject word chars AND hyphens.
     # `\b` fired on hyphen-glued compound tokens (`review-foo` spent a
-    # paid review; `explain-1` swallowed the number as no argument).
+    # paid review; `explain-1` swallowed the number as no argument), so
+    # the boundary is a negative lookahead, not `\b`.
     return re.compile(
-        rf"@{mention}[ \t]+(review|explain)(?![\w-])(?:[ \t]+(\S+))?", re.IGNORECASE
+        rf"@{mention}\s+(review|explain)(?![\w-])"
+        r"(?:[^\S\r\n\v\f\x1c-\x1e\u0085\u2028\u2029]+(\S+))?",
+        re.IGNORECASE,
     )
 
 
@@ -454,6 +463,17 @@ def handle_webhook(
     return _response(202, "queued")
 
 
+_ACTOR_LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
+
+
+def _actor_login(value: object) -> str | None:
+    """Validate a comment author login at record time (#1443)."""
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    return value if _ACTOR_LOGIN_RE.fullmatch(value) else None
+
+
 def _handle_comment_event(
     event: str,
     delivery_id: str,
@@ -540,6 +560,12 @@ def _handle_comment_event(
     installation = payload.get("installation")
     repo_name = repository.get("full_name") if isinstance(repository, dict) else None
     installation_id = installation.get("id") if isinstance(installation, dict) else None
+    # #517: source_comment_id is the command's exactly-once dedupe key;
+    # an invalid id must be rejected (400), not silently nulled — a NULL
+    # id disables record_command's ON CONFLICT dedupe, so a redelivery
+    # after a crash-before-response would queue and execute the same
+    # command twice.
+    source_comment_id = comment.get("id")
     if (
         not isinstance(repo_name, str)
         or isinstance(number, bool)
@@ -548,6 +574,9 @@ def _handle_comment_event(
         or isinstance(installation_id, bool)
         or not isinstance(installation_id, int)
         or installation_id <= 0
+        or isinstance(source_comment_id, bool)
+        or not isinstance(source_comment_id, int)
+        or source_comment_id <= 0
     ):
         logger.warning(
             "webhook %s rejected: invalid_payload (comment command)",
@@ -556,7 +585,6 @@ def _handle_comment_event(
         return _response(400, "invalid_payload")
 
     actor = login.strip()
-    source_comment_id = comment.get("id")
     try:
         command_id = store.record_command(
             repo=repo_name,
@@ -564,13 +592,10 @@ def _handle_comment_event(
             installation_id=installation_id,
             command=verb,
             argument=argument[:50] if argument else None,
-            actor=actor if isinstance(actor, str) else None,
+            actor=_actor_login(actor),
+            # #1446: an id beyond SQLite int64 is stored as NULL.
             source_comment_id=(
-                source_comment_id
-                if isinstance(source_comment_id, int)
-                and not isinstance(source_comment_id, bool)
-                and 0 < source_comment_id <= 2**63 - 1
-                else None
+                source_comment_id if source_comment_id <= 2**63 - 1 else None
             ),
             # #346: GitHub allocates issue-comment and review-comment ids
             # from separate sequences, so the numeric id alone cannot

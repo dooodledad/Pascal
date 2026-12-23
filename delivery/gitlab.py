@@ -357,7 +357,7 @@ class GitLabClient:
                     (
                         i
                         for i, line in enumerate(lines)
-                        if line.startswith(("@@ ", "@@@ "))
+                        if re.match(r"@{2,} .+ @{2,}(?: |\r?$)", line)
                     ),
                     None,
                 )
@@ -1035,12 +1035,17 @@ def handle_gitlab_webhook(headers, body: bytes, secret: str, store) -> tuple[int
         )
         return 400, {"status": "invalid_delivery_id"}
     project = payload.get("project")
-    diff_refs = (
-        attrs.get("diff_refs") if isinstance(attrs.get("diff_refs"), dict) else {}
-    )
     repo = project.get("path_with_namespace") if isinstance(project, dict) else None
     number = attrs.get("iid")
-    head_sha = diff_refs.get("head_sha")
+    # #1217: GitLab's MR webhook never sends diff_refs (that is a REST
+    # API field); the head commit arrives as object_attributes.
+    # last_commit.id. Keep diff_refs.head_sha as a fallback for legacy
+    # captured payloads.
+    last_commit = attrs.get("last_commit")
+    head_sha = last_commit.get("id") if isinstance(last_commit, dict) else None
+    if not isinstance(head_sha, str) or not head_sha:
+        diff_refs = attrs.get("diff_refs")
+        head_sha = diff_refs.get("head_sha") if isinstance(diff_refs, dict) else None
     project_id = project.get("id") if isinstance(project, dict) else None
     if (
         not isinstance(repo, str)

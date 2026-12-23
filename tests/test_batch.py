@@ -1191,7 +1191,11 @@ def test_reconcile_skips_claim_with_non_string_owner_1352(tmp_path, monkeypatch)
 
     monkeypatch.setattr(batch, "_http", fake_http)
     monkeypatch.setattr(batch, "_extract", lambda body, bid, key: "answer")
-    monkeypatch.setattr(batch, "_clear", lambda key: (ledger / f"{key}.json").unlink())
+    monkeypatch.setattr(
+        batch,
+        "_clear",
+        lambda key, expect_batch_id=None: (ledger / f"{key}.json").unlink(),
+    )
     assert sorted(batch.reconcile(OR, "k")) == [good, legacy]
     assert sorted(calls) == ["/batches/b-good", "/batches/b-legacy"]
     assert cache.read(good) == "answer"
@@ -2145,3 +2149,58 @@ def test_reconcile_skips_claim_with_non_cache_key_stem_1296(tmp_path, monkeypatc
     assert cache.read(key) == "ANSWER"
     assert fake.calls == [("GET", "/batches/b-GOOD", None)]
 
+<<<<<<< HEAD
+=======
+
+def test_stale_clear_never_deletes_a_fresh_claim_637(tmp_path, monkeypatch):
+    """Regression #637: a stale reconcile poll must not unlink a claim
+    another caller re-created for the same key in the meantime (that
+    would let the next call() POST a second billed batch)."""
+    import json as _json
+
+    monkeypatch.chdir(tmp_path)
+    d = tmp_path / "data" / "batch"
+    d.mkdir(parents=True)
+    key = "a" * 40
+    claim = d / f"{key}.json"
+    claim.write_text(_json.dumps({"custom_id": key, "batch_id": "b2", "created_at": 0}))
+    # A stale caller that polled b1 must not clear b2's claim.
+    batch._clear(key, "b1")
+    assert claim.exists()
+    assert _json.loads(claim.read_text())["batch_id"] == "b2"
+    # The owner of b2 can still clear it.
+    batch._clear(key, "b2")
+    assert not claim.exists()
+
+
+def test_reconcile_stale_poll_keeps_fresh_claim_637(tmp_path, monkeypatch):
+    """Regression #637 (interleaving): the reconciler polls b1 while
+    another caller clears b1 and re-claims the key with b2; b1's answer
+    must be filed without deleting b2's live claim."""
+    import json as _json
+
+    monkeypatch.chdir(tmp_path)
+    d = tmp_path / "data" / "batch"
+    d.mkdir(parents=True)
+    key = "b" * 40
+    claim = d / f"{key}.json"
+    claim.write_text(_json.dumps({"custom_id": key, "batch_id": "b1", "created_at": 0}))
+
+    state = {}
+
+    def http(method, base_url, api_key, path, body=None):
+        state["calls"] = state.get("calls", []) + [(method, path)]
+        # Between the reconcile read and its clear, the original caller
+        # clears b1 and a second caller re-claims the key with b2.
+        claim.write_text(
+            _json.dumps({"custom_id": key, "batch_id": "b2", "created_at": 0})
+        )
+        return _completed(key, "ANSWER")
+
+    monkeypatch.setattr(batch, "_http", http)
+    assert batch.reconcile(OR, "k") == [key]
+    assert cache.read(key) == "ANSWER"
+    # b2's fresh claim survived the stale clear.
+    assert claim.exists()
+    assert _json.loads(claim.read_text())["batch_id"] == "b2"
+>>>>>>> origin/main
