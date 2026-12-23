@@ -1344,13 +1344,10 @@ class DeliveryStore:
             if not self.path.is_file():
                 raise FileNotFoundError(f"read-only store does not exist: {self.path}")
             return
-<<<<<<< HEAD
         # #484: the ledger holds private diff quotes and journalled
         # model responses; create its directory private and keep the
         # database (and WAL/SHM side files) 0600 like the response cache.
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-=======
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         # Migration: legacy narrower CHECK constraints (#1637).
         # CREATE TABLE IF NOT EXISTS no-ops on legacy DBs, so an old
         # review_results CHECK lacking 'posting'/'blocked' wedged
@@ -1364,7 +1361,6 @@ class DeliveryStore:
         # (_rescue_indexed_columns writes 'breach', marker dedupe writes
         # 'blocked'); otherwise a legacy narrow CHECK raises raw
         # IntegrityError in the first transaction and every boot fails.
->>>>>>> origin/main
         with closing(self._connect()) as conn:
             _set_wal_mode(conn)
             conn.execute("PRAGMA foreign_keys=OFF")

@@ -761,6 +761,19 @@ def test_ci_caches_pip_dependencies_1326():
         assert "cache-dependency-path: requirements-dev.txt" in step
 
 
+def test_coverage_tooling_and_ci_report_1319():
+    """Regression #1319: nothing measured code coverage, so uncovered
+    lines were only found by manual mutation audits. Dev deps must
+    include pytest-cov and CI must run pytest with coverage scoped to
+    engine/ and delivery/."""
+    reqs = (ROOT / "requirements-dev.txt").read_text(encoding="utf-8")
+    assert "pytest-cov" in reqs
+    ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    [pytest_run] = [line for line in ci.splitlines() if "python -m pytest" in line]
+    assert "--cov=engine" in pytest_run
+    assert "--cov=delivery" in pytest_run
+
+
 def test_every_system_prompt_carries_untrusted_banner():
     """Every review-variant system prompt must tell the model PR
     input is untrusted data. This is the test that would have
