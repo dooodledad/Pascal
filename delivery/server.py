@@ -97,6 +97,12 @@ _EARLY_DRAIN_DEADLINE_S = 0.5
 # mid-request; main() joins tracked handlers up to this fixed deadline
 # so in-flight writes finish without hanging shutdown on a slow client.
 _HANDLER_DRAIN_TIMEOUT_S = 2.0
+# Bounded receive drain for a shed connection (#650): the client has
+# usually already written its request head/body into our receive queue,
+# and closing with unread data makes the kernel answer with an RST that
+# races the 503 we just wrote. Drain what is already queued (bounded in
+# bytes) so real senders parse the 503 instead of ECONNRESET.
+_SHED_DRAIN_MAX_BYTES = 1 << 20
 # Dashboard auth throttling (#1594): the X-Pascal-Secret header is the
 # only gate for /api/* and the backup-model POST, and it doubles as the
 # webhook HMAC key. Unlimited wrong guesses could dictionary-attack a
@@ -129,6 +135,16 @@ class _DeliveryHTTPServer(ThreadingHTTPServer):
 
     def process_request(self, request, client_address):
         if not self._request_slots.acquire(blocking=False):
+            # #650: shedding must be observable — return a minimal 503
+            # so senders can retry-classify the overload, and log the
+            # drop so operators can see intake shedding happening.
+            logger.warning(
+                "request shed: all %d handler slots busy (peer %s)",
+                _MAX_ACTIVE_REQUESTS,
+                client_address,
+            )
+            self._send_overloaded(request)
+            self._drain_shed_request(request)
             self.shutdown_request(request)
             return
         # #1665 review: register the thread BEFORE start() so a
@@ -149,6 +165,46 @@ class _DeliveryHTTPServer(ThreadingHTTPServer):
                 self._handler_threads.discard(thread)
             self._request_slots.release()
             raise
+
+    @staticmethod
+    def _send_overloaded(request) -> None:
+        """Best-effort minimal 503 for a shed connection (#650)."""
+        body = b'{"status": "overloaded"}'
+        response = (
+            b"HTTP/1.0 503 Service Unavailable\r\n"
+            b"Content-Type: application/json\r\n"
+            b"Retry-After: 1\r\n"
+            b"Content-Length: " + str(len(body)).encode("ascii") + b"\r\n"
+            b"Connection: close\r\n"
+            b"\r\n" + body
+        )
+        try:
+            request.sendall(response)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _drain_shed_request(request) -> None:
+        """Half-close and discard already-received bytes before closing (#650).
+
+        Closing a socket that still has unread data in its receive queue
+        makes the kernel emit an RST, which can beat the 503 to the client
+        and surface as ECONNRESET/EPIPE instead of the status. Shut down
+        our write half (the peer sees EOF after the 503) and discard what
+        the client already sent. This runs on the accept thread, so it
+        never waits for more: a slow peer must not stall intake.
+        """
+        try:
+            request.shutdown(socket.SHUT_WR)
+            request.setblocking(False)
+            drained = 0
+            while drained < _SHED_DRAIN_MAX_BYTES:
+                chunk = request.recv(65536)
+                if not chunk:
+                    break
+                drained += len(chunk)
+        except OSError:
+            pass  # nothing left to read (BlockingIOError) or the peer is gone
 
     def process_request_thread(self, request, client_address):
         thread = threading.current_thread()
@@ -674,17 +730,36 @@ tr:hover td{background:rgba(34,211,238,.05)}
 <script>
 (function () {
   var secretInput = document.getElementById('secret');
-  secretInput.value = sessionStorage.getItem('pascal-secret') || '';
+  // #530: sessionStorage access throws SecurityError where site data is
+  // blocked (sandboxed/third-party contexts). Storage is a convenience
+  // only, so every access is best-effort with an in-memory fallback —
+  // a throw here must never abort the IIFE and leave Load/Save inert.
+  var storedSecret = null;
+  function readSecret() {
+    // The value typed on this page wins: storage may have refused it.
+    if (storedSecret !== null) return storedSecret;
+    try { return sessionStorage.getItem('pascal-secret'); } catch (e) { return null; }
+  }
+  function writeSecret(value) {
+    storedSecret = value;
+    try { sessionStorage.setItem('pascal-secret', value); } catch (e) {}
+  }
+  secretInput.value = readSecret() || '';
   function el(tag, text) {
     var node = document.createElement(tag);
     if (text !== undefined) node.textContent = text;
     return node;
   }
   function api(path, options) {
-    sessionStorage.setItem('pascal-secret', secretInput.value);
+    writeSecret(secretInput.value);
     var headers = Object.assign(
       {'X-Pascal-Secret': secretInput.value}, (options && options.headers) || {});
-    return fetch(path, Object.assign({}, options, {headers: headers}))
+    // #530: fetch() can also throw synchronously (e.g. a malformed
+    // request in a locked-down context); route that through a rejected
+    // promise so the existing .catch handlers still display it.
+    return new Promise(function (resolve) {
+      resolve(fetch(path, Object.assign({}, options, {headers: headers})));
+    })
       .then(function (r) {
         return r.text().then(function (text) {
           var data = null;
@@ -1575,7 +1650,14 @@ def main(argv=None) -> int:
     platform = os.environ.get("PASCAL_PLATFORM", "github").lower()
     if platform not in ("github", "gitlab"):
         raise SystemExit("PASCAL_PLATFORM must be 'github' or 'gitlab'")
-    store = DeliveryStore(os.environ.get("REVIEW_DELIVERY_DB", "data/delivery.sqlite3"))
+    try:
+        store = DeliveryStore(
+            os.environ.get("REVIEW_DELIVERY_DB", "data/delivery.sqlite3")
+        )
+    except (ValueError, TypeError, OSError) as exc:
+        # #1514: corrupt/unopenable ledger -> clean SystemExit, matching
+        # the config guards above.
+        raise SystemExit(str(exc)) from exc
     # Dashboard model display (#76) is best-effort: a keyless/misconfigured
     # environment must not stop webhook intake.
     try:
