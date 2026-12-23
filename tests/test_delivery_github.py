@@ -3420,23 +3420,35 @@ def test_list_pull_files_invalid_filename_on_counted_change_is_omitted_1359(
 
 
 def test_scoped_token_eviction_keeps_a_lock_in_use_198(tmp_path, monkeypatch):
-    """Dropping a held lock would let two threads mint for the same key."""
+    """Dropping a lock that a thread holds or waits for would let two threads
+    mint for the same key. Idle locks still go, oldest first."""
     path, _ = _key_file(tmp_path)
     app = GitHubApp(app_id="12345", private_key_path=path)
     monkeypatch.setattr(github, "_MAX_TOKEN_LOCKS", 2)
-    monkeypatch.setattr(
-        app,
-        "_mint_installation_token",
-        lambda installation_id, permissions: (
-            f"tok-{installation_id}",
-            github.time.time() + 3600,
-        ),
-    )
-    for installation_id in (1, 2):
-        app._scoped_installation_token(installation_id, "issues", {})
-    held = app._scoped_locks[(1, "issues")]
-    with held:
-        assert app._scoped_installation_token(3, "issues", {}) == "tok-3"
-        assert app._scoped_locks[(1, "issues")] is held
-        assert (2, "issues") not in app._scoped_locks
-        assert (2, "issues") not in app._scoped_tokens
+    seen_while_minting = {}
+
+    def mint(installation_id, permissions):
+        if installation_id == 1:
+            # Installation 1 is being minted: 2 and 3 fill the registry.
+            for other in (2, 3):
+                app._scoped_installation_token(other, "issues", {})
+            seen_while_minting["locks"] = list(app._scoped_locks)
+            seen_while_minting["tokens"] = list(app._scoped_tokens)
+        return f"tok-{installation_id}", github.time.time() + 3600
+
+    monkeypatch.setattr(app, "_mint_installation_token", mint)
+    assert app._scoped_installation_token(1, "issues", {}) == "tok-1"
+    assert seen_while_minting == {
+        "locks": [(1, "issues"), (3, "issues")],
+        "tokens": [(3, "issues")],
+    }
+    # Nobody is left holding or waiting, also after a failed mint.
+    assert app._scoped_lock_refs == {}
+
+    def fail(installation_id, permissions):
+        raise OSError("network down")
+
+    monkeypatch.setattr(app, "_mint_installation_token", fail)
+    with pytest.raises(OSError):
+        app._scoped_installation_token(4, "issues", {})
+    assert app._scoped_lock_refs == {}

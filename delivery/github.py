@@ -299,6 +299,9 @@ class GitHubApp:
         # (installation_id, scope name) with their own per-key locks.
         self._scoped_tokens: dict[tuple[int, str], tuple[str, float]] = {}
         self._scoped_locks: dict[tuple[int, str], threading.Lock] = {}
+        # Callers holding or waiting for each scoped lock; only idle locks
+        # may be evicted.
+        self._scoped_lock_refs: dict[tuple[int, str], int] = {}
         self._lock = threading.Lock()
         # Per-installation fetch locks (#59): refreshing one
         # installation's token must never stall another's API calls
@@ -520,6 +523,19 @@ class GitHubApp:
                     self._tokens[installation_id] = (token, expiry, monotonic_deadline)
         return token
 
+    def _evict_idle_scoped_lock_locked(self) -> None:
+        """Drop the oldest idle scoped-token lock and its token (#198).
+
+        Caller holds ``self._lock``. Same rule as
+        ``_evict_idle_token_lock_locked``: a lock with holders or waiters
+        stays, even if the registry then briefly exceeds the cap.
+        """
+        for candidate in list(self._scoped_locks):
+            if self._scoped_lock_refs.get(candidate, 0) == 0:
+                del self._scoped_locks[candidate]
+                self._scoped_tokens.pop(candidate, None)
+                return
+
     def _scoped_installation_token(
         self, installation_id: int, scope: str, permissions: dict[str, str]
     ) -> str:
@@ -545,44 +561,48 @@ class GitHubApp:
             scope_lock = self._scoped_locks.get(key)
             if scope_lock is None:
                 if len(self._scoped_locks) >= _MAX_TOKEN_LOCKS:
-                    # Keep a lock that is in use, or a second thread could
-                    # fetch a token for the same key.
-                    idle = [k for k, v in self._scoped_locks.items() if not v.locked()]
-                    for old in idle:
-                        del self._scoped_locks[old]
-                        self._scoped_tokens.pop(old, None)
+                    self._evict_idle_scoped_lock_locked()
                 scope_lock = threading.Lock()
                 self._scoped_locks[key] = scope_lock
-        with scope_lock:
-            with self._lock:
-                cached = self._scoped_tokens.get(key)
-                if _cached_token_valid(cached, time.time(), time.monotonic()):
-                    return cached[0]
-            try:
-                token, expiry = self._mint_installation_token(
-                    installation_id, permissions
-                )
-            except urllib.error.HTTPError as exc:
-                if exc.code != 422:
-                    raise
-                # Not granted: use the base token. installation_token caches it
-                # unless it is already about to expire, and then this must
-                # not cache it either.
-                token = self.installation_token(installation_id)
+            self._scoped_lock_refs[key] = self._scoped_lock_refs.get(key, 0) + 1
+        try:
+            with scope_lock:
                 with self._lock:
-                    core = self._tokens.get(installation_id)
-                entry = core if core is not None and core[0] == token else None
-            else:
-                # Wall clock first, then monotonic, both after the fetch, as the
-                # base token does (#797).
-                fetched_at = time.time()
-                entry = (token, expiry, time.monotonic() + (expiry - fetched_at))
+                    cached = self._scoped_tokens.get(key)
+                    if _cached_token_valid(cached, time.time(), time.monotonic()):
+                        return cached[0]
+                try:
+                    token, expiry = self._mint_installation_token(
+                        installation_id, permissions
+                    )
+                except urllib.error.HTTPError as exc:
+                    if exc.code != 422:
+                        raise
+                    # Not granted: use the base token. installation_token caches it
+                    # unless it is already about to expire, and then this must
+                    # not cache it either.
+                    token = self.installation_token(installation_id)
+                    with self._lock:
+                        core = self._tokens.get(installation_id)
+                    entry = core if core is not None and core[0] == token else None
+                else:
+                    # Wall clock first, then monotonic, both after the fetch, as the
+                    # base token does (#797).
+                    fetched_at = time.time()
+                    entry = (token, expiry, time.monotonic() + (expiry - fetched_at))
+                with self._lock:
+                    if _cached_token_valid(entry, time.time(), time.monotonic()):
+                        existing = self._scoped_tokens.get(key)
+                        if existing is None or entry[1] > existing[1]:
+                            self._scoped_tokens[key] = entry
+                return token
+        finally:
             with self._lock:
-                if _cached_token_valid(entry, time.time(), time.monotonic()):
-                    existing = self._scoped_tokens.get(key)
-                    if existing is None or entry[1] > existing[1]:
-                        self._scoped_tokens[key] = entry
-            return token
+                remaining = self._scoped_lock_refs.get(key, 0) - 1
+                if remaining > 0:
+                    self._scoped_lock_refs[key] = remaining
+                else:
+                    self._scoped_lock_refs.pop(key, None)
 
     def _request_token(self, method: str, path: str, installation_id: int) -> str:
         """Pick the least-privileged token for this API operation (#198)."""
