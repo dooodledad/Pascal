@@ -221,7 +221,6 @@ def _claim_path(key: str) -> Path:
     return batch_dir() / f"{key}.json"
 
 
-<<<<<<< HEAD
 def _batch_path(batch_id: object) -> str:
     """URL path for one batch, with the id quoted as a single segment (#282).
 
@@ -231,7 +230,8 @@ def _batch_path(batch_id: object) -> str:
     """
     segment = urllib.parse.quote(str(batch_id), safe="")
     return "/batches/" + segment.replace(".", "%2E")
-=======
+
+
 def _owner_path(key: str) -> Path:
     return batch_dir() / "owners" / f"{key}.owner"
 
@@ -277,7 +277,6 @@ def cached_owner_allows(key: str, base_url: str, provider_only) -> bool:
     if recorded is None:
         return expected.endswith("|")
     return recorded == expected
->>>>>>> origin/main
 
 
 def _read_claim(key: str) -> dict | None:
