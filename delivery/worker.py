@@ -68,6 +68,7 @@ from .store import (
     JobClaim,
     SpendError,
     SpendSettlementConflict,
+    UNPARSEABLE_OUTPUT_REASON,
 )
 
 logger = logging.getLogger(__name__)
@@ -1399,6 +1400,31 @@ class DeliveryWorker:
             ):
                 self._follow_up.append((follow, reason))
             return None
+
+    def _retry_free_unparseable(self, claim: JobClaim, reason: str) -> None:
+        """Ask again when an unusable answer cost nothing.
+
+        A $0 route can answer with an advert or a consent prompt instead of
+        JSON. A fresh incarnation sends again (this one would replay its
+        stored answer), bounded by the takeover generation cap. Priced
+        answers stay blocked until an explicit ``@pascal review``.
+        """
+        try:
+            attempts = self.store.spend_attempts(claim.job_id)
+            # A provably-not-sent route fallback cost nothing; a
+            # still-reserved one is unpriced.
+            free = bool(attempts) and all(
+                attempt["state"] == "not_sent"
+                or (attempt["state"] == "settled" and float(attempt["actual_usd"]) == 0)
+                for attempt in attempts
+            )
+        except Exception as exc:  # noqa: BLE001 — the block already stands
+            logger.warning("unparseable retry check failed (%s)", exc)
+            return
+        if free:
+            self._enqueue_follow_up(
+                _follow_from(claim, ramp=False, origin="unparseable"), reason
+            )
 
     def _retry_follow_ups(self) -> set[str]:
         """Re-enqueue every pending follow-up; keep only failed marks.
@@ -3624,7 +3650,7 @@ class DeliveryWorker:
         except UnparseableReviewError:
             # #844: garbage or wrong-shape model output must never be
             # delivered as APPROVE — block this head explicitly.
-            reason = "unparseable model output"
+            reason = UNPARSEABLE_OUTPUT_REASON
             marker = f"<!-- pascal:{claim.job_id} -->"
             try:
                 self.store.save_review_result(
@@ -3655,6 +3681,7 @@ class DeliveryWorker:
                     pass
             if not self._finish(claim, now=now, state="blocked"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
+            self._retry_free_unparseable(claim, reason)
             return {"job_id": claim.job_id, "status": "blocked", "reason": reason}
         summary = pr.get("summary")
         summary = (

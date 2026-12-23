@@ -23,6 +23,9 @@ from .finding_text import parse_finding_header
 
 logger = logging.getLogger(__name__)
 
+# Block reason the worker stores and the explicit-retry path matches.
+UNPARSEABLE_OUTPUT_REASON = "unparseable model output"
+
 # Clean-PR LGTM markers interpolate the full repo path, which GitLab does
 # not length-cap (#1561); 2048 matches the store's other text caps and
 # comfortably holds deeply nested group/project paths.
@@ -460,6 +463,20 @@ def _posted_result_has_comments(conn, job_id: str) -> bool:
         return False
     comments = result.get("comments")
     return isinstance(comments, list) and len(comments) > 0
+
+
+def _blocked_as_unparseable(conn, job_id: str) -> bool:
+    """True when the job blocked because the model answer was unusable.
+
+    The one stored block a fresh send can change: a free route may answer
+    with an advert instead of JSON. The worker saves a result for it, so
+    the result-less resurrection never reaches this job.
+    """
+    row = conn.execute(
+        "SELECT reason FROM review_results WHERE job_id = ? AND state = 'blocked'",
+        (job_id,),
+    ).fetchone()
+    return row is not None and row[0] == UNPARSEABLE_OUTPUT_REASON
 
 
 def _dumps_json(obj) -> str:
@@ -2730,10 +2747,9 @@ class DeliveryStore:
                 # Webhook/sweep deliveries never take this arm
                 # (explicit_retry is command-only), so redeliveries
                 # cannot loop paid reviews.
-                if (
-                    explicit_retry
-                    and row[2] == "complete"
-                    and _posted_result_has_comments(conn, job_id)
+                if explicit_retry and (
+                    (row[2] == "complete" and _posted_result_has_comments(conn, job_id))
+                    or (row[2] == "blocked" and _blocked_as_unparseable(conn, job_id))
                 ):
                     conn.execute(
                         "UPDATE review_jobs SET received_at = ? WHERE job_id = ?",

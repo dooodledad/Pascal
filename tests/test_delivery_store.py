@@ -9192,6 +9192,8 @@ def test_2101_migration_detects_under_write_lock_2200(tmp_path, monkeypatch):
     assert "received_at" in cols
     assert idx == ["idx_review_jobs_head"]
     assert store is not None
+
+
 def test_huge_int_float_message_avoids_digit_limit_1489(tmp_path):
     """Regression #1489: _to_float's OverflowError handler repr'd the
     offending int, so 10**5000 raised the 4300-digit ValueError instead
@@ -9383,3 +9385,48 @@ def test_release_attempt_caps_proof_and_preserves_fingerprint_265(tmp_path):
     )
     with pytest.raises(SpendSettlementConflict):
         store.release_attempt(job.job_id, "attempt-1", proof="different proof")
+
+
+def _block_with_result(store, job, reason):
+    claim = store.claim_next(worker_id="w")
+    store.save_review_result(
+        job.job_id,
+        f"<!-- pascal:{job.job_id} -->",
+        {"comments": [], "outcome": "blocked"},
+        state="blocked",
+        reason=reason,
+    )
+    assert store.finish(job.job_id, claim.lease_token, state="blocked")
+
+
+@pytest.mark.parametrize(
+    "reason, explicit, spawns",
+    [
+        ("unparseable model output", True, True),
+        ("unparseable model output", False, False),
+        ("GitHub rejected review POST", True, False),
+    ],
+)
+def test_explicit_retry_spawns_fresh_job_for_unparseable_blocked_head(
+    tmp_path, reason, explicit, spawns
+):
+    """The worker saves a blocked result for unparseable output, so the
+    result-less resurrection never applied and @pascal review was a no-op."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    first = _enqueue(store)
+    _block_with_result(store, first, reason)
+    again = store.enqueue_review(
+        delivery_id="command:c1",
+        payload_sha256="c" * 64,
+        repo="owner/repo",
+        number=17,
+        head_sha="a" * 40,
+        installation_id=3,
+        prompt_version="v5",
+        explicit_retry=explicit,
+    )
+    assert again.created is spawns
+    assert (again.job_id != first.job_id) is spawns
+    assert store.get_review_result(first.job_id)["state"] == "blocked"
+    claim = store.claim_next(worker_id="w")
+    assert (claim is not None and claim.job_id == again.job_id) is spawns
