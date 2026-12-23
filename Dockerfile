@@ -14,7 +14,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 # curl backs the HEALTHCHECK and the entrypoint's readiness wait
 RUN apt-get update \
     && apt-get install -y --no-install-recommends curl \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
 
 # Non-root runtime user: server+worker parse untrusted webhook payloads
 # and PR diffs, so they must not run as root (#58). The code tree stays
