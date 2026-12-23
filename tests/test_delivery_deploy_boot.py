@@ -319,6 +319,9 @@ def test_docker_deploy_supports_0600_host_private_key_416():
     assert '--user "$(id -u):$(id -g)"' in docker_job
     assert '-v "$RUNNER_TEMP/pascal-data:/app/data"' in docker_job
     assert 'mkdir -p "$RUNNER_TEMP/pascal-data"' in docker_job
+    # The default user is read from the image that this job builds.
+    assert "docker build -t pascal-delivery:test ." in docker_job
+    assert "'{{.Config.User}}' pascal-delivery:test)" in docker_job
 
 
 def test_both_loopback_curls_bypass_proxy():

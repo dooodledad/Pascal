@@ -57,6 +57,15 @@ _MAX_PAGES = 30
 # Max bytes of one file's contents fetched for review source context; the
 # prompt truncates context lines anyway, this bounds the GitHub fetch.
 MAX_CONTENT_BYTES = 65536
+# Git-LFS pointer stubs start with this invariant header; the blob is a
+# pointer, not the file's content (#459). Both adapters treat it as unusable.
+LFS_POINTER_HEADER = "version https://git-lfs.github.com/spec/v1"
+
+
+def _is_lfs_pointer(text: str) -> bool:
+    return text.startswith(LFS_POINTER_HEADER)
+
+
 # Hard cap on one API response body (#144). Sizes are driven by
 # PR/MR-controlled data — list_pull_files paginates 100 files/page
 # (each with a patch), notes/discussions carry history, file contents
@@ -472,8 +481,8 @@ class GitHubApp:
     def _app_api_json(self, path: str):
         """GET an app-level endpoint with the app JWT, not an installation token.
 
-        #1780: /app/installations endpoints are JWT-only — installation
-        tokens are rejected there. Same response cap/deadline as _api_json.
+        #1780: GET /app/installations is JWT-only — installation tokens
+        are rejected there. Same response cap/deadline as _api_json.
         """
         request = urllib.request.Request(
             f"{GITHUB_API}{path}",
@@ -491,9 +500,17 @@ class GitHubApp:
         return json.loads(raw)
 
     def _app_paged_list(
-        self, base: str, *, what: str, envelope_key: str | None = None
+        self,
+        base: str,
+        *,
+        what: str,
+        envelope_key: str | None = None,
+        installation_id: int | None = None,
     ) -> list[dict]:
-        """Paginate an app-JWT endpoint (100/page, 30-page bound, probe 31).
+        """Paginate a discovery endpoint (100/page, 30-page bound, probe 31).
+
+        Authenticates with the app JWT, or with an installation's token
+        when ``installation_id`` is given.
 
         Any malformed page (non-list, non-dict entry) raises ValueError so
         the worker's reconciliation sweep falls back to its ledger repos.
@@ -505,7 +522,11 @@ class GitHubApp:
 
         def fetch(page: int) -> list[dict]:
             query = urlencode({"per_page": 100, "page": page})
-            result = self._app_api_json(f"{base}?{query}")
+            path = f"{base}?{query}"
+            if installation_id is None:
+                result = self._app_api_json(path)
+            else:
+                result = self._api_json("GET", path, installation_id)
             if envelope_key is not None and isinstance(result, dict):
                 result = result.get(envelope_key)
             if not isinstance(result, list) or any(
@@ -531,9 +552,11 @@ class GitHubApp:
         pairs (#1780).
 
         Lets the reconciliation sweep reach repos with ZERO ledger history
-        (fresh install whose first webhook was lost). JWT-only app
-        endpoints: GET /app/installations then each installation's
-        /repositories, both paginated. Malformed responses raise ValueError.
+        (fresh install whose first webhook was lost). GET /app/installations
+        with the app JWT, then GET /installation/repositories with each
+        installation's own token, both paginated. The JWT cannot list
+        repositories: /app/installations/{id}/repositories is a 404.
+        Malformed responses raise ValueError.
         """
         installations = self._app_paged_list(
             "/app/installations", what="app installations"
@@ -549,9 +572,10 @@ class GitHubApp:
             ):
                 raise ValueError("GitHub returned invalid app installations")
             repos = self._app_paged_list(
-                f"/app/installations/{installation_id}/repositories",
+                "/installation/repositories",
                 what="installation repositories",
                 envelope_key="repositories",
+                installation_id=installation_id,
             )
             for repo in repos:
                 full_name = repo.get("full_name")
@@ -1094,9 +1118,13 @@ class GitHubApp:
         if len(raw) > MAX_CONTENT_BYTES or b"\x00" in raw:
             return None
         try:
-            return raw.decode("utf-8")
+            text = raw.decode("utf-8")
         except UnicodeDecodeError:
             return None
+        # #459: a Git-LFS pointer stub is not the file's content.
+        if _is_lfs_pointer(text):
+            return None
+        return text
 
     def list_directory(
         self, repo: str, path: str, ref: str, installation_id: int

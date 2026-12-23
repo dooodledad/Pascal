@@ -1758,6 +1758,56 @@ def test_server_level_gitlab_dispatch_on_shared_webhook_path_324(tmp_path):
     assert "/gitlab/webhook" in section
 
 
+def test_create_server_normalizes_and_validates_platform_1361(tmp_path):
+    """Regression #1361: create_server(platform=...) silently routed any
+    non-exact-'gitlab' value (e.g. 'GitLab', ' gitlab ') to the GitHub
+    handler. Normalize str values like main() and reject anything not
+    github/gitlab with ValueError."""
+    import pytest
+
+    from delivery.server import create_server
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    for bad in ("bitbucket", "", "  ", None, 3):
+        with pytest.raises(ValueError, match="platform"):
+            create_server(store=store, secret=SECRET, port=0, platform=bad)
+
+    server, _thread = _serve(store, SECRET, platform=" GitLab ")
+    try:
+        payload = {
+            "object_kind": "merge_request",
+            "project": {"id": 42, "path_with_namespace": "group/proj"},
+            "object_attributes": {
+                "iid": 7,
+                "action": "open",
+                "draft": False,
+                "diff_refs": {"head_sha": "a" * 40, "base_sha": "b" * 40},
+            },
+        }
+        body = json.dumps(payload).encode()
+        request = (
+            "POST /github/webhook HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            "X-Gitlab-Token: webhook-secret-for-tests\r\n"
+            "X-Gitlab-Event-UUID: evt-1361\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+        ).encode() + body
+        with socket.create_connection(("127.0.0.1", server.server_port)) as sock:
+            sock.settimeout(5)
+            sock.sendall(request)
+            sock.shutdown(socket.SHUT_WR)
+            data = b""
+            while chunk := sock.recv(4096):
+                data += chunk
+        head, _, resp_body = data.partition(b"\r\n\r\n")
+        assert b" 202 " in head
+        assert json.loads(resp_body) == {"status": "queued"}
+    finally:
+        server.server_close()
+
+
 def test_watchdog_killed_connection_logs_one_line_no_traceback(
     tmp_path, monkeypatch, capsys
 ):
@@ -2859,6 +2909,32 @@ def test_main_out_of_range_port_keeps_accurate_message_1310(tmp_path, monkeypatc
     with pytest.raises(SystemExit) as excinfo:
         server_module.main()
     assert str(excinfo.value) == "GITHUB_WEBHOOK_PORT must be an integer"
+
+
+def test_webhook_port_rejects_loose_int_spellings_probe_cannot_use_1448(monkeypatch):
+    """Regression #1448: int() accepted whitespace/'+'/'_'/unicode-digit
+    spellings that the shell health probe interpolates raw and fails on,
+    so the server exited healthy-looking then got killed. Strict ASCII
+    decimal is the one contract both sides share."""
+    import pytest
+
+    from delivery.server import _env_port
+
+    for bad in (
+        " 8765",
+        "8765 ",
+        "+8765",
+        "8_765",
+        "8765\n",
+        "\u0668\u0667\u0666\u0665",
+    ):
+        monkeypatch.setenv("GITHUB_WEBHOOK_PORT", bad)
+        with pytest.raises(ValueError, match="decimal integer"):
+            _env_port()
+    monkeypatch.setenv("GITHUB_WEBHOOK_PORT", "08765")
+    assert _env_port() == 8765
+    monkeypatch.setenv("GITHUB_WEBHOOK_PORT", "8765")
+    assert _env_port() == 8765
 
 
 def test_do_get_malformed_absolute_form_target_returns_400_555(tmp_path):
