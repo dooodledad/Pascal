@@ -161,6 +161,10 @@ def _http(
                 raw = providers.read_bounded(
                     resp, cap=_MAX_BODY_BYTES, timeout_s=_TIMEOUT_S
                 )
+            except providers.ContentEncodingError:
+                # #1495: an undecodable encoding is deterministic too —
+                # let the caller fail fast instead of mislabelling it.
+                raise
             except ValueError as e:
                 # #1497: a >cap success body is deterministic, not a blip.
                 raise _BodyTooLarge(str(e)) from e
@@ -816,6 +820,11 @@ def call(
             # wait budget. Claim is kept (the batch exists and billed).
             raise BatchError(
                 f"batch {batch_id} response exceeds the size cap: {e}"
+            ) from e
+        except providers.ContentEncodingError as e:
+            # #1495: the same undecodable body will not change on re-poll.
+            raise BatchError(
+                f"batch {batch_id} response could not be decoded: {e}"
             ) from e
         except Exception as e:  # noqa: BLE001 — poll blips are transient
             logger.warning(
