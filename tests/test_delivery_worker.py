@@ -9914,6 +9914,105 @@ def test_review_command_with_non_bool_draft_is_dropped(tmp_path):
     assert store.claim_next(worker_id="probe") is None
 
 
+def test_review_command_on_a_head_that_has_a_job_answers_instead_of_staying_silent(
+    tmp_path,
+):
+    """Regression #1225: an explicit @pascal review on a head that
+    already has a job (e.g. clean posted review) must answer in-thread
+    rather than silently no-op."""
+    replies = []
+
+    class GH(RepoRulesGitHub):
+        def create_issue_comment(self, *args):
+            replies.append(args[-1])
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    store.record_command(
+        repo="owner/repo",
+        number=17,
+        installation_id=3,
+        command="review",
+        actor="dev",
+        source_comment_id=1,
+        source_kind="issue_comment",
+    )
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, GH(files={}, listing=[])),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+    )
+    worker._drain_commands()
+    assert len(replies) == 1
+    assert "@dev Pascal already has a review job for commit `aaaaaaa`" in replies[0]
+
+
+def test_review_command_dedup_reply_not_repeated_in_dry_run_or_duplicate_delivery(
+    tmp_path,
+):
+    """#1225: dry-run posts nothing; a retried command (duplicate
+    delivery) does not post the already-reviewed reply twice."""
+    replies = []
+
+    class GH(RepoRulesGitHub):
+        def create_issue_comment(self, *args):
+            replies.append(args[-1])
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    store.record_command(
+        repo="owner/repo",
+        number=17,
+        installation_id=3,
+        command="review",
+        actor="dev",
+        source_comment_id=2,
+        source_kind="issue_comment",
+    )
+    dry = DeliveryWorker(
+        store,
+        cast(GitHubApp, GH(files={}, listing=[])),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=True,
+    )
+    dry._drain_commands()
+    assert replies == []
+
+    store.record_command(
+        repo="owner/repo",
+        number=17,
+        installation_id=3,
+        command="review",
+        actor="dev",
+        source_comment_id=3,
+        source_kind="issue_comment",
+    )
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, GH(files={}, listing=[])),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+    )
+    worker._drain_commands()
+    assert len(replies) == 1
+
+    # A crash before the command was marked processed drains it again.
+    with sqlite3.connect(tmp_path / "delivery.sqlite3") as conn:
+        conn.execute(
+            "UPDATE pascal_commands SET processed_at = NULL, claimed_at = NULL, "
+            "claim_token = NULL WHERE source_comment_id = 3"
+        )
+    worker._drain_commands()
+    assert len(replies) == 1
+
+
 def test_changed_symbols_dedupes_caps_and_skips_malformed_entries():
     """#1699: _changed_symbols had no direct coverage — its dedupe,
     cap, and shape guards were deletable with the suite green.

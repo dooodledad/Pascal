@@ -2545,7 +2545,7 @@ class DeliveryWorker:
         # silently dropped the moved head. Same-head replay still hits
         # the duplicate short-circuit.
         replay_delivery = f"command:{command['command_id']}:{head['sha']}"
-        self.store.enqueue_review(
+        queued = self.store.enqueue_review(
             delivery_id=replay_delivery,
             payload_sha256=hashlib.sha256(
                 f"{command['command_id']}:{head['sha']}".encode("utf-8")
@@ -2559,6 +2559,26 @@ class DeliveryWorker:
             allow_draft=is_draft,
             explicit_retry=True,
         )
+        # #1225: silently deduping a command is confusing — tell the
+        # commenter Pascal already has a review for this commit (a
+        # retried command's duplicate_delivery skips a second reply).
+        if (
+            not queued.created
+            and not queued.resurrected
+            and not queued.duplicate_delivery
+            and not self.dry_run
+        ):
+            actor = (
+                command.get("actor") if isinstance(command.get("actor"), str) else ""
+            )
+            prefix = f"@{actor} " if actor else ""
+            self.github.create_issue_comment(
+                command["repo"],
+                command["number"],
+                command["installation_id"],
+                f"{prefix}Pascal already has a review job for commit "
+                f"`{head['sha'][:7]}`. Push a new commit to run it again.",
+            )
 
     def _handle_explain(self, command: dict) -> None:
         comments = self.store.latest_review_comments(command["repo"], command["number"])
