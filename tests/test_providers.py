@@ -2435,6 +2435,49 @@ def test_local_free_bound_rejects_nonlocal_url_authorities(base_url):
         )
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1:11434/v1",
+        "http://[::1]:8080/v1",
+        "http://[::ffff:10.0.0.5]:8080/v1",
+        "http://ollama:11434/v1",
+        "http://192.168.1.20:8000/v1",
+        "http://10.0.0.5:8080/v1",
+        "http://localhost:8080/v1",
+        "http://host.docker.internal:8080/v1",
+    ],
+)
+def test_local_route_on_this_machine_or_network_is_free_1230(url):
+    """Regression #1230: local routes are decided by parsed host
+    (loopback/private IP or dot-less service name), not by two string
+    prefixes."""
+    bounds = providers.direct_cost_bounds(
+        "local", url, "m", [{"role": "user", "content": "hi"}]
+    )
+    assert bounds.maximum_charge(100) == 0
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://api.example.com/v1",
+        "http://example.com/v1",
+        "http://localhost:8080@evil.example/v1",
+        "http://8.8.8.8/v1",
+        "http://[::ffff:8.8.8.8]/v1",
+        "https://127.0.0.1:8443/v1",
+        "http://user:pass@127.0.0.1:8080/v1",
+        "not a url",
+    ],
+)
+def test_local_route_to_a_public_host_is_still_unpriceable_1230(url):
+    with pytest.raises(providers.UnpriceableRoute):
+        providers.direct_cost_bounds(
+            "local", url, "m", [{"role": "user", "content": "hi"}]
+        )
+
+
 def test_local_free_bound_requires_the_local_provider_conjunct_829():
     """Regression #829: the $0 local-free bound is for the ``local``
     provider only. A different provider pointed at a localhost / docker-host

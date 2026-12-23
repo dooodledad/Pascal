@@ -269,7 +269,27 @@ def _response(status: int, value: str) -> tuple[int, dict[str, str]]:
     return status, {"status": value}
 
 
+<<<<<<< HEAD
 _GITHUB_SINGLETON_HEADERS = frozenset(
+=======
+def clean_header_value(value: object) -> str | None:
+    """Trim legal surrounding OWS from a presented header value (#1412).
+
+    RFC 9110 §5.5 allows leading/trailing SP/HTAB around a field value
+    (the stdlib parser strips only the leading side), so a valid signed
+    delivery with trailing whitespace on the signature/event/token
+    header used to fail closed. Returns None when the value carries a
+    CR/LF (obs-fold or injected line break), which is never legal in
+    HTTP/1.1 field values and must be rejected as 400.
+    """
+    text = str(value)
+    if "\r" in text or "\n" in text:
+        return None
+    return text.strip(" \t")
+
+
+_SINGLETON_HEADERS = frozenset(
+>>>>>>> origin/main
     {"x-github-event", "x-github-delivery", "x-hub-signature-256"}
 )
 
@@ -319,6 +339,7 @@ def handle_webhook(
     if len(body) > MAX_BODY_BYTES:
         return _response(413, "body_too_large")
 
+<<<<<<< HEAD
     # #1411: singleton security/event headers must not be duplicated. The
     # server path used first-wins while direct-call mappings were last-wins,
     # so a front parser and the origin could disagree on the credential.
@@ -333,6 +354,18 @@ def handle_webhook(
                 return _response(400, "duplicate_header")
             seen_singletons.add(name)
         normalized[name] = str(value)
+=======
+    normalized: dict[str, str] = {}
+    for key, value in headers.items():
+        name = str(key).lower()
+        cleaned = clean_header_value(value)
+        if cleaned is None:
+            if name in _SINGLETON_HEADERS:
+                logger.warning("webhook rejected: obs-fold in %s header (#1412)", name)
+                return _response(400, "invalid_header")
+            cleaned = ""
+        normalized[name] = cleaned
+>>>>>>> origin/main
     delivery_id = normalized.get("x-github-delivery", "") or "unknown"
     event = normalized.get("x-github-event", "unknown")
     signature = normalized.get("x-hub-signature-256", "")
@@ -494,6 +527,10 @@ def handle_webhook(
             installation_id=installation_id,
             prompt_version=PROMPT_VERSION,
             pass_mode="single",  # webhook deliveries default to single-pass
+            # #1304: lifecycle events for an already-queued head requeue
+            # a result-less blocked job (e.g. PR was draft/closed when
+            # the worker reached it) instead of deduping forever.
+            requeue_blocked=action in ("opened", "reopened", "ready_for_review"),
             # #1226: a base-branch change reopens the same head under a
             # new incarnation: spawn inserts a fresh review_jobs row
             # carrying _BASE_EDIT_INCARNATION_STAMP (non-NULL, so it is
@@ -556,6 +593,19 @@ def _actor_login(value: object) -> str | None:
         return None
     value = value.strip()
     return value if _ACTOR_LOGIN_RE.fullmatch(value) else None
+
+
+def _stored_argument(argument: str | None) -> str | None:
+    """Fit a command argument into the store's 50-character column.
+
+    The command is still queued (#782), but a plain cut turned an over-long
+    index into a different one (#1445): sixty zeros and a 2 became finding
+    #0. The ellipsis keeps the cut from reading as a number, so the worker
+    answers with its usage reply.
+    """
+    if not argument:
+        return None
+    return argument if len(argument) <= 50 else argument[:49] + "\u2026"
 
 
 def _handle_comment_event(
@@ -675,7 +725,7 @@ def _handle_comment_event(
             number=number,
             installation_id=installation_id,
             command=verb,
-            argument=argument[:50] if argument else None,
+            argument=_stored_argument(argument),
             actor=_actor_login(actor),
             # #1446: an id beyond SQLite int64 is stored as NULL.
             source_comment_id=(

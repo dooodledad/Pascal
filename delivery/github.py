@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import copy
 import http.client
 import json
@@ -31,6 +30,14 @@ from engine.providers import (  # noqa: F401
     decode_content_encoding,
 )
 
+from .adapter_common import (
+    SHA_RE,
+    decode_file_content,
+    plain_names,
+    validate_content_path,
+    validate_number,
+    validate_ref,
+)
 from .platform import PageBoundExceeded
 
 GITHUB_API = "https://api.github.com"
@@ -59,9 +66,6 @@ def _cached_token_valid(cached, now: float, monotonic_now: float) -> bool:
 
 _JWT_TTL_S = 540
 _MAX_PAGES = 30
-# Max bytes of one file's contents fetched for review source context; the
-# prompt truncates context lines anyway, this bounds the GitHub fetch.
-MAX_CONTENT_BYTES = 65536
 # Git-LFS pointer stubs start with this invariant header; the blob is a
 # pointer, not the file's content (#459). Both adapters treat it as unusable.
 LFS_POINTER_HEADER = "version https://git-lfs.github.com/spec/v1"
@@ -526,11 +530,6 @@ class GitHubApp:
             "patch": patch if isinstance(patch, str) and patch.strip() else "",
         }
 
-    @staticmethod
-    def _validate_pr_number(number: int) -> None:
-        if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
-            raise ValueError("PR number must be a positive integer")
-
     def _app_api_json(self, path: str):
         """GET an app-level endpoint with the app JWT, not an installation token.
 
@@ -756,7 +755,7 @@ class GitHubApp:
         """The full unified PR diff via the diff media type (#1840):
         GitHub serves patches the files API withheld past its
         per-response diff-size limit here."""
-        self._validate_pr_number(number)
+        validate_number(number)
         return self._api_text(
             "GET",
             f"{self._repo_path(repo)}/pulls/{number}",
@@ -856,7 +855,7 @@ class GitHubApp:
 
     def get_pull_request(self, repo: str, number: int, installation_id: int) -> dict:
         """Fetch current PR metadata, including the current head SHA."""
-        self._validate_pr_number(number)
+        validate_number(number)
         result = self._api_json(
             "GET", f"{self._repo_path(repo)}/pulls/{number}", installation_id
         )
@@ -928,7 +927,7 @@ class GitHubApp:
         confirms "exactly at the bound"; a partial probe page means
         >3000 files and raises instead of overshooting (#1806, #2039).
         """
-        self._validate_pr_number(number)
+        validate_number(number)
         base = f"{self._repo_path(repo)}/pulls/{number}/files"
 
         def fetch(page: int) -> list[dict]:
@@ -1029,12 +1028,9 @@ class GitHubApp:
         Uses the compare endpoint; both SHAs are validated hex refs so
         a stored or crafted value cannot wander the URL path.
         """
-        self._validate_pr_number(number)
+        validate_number(number)
         for sha in (prev_head_sha, head_sha):
-            if not isinstance(sha, str) or not re.fullmatch(
-                r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", sha
-            ):
-                raise ValueError("compare ref must be a 40- or 64-character hex SHA")
+            validate_ref(sha, "compare")
         result = self._api_json(
             "GET",
             f"{self._repo_path(repo)}/compare/{prev_head_sha}...{head_sha}",
@@ -1150,17 +1146,8 @@ class GitHubApp:
         Other transport errors propagate; the caller treats context as
         best-effort.
         """
-        if (
-            not isinstance(path, str)
-            or not path
-            or path.startswith("/")
-            or any(part in (".", "..") for part in path.split("/"))
-        ):
-            raise ValueError("contents path must be repository-relative")
-        if not isinstance(ref, str) or not re.fullmatch(
-            r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", ref
-        ):
-            raise ValueError("contents ref must be a 40- or 64-character hex SHA")
+        validate_content_path(path)
+        validate_ref(ref)
         try:
             result = self._api_json(
                 "GET",
@@ -1175,34 +1162,9 @@ class GitHubApp:
             raise
         if not isinstance(result, dict) or result.get("type") != "file":
             return None
-        size = result.get("size")
-        if (
-            isinstance(size, int)
-            and not isinstance(size, bool)
-            and size > MAX_CONTENT_BYTES
-        ):
-            return None
-        if result.get("encoding") != "base64":
-            return None
-        content = result.get("content")
-        if not isinstance(content, str):
-            return None
-        try:
-            # validate=True (#587): the default silently discards
-            # non-alphabet bytes, turning garbage like "####" into a
-            # phantom empty file. GitHub wraps base64 in newlines, so
-            # strip whitespace first; violations raise -> None.
-            raw = base64.b64decode("".join(content.split()), validate=True)
-        except (ValueError, TypeError):
-            return None
-        if len(raw) > MAX_CONTENT_BYTES or b"\x00" in raw:
-            return None
-        try:
-            text = raw.decode("utf-8")
-        except UnicodeDecodeError:
-            return None
+        text = decode_file_content(result)
         # #459: a Git-LFS pointer stub is not the file's content.
-        if _is_lfs_pointer(text):
+        if text is None or _is_lfs_pointer(text):
             return None
         return text
 
@@ -1217,17 +1179,8 @@ class GitHubApp:
         the listing as best-effort. Entry names are validated to be plain
         file names — never paths — since callers join them under ``path``.
         """
-        if (
-            not isinstance(path, str)
-            or not path
-            or path.startswith("/")
-            or any(part in (".", "..") for part in path.split("/"))
-        ):
-            raise ValueError("contents path must be repository-relative")
-        if not isinstance(ref, str) or not re.fullmatch(
-            r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", ref
-        ):
-            raise ValueError("contents ref must be a 40- or 64-character hex SHA")
+        validate_content_path(path)
+        validate_ref(ref)
         try:
             result = self._api_json(
                 "GET",
@@ -1242,16 +1195,7 @@ class GitHubApp:
             raise
         if not isinstance(result, list):
             return []
-        return [
-            entry["name"]
-            for entry in result
-            if isinstance(entry, dict)
-            and entry.get("type") == "file"
-            and isinstance(entry.get("name"), str)
-            and entry["name"]
-            and "/" not in entry["name"]
-            and entry["name"] not in (".", "..")
-        ]
+        return plain_names(result, "file")
 
     def get_issue(self, repo: str, number: int, installation_id: int) -> dict:
         """Fetch one issue (for linked-issue context, issue #19).
@@ -1259,7 +1203,7 @@ class GitHubApp:
         Transport errors (e.g. 404 for a missing issue) propagate; the
         caller treats linked context as best-effort.
         """
-        self._validate_pr_number(number)
+        validate_number(number)
         result = self._api_json(
             "GET", f"{self._repo_path(repo)}/issues/{number}", installation_id
         )
@@ -1362,7 +1306,7 @@ class GitHubApp:
         the bound"; a partial probe page means >3000 reviews and raises
         instead of overshooting (#1806, #2039).
         """
-        self._validate_pr_number(number)
+        validate_number(number)
         base = f"{self._repo_path(repo)}/pulls/{number}/reviews"
 
         def fetch(page: int) -> list[dict]:
@@ -1410,10 +1354,8 @@ class GitHubApp:
         event: str = "COMMENT",
     ) -> int:
         """Submit one review; COMMENT carries inline findings, APPROVE is the clean-PR LGTM."""
-        self._validate_pr_number(number)
-        if not isinstance(commit_id, str) or not re.fullmatch(
-            r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", commit_id
-        ):
+        validate_number(number)
+        if not isinstance(commit_id, str) or not SHA_RE.fullmatch(commit_id):
             raise ValueError("commit_id must be a 40- or 64-character hex SHA")
         if not isinstance(body, str) or not body.strip():
             raise ValueError("review body is required for the idempotency marker")
@@ -1490,9 +1432,7 @@ class GitHubApp:
         verdict on the code: success means the review job completed.
         Descriptions are truncated to GitHub's 140-char limit.
         """
-        if not isinstance(sha, str) or not re.fullmatch(
-            r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", sha
-        ):
+        if not isinstance(sha, str) or not SHA_RE.fullmatch(sha):
             raise ValueError("status sha must be a 40- or 64-character hex SHA")
         if state not in ("pending", "success", "error", "failure"):
             raise ValueError("status state must be pending, success, error, or failure")
@@ -1520,7 +1460,7 @@ class GitHubApp:
         self, repo: str, number: int, installation_id: int, body: str
     ) -> int:
         """Post a conversation comment on a PR (e.g. `@pascal explain` replies)."""
-        self._validate_pr_number(number)
+        validate_number(number)
         if not isinstance(body, str) or not body.strip():
             raise ValueError("comment body is required")
         result = self._api_json(
@@ -1560,7 +1500,7 @@ class GitHubApp:
         comments updated since the stored review instead of the whole
         history.
         """
-        self._validate_pr_number(number)
+        validate_number(number)
         if since is not None:
             if not isinstance(since, str) or not since.strip():
                 raise ValueError("since must be a non-empty ISO-8601 timestamp")

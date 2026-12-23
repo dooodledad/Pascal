@@ -240,7 +240,15 @@ class _StalePullRequest(ValueError):
     blocked jobs on a transient API failure instead of preserving
     retry_later. Subclassing ValueError keeps existing handlers that
     catch the guard's old type working.
+
+    ``suppress_failure_status`` is True when the PR is simply closed or
+    draft right now (#1304): that is not a review failure, so the worker
+    must not mark the commit failed.
     """
+
+    def __init__(self, message: str, *, suppress_failure_status: bool = False):
+        super().__init__(message)
+        self.suppress_failure_status = suppress_failure_status
 
 
 def _validate_stored_limit(stored_limit) -> Decimal:
@@ -281,6 +289,9 @@ _CROSS_REPO_FETCH_DEADLINE_S = 15.0
 # are cheap indexed scans, but there is no reason to take the write
 # lock more than hourly.
 _RETENTION_INTERVAL_S = 3600.0
+# First retry delay after a failed retention sweep; doubles per failure,
+# capped at the normal interval (#488).
+_RETENTION_RETRY_BASE_S = 300.0
 # Missed-webhook reconciliation sweep cadence (#1772): slow like the
 # retention sweep — minutes, not a poll interval — so a sick API
 # degrades to webhook-only behavior instead of a hot loop.
@@ -862,6 +873,29 @@ def _marker_safe(text: str) -> str:
     return text.replace("<!-- pascal:", "<! -- pascal:")
 
 
+# ATX (`#`) headings.
+_MD_HEADING_RE = re.compile(r"(?m)(^|(?<=\r))([ \t]{0,3})#")
+# The `===`/`---` underline that turns the line above it into a setext
+# heading. After a blank line `---` is only a horizontal rule.
+_MD_UNDERLINE_RE = re.compile(
+    r"(\S[ \t]*(?:\r\n|\r|\n)[ \t]{0,3})(?=(?:=+|-+)[ \t]*(?:[\r\n]|\Z))"
+)
+
+
+def _prose_safe(text: str) -> str:
+    """Neutralise forged markers and markdown headings in prose (#807, #1508).
+
+    Intent/proof are rendered verbatim under fixed ``## Intent`` /
+    ``## Proof`` headings; a PR author can plant ``\n\n## Proof`` or a
+    fake ``## Review details`` in the description for the model to copy
+    into these fields. Escaping the first ``#`` of a line-leading heading
+    run, or the first character of a setext underline, renders it as
+    literal text instead of a sibling section.
+    """
+    text = _MD_HEADING_RE.sub(r"\2\\#", _marker_safe(text))
+    return _MD_UNDERLINE_RE.sub(r"\1\\", text)
+
+
 def _stored_comments_valid(comments: object) -> bool:
     """True when every stored inline comment is safe to post (#1386).
 
@@ -1017,7 +1051,8 @@ class DeliveryWorker:
         # fails closed (normal review runs) rather than trusting a marker.
         slug = _configured_app_slug() if app_slug is None else _valid_app_slug(app_slug)
         self.bot_login = f"{slug}[bot]" if slug else None
-        self._last_retention_at: float | None = None
+        self._next_retention_at: float | None = None
+        self._retention_failures = 0
         # Takeovers a tick left undelivered for a later one (#2101/#2329).
         # A list (not a single slot) so one failed enqueue cannot strand
         # another head's mark.
@@ -1049,6 +1084,10 @@ class DeliveryWorker:
         # so a timed-out join cannot let an in-flight renewal overwrite it
         # (#2228).
         self._lease_write_lock = threading.Lock()
+        # #1304: leases whose job was blocked because the PR is closed/draft;
+        # they must not post a failure commit status. Keyed by lease token,
+        # so an entry can never affect a later claim of the same job.
+        self._silent_block_leases: set[str] = set()
         # #673: count of observable review-pipeline progress steps. The lease-renewal thread only refreshes the worker
         # heartbeat when this count changes, so a main/review thread
         # wedged in a slow-drip call cannot keep liveness fresh merely
@@ -1094,6 +1133,7 @@ class DeliveryWorker:
         reclaim: bool = True,
         ready_now: frozenset[str] = frozenset(),
         once: bool = False,
+        monotonic_now: float | None = None,
     ) -> dict | None:
         """One tick: heartbeat, maintenance, claim, run, finish (#103).
 
@@ -1115,7 +1155,7 @@ class DeliveryWorker:
                 raise ValueError("now must be a finite epoch timestamp")
         self._record_heartbeat(worker_id, current)
         self._mark_progress()
-        self._maybe_prune_retention(current)
+        self._maybe_prune_retention(current, monotonic_now)
         # #1609: retry terminal commit statuses whose original best-effort
         # POST was lost (crash or transient GitHub failure) so a terminal
         # job never leaves the PR stuck at pending forever.
@@ -1517,29 +1557,43 @@ class DeliveryWorker:
         except Exception as exc:  # noqa: BLE001 — heartbeat must not block the drain
             logger.warning("worker heartbeat write failed: %s", exc)
 
-    def _maybe_prune_retention(self, now: float) -> None:
+    def _maybe_prune_retention(
+        self, now: float, monotonic_now: float | None = None
+    ) -> None:
         """Hourly retention sweep when retention_days is configured (#455).
 
         Best-effort like the rest of the drain: a sweep failure is
-        logged, never allowed to stop command/job processing, and
-        the timestamp only advances on success so the next pass
-        retries. Disabled entirely when retention_days is None.
+        logged, never allowed to stop command/job processing. Scheduling
+        uses a ``time.monotonic()`` deadline (#488), so a wall-clock NTP
+        step cannot suppress the sweep for days or trigger it early; the
+        row-age cutoff itself stays wall-based (rows carry wall stamps).
+        The deadline advances on failure too, with exponential backoff
+        capped at the normal interval, so a persistently locked DB does
+        not tax every poll with a busy-timeout wait. Disabled entirely
+        when retention_days is None.
         """
         if self.retention_days is None:
             return
-        if (
-            self._last_retention_at is not None
-            and now - self._last_retention_at < _RETENTION_INTERVAL_S
-        ):
+        mono = time.monotonic() if monotonic_now is None else monotonic_now
+        if self._next_retention_at is not None and mono < self._next_retention_at:
             return
         try:
             pruned = self.store.prune_retention(
                 max_age_seconds=self.retention_days * 86400.0, now=now
             )
         except Exception as exc:  # noqa: BLE001 — sweep must not block the drain
+            self._retention_failures += 1
+            # The interval is the real cap; the one on the exponent only keeps
+            # 2**n from overflowing a float after a thousand failures.
+            delay = min(
+                _RETENTION_INTERVAL_S,
+                _RETENTION_RETRY_BASE_S * (2 ** min(self._retention_failures - 1, 10)),
+            )
+            self._next_retention_at = mono + delay
             logger.warning("ledger retention sweep failed: %s", exc)
             return
-        self._last_retention_at = now
+        self._retention_failures = 0
+        self._next_retention_at = mono + _RETENTION_INTERVAL_S
         if (
             pruned["webhook_deliveries"]
             or pruned["pascal_commands"]
@@ -3155,7 +3209,17 @@ class DeliveryWorker:
             or not isinstance(head, dict)
             or head.get("sha") != claim.head_sha
         ):
-            raise _StalePullRequest("pull request is no longer the queued open head")
+            # #1304: closed or still-draft PRs are not review failures;
+            # suppress the failure commit status for those states (an
+            # open PR whose head moved still reports a stale-head block).
+            head_moved = not isinstance(head, dict) or head.get("sha") != claim.head_sha
+            closed_or_draft = isinstance(pull, dict) and (
+                pull.get("state") != "open" or (not draft_ok and not head_moved)
+            )
+            raise _StalePullRequest(
+                "pull request is no longer the queued open head",
+                suppress_failure_status=closed_or_draft,
+            )
         return pull
 
     def _post_review_status(
@@ -3268,7 +3332,12 @@ class DeliveryWorker:
         (retry_later, post_uncertain) leave the pending status standing.
         """
         status = result.get("status")
+        silent = claim.lease_token in self._silent_block_leases
+        self._silent_block_leases.discard(claim.lease_token)
         if status == "blocked":
+            if silent:
+                # #1304: a closed/draft PR is not a review failure.
+                return
             reason = result.get("reason")
             detail = f": {reason}" if isinstance(reason, str) and reason else ""
             self._post_review_status(claim, "failure", f"Pascal review blocked{detail}")
@@ -3399,9 +3468,11 @@ class DeliveryWorker:
             }
         try:
             pull = self._current_pr(claim)
-        except _StalePullRequest:
+        except _StalePullRequest as exc:
             if not self._finish(claim, now=now, state="blocked"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
+            if exc.suppress_failure_status:
+                self._silent_block_leases.add(claim.lease_token)
             return {
                 "job_id": claim.job_id,
                 "status": "blocked",
@@ -3473,6 +3544,7 @@ class DeliveryWorker:
                             },
                             state="blocked",
                             reason=reason,
+                            lease_token=claim.lease_token,
                         )
                     except (SpendSettlementConflict, KeyError) as save_conflict:
                         try:
@@ -3538,6 +3610,7 @@ class DeliveryWorker:
                                     "outcome": "blocked",
                                 },
                                 state="blocked",
+                                lease_token=claim.lease_token,
                             )
                         except SpendSettlementConflict:
                             logger.debug(
@@ -3675,6 +3748,7 @@ class DeliveryWorker:
                         },
                         state="blocked",
                         reason=reason,
+                        lease_token=claim.lease_token,
                     )
                 except (SpendSettlementConflict, KeyError) as save_conflict:
                     # A reclaim after lease loss (or a concurrent writer)
@@ -3820,6 +3894,7 @@ class DeliveryWorker:
                 claim.budget_limit if resolved_mode in ("per_file", "experts") else None
             ),
             pass_mode=resolved_mode,
+            lease_token=claim.lease_token,
         )
         # The queued prompt version governs the review, except that the
         # code constant stamped by default enqueues is a sentinel for
@@ -3895,6 +3970,7 @@ class DeliveryWorker:
                     },
                     state="blocked",
                     reason=reason,
+                    lease_token=claim.lease_token,
                 )
             except (SpendSettlementConflict, KeyError) as conflict:
                 logger.warning(
@@ -3978,7 +4054,13 @@ class DeliveryWorker:
             if update_summary:
                 result["update_summary"] = update_summary
         try:
-            self.store.save_review_result(claim.job_id, marker, result, state=state)
+            self.store.save_review_result(
+                claim.job_id,
+                marker,
+                result,
+                state=state,
+                lease_token=claim.lease_token,
+            )
         except SpendSettlementConflict:
             # #184: the head-stable clean-PR marker is shared across
             # pass modes for the same head, but review_results.marker is
@@ -3993,7 +4075,11 @@ class DeliveryWorker:
                 # Non-posting outcomes never carry the shared LGTM marker
                 # in the ledger; record this job's own terminal row.
                 self.store.save_review_result(
-                    claim.job_id, own_marker, result, state=state
+                    claim.job_id,
+                    own_marker,
+                    result,
+                    state=state,
+                    lease_token=claim.lease_token,
                 )
             else:
                 shared_id = self._shared_lgtm_review_id(claim, marker)
@@ -4432,9 +4518,9 @@ class DeliveryWorker:
             else ""
         )
         if intent_text:
-            segments.append(f"## Intent\n\n{_marker_safe(intent_text)}")
+            segments.append(f"## Intent\n\n{_prose_safe(intent_text)}")
         if proof_text:
-            segments.append(f"## Proof\n\n{_marker_safe(proof_text)}")
+            segments.append(f"## Proof\n\n{_prose_safe(proof_text)}")
         elif intent_text:
             segments.append(f"## Proof\n\n{_NO_PROOF_LINE}")
         # Follow-up rounds (#634): name the files that changed since
@@ -4889,7 +4975,7 @@ class DeliveryWorker:
             }
         try:
             pull = self._current_pr(claim)
-        except _StalePullRequest:
+        except _StalePullRequest as exc:
             # A PR that is no longer the queued open head (closed, merged,
             # drafted, or the head moved) can never accept this POST: it is
             # a permanent condition, not a transient API failure. Retrying
@@ -4901,6 +4987,8 @@ class DeliveryWorker:
             )
             if not self._finish(claim, now=now, state="blocked"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
+            if exc.suppress_failure_status:
+                self._silent_block_leases.add(claim.lease_token)
             return {
                 "job_id": claim.job_id,
                 "status": "blocked",
@@ -5020,7 +5108,9 @@ class DeliveryWorker:
                     "status": "blocked",
                     "reason": "review marker is ambiguous on GitHub",
                 }
-            self.store.mark_review_posted(claim.job_id, marker, review_id)
+            self.store.mark_review_posted(
+                claim.job_id, marker, review_id, lease_token=claim.lease_token
+            )
             if not self._finish(claim, now=now, state="complete"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "posted", "review_id": review_id}
@@ -5104,7 +5194,9 @@ class DeliveryWorker:
                 "reason": "PR head changed before review submission",
             }
         body = self._review_body(result, event).rstrip("\n") + "\n\n" + marker
-        if not self.store.begin_review_post(claim.job_id, marker):
+        if not self.store.begin_review_post(
+            claim.job_id, marker, lease_token=claim.lease_token
+        ):
             return {"job_id": claim.job_id, "status": "post_claim_unavailable"}
         try:
             review_id = self.github.create_review(
@@ -5223,7 +5315,9 @@ class DeliveryWorker:
             logger.warning("GitHub review POST outcome uncertain (%s)", _describe(exc))
             return {"job_id": claim.job_id, "status": "post_uncertain"}
         try:
-            self.store.mark_review_posted(claim.job_id, marker, review_id)
+            self.store.mark_review_posted(
+                claim.job_id, marker, review_id, lease_token=claim.lease_token
+            )
         except (SpendSettlementConflict, KeyError) as exc:
             # #490: another worker may have blocked the result while
             # this POST was in flight; the review exists on GitHub, but

@@ -19,6 +19,7 @@ class SpendLedger(Protocol):
         amount_usd,
         *,
         request_fingerprint: str | None = None,
+        lease_token: str | None = None,
     ) -> bool: ...
 
     def request_response(self, job_id: str, request_fingerprint: str) -> str | None: ...
@@ -30,6 +31,7 @@ class SpendLedger(Protocol):
         actual_usd,
         *,
         details: dict,
+        lease_token: str | None = None,
     ) -> bool: ...
 
     def record_attempt_response(
@@ -37,6 +39,8 @@ class SpendLedger(Protocol):
         job_id: str,
         attempt_id: str,
         details: dict,
+        *,
+        lease_token: str | None = None,
     ) -> bool: ...
 
     def release_attempt(
@@ -114,10 +118,15 @@ class ReviewBudget:
     max_completion_tokens: int
     max_rpc_cost_usd: Decimal | None = None
     pass_mode: str = "single"
+    lease_token: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.job_id, str) or not self.job_id:
             raise ValueError("job_id is required for a review budget")
+        if self.lease_token is not None and (
+            not isinstance(self.lease_token, str) or not self.lease_token
+        ):
+            raise ValueError("lease_token must be a non-empty string")
         if (
             isinstance(self.max_completion_tokens, bool)
             or not isinstance(self.max_completion_tokens, int)
@@ -156,12 +165,16 @@ class ReviewBudget:
             raise RpcBudgetExceeded(
                 f"request bound ${amount} exceeds per-RPC cap ${self.max_rpc_cost_usd}"
             )
+        lease = (
+            {"lease_token": self.lease_token} if self.lease_token is not None else {}
+        )
         try:
             return self.ledger.reserve_attempt(
                 self.job_id,
                 attempt_id,
                 amount,
                 request_fingerprint=request_fingerprint,
+                **lease,
             )
         except Exception as exc:
             # #1372: the store's UnresolvedSpendAttempt ("settle before
@@ -202,9 +215,12 @@ class ReviewBudget:
             ) from exc
         if not amount.is_finite() or amount < 0:
             raise ValueError("actual_charge must be a finite non-negative amount")
+        lease = (
+            {"lease_token": self.lease_token} if self.lease_token is not None else {}
+        )
         try:
             return self.ledger.settle_attempt(
-                self.job_id, attempt_id, actual_charge, details=details
+                self.job_id, attempt_id, actual_charge, details=details, **lease
             )
         except Exception as exc:
             if type(
@@ -216,7 +232,12 @@ class ReviewBudget:
             raise
 
     def record_response(self, attempt_id: str, details: dict) -> bool:
-        return self.ledger.record_attempt_response(self.job_id, attempt_id, details)
+        lease = (
+            {"lease_token": self.lease_token} if self.lease_token is not None else {}
+        )
+        return self.ledger.record_attempt_response(
+            self.job_id, attempt_id, details, **lease
+        )
 
     def release(self, attempt_id: str, *, proof: str) -> bool:
         """Release a reservation the transport proved was never sent."""
@@ -313,4 +334,5 @@ class ReviewBudget:
             max_completion_tokens=self.max_completion_tokens,
             max_rpc_cost_usd=batch_rpc_cost,
             pass_mode=self.pass_mode,
+            lease_token=self.lease_token,
         )
