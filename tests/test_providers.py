@@ -774,8 +774,9 @@ def test_full_tie_keeps_catalog_order():
 
 
 class _FakeResp:
-    def __init__(self, body):
+    def __init__(self, body, headers=None):
         self._body = body
+        self.headers = headers or {}
         self._offset = 0
 
     def read(self, size=-1):
@@ -1153,6 +1154,33 @@ def test_select_target_none_when_nothing_eligible(monkeypatch):
     monkeypatch.setattr(providers, "fetch_endpoints", _catalog({"m/x": []}))
     assert providers.select_target("https://openrouter.ai/api/v1", ["m/x"], "k") is None
     assert providers.select_target("https://openrouter.ai/api/v1", [], "k") is None
+
+
+def test_case_variant_duplicate_slug_rows_price_as_one_slug_478():
+    """Regression #478: provider_name casing varies between rows, so
+    grouping by exact slug let a 'Dup' cheap row price the pin while the
+    dearest 'DUP' row remained serveable under the same case-insensitive
+    pin. The group is priced, and spelled, like its dearest row."""
+    eps = [
+        _ep("Dup", "0.0000001", "0.0000001"),  # $0.10/Mtok
+        _ep("DUP", "0.00002", "0.00002"),  # $20/Mtok
+        _ep("Good", "0.000001", "0.000001"),  # $1/Mtok
+    ]
+    candidates = providers._endpoint_candidates(eps)
+    assert [(round(c[0] * 1e6, 2), c[3]) for c in candidates] == [
+        (20.0, "DUP"),
+        (1.0, "Good"),
+    ]
+    cap = 0.30 / 1_000_000
+    with pytest.raises(providers.OverBudgetError):
+        providers.cheapest_provider_slug(eps, max_rate=cap)
+    # Cap above the dearest row passes.
+    dup_only = eps[:2]
+    assert (
+        providers.cheapest_provider_slug(dup_only, max_rate=25.0 / 1_000_000) == "DUP"
+    )
+    # Selection compares the worst-row price, so Good wins.
+    assert providers.cheapest_provider_slug(eps) == "Good"
 
 
 def test_select_target_caches_one_fetch_per_model(monkeypatch):
@@ -1614,6 +1642,87 @@ def test_generation_stats_refuses_record_for_another_generation(monkeypatch):
     )
     assert result["id"] == "gen-abc"
     assert result["total_cost"] == Decimal("0.0012")
+
+
+def test_read_bounded_decodes_gzip_and_typed_rejects_unknown_encoding_1495():
+    """Regression #1495: urllib readers never decoded Content-Encoding:
+    gzip, so a valid gzipped body died as a raw UnicodeDecodeError (and
+    fetch_endpoints silently degraded to []). Decode gzip with a bounded
+    output cap and raise a typed ContentEncodingError for corrupt or
+    unsupported encodings."""
+    import gzip
+
+    payload = json.dumps({"data": {"endpoints": [{"name": "p"}]}}).encode()
+
+    class Resp:
+        def __init__(self, body, headers):
+            self._body, self.headers, self._offset = body, headers, 0
+
+        def read(self, n=-1):
+            if n is None or n < 0:
+                out = self._body[self._offset :]
+                self._offset = len(self._body)
+                return out
+            out = self._body[self._offset : self._offset + n]
+            self._offset += len(out)
+            return out
+
+    gz = gzip.compress(payload)
+    assert providers.read_bounded(Resp(gz, {"Content-Encoding": "gzip"})) == payload
+    assert (
+        providers.read_bounded(Resp(payload, {"Content-Encoding": "identity"}))
+        == payload
+    )
+    # Unsupported encoding is a typed, catchable error (ValueError family).
+    with pytest.raises(providers.ContentEncodingError):
+        providers.read_bounded(Resp(payload, {"Content-Encoding": "br"}))
+    # A body that lies about gzip is rejected, never accepted as identity.
+    with pytest.raises(providers.ContentEncodingError):
+        providers.read_bounded(Resp(payload, {"Content-Encoding": "gzip"}))
+    # A gzip bomb is bounded by the decompressed cap, not held in memory.
+    bomb = gzip.compress(b"x" * 10_000)
+    with pytest.raises(ValueError, match="exceeds"):
+        providers.read_bounded(Resp(bomb, {"Content-Encoding": "gzip"}), cap=1000)
+
+
+def test_fetch_endpoints_decodes_gzipped_catalog_1495(monkeypatch):
+    """Regression #1495: a gzipped catalog used to look like a failed
+    fetch and silently return [] (unpinned/uncapped route)."""
+    import gzip
+
+    payload = json.dumps(
+        {"data": {"endpoints": [{"name": "p", "pricing": {}}]}}
+    ).encode()
+    _patch_catalog_open(
+        monkeypatch,
+        lambda *a, **kw: _FakeResp(
+            gzip.compress(payload), {"Content-Encoding": "gzip"}
+        ),
+    )
+    eps = providers.fetch_endpoints("https://openrouter.ai/api/v1", "m/x", "k")
+    assert eps == [{"name": "p", "pricing": {}}]
+
+
+def test_generation_stats_decodes_gzipped_record_1495(monkeypatch):
+    """Regression #1495: a gzipped generation record must parse, not die
+    with a raw UnicodeDecodeError."""
+    import gzip
+
+    payload = json.dumps({"data": {"id": "gen-abc", "total_cost": 0.5}}).encode()
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            return _FakeResp(gzip.compress(payload), {"Content-Encoding": "gzip"})
+
+    monkeypatch.setattr(
+        providers.urllib.request, "build_opener", lambda *_: FakeOpener()
+    )
+    stats = providers.get_generation_stats(
+        "https://openrouter.ai/api/v1", "k", "gen-abc", wait_s=0
+    )
+    from decimal import Decimal as _Decimal
+
+    assert stats["total_cost"] == _Decimal("0.5")
 
 
 def test_generation_stats_reads_once_when_the_record_is_not_yet_visible(monkeypatch):
@@ -3406,8 +3515,21 @@ def test_check_provider_sequence_rejects_non_iterable_and_mapping_2497(bad):
         )
 
 
+<<<<<<< HEAD
 def test_fetch_endpoints_lone_surrogate_model_id_degrades_333():
     """quote() cannot encode a lone surrogate; it must not raise."""
     assert (
         providers.fetch_endpoints("https://openrouter.ai/api/v1", "a/\ud800", "k") == []
+=======
+def test_decode_content_encoding_refuses_a_second_gzip_member_1495():
+    """Only the first member was decoded and the rest silently dropped."""
+    import gzip
+
+    body = gzip.compress(b"a" * 10) + gzip.compress(b"b" * 10)
+    with pytest.raises(providers.ContentEncodingError, match="trailing data"):
+        providers.decode_content_encoding(body, "gzip", cap=100)
+    assert (
+        providers.decode_content_encoding(gzip.compress(b"a" * 100), "gzip", cap=100)
+        == b"a" * 100
+>>>>>>> origin/main
     )
