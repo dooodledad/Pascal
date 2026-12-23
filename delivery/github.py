@@ -24,7 +24,10 @@ from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
 from engine.gate import path_skipped
 from engine.git_path import unquote_git_path
-from engine.providers import _NoRedirectHandler  # noqa: F401 — re-exported for gitlab
+from engine.providers import (  # noqa: F401
+    _NoRedirectHandler,  # noqa: F401 — re-exported for gitlab
+    decode_content_encoding,
+)
 
 from .platform import PageBoundExceeded
 
@@ -140,7 +143,9 @@ def _read_bounded(
             raise TimeoutError(
                 f"API response exceeded {timeout_s}s total read deadline"
             )
-    return b"".join(chunks)
+    headers = getattr(response, "headers", None)
+    encoding = headers.get("Content-Encoding") if headers is not None else None
+    return decode_content_encoding(b"".join(chunks), encoding, cap=cap, label="API")
 
 
 def _stripped_copy(exc: BaseException) -> BaseException:
@@ -263,12 +268,13 @@ class GitHubApp:
         # Per-installation fetch locks (#59): refreshing one
         # installation's token must never stall another's API calls
         # behind a slow network fetch held under the global lock.
-        # Bounded like every other cache (#111): on overflow both
-        # registries clear — a dropped lock held by a concurrent
-        # caller is only referenced locally by that caller, and the
-        # double-checked token cache re-validates after acquisition,
-        # so the worst case is one duplicate fetch.
+        # Bounded like every other cache (#111): on overflow evict the
+        # oldest IDLE per-installation lock (#798). A held lock is never
+        # dropped, so an in-flight fetch keeps single-flight semantics;
+        # unrelated cached tokens survive (bounded separately at store
+        # time) instead of triggering a refetch storm.
         self._token_locks: dict[int, threading.Lock] = {}
+        self._token_lock_refs: dict[int, int] = {}
         self._token_failures: dict[int, tuple[int, BaseException]] = {}
         self._token_generations: dict[int, int] = {}
         # Test seam (None in production): invoked just before a caller
@@ -294,6 +300,22 @@ class GitHubApp:
             # Anything else keeps its existing retry semantics.
             raise ValueError(f"GitHub App private key is not usable: {exc}") from exc
 
+    def _evict_idle_token_lock_locked(self) -> None:
+        """Drop the oldest idle per-installation lock (#798).
+
+        Caller holds ``self._lock``. Never evicts a lock with active
+        holders/waiters (refs > 0): dropping one would let a second
+        caller create a fresh lock and mint concurrently with the
+        in-flight leader. If every lock is held the registry briefly
+        exceeds the cap rather than breaking single-flight.
+        """
+        for candidate in list(self._token_locks):
+            if self._token_lock_refs.get(candidate, 0) == 0:
+                del self._token_locks[candidate]
+                self._token_failures.pop(candidate, None)
+                self._token_generations.pop(candidate, None)
+                return
+
     def installation_token(self, installation_id: int) -> str:
         if (
             isinstance(installation_id, bool)
@@ -310,54 +332,62 @@ class GitHubApp:
             install_lock = self._token_locks.get(installation_id)
             if install_lock is None:
                 if len(self._token_locks) >= _MAX_TOKEN_LOCKS:
-                    self._token_locks.clear()
-                    self._tokens.clear()
-                    self._token_failures.clear()
-                    self._token_generations.clear()
+                    self._evict_idle_token_lock_locked()
                 install_lock = threading.Lock()
                 self._token_locks[installation_id] = install_lock
+            self._token_lock_refs[installation_id] = (
+                self._token_lock_refs.get(installation_id, 0) + 1
+            )
             generation = self._token_generations.get(installation_id, 0)
-        if self._token_wait_hook is not None:
-            self._token_wait_hook(installation_id)
-        with install_lock:
-            # #797: the outer `now` was sampled before possibly waiting
-            # behind a leader's fetch. Refresh it for the inner cache
-            # recheck so a token that has entered its final skew window
-            # during the wait is not handed out.
-            now = time.time()
-            waited = False
-            with self._lock:
-                cached = self._tokens.get(installation_id)
-                if _cached_token_valid(cached, now, monotonic_now):
-                    return cached[0]
-                failure = self._token_failures.get(installation_id)
-                if failure is not None and failure[0] == generation:
-                    waited = True
-                    shared_exc = failure[1]
-            if waited:
-                # Fresh stripped copy per follower: type/args/__dict__
-                # preserved (no __init__ via copy.copy), but traceback,
-                # context AND cause cleared — the leader's cause chain
-                # retains _fetch frames with the Authorization header,
-                # and one shared instance would race raise-state.
-                raise _stripped_copy(shared_exc)
-            try:
-                return self._fetch_installation_token(installation_id, now)
-            except BaseException as exc:
+        try:
+            if self._token_wait_hook is not None:
+                self._token_wait_hook(installation_id)
+            with install_lock:
+                # #797: the outer `now` was sampled before possibly waiting
+                # behind a leader's fetch. Refresh it for the inner cache
+                # recheck so a token that has entered its final skew window
+                # during the wait is not handed out.
+                now = time.time()
+                waited = False
                 with self._lock:
-                    # Store a STRIPPED copy (live traceback frames keep
-                    # _fetch locals incl. the Authorization header).
-                    # Stamp with the CURRENT generation under _lock and
-                    # bump it: using the leader's stale snapshot would
-                    # regress the counter a newer leader already bumped
-                    # and overwrite its failure record (PR #1711 review).
-                    current = self._token_generations.get(installation_id, 0)
-                    self._token_failures[installation_id] = (
-                        current,
-                        _stripped_copy(exc),
-                    )
-                    self._token_generations[installation_id] = current + 1
-                raise
+                    cached = self._tokens.get(installation_id)
+                    if _cached_token_valid(cached, now, monotonic_now):
+                        return cached[0]
+                    failure = self._token_failures.get(installation_id)
+                    if failure is not None and failure[0] == generation:
+                        waited = True
+                        shared_exc = failure[1]
+                if waited:
+                    # Fresh stripped copy per follower: type/args/__dict__
+                    # preserved (no __init__ via copy.copy), but traceback,
+                    # context AND cause cleared — the leader's cause chain
+                    # retains _fetch frames with the Authorization header,
+                    # and one shared instance would race raise-state.
+                    raise _stripped_copy(shared_exc)
+                try:
+                    return self._fetch_installation_token(installation_id, now)
+                except BaseException as exc:
+                    with self._lock:
+                        # Store a STRIPPED copy (live traceback frames keep
+                        # _fetch locals incl. the Authorization header).
+                        # Stamp with the CURRENT generation under _lock and
+                        # bump it: using the leader's stale snapshot would
+                        # regress the counter a newer leader already bumped
+                        # and overwrite its failure record (PR #1711 review).
+                        current = self._token_generations.get(installation_id, 0)
+                        self._token_failures[installation_id] = (
+                            current,
+                            _stripped_copy(exc),
+                        )
+                        self._token_generations[installation_id] = current + 1
+                    raise
+        finally:
+            with self._lock:
+                remaining = self._token_lock_refs.get(installation_id, 0) - 1
+                if remaining > 0:
+                    self._token_lock_refs[installation_id] = remaining
+                else:
+                    self._token_lock_refs.pop(installation_id, None)
 
     def _fetch_installation_token(self, installation_id: int, now: float) -> str:
         request = urllib.request.Request(
@@ -439,6 +469,11 @@ class GitHubApp:
             if cacheable:
                 existing = self._tokens.get(installation_id)
                 if existing is None or expiry > existing[1]:
+                    if existing is None:
+                        # Bound the token cache by oldest eviction (#798)
+                        # instead of clearing every installation's token.
+                        while len(self._tokens) >= _MAX_TOKEN_LOCKS:
+                            self._tokens.pop(next(iter(self._tokens)))
                     self._tokens[installation_id] = (token, expiry, monotonic_deadline)
         return token
 
@@ -811,13 +846,21 @@ class GitHubApp:
             raise ValueError("GitHub returned an invalid pull-request record")
         return result
 
-    def list_open_pull_requests(self, repo: str, installation_id: int) -> list[dict]:
+    def list_open_pull_requests(
+        self,
+        repo: str,
+        installation_id: int,
+        *,
+        on_page=None,
+    ) -> list[dict]:
         """Fetch every open PR (#1772 reconciliation).
 
         Paginates like list_pull_files (100/page, 30-page bound) and
         probes page 31 so a list of exactly 3000 records succeeds like
         GitLab's; raw GitHub PR records already carry the protocol
         shape ({number, state, draft, head {sha}}) the sweep validates.
+        ``on_page`` runs before each page fetch so the worker can enforce
+        its pass deadline and refresh its heartbeat mid-listing (#1782).
         """
 
         def fetch(page: int) -> list[dict]:
@@ -836,6 +879,8 @@ class GitHubApp:
 
         pulls = []
         for page in range(1, _MAX_PAGES + 1):
+            if on_page is not None:
+                on_page()
             result = fetch(page)
             pulls.extend(result)
             if len(result) < 100:
@@ -843,6 +888,8 @@ class GitHubApp:
         # Exactly _MAX_PAGES full pages: only an EMPTY probe page confirms
         # "exactly at the bound"; a partial probe page means >3000 records
         # and must raise instead of overshooting (#1806).
+        if on_page is not None:
+            on_page()
         if fetch(_MAX_PAGES + 1):
             raise PageBoundExceeded(
                 "open pull requests exceed the supported 3000-record page bound"
