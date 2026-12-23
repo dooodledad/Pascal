@@ -393,6 +393,26 @@ def test_app_id_must_be_positive(tmp_path):
         GitHubApp(app_id="0", private_key_path=path)
 
 
+def test_github_app_rejects_non_finite_bool_or_non_positive_timeout_252(tmp_path):
+    """Regression #252: NaN passed `timeout_s <= 0`, inf meant no timeout,
+    and bool is int. All non-finite/bool/non-positive values must raise
+    the constructor's named ValueError."""
+    path, _ = _key_file(tmp_path)
+    for bad in (
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        True,
+        False,
+        0,
+        -5.0,
+        None,
+        "10",
+    ):
+        with pytest.raises(ValueError, match="timeout_s"):
+            GitHubApp(app_id="12345", private_key_path=path, timeout_s=bad)
+
+
 def test_installation_token_is_cached_and_scoped_to_minimum_permissions(
     tmp_path, monkeypatch
 ):
@@ -662,10 +682,81 @@ def test_installation_token_registries_stay_bounded(tmp_path, monkeypatch):
     app._token_locks.update({i: threading.Lock() for i in range(1, cap + 1)})
     app._tokens.update({i: ("stale", float(now + 3600)) for i in range(1, cap + 1)})
     assert app.installation_token(cap + 1) == "tok"
-    assert len(app._token_locks) == 1 and len(app._tokens) == 1
-    # The new installation is cached after the clear.
+    # #798: overflow evicts only the oldest idle lock (and one old token),
+    # never clears the whole registry, so cached tokens for other
+    # installations survive instead of refetching.
+    assert len(app._token_locks) == cap
+    assert len(app._tokens) == cap
+    assert 1 not in app._token_locks and 2 in app._token_locks
+    assert app._tokens[2][0] == "stale"
+    # The new installation is cached.
     assert app.installation_token(cap + 1) == "tok"
     assert len(calls) == 1
+
+
+def test_installation_token_overflow_keeps_held_locks_and_cached_tokens_798(
+    tmp_path, monkeypatch
+):
+    """Regression #798: overflow used to clear every lock and token, so
+    an in-flight fetch lost its lock and a second caller minted
+    concurrently, and every other installation's cached token vanished.
+    Evict idle locks only; never drop a held lock, and keep unrelated
+    cached tokens."""
+    import threading
+
+    path, _ = _key_file(tmp_path)
+    now = 1_800_000_000
+    monkeypatch.setattr(github.time, "time", lambda: now)
+    expires = (
+        datetime.fromtimestamp(now + 3600, tz=timezone.utc)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+    slow_started = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            calls.append(request.full_url)
+            if "/installations/999/" in request.full_url:
+                slow_started.set()
+                assert release.wait(timeout=10)
+                return _Response({"token": "tok-999", "expires_at": expires})
+            return _Response({"token": "tok-other", "expires_at": expires})
+
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    app._opener = FakeOpener()
+    results = {}
+
+    def fetch(key, install):
+        results[key] = app.installation_token(install)
+
+    leader = threading.Thread(target=fetch, args=(1, 999))
+    leader.start()
+    assert slow_started.wait(timeout=5)
+    held = app._token_locks[999]
+
+    cap = github._MAX_TOKEN_LOCKS
+    # Fill the registry to the cap with idle locks + cached tokens; 999's
+    # held lock is in the registry alongside cap-1 idle ones.
+    app._token_locks.update({100000 + i: threading.Lock() for i in range(cap - 1)})
+    app._tokens.update(
+        {100000 + i: ("stale", float(now + 3600)) for i in range(cap - 1)}
+    )
+    assert app.installation_token(2000) == "tok-other"  # overflow
+    # The held lock was not evicted and unrelated tokens were not cleared.
+    assert app._token_locks[999] is held
+    assert app._tokens[100001][0] == "stale"
+
+    follower = threading.Thread(target=fetch, args=(2, 999))
+    follower.start()
+    release.set()
+    leader.join(timeout=5)
+    follower.join(timeout=5)
+    assert results == {1: "tok-999", 2: "tok-999"}
+    assert sum("/installations/999/" in url for url in calls) == 1
+    assert len(app._token_locks) <= cap
 
 
 def test_installation_token_late_store_does_not_regress_cache(tmp_path, monkeypatch):
@@ -703,8 +794,13 @@ def test_installation_token_late_store_does_not_regress_cache(tmp_path, monkeypa
     slow.start()
     assert slow_started.wait(timeout=5)
     cap = github._MAX_TOKEN_LOCKS
-    app._token_locks.update({100000 + i: threading.Lock() for i in range(cap)})
-    assert app.installation_token(2) == "tok-other"  # overflow clears registries
+    app._token_locks.update({100000 + i: threading.Lock() for i in range(cap - 1)})
+    # Overflow evicts an idle lock (not install 1's held lock), so evict
+    # install 1's lock/token explicitly to exercise the late-store guard.
+    assert app.installation_token(2) == "tok-other"
+    with app._lock:
+        app._token_locks.pop(1, None)
+        app._token_lock_refs.pop(1, None)
     assert app.installation_token(1) == "NEW-token"
     assert app._tokens[1][0] == "NEW-token"
     release.set()
@@ -3124,6 +3220,63 @@ def test_search_code_validates_repo_qualifier_306(tmp_path, monkeypatch):
     q = parse_qs(urlsplit(seen[0]).query)["q"][0]
     assert q == "sym repo:Own_er/re.po-name"
     assert seen[0].startswith("/search/code?")
+
+
+def test_search_code_strips_query_side_qualifiers_1414(tmp_path, monkeypatch):
+    """Regression #1414: a caller query containing `repo:`/`user:`/`org:`
+    qualifiers was interpolated into the GitHub search string verbatim,
+    so the validated repo did not constrain the search. Qualifier tokens
+    must be dropped while plain terms and the authoritative repo: remain."""
+    from delivery.github import GitHubApp
+
+    key_path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=key_path)
+    seen = {}
+
+    def fake_api_json(method, path, installation_id, **kwargs):
+        seen["path"] = path
+        return {"items": []}
+
+    monkeypatch.setattr(app, "_api_json", fake_api_json)
+    assert app.search_code("owner/repo", "sym repo:evil/x user:evil", 3) == []
+    from urllib.parse import parse_qs, urlparse
+
+    q = parse_qs(urlparse(seen["path"]).query)["q"][0]
+    assert q == "sym repo:owner/repo"
+    # A qualifier-only query leaves no plain terms: fail closed.
+    with pytest.raises(ValueError, match="search query is required"):
+        app.search_code("owner/repo", "repo:evil/x", 3)
+    with pytest.raises(ValueError, match="search query is required"):
+        app.search_code("owner/repo", "   ", 3)
+    # Punctuation-wrapped and quoted multi-word qualifiers must also be
+    # dropped (Pascal review): a `^`-anchored match let `(repo:evil/x)`
+    # and `repo:evil/x,` survive as plain terms.
+    for hostile in (
+        "(repo:evil/x) sym",
+        "sym repo:evil/x,",
+        'user:"evil org" sym',
+        'sym "repo:evil/x"',
+        "sym -repo:owner/repo -user:evil",
+    ):
+        assert app.search_code("owner/repo", hostile, 3) == []
+        q = parse_qs(urlparse(seen["path"]).query)["q"][0]
+        assert q == "sym repo:owner/repo", (hostile, q)
+    with pytest.raises(ValueError, match="search query is required"):
+        app.search_code("owner/repo", '(repo:evil/x), user:"evil org"', 3)
+    # Qualifiers that only narrow the search, and code with colons, survive.
+    app.search_code("owner/repo", "path:src language:python std::move", 3)
+    q = parse_qs(urlparse(seen["path"]).query)["q"][0]
+    assert q == "path:src language:python std::move repo:owner/repo"
+    # Phrases and backslashes keep their meaning; quotes that do not pair up
+    # cleanly go, so that they cannot swallow the appended qualifier.
+    for query, expected in (
+        ('"exact phrase" foo\\bar', '"exact phrase" foo\\bar'),
+        ('sym "open', "sym open"),
+        ('"a\\" sym', "a\\ sym"),
+    ):
+        app.search_code("owner/repo", query, 3)
+        q = parse_qs(urlparse(seen["path"]).query)["q"][0]
+        assert q == f"{expected} repo:owner/repo", query
 
 
 def test_list_pull_files_invalid_filename_on_counted_change_is_omitted_1359(

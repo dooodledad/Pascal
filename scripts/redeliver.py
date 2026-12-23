@@ -20,7 +20,9 @@ import json
 import logging
 import os
 import sys
+import time
 import urllib.request
+from datetime import datetime, timezone
 from urllib.parse import quote
 
 from delivery.github import (
@@ -37,6 +39,37 @@ _LISTING_TIMEOUT_S = 30.0
 # Hard bound on followed Link pages (x100 deliveries/page): a broken or
 # hostile Link header cannot loop the cron forever (#1530).
 _MAX_LISTING_PAGES = 100
+_MAX_DELIVERY_AGE_S = 3 * 24 * 60 * 60  # GitHub redelivers for 3 days
+
+
+def _delivery_is_redeliverable(delivery: dict, now: float) -> bool:
+    """Whether a failed delivery should be resent (#1305).
+
+    Only transport failures (status_code 0) and 5xx are transient; a
+    4xx was rejected on purpose (bad signature, disallowed install,
+    ...) and redelivering bakes a new failed attempt on every cron run.
+    Deliveries older than GitHub's 3-day redelivery window are skipped
+    too, whatever their status_code — GitHub will not resend them.
+
+    Each check is skipped independently when its field is missing or
+    unparseable (a partial row is treated as the historical "resend"
+    for that check rather than silently dropped)."""
+    code = delivery.get("status_code")
+    if isinstance(code, int) and not isinstance(code, bool):
+        if not (code == 0 or code >= 500):
+            return False
+    delivered_at = delivery.get("delivered_at")
+    if isinstance(delivered_at, str) and delivered_at.strip():
+        try:
+            stamp = datetime.fromisoformat(delivered_at.strip().replace("Z", "+00:00"))
+        except ValueError:
+            stamp = None
+        if stamp is not None:
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=timezone.utc)
+            if now - stamp.timestamp() > _MAX_DELIVERY_AGE_S:
+                return False
+    return True
 
 
 class ListingError(Exception):
@@ -179,7 +212,12 @@ def redeliver_failed(
         and d.get("guid")
         and d.get("status") == "OK"
     }
-    failed = {d["guid"]: d["id"] for d in reversed(rows) if d["guid"] not in done}
+    now = time.time()
+    failed = {
+        d["guid"]: d["id"]
+        for d in reversed(rows)
+        if d["guid"] not in done and _delivery_is_redeliverable(d, now)
+    }
     sent = 0
     for delivery_id in failed.values():
         try:
