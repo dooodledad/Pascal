@@ -161,6 +161,10 @@ def _http(
                 raw = providers.read_bounded(
                     resp, cap=_MAX_BODY_BYTES, timeout_s=_TIMEOUT_S
                 )
+            except providers.ContentEncodingError:
+                # #1495: an undecodable encoding is deterministic too —
+                # let the caller fail fast instead of mislabelling it.
+                raise
             except ValueError as e:
                 # #1497: a >cap success body is deterministic, not a blip.
                 raise _BodyTooLarge(str(e)) from e
@@ -214,6 +218,28 @@ def _status_of(status: int, body) -> str | None:
 
 def _claim_path(key: str) -> Path:
     return batch_dir() / f"{key}.json"
+
+
+# A claimant creates its file and writes it straight after, so a file that
+# still does not parse after this long was left by a crash.
+_TORN_CLAIM_AGE_S = 600.0
+
+
+def _clear_torn_claim(path: Path) -> None:
+    """Remove an unreadable claim that no live claimant can be writing (#428).
+
+    It names no batch, so keeping it would make every call for the key
+    stand down forever. A fresh one is left alone: its owner may be between
+    the O_EXCL create and the write. An mtime can only be compared with the
+    wall clock; that write takes milliseconds, so the clock would have to
+    jump ten minutes within them to mislead this.
+    """
+    try:
+        if time.time() - path.stat().st_mtime >= _TORN_CLAIM_AGE_S:
+            path.unlink()
+            logger.warning("batch claim %s was torn — cleared it", path.name)
+    except OSError:
+        pass
 
 
 def _owner_path(key: str) -> Path:
@@ -277,6 +303,7 @@ def _read_claim(key: str) -> dict | None:
         # #688: deeply nested JSON raises RecursionError (not ValueError);
         # treat it as an unreadable claim so call() stands down instead of
         # raising a raw RecursionError that escapes the BatchError contract.
+        _clear_torn_claim(path)
         return None
     # #688 residual: a claim file must hold a JSON object. A parser that
     # accepts depth 5000 (newer CPython C decoders do) returns the nested
@@ -284,7 +311,10 @@ def _read_claim(key: str) -> dict | None:
     # cleanly too — either would reach claim.get(...) in call() and
     # escape the BatchError contract as an AttributeError. reconcile()
     # already skips non-dict claims; match it here.
-    return data if isinstance(data, dict) else None
+    if not isinstance(data, dict):
+        _clear_torn_claim(path)
+        return None
+    return data
 
 
 def _describe(value: object) -> str:
@@ -335,11 +365,13 @@ def _create_claim(key: str, owner: str = "") -> bool:
     path = _claim_path(key)
     ledger = path.parent
     try:
-        ledger.mkdir(parents=True, exist_ok=True)
+        # #484: the claim holds the prompt's custom_id/batch_id; keep
+        # the ledger directory and newly created claim file private.
+        ledger.mkdir(parents=True, exist_ok=True, mode=0o700)
     except OSError as exc:
         raise BatchError(f"failed to create batch claim for {key}: {exc}") from exc
     try:
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     except FileExistsError:
         return False
     except OSError as exc:
@@ -817,6 +849,11 @@ def call(
             raise BatchError(
                 f"batch {batch_id} response exceeds the size cap: {e}"
             ) from e
+        except providers.ContentEncodingError as e:
+            # #1495: the same undecodable body will not change on re-poll.
+            raise BatchError(
+                f"batch {batch_id} response could not be decoded: {e}"
+            ) from e
         except Exception as e:  # noqa: BLE001 — poll blips are transient
             logger.warning(
                 "batch %s poll failed (%s) — retrying", batch_id, log_safe(e)
@@ -943,10 +980,12 @@ def reconcile(base_url: str, api_key: str) -> list[str]:
             # #688: one deeply nested claim file used to abort every
             # reconcile pass with RecursionError before later claims ran.
             logger.warning("batch reconcile: ignoring unreadable claim %s", p.name)
+            _clear_torn_claim(p)
             continue
         if not isinstance(claim, dict):
             # #1292: a valid-JSON non-dict claim must not abort the pass.
             logger.warning("batch reconcile: ignoring non-object claim %s", p.name)
+            _clear_torn_claim(p)
             continue
         # #424: the filename stem is the claim's identity (and the cache
         # key). An internal custom_id that disagrees is corrupt — skip it
