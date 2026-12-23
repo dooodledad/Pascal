@@ -89,6 +89,67 @@ def test_parse_unified_diff_recognizes_combined_diff_cc():
     assert "++new\n" in files[0]["patch"]
 
 
+def test_parse_unified_diff_treats_submodule_pointer_change_as_patchless():
+    """Regression #1660: a gitlink (mode 160000) pointer change parsed as a
+    1-line text patch of `Subproject commit` hashes, billing a review and
+    putting `sub` into --fix's allowed paths where apply no-ops. It must
+    stay present with an empty patch, like binary/mode-only entries."""
+    diff = (
+        "diff --git a/sub b/sub\n"
+        "index 1111111..2222222 160000\n"
+        "--- a/sub\n"
+        "+++ b/sub\n"
+        "@@ -1 +1 @@\n"
+        "-Subproject commit 1111111111111111111111111111111111111111\n"
+        "+Subproject commit 2222222222222222222222222222222222222222\n"
+        "diff --git a/q.py b/q.py\n"
+        "--- a/q.py\n"
+        "+++ b/q.py\n"
+        "@@ -1 +1 @@\n"
+        "-old\n"
+        "+new\n"
+    )
+    files = cli.parse_unified_diff(diff)
+    by_name = {f["filename"]: f["patch"] for f in files}
+    assert by_name["sub"] == ""
+    assert by_name["q.py"].startswith("@@ -1 +1 @@")
+    assert "+new" in by_name["q.py"]
+
+    # A dirty-submodule working-tree marker is also patchless.
+    dirty = (
+        "diff --git a/sub b/sub\n"
+        "--- a/sub\n"
+        "+++ b/sub\n"
+        "@@ -1 +1 @@\n"
+        "-Subproject commit 1111111111111111111111111111111111111111\n"
+        "+Subproject commit 1111111111111111111111111111111111111111-dirty\n"
+    )
+    parsed = cli.parse_unified_diff(dirty)
+    assert [(f["filename"], f["patch"]) for f in parsed] == [("sub", "")]
+
+
+def test_parse_unified_diff_keeps_regular_patch_with_subproject_commit_line_2665():
+    """Regression #2665: the belt-and-braces gitlink check fired on any
+    added/removed line starting with 'Subproject commit ' and wiped an
+    ordinary file's accumulated hunks. Only an all-gitlink pseudo-hunk
+    is cleared; a regular file keeps the line as normal patch text."""
+    diff = (
+        "diff --git a/docs/fixture.md b/docs/fixture.md\n"
+        "--- a/docs/fixture.md\n"
+        "+++ b/docs/fixture.md\n"
+        "@@ -1,2 +1,3 @@\n"
+        " Some text\n"
+        "+Subproject commit 1111111111111111111111111111111111111111\n"
+        " more text\n"
+    )
+    parsed = cli.parse_unified_diff(diff)
+    assert len(parsed) == 1
+    assert parsed[0]["filename"] == "docs/fixture.md"
+    assert parsed[0]["patch"].startswith("@@ -1,2 +1,3 @@")
+    assert "+Subproject commit " in parsed[0]["patch"]
+    assert " more text" in parsed[0]["patch"]
+
+
 def test_parse_unified_diff_combined_after_normal_does_not_corrupt():
     """#449: a combined entry following a normal file must not be
     appended to the previous file's patch."""
@@ -2803,3 +2864,18 @@ def test_fetch_diff_pins_format_against_hostile_gitconfig(
     files = cli.parse_unified_diff(diff)
     assert [f["filename"] for f in files] == ["a.py"]
     assert "\x1b[" not in diff
+
+
+@pytest.mark.parametrize("kind,sign", [("new", "+"), ("deleted", "-")])
+def test_added_or_deleted_submodule_is_patchless_1660(kind, sign):
+    """Adding or removing a submodule carries the mode on its own line."""
+    diff = (
+        "diff --git a/vendor/lib b/vendor/lib\n"
+        f"{kind} file mode 160000\n"
+        "index 0000000..1234567\n"
+        "@@ -0,0 +1 @@\n"
+        f"{sign}Subproject commit {'1' * 40}\n"
+        "\\ No newline at end of file\n"
+    )
+    [entry] = cli.parse_unified_diff(diff)
+    assert entry == {"filename": "vendor/lib", "patch": ""}

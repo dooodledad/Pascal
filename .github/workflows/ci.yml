@@ -126,4 +126,7 @@ jobs:
       - run: pip install -r requirements-dev.txt
       - name: Run tests
         # Pascal engine + delivery suite (offline: fakes/mocks only).
-        run: python -m pytest -q
+        # #1319: report coverage for engine + delivery (dashboard JS and
+        # entrypoint shell measure 0% by construction, so they are out
+        # of scope); report-only — no threshold gate yet.
+        run: python -m pytest -q --cov=engine --cov=delivery --cov-report=term-missing
