@@ -1254,7 +1254,9 @@ def _call_budgeted_route(
             # record_response and fall into the generic "may be billed"
             # handler, retaining a reservation with no recoverable response
             # identity. The request was billed, so settle at the reservation
-            # bound with an invalid attestation.
+            # bound with an invalid attestation. The amount settled is
+            # maximum_charge, what this attempt reserved; cost_basis only
+            # names how that amount was arrived at.
             unsettled_details = {
                 "requested_model": model,
                 "requested_provider": slug,
