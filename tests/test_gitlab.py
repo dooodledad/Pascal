@@ -724,6 +724,45 @@ def test_create_review_summary_only_and_request_changes_post_note():
     assert seen == [{"body": "summary only"}, {"body": "please fix"}]
 
 
+def test_get_file_contents_rejects_symlink_and_lfs_pointer_459():
+    """Regression #459: GitLab symlink mode (120000) and Git-LFS pointer
+    stubs are not file contents."""
+    import base64 as _b64
+
+    pointer = b"version https://git-lfs.github.com/spec/v1\noid sha256:abc\nsize 1234\n"
+    bodies = {
+        "link.py": {
+            "encoding": "base64",
+            "content": _b64.b64encode(b"../../secret.txt").decode(),
+            "size": 15,
+            "mode": "120000",
+        },
+        "lfs.bin": {
+            "encoding": "base64",
+            "content": _b64.b64encode(pointer).decode(),
+            "size": len(pointer),
+            "mode": "100644",
+        },
+        "real.py": {
+            "encoding": "base64",
+            "content": _b64.b64encode(b"real content\n").decode(),
+            "size": 13,
+            "mode": "100644",
+        },
+    }
+
+    def by_path(request):
+        for name, body in bodies.items():
+            if name in request.full_url:
+                return body
+        return None
+
+    client = _client([("repository/files", by_path)])
+    assert client.get_file_contents("g/p", "link.py", "a" * 40, 1) is None
+    assert client.get_file_contents("g/p", "lfs.bin", "a" * 40, 1) is None
+    assert client.get_file_contents("g/p", "real.py", "a" * 40, 1) == "real content\n"
+
+
 def test_create_review_discussion_failure_raises_after_marker_note_412():
     """Regression #412: a failed discussion must not return success — the
     marker note is still posted first so recovery can detect the partial
@@ -843,7 +882,9 @@ def _mr_payload(action="open", draft=False):
             "action": action,
             "draft": draft,
             "work_in_progress": draft,
-            "diff_refs": {"head_sha": "a" * 40, "base_sha": "b" * 40},
+            # Real GitLab MR webhooks have no diff_refs; the head commit
+            # arrives as last_commit.id (#1217).
+            "last_commit": {"id": "a" * 40},
         },
     }
 
@@ -919,9 +960,7 @@ def test_gitlab_webhook_non_scalar_action_is_ignored_not_500(tmp_path):
     ) == (202, {"status": "ignored"})
 
     dict_payload = _mr_payload(action={"action": "open"})
-    dict_payload["object_attributes"].update(
-        diff_refs={"head_sha": "c" * 40, "base_sha": "b" * 40}
-    )
+    dict_payload["object_attributes"].update(last_commit={"id": "c" * 40})
     assert handle_gitlab_webhook(
         headers, json.dumps(dict_payload).encode(), "secret", store
     ) == (202, {"status": "ignored"})
@@ -978,7 +1017,7 @@ def test_gitlab_webhook_update_same_head_dedups_new_head_enqueues(tmp_path):
     assert send(_mr_payload(action="update"), "e2") == (202, {"status": "duplicate"})
     # Push: new head SHA -> queued.
     pushed = _mr_payload(action="update")
-    pushed["object_attributes"]["diff_refs"] = {"head_sha": "e" * 40}
+    pushed["object_attributes"]["last_commit"] = {"id": "e" * 40}
     assert send(pushed, "e3") == (202, {"status": "queued"})
     claim = store.claim_next(worker_id="w")
     assert claim.head_sha == "a" * 40
@@ -1083,6 +1122,33 @@ def test_gitlab_client_allows_https_and_loopback_http_1501():
             GitLabClient("tokSECRET", base_url=url)
 
 
+def test_gitlab_client_init_rejects_bad_token_and_base_url_1360():
+    """Regression #1360: GitLabClient.__init__ accepted poison tokens
+    (controls/NUL/non-latin-1) and non-str/query/fragment base_urls,
+    deferring the failure to every request instead of startup."""
+    with pytest.raises(ValueError):
+        GitLabClient("tok\r\nInjected: 1")
+    with pytest.raises(ValueError):
+        GitLabClient("tok\x00")
+    with pytest.raises(ValueError):
+        GitLabClient("\ud800tok")
+    with pytest.raises(ValueError):
+        GitLabClient("tok", base_url=None)
+    with pytest.raises(ValueError):
+        GitLabClient("tok", base_url=123)
+    with pytest.raises(ValueError):
+        GitLabClient("tok", base_url="https://gitlab.example/api/v4?x=1")
+    with pytest.raises(ValueError):
+        GitLabClient("tok", base_url="https://gitlab.example/api/v4#frag")
+    with pytest.raises(ValueError):
+        GitLabClient("tok", base_url="ftp://x/api")
+    # Surrounding whitespace is still trimmed and accepted (#2233).
+    assert GitLabClient("  glpat-abc\n")._token == "glpat-abc"
+    assert GitLabClient("tok", base_url="https://gitlab.example/api/v4/")._base == (
+        "https://gitlab.example/api/v4"
+    )
+
+
 def test_create_status_rejects_non_string_description_and_target_url():
     """Regression #585 (GitLab twin): description/target_url validate
     pre-flight; nothing is posted for malformed values."""
@@ -1148,6 +1214,31 @@ def test_compare_pull_files_maps_diffs_between_refs():
         except ValueError:
             raised = True
         assert raised, bad
+
+
+def test_compare_pull_files_refuses_non_forward_compare_745():
+    """Regression #745: GitLab compare with diffs but no commits between
+    the prior head and the current head is a backward/rewind compare
+    whose diffs are reversed; refuse it like other incomplete compares."""
+    diff = {
+        "new_path": "src/a.py",
+        "old_path": "src/a.py",
+        "diff": "--- a/src/a.py\n+++ b/src/a.py\n@@ -1 +1 @@\n+x\n",
+    }
+    backward = _client([("/repository/compare", {"commits": [], "diffs": [diff]})])
+    with pytest.raises(ValueError, match="not forward"):
+        backward.compare_pull_files("g/p", 7, 1, "b" * 40, "a" * 40)
+    forward = _client(
+        [
+            (
+                "/repository/compare",
+                {"commits": [{"id": "a" * 40}], "diffs": [diff]},
+            )
+        ]
+    )
+    assert forward.compare_pull_files("g/p", 7, 1, "b" * 40, "a" * 40) == [
+        {"filename": "src/a.py", "patch": "@@ -1 +1 @@\n+x\n"}
+    ]
 
 
 def test_compare_pull_files_refuses_incomplete_timeout_result():
@@ -1744,6 +1835,40 @@ def test_gitlab_webhook_ignores_closed_merged_mrs_414(tmp_path, action, state):
         202,
         {"status": "ignored"},
     )
+    assert store.claim_next(worker_id="w") is None
+
+
+def test_gitlab_webhook_real_payload_last_commit_without_diff_refs_1217(tmp_path):
+    """Regression #1217: GitLab MR webhooks never include diff_refs;
+    the head SHA is object_attributes.last_commit.id. A payload without
+    diff_refs must queue, not 400 invalid_payload."""
+    store = DeliveryStore(tmp_path / "s.sqlite3")
+    payload = _mr_payload()
+    assert "diff_refs" not in payload["object_attributes"]
+    headers, body = _gitlab_request(payload)
+    assert handle_gitlab_webhook(headers, body, "secret", store) == (
+        202,
+        {"status": "queued"},
+    )
+    claim = store.claim_next(worker_id="w")
+    assert claim is not None and claim.head_sha == "a" * 40
+
+
+def test_gitlab_webhook_last_commit_missing_or_non_dict_is_invalid_payload_1217(
+    tmp_path,
+):
+    store = DeliveryStore(tmp_path / "s.sqlite3")
+    for bad in (None, "a" * 40, {"id": 123}, {"id": ""}):
+        payload = _mr_payload()
+        if bad is None:
+            payload["object_attributes"].pop("last_commit", None)
+        else:
+            payload["object_attributes"]["last_commit"] = bad
+        headers, body = _gitlab_request(payload)
+        assert handle_gitlab_webhook(headers, body, "secret", store) == (
+            400,
+            {"status": "invalid_payload"},
+        )
     assert store.claim_next(worker_id="w") is None
 
 
