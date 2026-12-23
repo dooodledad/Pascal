@@ -2627,18 +2627,21 @@ class DeliveryWorker:
 
     def _poll_pr_feedback(self, claim: JobClaim, list_comments, number: int) -> None:
         try:
-            stored = self.store.latest_review_comments(claim.repo, number)
+            # #1306: match reactions against the last several non-empty
+            # posted reviews — a later clean APPROVE (no comments) must
+            # not shadow the PR's earlier findings.
+            stored = self.store.polled_review_comments(claim.repo, number)
             if not stored:
                 return
         except Exception:  # noqa: BLE001 — feedback polling is best-effort
             logger.debug("reaction feedback poll skipped for %s#%s", claim.repo, number)
             return
-        # #369: anchor the adapter's `since` filter at the stored
+        # #369: anchor the adapter's `since` filter at the oldest polled
         # review result so we fetch comments updated since that review
         # instead of paging through the PR's entire history.
         since: str | None = None
         try:
-            posted_at = self.store.latest_review_posted_at(claim.repo, number)
+            posted_at = self.store.polled_reviews_posted_at(claim.repo, number)
             if (
                 isinstance(posted_at, (int, float))
                 and not isinstance(posted_at, bool)

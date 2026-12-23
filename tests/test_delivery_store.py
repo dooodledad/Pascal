@@ -8444,6 +8444,49 @@ def test_reconcile_replay_with_pruned_job_row_does_not_crash(tmp_path):
     assert res.duplicate_delivery is True
 
 
+def test_polled_review_comments_include_earlier_rounds_1306(tmp_path):
+    """Regression #1306: reaction polling read only the newest posted
+    review; a later clean APPROVE (comments: []) shadowed earlier
+    findings. polled_review_comments must return the earlier rounds'
+    comments while latest_review_comments stays newest-only (explain)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    round1 = _enqueue(store, delivery_id="r1", digest="b" * 64, head_sha="b" * 40)
+    comments = [{"path": "src/a.py", "line": 1, "body": "**[major] Bug**"}]
+    _save_posted(store, round1, "marker-1", {"comments": comments})
+    round2 = _enqueue(store, delivery_id="r2", digest="c" * 64, head_sha="c" * 40)
+    _save_posted(store, round2, "marker-2", {"comments": []})
+
+    assert store.latest_review_comments("owner/repo", 17) == []
+    assert store.polled_review_comments("owner/repo", 17) == comments
+    assert store.polled_review_comments("owner/repo", 99) == []
+
+
+def test_polled_review_comments_dedupes_across_rounds_2714(tmp_path):
+    """Regression #2714 review: a finding repeated across rounds was
+    returned once per round; polled_review_comments must return each
+    comment once (newest copy wins), while keeping distinct findings."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    shared = {"path": "src/a.py", "line": 1, "body": "**[major] Bug**"}
+    only_old = {"path": "src/b.py", "line": 5, "body": "**[minor] Old**"}
+    round1 = _enqueue(store, delivery_id="r1", digest="b" * 64, head_sha="b" * 40)
+    _save_posted(store, round1, "marker-1", {"comments": [only_old, shared]})
+    round2 = _enqueue(store, delivery_id="r2", digest="c" * 64, head_sha="c" * 40)
+    _save_posted(store, round2, "marker-2", {"comments": [shared]})
+
+    got = store.polled_review_comments("owner/repo", 17)
+    assert got == [shared, only_old]
+    # The poll's `since` anchor must reach back to the older round.
+    with sqlite3.connect(tmp_path / "delivery.sqlite3") as conn:
+        for marker, at in (("marker-1", 100.0), ("marker-2", 200.0)):
+            conn.execute(
+                "UPDATE review_results SET created_at = ?, updated_at = ? "
+                "WHERE marker = ?",
+                (at, at, marker),
+            )
+    assert store.polled_reviews_posted_at("owner/repo", 17) == 100.0
+    assert store.polled_reviews_posted_at("owner/repo", 99) is None
+
+
 def test_fresh_store_schema_skips_2101_rebuild_2272(tmp_path, monkeypatch):
     """Regression #2272: _SCHEMA still declared the old table-level
     5-col UNIQUE and no partial head index, so every fresh DeliveryStore
