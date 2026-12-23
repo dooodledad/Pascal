@@ -220,6 +220,11 @@ def _clean_str_list(value: object, cap: int, *, strip: bool = True) -> tuple[str
 
 def parse_repo_config(text: str | None) -> RepoConfig:
     """Parse + validate review.toml text; any defect falls back to defaults."""
+    # #299: tomllib rejects a leading U+FEFF, which silently discarded
+    # the whole config for BOM-saved (e.g. Windows-editor) review.toml
+    # files. Strip the BOM before the emptiness/length checks.
+    if isinstance(text, str):
+        text = text.removeprefix("\ufeff")
     if not text or not text.strip():
         return RepoConfig()
     if len(text) > MAX_REPO_CONFIG_CHARS:
@@ -231,10 +236,12 @@ def parse_repo_config(text: str | None) -> RepoConfig:
         return RepoConfig()
     try:
         data = tomllib.loads(text)
-    except (tomllib.TOMLDecodeError, RecursionError):
-        # A deeply nested inline array/table raises RecursionError (a
-        # RuntimeError, not a TOMLDecodeError) under the char cap that
-        # gates size (#1518) — the same hazard _parse_category_thresholds
+    except (ValueError, RecursionError):
+        # TOMLDecodeError is a ValueError subclass; a >4300-digit TOML
+        # integer raises a plain ValueError from Python's int-string
+        # limit (#292), and a deeply nested inline array/table raises
+        # RecursionError (a RuntimeError) under the char cap that gates
+        # size (#1518) — the same hazard _parse_category_thresholds
         # guards in engine/config.py. Best-effort contract (#2246):
         # malformed config costs the repo its settings, never its reviews.
         logger.warning("repo review.toml is not valid TOML; ignoring")
@@ -386,6 +393,85 @@ def _parse_path_item(raw: str) -> str:
     return item.strip("'\"")
 
 
+def _split_inline_path_list(inner: str) -> list[str]:
+    """Split an inline ``paths: [...]`` body on unquoted commas (#367).
+
+    A quoted glob may legally contain a comma (and may carry JSON
+    escapes for quotes/backslashes); splitting raw on "," shredded it
+    into two wrong globs. Tracks double/single quotes, backslash escapes
+    inside double quotes, and doubled single quotes (YAML escape). An
+    unterminated quote consumes the rest as one item rather than crashing.
+    """
+    items: list[str] = []
+    start = 0
+    quote: str | None = None
+    i = 0
+    n = len(inner)
+    while i < n:
+        ch = inner[i]
+        if quote == '"':
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+        elif quote == "'":
+            if ch == "'":
+                if i + 1 < n and inner[i + 1] == "'":
+                    i += 2
+                    continue
+                quote = None
+        else:
+            if ch in ("'", '"'):
+                quote = ch
+            elif ch == ",":
+                items.append(inner[start:i])
+                start = i + 1
+        i += 1
+    items.append(inner[start:])
+    return items
+
+
+def _strip_yaml_comment(line: str) -> str:
+    """Strip a YAML end-of-line comment (#230).
+
+    A ``#`` starts a comment only at line start or after whitespace and
+    only outside single/double quotes, so globs like ``d#e.py`` and
+    quoted ``"b # c.py"`` survive.
+    """
+    quote: str | None = None
+    escaped = False
+    for i, ch in enumerate(line):
+        if quote is not None:
+            if quote == '"' and escaped:
+                escaped = False
+            elif quote == '"' and ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in "\"'":
+            quote = ch
+        elif ch == "#" and (i == 0 or line[i - 1] in " \t"):
+            return line[:i].rstrip()
+    return line
+
+
+def _parse_paths_flow(inner: str) -> list[str]:
+    items = (_parse_path_item(raw) for raw in _split_inline_path_list(inner))
+    return [item for item in items if item]
+
+
+def _is_frontmatter_delimiter(line: str) -> bool:
+    """True for a `---` YAML document marker, optionally followed by a
+    trailing comment/whitespace (#447). A line of 4+ dashes or a token
+    like `---x` is not a delimiter."""
+    stripped = line.strip()
+    return stripped == "---" or (
+        stripped.startswith("---") and (len(stripped) == 3 or stripped[3] in " \t#")
+    )
+
+
 def parse_rule_file(source: str, text: str, *, truncated: bool = False) -> Rule:
     """Split optional frontmatter (``paths`` / ``severity``) from the body.
 
@@ -408,15 +494,35 @@ def parse_rule_file(source: str, text: str, *, truncated: bool = False) -> Rule:
     # of the #755/#294 class). Body is sliced out of the original text so
     # every non-"\n" separator survives byte-for-byte.
     lines = text.split("\n")
-    if lines and lines[0].strip() == "---":
-        end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
+    if lines and _is_frontmatter_delimiter(lines[0]):
+        end = next(
+            (i for i in range(1, len(lines)) if _is_frontmatter_delimiter(lines[i])),
+            None,
+        )
         if end is not None:
             fm = lines[1:end]
             body = "\n".join(lines[end + 1 :])
             current_key: str | None = None
             collected: list[str] = []
-            for line in fm:
+            flow_buffer: str | None = None
+            for raw_line in fm:
+                # End-of-line comments are stripped quote-aware before any
+                # value parsing (#230): a trailing comment must not break
+                # an inline list or severity scalar.
+                line = _strip_yaml_comment(raw_line)
                 stripped = line.strip()
+                if flow_buffer is not None:
+                    # Multiline flow list: keep accumulating until a line
+                    # closes with "]"; an unterminated list at frontmatter
+                    # end is rejected (collected stays empty).
+                    flow_buffer += " " + stripped
+                    if stripped.endswith("]"):
+                        collected = _parse_paths_flow(
+                            flow_buffer[: flow_buffer.rfind("]")]
+                        )
+                        flow_buffer = None
+                        current_key = None
+                    continue
                 if current_key == "paths" and stripped.startswith("-"):
                     item = _parse_path_item(stripped[1:])
                     if item:
@@ -437,14 +543,20 @@ def parse_rule_file(source: str, text: str, *, truncated: bool = False) -> Rule:
                 # instead of being silently dropped (#579).
                 key, value = key.strip().lower(), value.strip()
                 if key == "paths":
+                    # #508: a repeated paths: key replaces the previous
+                    # scope in BOTH syntaxes. Inline lists already reset
+                    # collected, but a block list appended to the prior
+                    # key's items — so duplicate keys merged in block
+                    # form while overwriting inline. Last key wins.
+                    collected = []
                     current_key = "paths"
-                    if value.startswith("[") and value.endswith("]"):
-                        collected = []
-                        for raw in value[1:-1].split(","):
-                            item = _parse_path_item(raw)
-                            if item:
-                                collected.append(item)
-                        current_key = None
+                    if value.startswith("["):
+                        if value.endswith("]"):
+                            collected = _parse_paths_flow(value[1:-1])
+                            current_key = None
+                        else:
+                            collected = []
+                            flow_buffer = value[1:]
                     elif value:
                         item = _parse_path_item(value)
                         if item:
@@ -476,11 +588,15 @@ def _glob_literal_runs(glob: str) -> tuple[str, str]:
     last non-literal. (#943)
     """
     n = len(glob)
+    # #1364: precompute every class start/end once (linear) so the
+    # suffix scan's per-"]" membership test is O(1); the old
+    # _class_start rescans were super-quadratic on bracket-heavy globs.
+    closed_starts, class_ends = _glob_classes(glob)
     i = 0
     prefix = ""
     while i < n:
         c = glob[i]
-        if c == "[" and _class_end(glob, i) is not None:
+        if c == "[" and i in closed_starts:
             break
         if c in "*?":
             break
@@ -495,7 +611,7 @@ def _glob_literal_runs(glob: str) -> tuple[str, str]:
         c = glob[j - 1]
         if c in "*?":
             break
-        if c == "]" and _class_start(glob, j) is not None:
+        if c == "]" and j in class_ends:
             break
         suffix = c + suffix
         j -= 1
@@ -504,6 +620,38 @@ def _glob_literal_runs(glob: str) -> tuple[str, str]:
     if suffix_start is None or j == suffix_start:
         suffix = ""
     return prefix, suffix
+
+
+def _glob_classes(glob: str) -> tuple[frozenset[int], frozenset[int]]:
+    """Every complete fnmatch ``[...]`` class in ``glob`` (#1364).
+
+    Returns ``(starts, ends)``: the indices of the opening ``[`` and the
+    indices just past each closing ``]``. Computed with one backward pass
+    for the next-``]`` table and one forward pass for the classes, so
+    bracket-heavy globs stay linear instead of rescanning per trailing
+    ``]``. Mirrors ``_class_end``/``_class_start`` exactly: an optional
+    ``!``, an optional literal ``]`` as the first member, then the next
+    ``]`` closes the class; an unterminated ``[`` is a literal.
+    """
+    n = len(glob)
+    next_close = [n] * (n + 1)
+    for idx in range(n - 1, -1, -1):
+        next_close[idx] = idx if glob[idx] == "]" else next_close[idx + 1]
+    starts: set[int] = set()
+    ends: set[int] = set()
+    for i, c in enumerate(glob):
+        if c != "[":
+            continue
+        j = i + 1
+        if j < n and glob[j] == "!":
+            j += 1
+        if j < n and glob[j] == "]":
+            j += 1
+        close = next_close[j] if j <= n else n
+        if close < n:
+            starts.add(i)
+            ends.add(close + 1)
+    return frozenset(starts), frozenset(ends)
 
 
 def _class_end(glob: str, i: int) -> int | None:
@@ -645,8 +793,20 @@ def fetch_repo_config(github, repo: str, ref: str | None, installation_id: int):
     return parse_repo_config(text if isinstance(text, str) and text else None)
 
 
+def _rule_scope_text(text: str) -> str | None:
+    """Return just the frontmatter block as a parseable rule stub, or
+    None when the text has no closed frontmatter (#1228)."""
+    stripped = text.removeprefix("\ufeff")
+    lines = stripped.split("\n")
+    if lines and lines[0].strip() == "---":
+        end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
+        if end is not None:
+            return "\n".join(lines[: end + 1]) + "\nx"
+    return None
+
+
 def fetch_repo_rules(
-    github, repo: str, ref: str | None, installation_id: int, config=None
+    github, repo: str, ref: str | None, installation_id: int, config=None, files=None
 ):
     """Fetch (config, rules, contracts) at a pinned ref; best-effort.
 
@@ -681,12 +841,26 @@ def fetch_repo_rules(
         nonlocal budget
         if budget <= 0 or not text:
             return
-        rule = parse_rule_file(
-            source, _utf8_prefix(text, budget), truncated=_utf8_len(text) > budget
-        )
+        # #1228: a path-scoped rule for an untouched folder neither gets
+        # cut inside its frontmatter nor consumes chars needed by a rule
+        # that matches the changed files. Decide applicability from the
+        # frontmatter alone so a huge non-matching body is never parsed.
+        if files is not None:
+            scope = _rule_scope_text(text)
+            if scope is not None:
+                probe = parse_rule_file(source, scope)
+                if probe.paths and not rules_for_files([probe], files):
+                    return
+        rule = parse_rule_file(source, text)
         if not rule.text:
             return
-        budget -= _utf8_len(rule.text)
+        kept = _utf8_prefix(rule.text, budget)
+        rule = replace(
+            rule,
+            text=kept,
+            truncated=rule.truncated or _utf8_len(kept) < _utf8_len(rule.text),
+        )
+        budget -= _utf8_len(kept)
         rules.append(rule)
 
     try:
@@ -702,8 +876,15 @@ def fetch_repo_rules(
         _log_fetch_failure("rules directory", exc)
         rule_names = []
     for name in rule_names:
+        if budget <= 0:
+            # #295: check the budget before fetching (mirroring the
+            # contracts loop) so an exhausted budget never downloads
+            # more rule files only to discard them.
+            break
         add(f"{RULES_DIR}/{name}", fetch(f"{RULES_DIR}/{name}"))
     for auto in AUTO_RULE_FILES:
+        if budget <= 0:
+            break
         add(auto, fetch(auto))
 
     contracts: list[dict] = []
