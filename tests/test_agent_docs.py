@@ -1,10 +1,12 @@
 """Keep the agent instruction files small and true."""
+
 import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 NAMED_PATH = re.compile(
-    r"`((?:engine|delivery|scripts|tests|assets)/[^`\s*<>]*|index\.html|[A-Z]+\.md)`")
+    r"`((?:engine|delivery|scripts|tests|assets)/[^`\s*<>]*|index\.html|[A-Z]+\.md)`"
+)
 
 
 def _text(name: str) -> str:
