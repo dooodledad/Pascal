@@ -2541,3 +2541,37 @@ def test_context_window_cap_two_keeps_anchor_within_cap_1550():
     # Anchor at the very start: one trailing marker plus anchor fits in 2.
     out = _context_window(context, "@@ -1,1 +1,2 @@\n+changed", 2)
     assert out == "line 0\n... [truncated 49 more lines]"
+
+
+def test_context_window_marks_change_outside_context_1550():
+    """Regression #1550 (Pascal review): when the patch's new-side line
+    is beyond the fetched context (stale context from an earlier commit
+    or a line-capped fetch), clamping to the last line silently claimed
+    the window was centered on the change. The window must stay within
+    the cap, show the tail nearest the change, and say the changed line
+    is outside it."""
+    from engine.prompt import _context_window
+
+    context = "\n".join(f"line {i}" for i in range(50))
+    patch = "@@ -60,1 +60,2 @@\n+changed"
+    out = _context_window(context, patch, 10)
+    lines = out.split("\n")
+    assert len(lines) <= 10, lines
+    assert lines[0].startswith("... [changed line 60 is outside this 50-line context")
+    assert "showing the last 9 lines" in lines[0]
+    assert lines[-1] == "line 49"
+    assert "line 0" not in out
+    # cap 1 has no room for the marker: keep the nearest line.
+    assert _context_window(context, patch, 1) == "line 49"
+
+
+def test_source_context_marks_change_outside_context_1550():
+    """The build path must carry the out-of-range marker through to the
+    shipped source_context instead of silently showing an unrelated
+    window."""
+    context = "\n".join(f"line {i}" for i in range(2000))
+    patch = "@@ -2500,1 +2500,2 @@\n+changed"
+    out = build_payload_files([{"path": "big.py", "patch": patch, "context": context}])
+    ctx = out[0]["source_context"]
+    assert "changed line 2500 is outside this 2000-line context" in ctx
+    assert len(ctx.split("\n")) <= MAX_CONTEXT_LINES

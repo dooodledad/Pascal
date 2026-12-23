@@ -753,7 +753,25 @@ def _context_window(context: str, patch, cap: int) -> str:
     lines = context.split("\n")
     if len(lines) <= cap:
         return context
-    anchor = min(max(_context_anchor_line(patch) - 1, 0), len(lines) - 1)
+    anchor_line = _context_anchor_line(patch)
+    if anchor_line > len(lines):
+        # The patch's new-side line is past the end of the fetched
+        # context (stale context from an earlier commit, or a
+        # line-capped fetch): clamping to the last line would pretend
+        # the window is centered on the change (#1550 Pascal review).
+        # Show the tail nearest the change and mark that it is outside
+        # the shown window instead.
+        kept = cap - 1
+        marker = (
+            f"... [changed line {anchor_line} is outside this "
+            f"{len(lines)}-line context; showing the last {kept} lines]"
+        )
+        if kept <= 0:
+            # cap == 1: no room for the marker, keep the nearest line
+            # like the in-range cap==1 path keeps the anchor.
+            return lines[-1]
+        return "\n".join([marker, *lines[-kept:]])
+    anchor = anchor_line - 1
     if cap == 1:
         # Keep the anchor (the changed line) itself; a marker would use
         # the only slot and lose the hunk again (#1550 Pascal review).
