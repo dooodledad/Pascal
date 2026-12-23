@@ -911,9 +911,13 @@ def create_server(
             # no response (#1527). Skip leading CRLF/LF lines before
             # dispatch; the rest matches the stdlib method, where
             # parse_request() decides close_connection from the protocol
-            # version. The 65536 request-line bound and the setup()
-            # header watchdog still cover the skipped lines.
+            # version. The 65536 request-line bound still applies to the
+            # request line, and the skipped blank lines get the same
+            # cumulative bound so a stream of them cannot be used to
+            # read past it; the setup() header watchdog also covers
+            # their total time.
             try:
+                skipped = 0
                 while True:
                     self.raw_requestline = self.rfile.readline(65537)
                     if len(self.raw_requestline) > 65536:
@@ -927,6 +931,13 @@ def create_server(
                         return
                     if self.raw_requestline not in (b"\r\n", b"\n"):
                         break
+                    skipped += len(self.raw_requestline)
+                    if skipped > 65536:
+                        self.requestline = ""
+                        self.request_version = ""
+                        self.command = ""
+                        self.send_error(HTTPStatus.REQUEST_URI_TOO_LONG)
+                        return
                 if not self.parse_request():
                     # parse_request already sent the error response.
                     return
