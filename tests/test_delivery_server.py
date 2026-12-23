@@ -106,6 +106,29 @@ def test_default_webhook_port_is_8765_everywhere(monkeypatch):
     assert _env_port() == 65535
 
 
+def test_env_port_rejects_non_strict_spellings_1274(monkeypatch):
+    """Regression #1274: GITHUB_WEBHOOK_PORT accepts strict ASCII decimal
+    spellings only; underscores, Unicode digits, "+" and padding are
+    refused with the existing clean ValueError."""
+    import pytest
+
+    from delivery.server import _env_port
+
+    for bad in (
+        "8_765",
+        "\u0668\u0667\u0666\u0665",
+        "+8765",
+        " 8765",
+        "8765\n",
+        "8765 ",
+    ):
+        monkeypatch.setenv("GITHUB_WEBHOOK_PORT", bad)
+        with pytest.raises(ValueError, match="GITHUB_WEBHOOK_PORT"):
+            _env_port()
+    monkeypatch.setenv("GITHUB_WEBHOOK_PORT", "8765")
+    assert _env_port() == 8765
+
+
 def test_dashboard_status_and_history_require_secret_and_serialize(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     job = store.enqueue_review(
@@ -3091,6 +3114,24 @@ def test_main_out_of_range_port_keeps_accurate_message_1310(tmp_path, monkeypatc
     with pytest.raises(SystemExit) as excinfo:
         server_module.main()
     assert str(excinfo.value) == "GITHUB_WEBHOOK_PORT must be an integer"
+
+
+def test_main_corrupt_ledger_exits_cleanly_not_sqlite_traceback(tmp_path, monkeypatch):
+    """Regression #1514: a corrupt delivery DB must map to server
+    main()'s clean SystemExit naming the store."""
+    import pytest
+
+    import delivery.server as server_module
+
+    db = tmp_path / "delivery.sqlite3"
+    db.write_bytes(b"not a sqlite database" * 20)
+    monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", "test-secret-for-main")
+    monkeypatch.setenv("GITHUB_WEBHOOK_PORT", "65342")
+    monkeypatch.setenv("REVIEW_DELIVERY_DB", str(db))
+    monkeypatch.setattr(server_module, "load_dotenv", lambda: None)
+    monkeypatch.setattr(server_module, "configure_logging", lambda log_to=None: None)
+    with pytest.raises(SystemExit, match="delivery store"):
+        server_module.main()
 
 
 def test_webhook_port_rejects_loose_int_spellings_probe_cannot_use_1448(monkeypatch):

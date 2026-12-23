@@ -32,8 +32,13 @@ import contextlib
 import math
 import numbers
 import os
+<<<<<<< HEAD
 import select
+=======
+import secrets
+>>>>>>> origin/main
 import shlex
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -390,6 +395,72 @@ def parse_check_command(command: str) -> list[str]:
     return shlex.split(command)
 
 
+def _remove_tree_iterative(root: Path) -> None:
+    """Best-effort rmtree for trees of any depth (#1435).
+
+    shutil.rmtree cannot clean a tree a check command builds from 1200+
+    nested mkdir/chdir steps: it either recurses or holds a descriptor per
+    level, or joins absolute paths past PATH_MAX. Instead, move every nested
+    directory up to the root and remove it there. That needs no recursion,
+    no long paths, and only a few open descriptors at any depth. Cleanup
+    errors never escape the context manager.
+    """
+    if (
+        not {os.open, os.rename, os.unlink, os.rmdir, os.chmod} <= os.supports_dir_fd
+        or os.scandir not in os.supports_fd
+    ):
+        shutil.rmtree(root, ignore_errors=True)  # Windows: no dir_fd support
+        return
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+    def _entries(fd: int) -> list[tuple[str, bool]]:
+        with os.scandir(fd) as it:
+            return [(e.name, e.is_dir(follow_symlinks=False)) for e in it]
+
+    try:
+        root_fd = os.open(root, dir_flags)
+    except OSError:
+        return
+    try:
+        moved = 0
+        # Unguessable, so a check cannot have taken the name already.
+        prefix = f".pascal-cleanup-{secrets.token_hex(8)}"
+        pending = []
+        for name, is_dir in _entries(root_fd):
+            if is_dir:
+                pending.append(name)
+            else:
+                with contextlib.suppress(OSError):
+                    os.unlink(name, dir_fd=root_fd)
+        while pending:
+            name = pending.pop()
+            with contextlib.suppress(OSError):
+                # A check may have dropped its own permissions; moving or
+                # emptying a directory needs them back.
+                os.chmod(name, 0o700, dir_fd=root_fd)
+                fd = os.open(name, dir_flags, dir_fd=root_fd)
+                try:
+                    for child, is_dir in _entries(fd):
+                        with contextlib.suppress(OSError):
+                            if not is_dir:
+                                os.unlink(child, dir_fd=fd)
+                                continue
+                            os.chmod(child, 0o700, dir_fd=fd)
+                            moved += 1
+                            target = f"{prefix}-{moved}"
+                            os.rename(child, target, src_dir_fd=fd, dst_dir_fd=root_fd)
+                            pending.append(target)
+                finally:
+                    os.close(fd)
+                os.rmdir(name, dir_fd=root_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(root_fd)
+    with contextlib.suppress(OSError):
+        os.rmdir(root)
+
+
 @contextlib.contextmanager
 def ephemeral_workspace(files: dict[str, str]):
     """Context manager: temp dir populated with {repo_path: content}.
@@ -469,8 +540,8 @@ def ephemeral_workspace(files: dict[str, str]):
         seen_targets.add(relative)
         seen_targets_fold[folded] = relative
         validated.append((relative, content))
-    with tempfile.TemporaryDirectory(prefix="pascal-exec-") as tmp:
-        root = Path(tmp).resolve()
+    root = Path(tempfile.mkdtemp(prefix="pascal-exec-")).resolve()
+    try:
         for relative, content in validated:
             # Validation rejects POSIX-style absolute paths only; keep
             # the resolved-root confinement for Windows drive/UNC keys.
@@ -480,3 +551,7 @@ def ephemeral_workspace(files: dict[str, str]):
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content, encoding="utf-8")
         yield root
+    finally:
+        # #1435: iterative, never-raising cleanup — a check command can
+        # leave a tree too deep for shutil.rmtree.
+        _remove_tree_iterative(root)

@@ -637,6 +637,60 @@ def test_run_check_closes_streams_on_normal_path_1492(tmp_path):
     assert leaked == []
 
 
+def test_ephemeral_workspace_cleans_child_created_deep_tree_1435():
+    """Regression #1435: a check command can create a 1200+ level nested
+    directory tree via relative mkdir/chdir. Cleanup used shutil.rmtree,
+    which recursed per level (RecursionError) or joined absolute paths
+    past PATH_MAX (OSError ENAMETOOLONG), escaping the context exit and
+    leaking the temp dir. Cleanup must be iterative and never raise."""
+    import subprocess
+
+    leaked = None
+    with ephemeral_workspace({"seed.txt": "x = 1\n"}) as root:
+        leaked = root
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import os\n"
+                "for _ in range(1200):\n"
+                "    os.mkdir('d')\n"
+                "    os.chdir('d')\n",
+            ],
+            cwd=root,
+            check=True,
+            timeout=30,
+        )
+    assert not leaked.exists(), "deep tree temp dir leaked after context exit"
+
+
+def test_ephemeral_workspace_cleanup_needs_few_descriptors_1435():
+    """The deep tree must also be cleaned where `ulimit -n` is far below its
+    depth, and with directories the check made inaccessible."""
+    import os
+    import resource
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    here = os.open(".", os.O_RDONLY)
+    # Leave room for the descriptors this process already has open.
+    limit = max(int(fd) for fd in os.listdir("/dev/fd")) + 30
+    try:
+        with ephemeral_workspace({"seed.txt": "x = 1\n"}) as root:
+            os.chdir(root)
+            os.symlink("/", "link")
+            for _ in range(400):
+                os.mkdir("d")
+                os.chdir("d")
+            os.mkdir("locked", 0o000)
+            os.fchdir(here)
+            resource.setrlimit(resource.RLIMIT_NOFILE, (limit, hard))
+        assert not root.exists()
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+        os.fchdir(here)
+        os.close(here)
+
+
 def test_execution_result_has_no_write_only_argv_1602():
     """Regression #1602: ExecutionResult.argv had zero production readers."""
     from dataclasses import fields
@@ -745,3 +799,17 @@ def test_run_check_post_kill_wait_is_bounded_566(tmp_path, monkeypatch):
     assert stub.wait_calls[0] == 0.5
     assert stub.wait_calls[1] is not None
     assert 0 < stub.wait_calls[1] <= executor_mod.KILL_WAIT_TIMEOUT_S
+
+
+def test_ephemeral_workspace_cleanup_survives_taken_names_1435():
+    """A check that creates the names the cleanup used to move directories
+    to must not leave its tree behind."""
+    from pathlib import Path
+
+    with ephemeral_workspace({"a.py": "x = 1\n"}) as root:
+        for i in range(1, 6):
+            taken = Path(root) / f".pascal-cleanup-{i}"
+            (taken / "sub").mkdir(parents=True)
+            (taken / "sub" / "f.txt").write_text("x")
+        (Path(root) / "d" / "e" / "f").mkdir(parents=True)
+    assert not Path(root).exists()

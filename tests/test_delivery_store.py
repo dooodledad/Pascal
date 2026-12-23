@@ -2972,12 +2972,17 @@ def test_prune_retention_deletes_only_stale_terminal_rows(tmp_path):
     assert live.job_id  # live job exists; its delivery row is the one kept
 
     pruned = store.prune_retention(max_age_seconds=30 * day, now=now)
-    assert pruned == {"webhook_deliveries": 1, "pascal_commands": 1}
+    assert pruned == {
+        "webhook_deliveries": 1,
+        "pascal_commands": 1,
+        "worker_heartbeats": 0,
+    }
     assert _counts(store) == {"webhook_deliveries": 2, "pascal_commands": 2}
     # Nothing left to prune on a second sweep.
     assert store.prune_retention(max_age_seconds=30 * day, now=now) == {
         "webhook_deliveries": 0,
         "pascal_commands": 0,
+        "worker_heartbeats": 0,
     }
     # Audit surfaces untouched.
     conn = sqlite3.connect(store.path)
@@ -3170,6 +3175,81 @@ def test_worker_heartbeat_never_regresses_795(tmp_path):
     store.record_worker_heartbeat("worker-1", now=1005.0)
     store.record_worker_heartbeat("worker-1", now=1000.0)
     assert store.worker_liveness(now=1005.0)["worker_last_seen_at"] == 1005.0
+
+
+def test_worker_heartbeat_future_tick_does_not_immortalize_liveness_672(tmp_path):
+    """Regression #672: worker_liveness took MAX(last_seen) at face
+    value, so one far-future tick (or a backward clock step) read
+    worker_alive=True with negative age indefinitely. Future-dated
+    rows are ignored; a stale valid row still determines liveness."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    real_now = time.time()
+    store.record_worker_heartbeat("w-future", now=real_now + 10 * 365 * 86400)
+    live = store.worker_liveness(now=real_now)
+    assert live["worker_alive"] is False
+    assert live["worker_last_seen_at"] is None
+    assert live["worker_last_seen_age_s"] is None
+    # A stale valid row is not rescued by a future one.
+    store.record_worker_heartbeat("w-valid", now=1000.0)
+    live = store.worker_liveness(now=5000.0)
+    assert live["worker_alive"] is False
+    assert live["worker_last_seen_at"] == 1000.0
+    assert live["worker_last_seen_age_s"] == pytest.approx(4000.0)
+
+
+def test_worker_liveness_tolerates_slight_clock_skew_672(tmp_path):
+    """A worker whose clock runs a few seconds ahead is alive, not dead."""
+    store = DeliveryStore(tmp_path / "jobs.sqlite3")
+    store.record_worker_heartbeat("w-ahead", now=1005.0)
+    live = store.worker_liveness(now=1000.0)
+    assert live["worker_alive"] is True
+    assert live["worker_last_seen_at"] == 1000.0
+    assert live["worker_last_seen_age_s"] == 0.0
+
+
+def test_worker_heartbeat_rejects_bool_str_and_bad_ids_672(tmp_path):
+    """Regression #672: bool/str `now` coerced through float() and
+    padded/newline/oversized worker ids stored verbatim as distinct
+    rows. Validate timestamps as real numbers and normalize/bound ids."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    for bad_now in (True, False, "1000", float("nan"), 10**400):
+        with pytest.raises(ValueError):
+            store.record_worker_heartbeat("w", now=bad_now)
+    with pytest.raises(ValueError):
+        store.worker_liveness(now=True)
+    with pytest.raises(ValueError):
+        store.worker_liveness(now="1000")
+    for bad_id in ("", "   ", "with\nnewline", "x" * 100_000):
+        with pytest.raises(ValueError):
+            store.record_worker_heartbeat(bad_id, now=1000.0)
+    store.record_worker_heartbeat("  padded  ", now=1000.0)
+    store.record_worker_heartbeat("padded", now=1010.0)
+    conn = sqlite3.connect(store.path)
+    try:
+        rows = conn.execute(
+            "SELECT worker_id, last_seen FROM worker_heartbeats"
+        ).fetchall()
+    finally:
+        conn.close()
+    assert rows == [("padded", 1010.0)]
+
+
+def test_prune_retention_prunes_worker_heartbeats_672(tmp_path):
+    """Regression #672: worker_heartbeats accumulated forever.
+    prune_retention deletes rows older than the liveness staleness
+    threshold and future-dated rows, keeping fresh ticks."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    store.record_worker_heartbeat("old", now=1000.0)
+    store.record_worker_heartbeat("fresh", now=5000.0)
+    store.record_worker_heartbeat("future", now=9999.0)
+    pruned = store.prune_retention(max_age_seconds=0, now=5000.0)
+    assert pruned["worker_heartbeats"] == 2
+    conn = sqlite3.connect(store.path)
+    try:
+        rows = conn.execute("SELECT worker_id FROM worker_heartbeats").fetchall()
+    finally:
+        conn.close()
+    assert rows == [("fresh",)]
 
 
 def test_renew_command_claim_rejects_non_finite_now_1546(tmp_path):
@@ -8345,6 +8425,47 @@ def test_partial_head_index_survives_reinit_and_convergence(tmp_path):
     assert sql and "WHERE received_at IS NULL" in sql[0]
 
 
+def test_recent_jobs_uses_created_at_index_without_temp_sort_518(tmp_path, monkeypatch):
+    """Regression #518: recent_jobs orders the never-pruned review_jobs
+    by (created_at DESC, job_id DESC) with LIMIT; the schema only had the
+    claim index, so every dashboard load full-scanned and temp-sorted.
+    The index must let SQLite satisfy the ORDER BY without a temp B-tree."""
+    import sqlite3
+
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    older = _enqueue(store)
+    newer = _enqueue(store, delivery_id="delivery-2", number=18)
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "UPDATE review_jobs SET created_at = 100 WHERE job_id = ?", (older.job_id,)
+        )
+        conn.execute(
+            "UPDATE review_jobs SET created_at = 200 WHERE job_id = ?", (newer.job_id,)
+        )
+    # Capture the statement recent_jobs really runs, so the plan below
+    # cannot drift from it.
+    statements = []
+    connect = store._connect
+
+    def tracing_connect():
+        conn = connect()
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(store, "_connect", tracing_connect)
+    jobs = store.recent_jobs(limit=5)
+    assert [job["job_id"] for job in jobs] == [newer.job_id, older.job_id]
+    [query] = [s for s in statements if "FROM review_jobs j" in s]
+    with sqlite3.connect(path) as conn:
+        indexes = {row[1] for row in conn.execute("PRAGMA index_list(review_jobs)")}
+        assert "idx_review_jobs_recent" in indexes
+        plan = conn.execute("EXPLAIN QUERY PLAN " + query).fetchall()
+    details = " ".join(str(row[-1]) for row in plan)
+    assert "idx_review_jobs_recent" in details
+    assert "TEMP B-TREE FOR ORDER BY" not in details
+
+
 def test_settled_valid_block_never_ages_into_a_resurrection(tmp_path):
     """#2101 (Pascal review): a settled attempt with a VALID attestation
     means the review was sent and billed; an aged block carrying it must
@@ -8461,6 +8582,42 @@ def test_claim_next_survives_corrupt_repo_column(tmp_path):
     assert claim is not None
     assert isinstance(claim.repo, str) and "\ufffd" in claim.repo
     assert isinstance(claim.job_id, str)
+
+
+def test_feedback_memory_uses_repo_finding_key_index_522(tmp_path):
+    """Regression #522: feedback_memory GROUP BY finding_key scanned all
+    of the repo's comment_feedback rows and temp-sorted because there
+    was no finding_key index. Drop the redundant GROUP BY temp B-tree."""
+    import sqlite3
+
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    store.record_feedback(
+        repo="owner/repo",
+        number=1,
+        comment_id=10,
+        sentiment="positive",
+        reaction_count=1,
+        finding_key="k1",
+        path="a.py",
+        finding_title="t",
+        now=1.0,
+    )
+    with sqlite3.connect(path) as conn:
+        indexes = {
+            row[1] for row in conn.execute("PRAGMA index_list(comment_feedback)")
+        }
+        assert "idx_comment_feedback_repo_finding" in indexes
+        plan = conn.execute(
+            "EXPLAIN QUERY PLAN SELECT finding_key, MAX(path) "
+            "FROM comment_feedback WHERE repo = ? AND finding_key != '' "
+            "GROUP BY finding_key",
+            ("owner/repo",),
+        ).fetchall()
+    details = " ".join(str(row[-1]) for row in plan)
+    assert "idx_comment_feedback_repo_finding" in details
+    assert "TEMP B-TREE FOR GROUP BY" not in details
+    assert store.feedback_memory("owner/repo", min_total=1)
 
 
 def test_save_review_result_idempotency_includes_reason(tmp_path):
@@ -9440,7 +9597,11 @@ def test_prune_retention_scrubs_response_content_from_terminal_attempts_481(tmp_
         conn.close()
 
     pruned = store.prune_retention(max_age_seconds=30 * day, now=now)
-    assert pruned == {"webhook_deliveries": 0, "pascal_commands": 0}
+    assert pruned == {
+        "webhook_deliveries": 0,
+        "pascal_commands": 0,
+        "worker_heartbeats": 0,
+    }
 
     # Old terminal settled attempt: response_content gone, audit fields kept.
     old_details, state, actual = details_of(old_done, "att-old")
@@ -9672,6 +9833,40 @@ def test_huge_int_float_message_avoids_digit_limit_1489(tmp_path):
     assert "value must be finite" in msg
     assert "Exceeds the limit" not in msg
     assert len(msg) < 200
+
+
+def test_corrupt_store_raises_named_value_error_not_sqlite_error_1514(tmp_path):
+    """Regression #1514: a corrupt DB (garbage header) leaked a raw
+    sqlite3.DatabaseError from construction; it must map to a named
+    ValueError carrying the store path so mains can exit cleanly."""
+    db = tmp_path / "delivery.sqlite3"
+    db.write_bytes(b"this is not a sqlite database at all" * 10)
+    with pytest.raises(ValueError) as excinfo:
+        DeliveryStore(db)
+    assert not isinstance(excinfo.value, sqlite3.Error)
+    message = str(excinfo.value)
+    assert "delivery store" in message
+    assert str(db) in message
+    # The path prefix must appear once, not re-wrapped (#1514 review).
+    assert message.count("cannot open delivery store") == 1
+    assert message.count(str(db)) == 1
+
+
+def test_read_only_store_probes_corrupt_db_at_construction_1514(tmp_path):
+    """Regression #1514: read-only construction succeeded on garbage,
+    deferring a raw DatabaseError to the first query. Construction must
+    probe the file and raise the same clean ValueError."""
+    db = tmp_path / "delivery.sqlite3"
+    db.write_bytes(b"garbage header bytes" * 100)
+    with pytest.raises(ValueError, match="delivery store"):
+        DeliveryStore(db, read_only=True)
+
+
+def test_unopenable_store_path_raises_value_error_1514(tmp_path):
+    """Regression #1514: a DB path that is a directory raised a raw
+    sqlite3.OperationalError from construction instead of ValueError."""
+    with pytest.raises(ValueError, match="is a directory"):
+        DeliveryStore(tmp_path)
 
 
 def test_mark_review_posted_rejects_review_id_beyond_int64(tmp_path):

@@ -1196,6 +1196,32 @@ def test_review_md_lint_docs_match_provisioned_tooling_1582():
         assert "black" not in dev_packages
 
 
+def test_ci_workflow_least_privilege_permissions_and_checkout_256():
+    """Regression #256: ci.yml declared no permissions (inheriting the
+    repo default token scope) and checkout persisted GITHUB_TOKEN into
+    .git/config in jobs that install and run PR code."""
+    ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    lines = ci.splitlines()
+    # Top-level (column 0) permissions block granting contents: read only.
+    # A job-level block would override it, so it must be the only one.
+    blocks = [line for line in lines if line.strip().startswith("permissions:")]
+    assert blocks == ["permissions:"]
+    p_idx = lines.index("permissions:")
+    assert lines[p_idx + 1].strip() == "contents: read"
+    # Every checkout step disables credential persistence.
+    checkout_indices = [
+        i for i, line in enumerate(lines) if "actions/checkout@" in line
+    ]
+    assert len(checkout_indices) >= 3
+    for i in checkout_indices:
+        step = []
+        for line in lines[i + 1 :]:
+            if not line.strip() or line.lstrip().startswith("- "):
+                break
+            step.append(line.strip())
+        assert "persist-credentials: false" in step, lines[i]
+
+
 def test_security_md_lists_redelivery_post():
     """Regression #1449: SECURITY.md's exhaustive POST inventory
     omitted the redelivery POST its own capability allowlist pins
