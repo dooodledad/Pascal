@@ -185,8 +185,8 @@ def main(argv: list[str] | None = None) -> int:
                     f"symlink or escapes {out_dir}",
                     file=sys.stderr,
                 )
-                # In neither `written` nor `skipped`, which counts only the
-                # existing drafts that `written` also holds.
+                # Not counted in `written` or `skipped`; `skipped` tracks
+                # only duplicate-slug clusters.
                 continue
             if target in written:
                 # #1430: never silently lose a cluster by overwriting a
