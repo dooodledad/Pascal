@@ -596,6 +596,8 @@ tr:hover td{background:rgba(34,211,238,.05)}
 
 .backup{display:flex;flex-wrap:wrap;align-items:end;gap:10px;margin:16px 0 0}
 #backup-result{font-size:14px;color:var(--muted);padding-bottom:10px}
+.empty{color:var(--muted);margin:0}
+.btn:disabled{opacity:.5;cursor:not-allowed}
 
 .job{background:var(--panel);border:1px solid var(--line);border-left:3px solid var(--line2);border-radius:10px;margin:0 0 10px}
 .job.is-queued{border-left-color:var(--accent)}
@@ -638,7 +640,7 @@ tr:hover td{background:rgba(34,211,238,.05)}
   <div id="routes"></div>
   <p class="backup"><label>Backup model
   <select id="backup-model"></select></label>
-  <button id="save-backup" class="btn" type="button">Save backup model</button>
+  <button id="save-backup" class="btn" type="button" disabled>Save backup model</button>
   <span id="backup-result"></span></p>
 </section>
 <section>
@@ -669,6 +671,11 @@ tr:hover td{background:rgba(34,211,238,.05)}
         });
       });
   }
+  function emptyNote(text) {
+    var note = el('p', text);
+    note.className = 'empty';
+    return note;
+  }
   function renderTable(rows, columns) {
     var table = el('table');
     var head = el('tr');
@@ -691,7 +698,11 @@ tr:hover td{background:rgba(34,211,238,.05)}
       if (seq !== loadSeq) return null;
       var counts = document.getElementById('counts');
       counts.textContent = '';
-      Object.keys(status.jobs).sort().forEach(function (state) {
+      var jobStates = Object.keys(status.jobs).sort();
+      if (jobStates.length === 0) {
+        counts.appendChild(emptyNote('No jobs yet'));
+      }
+      jobStates.forEach(function (state) {
         var pill = el('span', state + ': ' + status.jobs[state]);
         pill.className = 'count is-' + state;
         counts.appendChild(pill);
@@ -709,21 +720,32 @@ tr:hover td{background:rgba(34,211,238,.05)}
       workerPanel.className = 'worker ' + (status.worker_alive ? 'is-alive' : 'is-dead');
       var routes = document.getElementById('routes');
       routes.textContent = '';
-      routes.appendChild(renderTable(status.routes, ['provider', 'base_url', 'models']));
+      if (status.routes.length === 0) {
+        routes.appendChild(emptyNote(
+          'No model route configured — set a provider API key.'));
+      } else {
+        routes.appendChild(renderTable(status.routes, ['provider', 'base_url', 'models']));
+      }
       var select = document.getElementById('backup-model');
       select.textContent = '';
+      var hasModels = false;
       status.routes.forEach(function (route) {
         route.models.forEach(function (model) {
           var option = el('option', model);
           option.value = model;
           select.appendChild(option);
+          hasModels = true;
         });
       });
+      document.getElementById('save-backup').disabled = !hasModels;
       return api('/api/history?limit=20');
     }).then(function (data) {
       if (!data || seq !== loadSeq) return;
       var history = document.getElementById('history');
       history.textContent = '';
+      if (data.jobs.length === 0) {
+        history.appendChild(emptyNote('No jobs yet'));
+      }
       data.jobs.forEach(function (job) {
         var details = el('details');
         details.className = 'job is-' + job.state;
@@ -759,6 +781,11 @@ tr:hover td{background:rgba(34,211,238,.05)}
     var seq = ++saveSeq;
     var button = document.getElementById('save-backup');
     var model = document.getElementById('backup-model').value;
+    if (!model) {
+      document.getElementById('backup-result').textContent =
+        'Model routes unavailable — configure a provider key first.';
+      return;
+    }
     button.disabled = true;
     var finished = false;
     var fallback = setTimeout(function () {
@@ -789,7 +816,10 @@ tr:hover td{background:rgba(34,211,238,.05)}
         finish();
         return;
       }
-      document.getElementById('backup-result').textContent = 'Failed: ' + err.message;
+      var message = err.message === 'settings_unavailable'
+        ? 'Model routes unavailable — configure a provider key first.'
+        : 'Failed: ' + err.message;
+      document.getElementById('backup-result').textContent = message;
       finish();
     });
   });
