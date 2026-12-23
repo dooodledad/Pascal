@@ -10,19 +10,28 @@
 <meta property="og:description" content="Run locally, deploy anywhere. BYOK, local-first, open source.">
 <meta property="og:url" content="https://pascal.alexyy.com/">
 <meta property="og:image" content="https://pascal.alexyy.com/assets/pascal-hero.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="600">
+<meta property="og:image:alt" content="Pascal, the project’s hero image featuring a dog">
 <meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Pascal – Precision-first AI code review">
+<meta name="twitter:description" content="Open-source AI code review for GitHub pull requests. Run it on your own model or bring your own key. It only comments when it's confident.">
+<meta name="twitter:image" content="https://pascal.alexyy.com/assets/pascal-hero.png">
+<meta name="twitter:image:alt" content="Pascal, the project’s hero image featuring a dog">
 <meta property="og:type" content="website">
 <meta name="theme-color" content="#f4f8fa" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#050816" media="(prefers-color-scheme: dark)">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23050816'/%3E%3Cpath d='M10 24V8h7a5 5 0 010 10h-7' fill='none' stroke='%2322d3ee' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="preload" as="style" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" onload="this.onload=null;this.rel='stylesheet'">
+<noscript><link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet"></noscript>
 <style>
 /* Theme tokens, taken from assets/pascal-hero.png */
 :root{
   --bg:#f4f8fa; --surface:#ffffff; --line:#d3dee6; --ink:#0a1624; --muted:#4a5c6c;
-  --accent:#0e7490; --accent2:#059669; --accent-ink:#ffffff; --add:#e3f6ec; --del:#fdecea; --code:#eaf1f5;
+  --accent:#0e7490; --accent2:#047857; --accent-ink:#ffffff; --add:#e3f6ec; --del:#fdecea; --code:#eaf1f5;
   --sans:"IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif;
   --mono:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,monospace;
   color-scheme:light;
@@ -41,6 +50,12 @@ html{scroll-behavior:smooth}
 body{margin:0;background-color:var(--bg);color:var(--ink);font:400 17px/1.6 var(--sans);-webkit-font-smoothing:antialiased}
 a{color:inherit}
 :focus-visible{outline:2px solid var(--accent);outline-offset:3px;border-radius:4px}
+/* #681: skip link (WCAG 2.4.1) — off-screen until keyboard-focused. */
+.skip{position:absolute;left:-9999px;top:0;background:var(--surface);color:var(--ink);padding:10px 16px;border:1px solid var(--line);border-radius:8px;z-index:10}
+.skip:focus{left:12px;top:12px}
+/* #681: visually hidden live region for copy feedback (WCAG 4.1.3). */
+.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+section:focus{outline:none}
 .wrap{max-width:1080px;margin:0 auto;padding:0 24px}
 code,pre,.mono{font-family:var(--mono)}
 
@@ -124,6 +139,7 @@ footer a:hover{color:var(--ink)}
 </style>
 </head>
 <body>
+<a class="skip" href="#main">Skip to content</a>
 <div class="wrap">
   <header class="top">
     <a class="brand" href="#top" id="top">
@@ -138,9 +154,12 @@ footer a:hover{color:var(--ink)}
     </nav>
   </header>
 
-  <main>
+  <main id="main" tabindex="-1">
     <figure class="banner">
-      <img src="assets/pascal-hero.png" alt="Pascal, the project’s hero image featuring a dog" width="1200" height="600" fetchpriority="high">
+      <picture>
+        <source type="image/webp" srcset="assets/pascal-hero-600.webp 600w, assets/pascal-hero-1200.webp 1200w" sizes="(max-width: 860px) calc(100vw - 48px), 1032px">
+        <img src="assets/pascal-hero.png" alt="Pascal, the project’s hero image featuring a dog" width="1200" height="600" fetchpriority="high" decoding="sync">
+      </picture>
     </figure>
 
     <div class="hero">
@@ -156,7 +175,7 @@ footer a:hover{color:var(--ink)}
 
       <figure class="review" style="margin:0" aria-label="Example of a Pascal review comment on a pull request">
         <div class="file">billing/charge.py</div>
-        <pre class="diff"><span> def charge(user, amount):</span><span class="del">-    if amount &gt; 0:</span><span class="add">+    if amount &gt;= 0:</span><span>         return gateway.create(user.id, amount)</span></pre>
+        <pre class="diff" tabindex="0"><span> def charge(user, amount):</span><span class="del">-    if amount &gt; 0:</span><span class="add">+    if amount &gt;= 0:</span><span>         return gateway.create(user.id, amount)</span></pre>
         <div class="comment">
           <b>pascal-review</b>
           <p><code>&gt;=</code> lets zero-value charges through, and the payment gateway rejects them. Keep the original <code>&gt; 0</code> check.</p>
@@ -166,22 +185,22 @@ footer a:hover{color:var(--ink)}
       </figure>
     </div>
 
-    <section id="why">
+    <section id="why" tabindex="-1">
       <h2>Built to be quiet and right</h2>
       <p class="sub">Most review bots comment on everything. Pascal checks each finding before it reaches your PR.</p>
       <ul class="features">
         <li><h3>Precision gates</h3><p>Confidence thresholds, category-aware filtering and a spend cap on every review.</p></li>
-        <li><h3>Local-first</h3><p>Use a model on your own GPU through any OpenAI-compatible endpoint. No API costs and no code leaves your machine.</p></li>
-        <li><h3>Bring your own key</h3><p>OpenRouter, OpenAI, Anthropic, NVIDIA NIM, Nous or Google. Providers without a key are skipped.</p></li>
+        <li><h3>Local-first</h3><p>Use a model on your own GPU through any OpenAI-compatible endpoint. No API costs; pin it as primary with <code>REVIEW_MODEL=auto</code>, though keyless Kilo and cloud fallbacks still receive the diff if local fails. For strict no-egress, use the single-route <code>REVIEW_BASE_URL</code> hatch.</p></li>
+        <li><h3>Bring your own key</h3><p>OpenRouter, NVIDIA NIM or Nous. Providers without a key are skipped.</p></li>
         <li><h3>GitHub native</h3><p>A real GitHub App that posts inline comments and respects your repository permissions.</p></li>
         <li><h3>Deploy anywhere</h3><p>One Docker image runs the webhook server and the worker together.</p></li>
         <li><h3>Open source</h3><p>MIT licensed. Read it, extend it and host it yourself.</p></li>
       </ul>
     </section>
 
-    <section id="how">
+    <section id="how" tabindex="-1">
       <h2>How a review happens</h2>
-      <p class="sub">From pull request to comment in five steps. Reviews start in dry-run mode, so nothing is posted until you turn it on.</p>
+      <p class="sub">From pull request to comment in five steps. Live posting is the default; set <code>REVIEW_DRY_RUN=true</code> to review without posting.</p>
       <ol class="flow">
         <li><b>Webhook</b>GitHub sends the PR event. The signature is verified.</li>
         <li><b>Queue</b>The job is stored durably in SQLite.</li>
@@ -191,23 +210,25 @@ footer a:hover{color:var(--ink)}
       </ol>
       <p class="sub" style="margin:36px 0 14px">Works with</p>
       <ul class="providers">
-        <li>Ollama</li><li>vLLM</li><li>llama.cpp</li><li>OpenRouter</li><li>OpenAI</li><li>Anthropic</li><li>NVIDIA NIM</li><li>Nous</li><li>Google</li>
+        <li>Ollama</li><li>vLLM</li><li>llama.cpp</li><li>OpenRouter</li><li>NVIDIA NIM</li><li>Nous</li>
       </ul>
     </section>
 
-    <section id="start">
+    <section id="start" tabindex="-1">
       <h2>Quick start</h2>
-      <p class="sub">You need Python 3.12+ and a GitHub App with Pull requests: Read &amp; Write and Contents: Read access (every token mint requests both).</p>
+      <p class="sub">You need Python 3.12 (tested; newer 3.x is not covered by CI) and a GitHub App with Pull requests: Read &amp; Write, Contents: Read, Commit statuses: Read &amp; Write, Issues: Read &amp; Write, and Webhooks: Active.</p>
       <div class="term">
         <button class="copy" type="button" data-copy>Copy</button>
-<pre><code id="cmd">git clone https://github.com/dooodledad/Pascal.git
+<span id="copy-status" class="sr-only" role="status" aria-live="polite"></span>
+<pre tabindex="0"><code id="cmd">git clone https://github.com/dooodledad/Pascal.git
 cd Pascal
 python -m venv .venv &amp;&amp; source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env
+# edit .env and set GITHUB_WEBHOOK_SECRET (required at startup)
 python -m delivery.server</code></pre>
       </div>
-      <p class="next">Then run <code>python -m delivery.worker</code> in a second terminal. The README covers <a href="https://github.com/dooodledad/Pascal#github-app-setup-detailed">GitHub App setup</a>, model routing and Docker deployment.</p>
+      <p class="next">Then run <code>python -m delivery.worker</code> in a second terminal. The README covers <a href="https://github.com/dooodledad/Pascal#github-app-setup-detailed">GitHub App setup</a> (app id, private key, and the rest of <code>.env</code>), model routing and Docker deployment.</p>
     </section>
   </main>
 
@@ -222,12 +243,21 @@ python -m delivery.server</code></pre>
   </footer>
 </div>
 <script>
-var copyBtn=document.querySelector('[data-copy]');
+var copyBtn=document.querySelector('[data-copy]'),copySeq=0;
 if(copyBtn)copyBtn.addEventListener('click',function(e){
   var b=e.currentTarget,n=document.getElementById('cmd');
   if(!n)return;
-  var t=n.innerText;
-  function reset(label){b.textContent=label;clearTimeout(b._copyTimer);b._copyTimer=setTimeout(function(){b.textContent='Copy'},1800);}
+  var t=n.innerText,seq=++copySeq;
+  function reset(label){
+    b.textContent=label;clearTimeout(b._copyTimer);
+    var status=document.getElementById('copy-status');
+    if(status)status.textContent=label==='Copy'?'':label;
+    b._copyTimer=setTimeout(function(){
+      b.textContent='Copy';
+      var s=document.getElementById('copy-status');
+      if(s)s.textContent='';
+    },1800);
+  }
   function selectCmd(){
     try{
       var sel=window.getSelection(),range=document.createRange();
@@ -255,11 +285,12 @@ if(copyBtn)copyBtn.addEventListener('click',function(e){
   try{clipboardWrite=navigator.clipboard?navigator.clipboard.writeText(t):Promise.reject();}
   catch(err){clipboardWrite=Promise.reject(err);}
   clipboardWrite.then(function(){
+    if(seq!==copySeq)return;
     var stale=document.getElementById('copy-ta');
     if(stale&&stale.parentNode){stale.parentNode.removeChild(stale);}
     if(b.focus)b.focus();
     reset('Copied');
-  }).catch(function(){var r=selectCmd();if(r===true||r==='kept'||r===false)reset('Press Ctrl+C/Cmd+C');});
+  }).catch(function(){if(seq!==copySeq)return;var r=selectCmd();if(r===true||r==='kept'||r===false)reset('Press Ctrl+C/Cmd+C');});
 });
 </script>
 </body>
