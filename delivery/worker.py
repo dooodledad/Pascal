@@ -300,6 +300,19 @@ _RECONCILE_FAILURE_RETRY_S = 60.0
 _RECONCILE_MAX_REPOS = 20
 _RECONCILE_MAX_ENQUEUES = 100
 _RECONCILE_MAX_EXAMINED = 200
+# #1782: overall wall-clock budget for one reconciliation pass (monotonic).
+# A sick API can make each repo's paginated list call crawl (up to ~10s
+# per page); without a pass deadline one sweep could block the tick —
+# queue, commands, heartbeat — for minutes. On expiry the pass stops
+# listing, keeps what it already enqueued, and fails so the bounded
+# retry cadence applies.
+_RECONCILE_PASS_DEADLINE_S = 30.0
+
+
+class _ReconcilePassExpired(Exception):
+    """Raised by the per-page budget hook when the pass deadline elapses."""
+
+
 # Ceiling for per-pair exponential backoff on a dead (repo, installation)
 # pair (#1791), so a stale row does not trigger a list call every pass.
 _RECONCILE_PAIR_MAX_BACKOFF_S = 3600.0
@@ -1110,7 +1123,7 @@ class DeliveryWorker:
         # pass before its one claim. Only continuous workers sweep, and
         # in a parallel pool only the primary worker enables it.
         if not once and self.reconcile_enabled:
-            self._maybe_reconcile(current)
+            self._maybe_reconcile(current, worker_id=worker_id)
         # #1612: the command drain is best-effort like the heartbeat and
         # retention sweeps; a transient store error (e.g. database is
         # locked) must not propagate out of the prologue before any job
@@ -1510,7 +1523,7 @@ class DeliveryWorker:
         if pruned["webhook_deliveries"] or pruned["pascal_commands"]:
             logger.info("ledger retention pruned %s", pruned)
 
-    def _maybe_reconcile(self, now: float) -> None:
+    def _maybe_reconcile(self, now: float, *, worker_id: str | None = None) -> None:
         """Periodic missed-webhook reconciliation (#1772), best-effort.
 
         The review queue is fed exclusively by live webhooks, so a
@@ -1595,6 +1608,11 @@ class DeliveryWorker:
             known = kept
         enqueued = 0
         failed = False
+        # #1782: one overall deadline for the pass (monotonic). Checked
+        # before each repo so a slow/sick API cannot hold the tick for
+        # the whole 20-repo window; whatever was enqueued is kept.
+        pass_started = time.monotonic()
+        deadline = pass_started + _RECONCILE_PASS_DEADLINE_S
         # Rotating window (Pascal, PR #1774): the scan bound is
         # per-pass, not a permanent cut-off — advance a cursor over
         # the known-repo ordering so successive passes cover
@@ -1636,7 +1654,51 @@ class DeliveryWorker:
         last_processed_pos: int | None = None
         truncated_repo: tuple[str, int] | None = None
         failed_repos: list[tuple[str, int]] = []
-        for repo, installation_id in window:
+
+        def check_pass_budget() -> None:
+            # #1782: refresh the worker heartbeat during a long sweep so
+            # the dashboard does not report a live, sweeping worker as
+            # dead (timestamp uses real elapsed monotonic time from the
+            # tick's `now`, fake-clock friendly), and abort once the
+            # pass wall-clock budget is spent. Called before each repo
+            # AND before each listing page (via on_page) so a single
+            # repo's paginated listing cannot run unbounded (#1782
+            # review).
+            if worker_id is not None:
+                self._record_heartbeat(
+                    worker_id, now + (time.monotonic() - pass_started)
+                )
+            if time.monotonic() >= deadline:
+                raise _ReconcilePassExpired()
+
+        # #1782 (Pascal review): the pre-repo budget check can expire before
+        # the first repo when the tick's prologue (_drain_commands, retention)
+        # already ate the budget. That is a skipped pass, not a failing API,
+        # so it must not take the bounded failure retry — a consistently slow
+        # prologue would otherwise keep the whole sweep backing off.
+        deadline_lapsed_before_repo = False
+        for repo_index, (repo, installation_id) in enumerate(window):
+            # #1782: out of wall-clock budget — stop listing, keep
+            # whatever was already enqueued, and mark the pass failed so
+            # the bounded retry cadence applies instead of hammering a
+            # sick API every tick.
+            try:
+                check_pass_budget()
+            except _ReconcilePassExpired:
+                failed = True
+                if repo_index == 0:
+                    deadline_lapsed_before_repo = True
+                # Unreached repos go first on the next pass.
+                failed_repos.extend(window[repo_index:])
+                logger.warning(
+                    "reconciliation pass deadline (%.1fs) reached before "
+                    "repo %s of %s; deferring the remaining %s repo(s)",
+                    _RECONCILE_PASS_DEADLINE_S,
+                    repo_index + 1,
+                    len(window),
+                    len(window) - repo_index,
+                )
+                break
             # Enqueue budget spent: stop listing further repos too,
             # not just enqueueing from them (each list_open is
             # paginated). The examined bound is per-repo (below), so
@@ -1654,7 +1716,22 @@ class DeliveryWorker:
             if next_try is not None and now < next_try:
                 continue
             try:
-                pulls = list_open(repo, installation_id)
+                pulls = list_open(repo, installation_id, on_page=check_pass_budget)
+            except _ReconcilePassExpired:
+                failed = True
+                # Back this pair off, or a repo slow enough to spend the
+                # whole budget would starve the ones behind it every pass;
+                # those go first next time.
+                self._record_reconcile_pair_failure(pair, now)
+                failed_repos.extend(window[repo_index:])
+                logger.warning(
+                    "reconciliation pass deadline (%.1fs) reached while "
+                    "listing %s; deferring the remaining %s repo(s)",
+                    _RECONCILE_PASS_DEADLINE_S,
+                    repo,
+                    len(window) - repo_index,
+                )
+                break
             except Exception as exc:  # noqa: BLE001 — per-repo degrade
                 failed = True
                 self._record_reconcile_pair_failure(pair, now)
@@ -1818,7 +1895,7 @@ class DeliveryWorker:
         # stale (= every-tick rescan of up to 20 repos against a
         # permanently sick API, e.g. a revoked installation).
         self._reconcile_retry = failed_repos
-        if failed:
+        if failed and not deadline_lapsed_before_repo:
             self._last_reconcile_at = self._reconcile_failed_at(now)
         else:
             self._last_reconcile_at = now

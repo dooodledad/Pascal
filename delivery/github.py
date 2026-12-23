@@ -816,13 +816,21 @@ class GitHubApp:
             raise ValueError("GitHub returned an invalid pull-request record")
         return result
 
-    def list_open_pull_requests(self, repo: str, installation_id: int) -> list[dict]:
+    def list_open_pull_requests(
+        self,
+        repo: str,
+        installation_id: int,
+        *,
+        on_page=None,
+    ) -> list[dict]:
         """Fetch every open PR (#1772 reconciliation).
 
         Paginates like list_pull_files (100/page, 30-page bound) and
         probes page 31 so a list of exactly 3000 records succeeds like
         GitLab's; raw GitHub PR records already carry the protocol
         shape ({number, state, draft, head {sha}}) the sweep validates.
+        ``on_page`` runs before each page fetch so the worker can enforce
+        its pass deadline and refresh its heartbeat mid-listing (#1782).
         """
 
         def fetch(page: int) -> list[dict]:
@@ -841,6 +849,8 @@ class GitHubApp:
 
         pulls = []
         for page in range(1, _MAX_PAGES + 1):
+            if on_page is not None:
+                on_page()
             result = fetch(page)
             pulls.extend(result)
             if len(result) < 100:
@@ -848,6 +858,8 @@ class GitHubApp:
         # Exactly _MAX_PAGES full pages: only an EMPTY probe page confirms
         # "exactly at the bound"; a partial probe page means >3000 records
         # and must raise instead of overshooting (#1806).
+        if on_page is not None:
+            on_page()
         if fetch(_MAX_PAGES + 1):
             raise PageBoundExceeded(
                 "open pull requests exceed the supported 3000-record page bound"
