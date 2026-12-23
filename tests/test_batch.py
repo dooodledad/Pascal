@@ -1383,6 +1383,38 @@ def test_submit_202_with_non_string_batch_id_refuses_and_keeps_claim_423(
     assert claim["batch_id"] is None
 
 
+@pytest.mark.parametrize("torn", ["", "{", "not json"])
+def test_call_clears_torn_claim_instead_of_standing_down_428(
+    tmp_path, monkeypatch, torn
+):
+    """Regression #428: an empty/torn claim file must be cleared and
+    treated as no claim, not reported as 'another process just claimed'."""
+    monkeypatch.chdir(tmp_path)
+    d = tmp_path / "data" / "batch"
+    d.mkdir(parents=True)
+    (d / f"{KEY}.json").write_text(torn)
+    os.utime(d / f"{KEY}.json", (1, 1))
+    fake = _install(monkeypatch, [_submitted("b-new"), _completed(KEY, "ANS")])
+    assert batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30) == "ANS"
+    assert [c[0] for c in fake.calls] == ["POST", "GET"]
+    assert not (d / f"{KEY}.json").exists()
+
+
+def test_reconcile_clears_torn_claims_428(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    d = tmp_path / "data" / "batch"
+    d.mkdir(parents=True)
+    (d / "empty.json").write_text("")
+    (d / "torn.json").write_text("{")
+    for name in ("empty.json", "torn.json"):
+        os.utime(d / name, (1, 1))
+    fake = _install(monkeypatch, [])
+    assert batch.reconcile(OR, "k") == []
+    assert fake.calls == []
+    assert not (d / "empty.json").exists()
+    assert not (d / "torn.json").exists()
+
+
 def test_submit_202_with_padded_batch_id_records_stripped_id_423(tmp_path, monkeypatch):
     """Regression #423 review: a padded id ("  b-1  ") passes the
     non-blank guard; it must be recorded STRIPPED so the later batch URL
@@ -2194,3 +2226,17 @@ def test_reconcile_stale_poll_keeps_fresh_claim_637(tmp_path, monkeypatch):
     # b2's fresh claim survived the stale clear.
     assert claim.exists()
     assert _json.loads(claim.read_text())["batch_id"] == "b2"
+
+
+def test_fresh_torn_claim_is_a_live_claimant_428(tmp_path, monkeypatch):
+    """The winner may be between create and write: stand down, keep its file."""
+    monkeypatch.chdir(tmp_path)
+    d = tmp_path / "data" / "batch"
+    d.mkdir(parents=True)
+    (d / f"{KEY}.json").write_text("")
+    fake = _install(monkeypatch, [])
+    assert batch.reconcile(OR, "k") == []
+    with pytest.raises(batch.BatchError):
+        batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=0)
+    assert fake.calls == []
+    assert (d / f"{KEY}.json").exists()
