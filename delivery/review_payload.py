@@ -56,7 +56,9 @@ def build_inline_comments(
         # broke the bold title line every reader parses. Validate severity
         # against the canonical set (fallback minor like to_comment), and
         # collapse line breaks and `**` out of the title; a non-string
-        # title degrades to empty instead of stringifying junk.
+        # title degrades to empty instead of stringifying junk. Backticks
+        # and brackets stay: titles quote code, and parse_finding_header
+        # ends the title at the closing `**`, not at a bracket.
         severity = comment.severity
         if not isinstance(severity, str):
             severity = "minor"
