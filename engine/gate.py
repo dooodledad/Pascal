@@ -501,22 +501,34 @@ def gate_rejection_reason(
 
     Mirrors ``_passes_gate_validated`` so the reviewer can surface the
     findings it discarded as ``rejected_findings`` for the worker's
-    no-APPROVE decision. Thresholds are validated by ``apply_gate``; a
-    non-dict mapping raises the same AttributeError as the gate would.
+    no-APPROVE decision. The check order is the gate's: nit suppression,
+    then an explicit per-category threshold as that category's effective
+    floor (it can lower the bar below ``min_confidence``, #338), then the
+    default 0.9/min_confidence bars. Thresholds are validated by
+    ``apply_gate``; a non-dict mapping raises the same AttributeError as
+    the gate would.
     """
-    if not is_well_formed(comment) or comment.confidence < min_confidence:
+    if not is_well_formed(comment):
+        # Never admitted by the gate; keep the historical label so
+        # downstream reason strings stay stable.
         return "below_confidence"
-    if category_thresholds is not None:
-        cat_thresh = category_thresholds.get(comment.category)
-        if cat_thresh is not None and comment.confidence < cat_thresh:
-            return "below_category_threshold"
-    if comment.severity == "nit":
-        if not allow_nits:
-            return "nits_disabled"
-        return None if comment.confidence >= 0.9 else "below_confidence"
-    if comment.category in NIT_CATEGORIES and comment.confidence < 0.9:
-        return "below_confidence"
-    return None
+    if comment.severity == "nit" and not allow_nits:
+        return "nits_disabled"
+    explicit = (
+        category_thresholds.get(comment.category)
+        if category_thresholds is not None
+        else None
+    )
+    if explicit is not None:
+        # #338: the explicit threshold IS the effective floor for this
+        # category, so a comment the gate keeps must not be reported as
+        # rejected here (the reverse holds too).
+        return None if comment.confidence >= explicit else "below_category_threshold"
+    if comment.category in NIT_CATEGORIES or comment.severity == "nit":
+        floor = max(0.9, min_confidence)
+    else:
+        floor = min_confidence
+    return None if comment.confidence >= floor else "below_confidence"
 
 
 def _normalized_title(title: str) -> str:

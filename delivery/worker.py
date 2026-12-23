@@ -4025,7 +4025,8 @@ class DeliveryWorker:
         inline, rejected = build_inline_comments(findings, files)
         # #845: reviewer anchor/gate discards must reach the stored
         # result so the no-APPROVE decision sees unpostable findings.
-        rejected = rejected + _normalize_rejected_findings(pr.get("rejected_findings"))
+        added = _normalize_rejected_findings(pr.get("rejected_findings"))
+        rejected = rejected + [r for r in added if (r.get("title") or "").strip()]
         addressed = self._addressed_findings(
             claim, inline, prior_snapshot, update_files
         )

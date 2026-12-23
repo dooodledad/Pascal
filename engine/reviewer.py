@@ -423,9 +423,20 @@ def _parse_versioned(kind: str, text: str, pr: dict, files_override=None) -> lis
 
 
 def _review_files_batch(
-    pr: dict, files: list[dict], settings: Settings, *, budget=None
+    pr: dict,
+    files: list[dict],
+    settings: Settings,
+    *,
+    budget=None,
+    rejected_out: list[dict[str, str]] | None = None,
 ) -> list[Comment]:
-    """Review a batch of files in a single call."""
+    """Review a batch of files in a single call.
+
+    ``rejected_out`` collects this batch's discards (#845) instead of
+    mutating ``pr["rejected_findings"]``: batches run concurrently, so the
+    caller owns the shared pr dict and merges each batch's own list in
+    batch order on the main thread.
+    """
     prompt_version = settings.prompt_version
     build, kind = _builder_parser(prompt_version)
     # #1393: if the payload builder drops every file (e.g. non-string
@@ -490,9 +501,11 @@ def _review_files_batch(
         settings.category_thresholds,
         max_comments=getattr(settings, "max_comments", None),
     )
-    _record_rejections(
-        pr, list(anchor_rejected) + _gate_rejections(comments, settings, gated)
-    )
+    rejected = list(anchor_rejected) + _gate_rejections(comments, settings, gated)
+    if rejected_out is not None:
+        rejected_out.extend(rejected)
+    else:
+        _record_rejections(pr, rejected)
     return sorted(gated, key=lambda c: c.sort_key())
 
 
@@ -1177,7 +1190,14 @@ def _gate_rejections(
 
     Includes those cut by ``max_comments``: verification may still drop
     every survivor, and the result must not look clean then. Duplicates of
-    a kept finding are not rejections.
+    a kept finding are not rejections (dedupe drops them, and they have no
+    distinct identity to report).
+
+    The set is computed once — ``comments`` minus ``gated`` — and each
+    dropped comment is classified exactly once: ``over_max_comments`` when
+    it survives the uncapped gate, otherwise ``gate_rejection_reason``.
+    Building a cap list and a reason list from two different predicates
+    recorded a finding twice with conflicting reasons.
     """
     uncapped = apply_gate(
         comments,
@@ -1186,24 +1206,28 @@ def _gate_rejections(
         settings.category_thresholds,
     )
     kept = {id(c) for c in gated}
-    over_cap = [
-        {"title": c.title, "reason": "over_max_comments"}
-        for c in uncapped
-        if id(c) not in kept
-    ]
-    return over_cap + [
-        {"title": c.title, "reason": reason}
-        for c in comments
-        if (
-            reason := gate_rejection_reason(
-                c,
-                settings.min_confidence,
-                settings.allow_nits,
-                settings.category_thresholds,
-            )
+    reported = {id(c) for c in uncapped if id(c) in kept}
+    rejected = []
+    for c in uncapped:
+        if id(c) in kept:
+            continue
+        reported.add(id(c))
+        rejected.append({"title": c.title, "reason": "over_max_comments"})
+    for c in comments:
+        if id(c) in reported:
+            continue
+        # ``gate_rejection_reason`` mirrors the gate on the updated
+        # thresholds (#338), so a comment it flags really was dropped.
+        reason = gate_rejection_reason(
+            c,
+            settings.min_confidence,
+            settings.allow_nits,
+            settings.category_thresholds,
         )
-        is not None
-    ]
+        if reason is not None:
+            reported.add(id(c))
+            rejected.append({"title": c.title, "reason": reason})
+    return rejected
 
 
 def review_pr(pr: dict, settings: Settings, *, budget=None) -> list[Comment]:
@@ -1467,7 +1491,7 @@ def review_pr_per_file(pr: dict, settings: Settings, *, budget=None) -> list[Com
         scratch["rejected_findings"] = []
         try:
             comments = _review_files_batch(
-                scratch, batch, settings, budget=batch_budget
+                scratch, batch, settings, budget=batch_budget, rejected_out=None
             )
             return (comments, scratch), None
         except SpendAttemptUnsettled:
