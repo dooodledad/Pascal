@@ -1317,6 +1317,20 @@ def create_server(
             else:
                 self._send(404, {"status": "not_found"}, head_only=True)
 
+        def _strict_get_path(self, parsed: ParseResult) -> str:
+            """The path GET routes on; "" (answered 404) if not canonical (#1413).
+
+            ``urlparse`` drops ``;params`` and ``#fragment``, and stdlib
+            ``parse_request`` collapses a leading ``//``, so one endpoint
+            answered under several wire paths. Absolute-form targets are
+            legitimate (#1512) and keep their path.
+            """
+            parts = self.requestline.split()
+            target = parts[1] if len(parts) >= 2 else ""
+            if target.startswith("//") or parsed.params or "#" in target:
+                return ""
+            return parsed.path
+
         def do_GET(self) -> None:
             parsed = self._parsed_target()
             if parsed is None:
@@ -1324,11 +1338,12 @@ def create_server(
                 # bad-input paths.
                 self._send(400, {"status": "invalid_path"})
                 return
-            if parsed.path == "/healthz":
+            strict_path = self._strict_get_path(parsed)
+            if strict_path == "/healthz":
                 self._send(200, self._healthz_payload())
-            elif parsed.path == "/":
+            elif strict_path == "/":
                 self._send_html(200, DASHBOARD_HTML)
-            elif parsed.path in ("/api/status", "/api/history"):
+            elif strict_path in ("/api/status", "/api/history"):
                 if not self._authorized():
                     self._reject_unauthorized()
                     return

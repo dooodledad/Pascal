@@ -1819,6 +1819,51 @@ def test_slow_drip_headers_are_closed_at_total_deadline(tmp_path, monkeypatch):
         server.server_close()
 
 
+def test_get_routing_rejects_lenient_wire_paths_1413(tmp_path):
+    """Regression #1413: GET routing via urlparse accepted `;params`,
+    `#fragment` and stdlib-collapsed `//` paths for the same endpoint. Non-canonical wire paths
+    must 404; canonical ones (with a query string) still work."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+
+        def raw_get(target, path="/api/status"):
+            lines = [
+                f"GET {target} HTTP/1.1",
+                "Host: 127.0.0.1",
+                f"X-Pascal-Secret: {SECRET}",
+                "Connection: close",
+                "",
+                "",
+            ]
+            with socket.create_connection(("127.0.0.1", server.server_port)) as sock:
+                sock.sendall("\r\n".join(lines).encode())
+                response = b""
+                while chunk := sock.recv(4096):
+                    response += chunk
+            head, _, body = response.partition(b"\r\n\r\n")
+            return head.split(b" ", 2)[1], body
+
+        for target in (
+            "/api/status;.js",
+            "/api/status#frag",
+            "//api/status",
+            "/healthz;foo",
+        ):
+            status, _body = raw_get(target)
+            assert status == b"404", (target, status)
+        status, body = raw_get("/api/status")
+        assert status == b"200" and b"routes" in body
+        status, body = raw_get("/api/history?limit=1")
+        assert status == b"200" and b"jobs" in body
+        absolute = f"http://127.0.0.1:{server.server_port}/api/status"
+        assert raw_get(absolute)[0] == b"200"  # valid, proxy-emitted (#1512)
+        status, _body = raw_get("/healthz?probe=1")
+        assert status == b"200"
+    finally:
+        server.server_close()
+
+
 def test_slow_drip_bodies_are_closed_at_total_deadline(tmp_path, monkeypatch):
     """Regression #1933: the per-recv socket timeout is reset by every
     body byte, so a slow-drip POST body held one of the 32 slots (and
