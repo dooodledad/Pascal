@@ -6,6 +6,7 @@ platform client. Only the two external services are faked: the REST API
 (engine.reviewer.chat). Refactors anywhere in between must keep the
 requests the platform receives the same.
 """
+
 import hashlib
 import hmac
 import http.client
@@ -82,13 +83,21 @@ class FakeAPI:
         raise AssertionError(f"unexpected {method} {path}")
 
     def posts_to(self, suffix):
-        return [p for m, path, p in self.requests if m == "POST" and path.endswith(suffix)]
+        return [
+            p for m, path, p in self.requests if m == "POST" and path.endswith(suffix)
+        ]
 
 
 def _fake_model(messages, settings, prompt_version, *, budget):
-    """Answers like the model and records the spend the worker attests."""
+    """Answers like the model and records the spend the worker attests.
+
+    engine.client, faked here, is what judges ``attestation_valid`` in real
+    runs. The worker reads it back and posts nothing without it.
+    """
     assert "return items[0]" in messages[1]["content"]
-    budget.ledger.reserve_attempt(budget.job_id, "attempt-1", "0.001")
+    budget.ledger.reserve_attempt(
+        budget.job_id, "attempt-1", "0.001", lease_token=budget.lease_token
+    )
     budget.ledger.settle_attempt(
         budget.job_id,
         "attempt-1",
@@ -104,6 +113,7 @@ def _fake_model(messages, settings, prompt_version, *, budget):
             "max_completion_tokens": 1000,
             "completion_limit_parameter": "max_tokens",
         },
+        lease_token=budget.lease_token,
     )
     return json.dumps({"intent": "Adds a helper.", "findings": [FINDING]})
 
@@ -131,8 +141,12 @@ def _settings():
         models=("model-x",),
     )
     return Settings(
-        base_url=route.base_url, api_key=route.api_key, model=route.model,
-        min_confidence=0.5, allow_nits=False, routes=(route,),
+        base_url=route.base_url,
+        api_key=route.api_key,
+        model=route.model,
+        min_confidence=0.5,
+        allow_nits=False,
+        routes=(route,),
         max_blended_rate=10.0,
     )
 
@@ -153,8 +167,12 @@ def _deliver_webhook(store, payload, headers, platform):
 
 def _run_worker(store, app):
     worker = DeliveryWorker(
-        store, app, _settings(),
-        budget_usd="0.05", max_completion_tokens=1000, dry_run=False,
+        store,
+        app,
+        _settings(),
+        budget_usd="0.05",
+        max_completion_tokens=1000,
+        dry_run=False,
     )
     outcome = worker.run_once()
     assert worker.run_once() is None  # nothing left to do
@@ -165,18 +183,25 @@ def test_signed_webhook_becomes_one_posted_github_review(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("engine.reviewer.chat", _fake_model)
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
-    body = json.dumps({
-        "action": "opened",
-        "installation": {"id": 3},
-        "repository": {"full_name": "owner/repo"},
-        "pull_request": {"number": 17, "draft": False, "head": {"sha": HEAD}},
-    }).encode()
+    body = json.dumps(
+        {
+            "action": "opened",
+            "installation": {"id": 3},
+            "repository": {"full_name": "owner/repo"},
+            "pull_request": {"number": 17, "draft": False, "head": {"sha": HEAD}},
+        }
+    ).encode()
     signature = hmac.new(SECRET.encode(), body, hashlib.sha256).hexdigest()
-    _deliver_webhook(store, body, {
-        "X-GitHub-Event": "pull_request",
-        "X-GitHub-Delivery": "delivery-1",
-        "X-Hub-Signature-256": f"sha256={signature}",
-    }, "github")
+    _deliver_webhook(
+        store,
+        body,
+        {
+            "X-GitHub-Event": "pull_request",
+            "X-GitHub-Delivery": "delivery-1",
+            "X-Hub-Signature-256": f"sha256={signature}",
+        },
+        "github",
+    )
     github = _github(tmp_path)
 
     outcome = _run_worker(store, github)
@@ -187,7 +212,11 @@ def test_signed_webhook_becomes_one_posted_github_review(tmp_path, monkeypatch):
     assert review["commit_id"] == HEAD
     assert review["event"] == "COMMENT"
     [comment] = review["comments"]
-    assert (comment["path"], comment["line"], comment["side"]) == ("src/a.py", 2, "RIGHT")
+    assert (comment["path"], comment["line"], comment["side"]) == (
+        "src/a.py",
+        2,
+        "RIGHT",
+    )
     assert comment["body"].splitlines()[0] == (
         "**[major/correctness] Guard the empty list**"
     )
