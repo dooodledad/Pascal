@@ -4596,6 +4596,43 @@ def test_release_attempt_refuses_settled_attempt(tmp_path):
     assert store.release_attempt(job.job_id, "attempt-2", proof="never sent") is True
 
 
+def test_construction_fails_fast_on_corrupt_pages_1515(tmp_path):
+    """Regression #1515: page-level corruption passed DeliveryStore()
+    construction and only surfaced as raw DatabaseError mid-operation.
+    Writable construction must run quick_check and fail with a named
+    StoreCorruptionError (server/worker mains turn it into SystemExit)."""
+    from delivery.store import StoreCorruptionError
+
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    for n in range(1, 201):
+        store.enqueue_review(
+            delivery_id=f"delivery-{n}",
+            payload_sha256=f"{n:064x}",
+            repo="owner/repo",
+            number=n,
+            head_sha=f"{n:040x}",
+            installation_id=3,
+            prompt_version="v5",
+            pass_mode="single",
+        )
+    with sqlite3.connect(path) as conn:
+        page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+        assert conn.execute("PRAGMA quick_check").fetchall() == [("ok",)]
+        root = conn.execute(
+            "SELECT rootpage FROM sqlite_master WHERE name = 'review_jobs'"
+        ).fetchone()[0]
+        # The pages must be in the main file, not still in the WAL.
+        assert conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+    conn.close()
+    # Corrupt the b-tree page header of the jobs table's root page.
+    raw = bytearray(path.read_bytes())
+    raw[(root - 1) * page_size] = 0x07
+    path.write_bytes(raw)
+    with pytest.raises(StoreCorruptionError, match="integrity check"):
+        DeliveryStore(path)
+
+
 def test_feedback_memory_caps_row_counts_so_sum_cannot_overflow_1391(tmp_path):
     """Regression #1391: two legitimately stored 9e18 reaction counts for
     one finding_key overflowed SUM(reaction_count) with OperationalError,

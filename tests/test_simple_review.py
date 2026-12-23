@@ -244,10 +244,14 @@ def test_serialize_comments_handles_lone_surrogates_1367():
         line=1,
         severity="major",
         category="correctness",
-        title="\ud800x",
-        body="b\udfff",
+        title="x",
+        body="b",
         confidence=0.5,
     )
+    # Comment replaces surrogates itself since #2984; put them back, so that
+    # this still covers the serializer on its own.
+    object.__setattr__(comment, "title", "\ud800x")
+    object.__setattr__(comment, "body", "b\udfff")
     output = simple_review._serialize_comments([comment])
     encoded = output.encode("utf-8")  # must not raise
     assert "\\ud800" in output  # escaped, not raw

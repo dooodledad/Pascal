@@ -5,6 +5,7 @@ bumping it deliberately invalidates cached responses when the prompt changes.
 from __future__ import annotations
 
 import json
+import re
 
 PROMPT_VERSION = "v16"  # v16: v15 envelope + structured intent/proof fields (#659); v15 remains dispatchable
 # #2463: experts mode builds its own version-independent specialist
@@ -455,21 +456,6 @@ def _lf_lines(text: str) -> list[str]:
     return [line[:-1] if line.endswith("\r") else line for line in lines]
 
 
-def _truncate_context(context: str, max_lines: int) -> str:
-    """Line-cap source_context on LF only, marker inside the cap (#1534).
-
-    Mirrors _truncate (cap-1 content lines + marker, N counts the
-    displaced line too) but splits on LF only so embedded non-LF
-    separators in a context line are preserved (#1551).
-    """
-    lines = context.split("\n")
-    if len(lines) <= max_lines:
-        return context
-    keep = max(max_lines - 1, 0)
-    marker = f"... [truncated {len(lines) - keep} more lines]"
-    return marker if keep == 0 else "\n".join(lines[:keep]) + "\n" + marker
-
-
 def _truncate(patch: str, max_lines: int = MAX_PATCH_LINES) -> str:
     """Truncate to at most max_lines lines, marker included (#658).
 
@@ -730,6 +716,101 @@ def _char_caps(files: list[dict], total_chars: int) -> list[int]:
     return caps
 
 
+_CONTEXT_HUNK_RE = re.compile(r"^@@@? (?:-\d+(?:,\d+)? )+\+(\d+)")
+
+
+def _context_anchor_line(patch) -> int:
+    """1-based new-side line to center source_context on (#1550).
+
+    Prefers the first added line from the patch; a deletion-only hunk
+    falls back to its hunk header's new-side start.
+    """
+    if not isinstance(patch, str) or not patch:
+        return 1
+    from .gate import changed_right_lines
+
+    added = changed_right_lines(patch)
+    if added:
+        return min(added)
+    for line in patch.splitlines():
+        if line.startswith("@@"):
+            match = _CONTEXT_HUNK_RE.match(line)
+            if match:
+                return max(1, int(match.group(1)))
+    return 1
+
+
+def _context_window(context: str, patch, cap: int) -> str:
+    """Window source context around the changed line within cap lines.
+
+    Slicing from line 0 dropped the changed hunk entirely on large files
+    and emitted no truncation marker (#1550). The window is centered on
+    the change and marks both cuts; marker lines count inside cap just
+    like the patch channel's `_truncate`.
+    """
+    if cap <= 0:
+        return ""
+    lines = context.split("\n")
+    if len(lines) <= cap:
+        return context
+    anchor_line = _context_anchor_line(patch)
+    if anchor_line > len(lines):
+        # The patch's new-side line is past the end of the fetched
+        # context (stale context from an earlier commit, or a
+        # line-capped fetch): clamping to the last line would pretend
+        # the window is centered on the change (#1550 Pascal review).
+        # Show the tail nearest the change and mark that it is outside
+        # the shown window instead.
+        kept = cap - 1
+        marker = (
+            f"... [changed line {anchor_line} is outside this "
+            f"{len(lines)}-line context; showing the last {kept} lines]"
+        )
+        if kept <= 0:
+            # cap == 1: no room for the marker, keep the nearest line
+            # like the in-range cap==1 path keeps the anchor.
+            return lines[-1]
+        return "\n".join([marker, *lines[-kept:]])
+    anchor = anchor_line - 1
+    if cap == 1:
+        # Keep the anchor (the changed line) itself; a marker would use
+        # the only slot and lose the hunk again (#1550 Pascal review).
+        return lines[anchor]
+    begin = max(0, anchor - cap // 2)
+    end = min(len(lines), begin + cap)
+    if end - begin < cap:
+        begin = max(0, end - cap)
+    while True:
+        lead = begin > 0
+        trail = end < len(lines)
+        markers = int(lead) + int(trail)
+        if end - begin + markers <= cap:
+            break
+        # Shrink toward the anchor only (#1550 Pascal review): never drop
+        # the changed line itself. When no legal one-step shrink remains
+        # (cap==2 with cuts on both sides), emit the anchor plus one
+        # marker that accounts for every dropped line.
+        candidates = []
+        if lead and begin + 1 <= anchor:
+            candidates.append((begin + 1, end))
+        if trail and end - 1 > anchor:
+            candidates.append((begin, end - 1))
+        if not candidates:
+            return f"... [truncated {len(lines) - 1} other lines]\n{lines[anchor]}"
+        if lead and trail and len(candidates) == 2:
+            prefer_earlier = anchor - begin >= end - 1 - anchor
+            begin, end = candidates[0] if prefer_earlier else candidates[1]
+        else:
+            begin, end = candidates[0]
+    out = []
+    if begin > 0:
+        out.append(f"... [truncated {begin} earlier lines]")
+    out.extend(lines[begin:end])
+    if end < len(lines):
+        out.append(f"... [truncated {len(lines) - end} more lines]")
+    return "\n".join(out)
+
+
 def _context_allocation_with_texts(
     files: list[dict],
     total_chars: int,
@@ -752,7 +833,8 @@ def _context_allocation_with_texts(
         if cap <= 0:
             texts.append("")
             continue
-        texts.append(_truncate_context(_cap_line_chars(f["context"]), cap))
+        capped = _cap_line_chars(f["context"])
+        texts.append(_context_window(capped, f.get("patch"), cap))
     counts = [_utf8_len(t) for t in texts]
     total = sum(counts)
     if total <= total_chars:
@@ -1037,6 +1119,13 @@ def _linked_issues_payload(linked_issues: list | None) -> list[dict]:
             remaining -= _utf8_len(kept_state)
             if kept_state:
                 entry["state"] = kept_state
+        repo = issue.get("repo")
+        if isinstance(repo, str) and repo and remaining > 0:
+            # #366: qualified cross-repo linked issues carry their repo.
+            kept_repo = _utf8_prefix(repo, min(200, remaining))
+            remaining -= _utf8_len(kept_repo)
+            if kept_repo:
+                entry["repo"] = kept_repo
         payload.append(entry)
     return payload
 

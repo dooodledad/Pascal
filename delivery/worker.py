@@ -22,7 +22,7 @@ from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
 from urllib.error import HTTPError
 
-from engine.gate import file_path_key, path_skipped
+from engine.gate import file_path_key, moved_anchor, path_skipped
 from engine.config import (
     is_strict_decimal,
     is_strict_int,
@@ -37,7 +37,7 @@ from engine.prompt import EXPERTS_PROMPT_VERSION, PROMPT_VERSION, _utf8_len
 from engine.safe_repr import log_safe
 from engine.reviewer import UnparseableReviewError, review_pr
 from .finding_text import parse_finding_header, strip_finding_header
-from engine.linked_issues import fetch_linked_issues, parse_linked_issue_numbers
+from engine.linked_issues import fetch_linked_issues, parse_linked_issue_refs
 from engine.rules import (
     effective_settings,
     fetch_repo_config,
@@ -68,6 +68,7 @@ from .store import (
     JobClaim,
     SpendError,
     SpendSettlementConflict,
+    StoreCorruptionError,
     UNPARSEABLE_OUTPUT_REASON,
 )
 
@@ -2240,12 +2241,9 @@ class DeliveryWorker:
                     # PR immediately, before the (slow) model work starts.
                     # #2205: once per incarnation — retries of the same job
                     # replace an identical pending status, so only the first
-                    # claim posts it; a new head or takeover is a new job and
-                    # posts its own pending.
-                    if claim.attempt <= 1:
-                        self._post_review_status(
-                            claim, "pending", "Pascal review in progress"
-                        )
+                    # claim that actually posted it does so; a new head or
+                    # takeover is a new job and posts its own pending.
+                    self._post_pending_once(claim)
                     result = self._run_held(claim, current)
                 deferred = self._finish_deferral
             finally:
@@ -3191,10 +3189,10 @@ class DeliveryWorker:
         #1820): no pending/terminal status is published, so a dry-run
         review never reveals that Pascal ran."""
         if self.dry_run:
-            return
+            return False
         create_status = getattr(self.github, "create_status", None)
         if create_status is None:
-            return
+            return False
         queued = False
         if state != "pending":
             # #1609: persist the intent before the best-effort POST so a
@@ -3217,12 +3215,32 @@ class DeliveryWorker:
             )
         except Exception:  # noqa: BLE001 — status feedback is best-effort
             logger.debug("review status post skipped (%s)", state)
-            return
+            return False
         if queued:
             try:
                 self.store.clear_terminal_status(claim.job_id)
             except Exception as exc:  # noqa: BLE001 — sweep will repost once
                 logger.debug("terminal status clear skipped (%s)", type(exc).__name__)
+        return True
+
+    def _post_pending_once(self, claim: JobClaim) -> None:
+        """Publish "in progress" once per job, whichever attempt gets there.
+
+        #2448: a crash between the claim and the POST leaves the marker
+        unset, so the next attempt posts it. A crash later, during model
+        work, needs no repost: GitHub already shows the pending status.
+        """
+        try:
+            if self.store.pending_status_posted(claim.job_id):
+                return
+        except Exception as exc:  # noqa: BLE001 — status is best-effort
+            logger.debug("pending status marker read skipped (%s)", type(exc).__name__)
+        if not self._post_review_status(claim, "pending", "Pascal review in progress"):
+            return
+        try:
+            self.store.record_pending_status_posted(claim.job_id)
+        except Exception as exc:  # noqa: BLE001 — status is best-effort
+            logger.debug("pending status marker write skipped (%s)", type(exc).__name__)
 
     def _sweep_terminal_statuses(self) -> None:
         """Retry durable terminal status intents (#1609), best-effort."""
@@ -3930,7 +3948,9 @@ class DeliveryWorker:
             else ""
         )
         inline, rejected = build_inline_comments(findings, files)
-        addressed = self._addressed_findings(claim, inline, prior_snapshot)
+        addressed = self._addressed_findings(
+            claim, inline, prior_snapshot, update_files
+        )
         attestation = self._attestation(claim)
         # Clean PRs use a head-stable LGTM tag as the store marker; it doubles
         # as the atomic idempotency key (queue dedups by head) so a clean PR
@@ -4096,9 +4116,18 @@ class DeliveryWorker:
             return []
         search_code = getattr(self.github, "search_code", None)
         if search_code is None:
+            # #456: a configured linked_repos search that the adapter cannot
+            # run must not fail silently.
+            logger.warning(
+                "cross-repo search unavailable: configured linked_repos %s "
+                "ignored because %s has no search_code support",
+                ", ".join(config.linked_repos),
+                type(self.github).__name__,
+            )
             return []
         entries: list[dict] = []
         budget = 4000
+        warned: set[str] = set()
         deadline = time.monotonic() + _CROSS_REPO_FETCH_DEADLINE_S
         for symbol in _changed_symbols(files):
             if len(symbol) > _MAX_CHANGED_SYMBOL_LEN:
@@ -4108,10 +4137,27 @@ class DeliveryWorker:
                     return entries
                 try:
                     hits = search_code(linked_repo, symbol, claim.installation_id)
-                except Exception:  # noqa: BLE001 — cross-repo context is best-effort
-                    logger.debug(
-                        "cross-repo search skipped for %s %s", linked_repo, symbol
-                    )
+                except Exception as exc:  # noqa: BLE001 — best-effort
+                    # #456: GitHub's search/code cannot run under a minted
+                    # installation token, so a configured linked_repos
+                    # search silently returned nothing. Warn once per repo
+                    # per job (not per symbol) so operators see the dead
+                    # capability instead of only debug spam.
+                    if linked_repo not in warned:
+                        warned.add(linked_repo)
+                        logger.warning(
+                            "cross-repo search unavailable for %s: %s: %s",
+                            linked_repo,
+                            type(exc).__name__,
+                            exc,
+                        )
+                    else:
+                        logger.debug(
+                            "cross-repo search skipped for %s %s: %s",
+                            linked_repo,
+                            symbol,
+                            type(exc).__name__,
+                        )
                     continue
                 if not isinstance(hits, list):
                     continue
@@ -4153,12 +4199,12 @@ class DeliveryWorker:
         """
         title = pull.get("title") if isinstance(pull.get("title"), str) else ""
         body = pull.get("body") if isinstance(pull.get("body"), str) else ""
-        numbers = parse_linked_issue_numbers(f"{title}\n{body}")
-        if not numbers:
+        refs = parse_linked_issue_refs(f"{title}\n{body}")
+        if not refs:
             return []
         try:
             return fetch_linked_issues(
-                self.github, claim.repo, numbers, claim.installation_id
+                self.github, claim.repo, refs, claim.installation_id
             )
         except Exception:  # noqa: BLE001 — linked context is best-effort
             logger.debug(
@@ -4322,22 +4368,51 @@ class DeliveryWorker:
         return prev_sha, clean
 
     def _addressed_findings(
-        self, claim: JobClaim, inline: list[dict], prior: dict | None = None
+        self,
+        claim: JobClaim,
+        inline: list[dict],
+        prior: dict | None = None,
+        update_files: list[dict] | None = None,
     ) -> list[dict]:
-        """Prior-head findings no longer present in this review (#21).
+        """Prior-head findings that were edited and are not raised again (#21).
+
+        A finding the model merely stopped repeating is not "addressed":
+        only one whose code changed since the last review can be listed,
+        and it is matched at the line it has moved to (#1208). Without
+        the update diff nothing is listed.
 
         Best-effort annotation: any store failure degrades to no
         addressed section rather than blocking the review itself.
         #1610: `prior` is the snapshot fetched once in _review so the
         scope and addressed sections share one prior review.
         """
-        if not prior:
+        if not prior or not update_files:
             return []
         prior_comments = prior["result"].get("comments")
         if not isinstance(prior_comments, list):
             return []
+        patches: dict[str, str] = {}
+        for file in update_files:
+            if not isinstance(file, dict):
+                continue
+            name = file_path_key(file)
+            patch = file.get("patch")
+            if name and isinstance(patch, str):
+                patches[name] = patch
+        edited = []
+        for comment in prior_comments:
+            if not isinstance(comment, dict):
+                continue
+            path, line = comment.get("path"), comment.get("line")
+            if not isinstance(path, str):
+                continue
+            if not isinstance(line, int) or isinstance(line, bool):
+                continue
+            moved = moved_anchor(patches.get(path), line)
+            if moved is not None:
+                edited.append({**comment, "line": moved})
         try:
-            return find_addressed(prior_comments, inline, claim.head_sha)
+            return find_addressed(edited, inline, claim.head_sha)
         except Exception as exc:  # noqa: BLE001 — best-effort annotation
             logger.warning("addressed-findings lookup skipped (%s)", type(exc).__name__)
             return []
@@ -5532,9 +5607,9 @@ def main(argv=None) -> int:
         store = DeliveryStore(
             os.environ.get("REVIEW_DELIVERY_DB", "data/delivery.sqlite3")
         )
-    except (ValueError, TypeError, OSError) as exc:
-        # #1514: corrupt/unopenable ledger -> clean one-line exit, not a
-        # raw sqlite3 traceback under a supervisor.
+    except (StoreCorruptionError, ValueError, TypeError, OSError) as exc:
+        # #1514/#1515: a corrupt or unopenable ledger is a clean one-line exit
+        # at startup, not a raw sqlite3 traceback later.
         raise SystemExit(str(exc)) from exc
     review_body = os.environ.get(
         "REVIEW_REVIEW_BODY", "Pascal approves this change 🐶\n\n"
