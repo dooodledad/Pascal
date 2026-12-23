@@ -9506,7 +9506,7 @@ def test_reaction_feedback_poll_anchors_since_at_stored_review_369(
         .replace(tzinfo=timezone.utc)
         .timestamp()
     )
-    posted_at = store.latest_review_posted_at("owner/repo", 17)
+    posted_at = store.polled_reviews_posted_at("owner/repo", 17)
     assert posted_at is not None
     # Anchored slightly before the stored review result's created_at.
     assert 0 < posted_at - parsed <= 601
@@ -10013,6 +10013,105 @@ def test_review_command_with_non_bool_draft_is_dropped(tmp_path):
     worker._drain_commands(limit=5)
     assert store.pending_commands() == []
     assert store.claim_next(worker_id="probe") is None
+
+
+def test_review_command_on_a_head_that_has_a_job_answers_instead_of_staying_silent(
+    tmp_path,
+):
+    """Regression #1225: an explicit @pascal review on a head that
+    already has a job (e.g. clean posted review) must answer in-thread
+    rather than silently no-op."""
+    replies = []
+
+    class GH(RepoRulesGitHub):
+        def create_issue_comment(self, *args):
+            replies.append(args[-1])
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    store.record_command(
+        repo="owner/repo",
+        number=17,
+        installation_id=3,
+        command="review",
+        actor="dev",
+        source_comment_id=1,
+        source_kind="issue_comment",
+    )
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, GH(files={}, listing=[])),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+    )
+    worker._drain_commands()
+    assert len(replies) == 1
+    assert "@dev Pascal already has a review job for commit `aaaaaaa`" in replies[0]
+
+
+def test_review_command_dedup_reply_not_repeated_in_dry_run_or_duplicate_delivery(
+    tmp_path,
+):
+    """#1225: dry-run posts nothing; a retried command (duplicate
+    delivery) does not post the already-reviewed reply twice."""
+    replies = []
+
+    class GH(RepoRulesGitHub):
+        def create_issue_comment(self, *args):
+            replies.append(args[-1])
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    store.record_command(
+        repo="owner/repo",
+        number=17,
+        installation_id=3,
+        command="review",
+        actor="dev",
+        source_comment_id=2,
+        source_kind="issue_comment",
+    )
+    dry = DeliveryWorker(
+        store,
+        cast(GitHubApp, GH(files={}, listing=[])),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=True,
+    )
+    dry._drain_commands()
+    assert replies == []
+
+    store.record_command(
+        repo="owner/repo",
+        number=17,
+        installation_id=3,
+        command="review",
+        actor="dev",
+        source_comment_id=3,
+        source_kind="issue_comment",
+    )
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, GH(files={}, listing=[])),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+    )
+    worker._drain_commands()
+    assert len(replies) == 1
+
+    # A crash before the command was marked processed drains it again.
+    with sqlite3.connect(tmp_path / "delivery.sqlite3") as conn:
+        conn.execute(
+            "UPDATE pascal_commands SET processed_at = NULL, claimed_at = NULL, "
+            "claim_token = NULL WHERE source_comment_id = 3"
+        )
+    worker._drain_commands()
+    assert len(replies) == 1
 
 
 def test_changed_symbols_dedupes_caps_and_skips_malformed_entries():
@@ -13392,6 +13491,63 @@ def test_worker_retries_non_404_http_error_from_get_pull_request_440(
             "SELECT state FROM review_jobs WHERE job_id = ?", (job.job_id,)
         ).fetchone()[0]
     assert state == "processing"
+
+
+def test_worker_polls_reactions_on_earlier_round_after_clean_approve_1306(
+    tmp_path, monkeypatch
+):
+    """Regression #1306: after a clean APPROVE round (no comments),
+    reactions on the PR's earlier findings must still be recorded."""
+    import hashlib as _hashlib
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _seed_stored_review(store, [_STORED_FINDING])
+    # Newer posted round with no comments (clean APPROVE).
+    clean = store.enqueue_review(
+        delivery_id="clean-delivery",
+        payload_sha256=_hashlib.sha256(b"clean").hexdigest(),
+        repo="owner/repo",
+        number=17,
+        head_sha="e" * 40,
+        installation_id=3,
+        prompt_version=PROMPT_VERSION,
+    )
+    claim = store.claim_next(worker_id="seed2")
+    assert claim is not None and claim.job_id == clean.job_id
+    store.save_review_result(
+        claim.job_id, "clean-marker", {"comments": []}, state="ready"
+    )
+    store.mark_review_posted(claim.job_id, "clean-marker", 43)
+    store.finish(claim.job_id, claim.lease_token, now=time.time(), state="complete")
+
+    _job(store)
+    github = ConversationalGitHub(
+        review_comments=[
+            {
+                "id": 99,
+                "path": "src/a.py",
+                "line": 1,
+                "body": _STORED_FINDING["body"],
+                "reactions": {"+1": 1},
+            }
+        ]
+    )
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "dry_run"
+    with sqlite3.connect(tmp_path / "delivery.sqlite3") as conn:
+        rows = conn.execute(
+            "SELECT comment_id, sentiment, reaction_count "
+            "FROM comment_feedback WHERE repo = 'owner/repo'"
+        ).fetchall()
+    assert rows == [(99, "positive", 1)]
 
 
 def test_reconcile_examined_cap_cursor_stays_absolute_with_offset_2178(tmp_path):
