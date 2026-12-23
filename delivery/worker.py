@@ -1539,7 +1539,11 @@ class DeliveryWorker:
             logger.warning("ledger retention sweep failed: %s", exc)
             return
         self._last_retention_at = now
-        if pruned["webhook_deliveries"] or pruned["pascal_commands"]:
+        if (
+            pruned["webhook_deliveries"]
+            or pruned["pascal_commands"]
+            or pruned.get("worker_heartbeats")
+        ):
             logger.info("ledger retention pruned %s", pruned)
 
     def _maybe_reconcile(self, now: float, *, worker_id: str | None = None) -> None:
@@ -2384,7 +2388,7 @@ class DeliveryWorker:
                 attempt = 1
             step = max(0, min(attempt, len(_RETRY_DELAYS_S)) - 1)
             delay = min(_RETRY_DELAYS_S[step], self.lease_seconds)
-            self.store.renew_lease(
+            self.store.shorten_lease(
                 claim.job_id,
                 claim.lease_token,
                 now=max(now, time.time()),
@@ -2541,7 +2545,7 @@ class DeliveryWorker:
         # silently dropped the moved head. Same-head replay still hits
         # the duplicate short-circuit.
         replay_delivery = f"command:{command['command_id']}:{head['sha']}"
-        self.store.enqueue_review(
+        queued = self.store.enqueue_review(
             delivery_id=replay_delivery,
             payload_sha256=hashlib.sha256(
                 f"{command['command_id']}:{head['sha']}".encode("utf-8")
@@ -2555,6 +2559,26 @@ class DeliveryWorker:
             allow_draft=is_draft,
             explicit_retry=True,
         )
+        # #1225: silently deduping a command is confusing — tell the
+        # commenter Pascal already has a review for this commit (a
+        # retried command's duplicate_delivery skips a second reply).
+        if (
+            not queued.created
+            and not queued.resurrected
+            and not queued.duplicate_delivery
+            and not self.dry_run
+        ):
+            actor = (
+                command.get("actor") if isinstance(command.get("actor"), str) else ""
+            )
+            prefix = f"@{actor} " if actor else ""
+            self.github.create_issue_comment(
+                command["repo"],
+                command["number"],
+                command["installation_id"],
+                f"{prefix}Pascal already has a review job for commit "
+                f"`{head['sha'][:7]}`. Push a new commit to run it again.",
+            )
 
     def _handle_explain(self, command: dict) -> None:
         comments = self.store.latest_review_comments(command["repo"], command["number"])
@@ -2623,18 +2647,21 @@ class DeliveryWorker:
 
     def _poll_pr_feedback(self, claim: JobClaim, list_comments, number: int) -> None:
         try:
-            stored = self.store.latest_review_comments(claim.repo, number)
+            # #1306: match reactions against the last several non-empty
+            # posted reviews — a later clean APPROVE (no comments) must
+            # not shadow the PR's earlier findings.
+            stored = self.store.polled_review_comments(claim.repo, number)
             if not stored:
                 return
         except Exception:  # noqa: BLE001 — feedback polling is best-effort
             logger.debug("reaction feedback poll skipped for %s#%s", claim.repo, number)
             return
-        # #369: anchor the adapter's `since` filter at the stored
+        # #369: anchor the adapter's `since` filter at the oldest polled
         # review result so we fetch comments updated since that review
         # instead of paging through the PR's entire history.
         since: str | None = None
         try:
-            posted_at = self.store.latest_review_posted_at(claim.repo, number)
+            posted_at = self.store.polled_reviews_posted_at(claim.repo, number)
             if (
                 isinstance(posted_at, (int, float))
                 and not isinstance(posted_at, bool)
@@ -5481,7 +5508,14 @@ def main(argv=None) -> int:
     dry_run = _parse_dry_run_env()
     retention_days = _parse_retention_days_env()
     reconcile_interval_s = _parse_reconcile_interval_env()
-    store = DeliveryStore(os.environ.get("REVIEW_DELIVERY_DB", "data/delivery.sqlite3"))
+    try:
+        store = DeliveryStore(
+            os.environ.get("REVIEW_DELIVERY_DB", "data/delivery.sqlite3")
+        )
+    except (ValueError, TypeError, OSError) as exc:
+        # #1514: corrupt/unopenable ledger -> clean one-line exit, not a
+        # raw sqlite3 traceback under a supervisor.
+        raise SystemExit(str(exc)) from exc
     review_body = os.environ.get(
         "REVIEW_REVIEW_BODY", "Pascal approves this change 🐶\n\n"
     )

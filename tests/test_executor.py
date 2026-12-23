@@ -763,7 +763,6 @@ def test_run_check_post_kill_wait_is_bounded_566(tmp_path, monkeypatch):
     assert 0 < stub.wait_calls[1] <= executor_mod.KILL_WAIT_TIMEOUT_S
 
 
-<<<<<<< HEAD
 def test_ephemeral_workspace_rejects_nfc_nfd_filename_collision_1438():
     """Regression #1438: APFS stores both spellings of a name as one file,
     so the check ran against whichever content was written last."""
@@ -779,7 +778,8 @@ def test_ephemeral_workspace_rejects_nfc_nfd_filename_collision_1438():
                 pass
     with ephemeral_workspace({nfd: "a", "b.py": "b"}) as root:
         assert (Path(root) / nfc).read_text() == "a"
-=======
+
+
 def test_ephemeral_workspace_cleanup_survives_taken_names_1435():
     """A check that creates the names the cleanup used to move directories
     to must not leave its tree behind."""
@@ -792,4 +792,3 @@ def test_ephemeral_workspace_cleanup_survives_taken_names_1435():
             (taken / "sub" / "f.txt").write_text("x")
         (Path(root) / "d" / "e" / "f").mkdir(parents=True)
     assert not Path(root).exists()
->>>>>>> origin/main

@@ -865,6 +865,37 @@ def test_dashboard_api_handles_non_json_error_responses(tmp_path):
         server.server_close()
 
 
+def test_dashboard_api_storage_and_fetch_sync_throws_530(tmp_path):
+    """Regression #530: where sessionStorage throws SecurityError, the
+    dashboard script must not abort (Load/Save handlers stay live) and
+    api() must not throw synchronously — storage writes go through the
+    best-effort writeSecret() memory fallback and fetch() construction
+    is wrapped so a sync throw surfaces through the .catch handlers."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+        _response, body = _get(server, "/")
+        html = body.decode() if isinstance(body, (bytes, bytearray)) else str(body)
+        assert "function writeSecret(value)" in html
+        assert "if (storedSecret !== null) return storedSecret;" in html
+        assert "catch (e) {}" in html
+        # api() itself must never touch sessionStorage directly.
+        api_body = html.split("function api(path, options) {", 1)[1].split("\n  }", 1)[
+            0
+        ]
+        assert api_body.strip()
+        assert "sessionStorage" not in api_body
+        assert "writeSecret(secretInput.value)" in api_body
+        assert "new Promise(function (resolve)" in api_body
+        # Load/Save handlers are registered after the storage restore, so
+        # the restore throws above would otherwise strand them.
+        assert "getElementById('reload').addEventListener('click', load)" in html
+        assert "getElementById('save-backup').addEventListener('click'" in html
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_healthz_surfaces_worker_liveness_674(tmp_path):
     """Regression #674: /healthz (the unauthenticated endpoint used by
     Docker HEALTHCHECK, entrypoint probes and monitors) omitted the
@@ -3114,6 +3145,24 @@ def test_main_out_of_range_port_keeps_accurate_message_1310(tmp_path, monkeypatc
     with pytest.raises(SystemExit) as excinfo:
         server_module.main()
     assert str(excinfo.value) == "GITHUB_WEBHOOK_PORT must be an integer"
+
+
+def test_main_corrupt_ledger_exits_cleanly_not_sqlite_traceback(tmp_path, monkeypatch):
+    """Regression #1514: a corrupt delivery DB must map to server
+    main()'s clean SystemExit naming the store."""
+    import pytest
+
+    import delivery.server as server_module
+
+    db = tmp_path / "delivery.sqlite3"
+    db.write_bytes(b"not a sqlite database" * 20)
+    monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", "test-secret-for-main")
+    monkeypatch.setenv("GITHUB_WEBHOOK_PORT", "65342")
+    monkeypatch.setenv("REVIEW_DELIVERY_DB", str(db))
+    monkeypatch.setattr(server_module, "load_dotenv", lambda: None)
+    monkeypatch.setattr(server_module, "configure_logging", lambda log_to=None: None)
+    with pytest.raises(SystemExit, match="delivery store"):
+        server_module.main()
 
 
 def test_webhook_port_rejects_loose_int_spellings_probe_cannot_use_1448(monkeypatch):
