@@ -1073,7 +1073,6 @@ def test_ci_smoke_healthz_curls_bypass_proxy():
         assert '--noproxy "127.0.0.1"' in line, line
 
 
-<<<<<<< HEAD
 def test_review_md_lint_docs_match_provisioned_tooling_1582():
     """Regression #1582: REVIEW.md must not claim ruff is absent from the
     dev venv or name black as a lint tool; ruff from requirements-dev is
@@ -1104,7 +1103,8 @@ def test_review_md_lint_docs_match_provisioned_tooling_1582():
     # not provision it.
     if "black" in review.lower():
         assert "black" not in dev_packages
-=======
+
+
 def test_ci_smoke_healthz_curls_are_bounded():
     """Regression #330: the CI docker smoke-test curl calls had no
     --max-time, so an accepted-but-silent listener hung until the
@@ -1156,4 +1156,3 @@ def test_ci_test_job_pins_node_for_index_html_probes_1559():
     assert re.search(r"node-version:\s*['\"]?[\d.]+", test_job), (
         "CI test job must pin a node-version for the index.html probes"
     )
->>>>>>> origin/main
