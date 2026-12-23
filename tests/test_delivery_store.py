@@ -8463,6 +8463,42 @@ def test_claim_next_survives_corrupt_repo_column(tmp_path):
     assert isinstance(claim.job_id, str)
 
 
+def test_feedback_memory_uses_repo_finding_key_index_522(tmp_path):
+    """Regression #522: feedback_memory GROUP BY finding_key scanned all
+    of the repo's comment_feedback rows and temp-sorted because there
+    was no finding_key index. Drop the redundant GROUP BY temp B-tree."""
+    import sqlite3
+
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    store.record_feedback(
+        repo="owner/repo",
+        number=1,
+        comment_id=10,
+        sentiment="positive",
+        reaction_count=1,
+        finding_key="k1",
+        path="a.py",
+        finding_title="t",
+        now=1.0,
+    )
+    with sqlite3.connect(path) as conn:
+        indexes = {
+            row[1] for row in conn.execute("PRAGMA index_list(comment_feedback)")
+        }
+        assert "idx_comment_feedback_repo_finding" in indexes
+        plan = conn.execute(
+            "EXPLAIN QUERY PLAN SELECT finding_key, MAX(path) "
+            "FROM comment_feedback WHERE repo = ? AND finding_key != '' "
+            "GROUP BY finding_key",
+            ("owner/repo",),
+        ).fetchall()
+    details = " ".join(str(row[-1]) for row in plan)
+    assert "idx_comment_feedback_repo_finding" in details
+    assert "TEMP B-TREE FOR GROUP BY" not in details
+    assert store.feedback_memory("owner/repo", min_total=1)
+
+
 def test_save_review_result_idempotency_includes_reason(tmp_path):
     """#1803 review: repeating the SAME blocked save (same reason) stays
     idempotent; a differing or missing reason is a conflict."""
