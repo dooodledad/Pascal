@@ -1124,6 +1124,9 @@ class DeadLetter:
     installation_id: int
     pass_mode: str = "single"
     allow_draft: bool = False
+    # #516: outcome for a job the scan completed with an already-final
+    # result ("posted"/"dry_run"); "" for blocked/failed dead letters.
+    result_state: str = ""
 
 
 @dataclass(frozen=True)
@@ -3387,7 +3390,11 @@ class DeliveryStore:
                         "WHERE job_id = ?",
                         (job_state, current, row[0]),
                     )
-                    if dead_lettered is not None and job_state != "complete":
+                    # #516: a posted/dry_run result is stamped complete
+                    # here, but nobody would resume it to post its success
+                    # status — report the outcome through dead_lettered too
+                    # so the worker can post the terminal success status.
+                    if dead_lettered is not None:
                         pending_dead_letters.append(
                             DeadLetter(
                                 _coerce_text(row[0]),
@@ -3397,6 +3404,9 @@ class DeliveryStore:
                                 row[4],
                                 pass_mode=_coerce_text(row[6]),
                                 allow_draft=bool(row[8]),
+                                result_state=(
+                                    result_state if job_state == "complete" else ""
+                                ),
                             )
                         )
                     continue

@@ -1149,7 +1149,9 @@ class DeliveryWorker:
             return None
         # Jobs this scan dead-lettered exhausted their attempts without
         # ever finishing; their last posted status is still `pending`.
-        # Post the terminal failure status once per job (#359).
+        # Post the terminal status once per job (#359): failure for
+        # blocked/failed, or success when the stored result was already
+        # posted/dry_run (#516).
         for dead in dead_lettered:
             self._post_dead_letter_status(dead)
         # #2253: offer every dead-lettered head its takeover whenever
@@ -2867,6 +2869,11 @@ class DeliveryWorker:
         """
         ready: set[str] = set()
         for dead in dead_letters:
+            # #516: a scan-completed posted/dry_run job already has its
+            # outcome; offering the head again would re-review a PR whose
+            # review was (or would have been) published.
+            if dead.result_state in ("posted", "dry_run"):
+                continue
             # A job reclaimed from an expired lease never reached its
             # send in this incarnation (a live one keeps its lease); the
             # rows it leaves are provably nothing and are retired so the
@@ -3133,16 +3140,28 @@ class DeliveryWorker:
             self._post_review_status(claim, "success", "Pascal review posted")
 
     def _post_dead_letter_status(self, dead: DeadLetter) -> None:
-        """Terminal failure status for a job dead-lettered by a claim
-        scan (#359). DeadLetter is not a JobClaim, so post directly via
-        the same best-effort seam as _post_review_status. Dry-run
-        publishes nothing (#1820)."""
+        """Terminal status for a job retired by a claim scan (#359/#516).
+
+        DeadLetter is not a JobClaim, so post directly via the same
+        best-effort seam as _post_review_status. An exhausted job whose
+        result is already final (posted/dry_run) reports success — the
+        scan stamped it complete and no worker resumed it (#516); other
+        dead letters report failure as before (#359). Dry-run publishes
+        nothing (#1820)."""
         if self.dry_run:
             return
         create_status = getattr(self.github, "create_status", None)
         if create_status is None:
             return
-        description = "Pascal review failed: attempts exhausted"
+        if dead.result_state == "posted":
+            state, description = "success", "Pascal review posted"
+        elif dead.result_state == "dry_run":
+            state, description = "success", "Pascal review complete (dry run)"
+        else:
+            state, description = (
+                "failure",
+                "Pascal review failed: attempts exhausted",
+            )
         queued = False
         try:
             self.store.queue_terminal_status(
@@ -3161,7 +3180,7 @@ class DeliveryWorker:
                 dead.repo,
                 dead.head_sha,
                 dead.installation_id,
-                "failure",
+                state,
                 description,
             )
         except Exception:  # noqa: BLE001 — status feedback is best-effort
