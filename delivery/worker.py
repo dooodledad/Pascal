@@ -2388,7 +2388,7 @@ class DeliveryWorker:
                 attempt = 1
             step = max(0, min(attempt, len(_RETRY_DELAYS_S)) - 1)
             delay = min(_RETRY_DELAYS_S[step], self.lease_seconds)
-            self.store.renew_lease(
+            self.store.shorten_lease(
                 claim.job_id,
                 claim.lease_token,
                 now=max(now, time.time()),

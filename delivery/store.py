@@ -3573,6 +3573,64 @@ class DeliveryStore:
                 raise ValueError(
                     "renewal time and lease must be finite; lease must be positive"
                 )
+            # #493: never shorten lease_until. After a backward clock
+            # step every stored expiry is > current, so an unconditional
+            # `lease_until = current + lease_seconds` wrote an expiry
+            # earlier than the existing one; when the clock was restored
+            # the healthy in-flight lease expired instantly and another
+            # worker could reclaim mid-review. MAX keeps the later of
+            # the two (lease_until is non-null thanks to the predicate).
+            cursor = conn.execute(
+                "UPDATE review_jobs SET updated_at = ?, "
+                "lease_until = MAX(lease_until, ?) "
+                "WHERE job_id = ? AND state = 'processing' AND lease_token = ? "
+                "AND typeof(lease_until) IN ('integer', 'real') "
+                "AND lease_until > ?",
+                (current, expiry, job_id, lease_token, current),
+            )
+            conn.commit()
+            return cursor.rowcount == 1
+
+    def shorten_lease(
+        self,
+        job_id: str,
+        lease_token: str,
+        *,
+        now: float | None = None,
+        lease_seconds: float,
+    ) -> bool:
+        """Set a live lease to end at now + lease_seconds, for retry backoff.
+
+        Unlike renew_lease this may move the deadline earlier. It also moves
+        it later when less than the delay is left, or the retry would come
+        before its backoff is over. An expired
+        lease is left alone, because another worker may own the job by now.
+        """
+        self._ensure_writable()
+        requested_now = None if now is None else _to_float(now)
+        base_now = requested_now if requested_now is not None else time.time()
+        if (
+            isinstance(lease_seconds, bool)
+            or not isinstance(lease_seconds, (int, float))
+            or (requested_now is not None and not _is_finite(requested_now))
+            or not _is_finite(lease_seconds)
+            or lease_seconds <= 0
+            or (
+                requested_now is not None
+                and not _is_finite(requested_now + lease_seconds)
+            )
+            or lease_seconds > MAX_LEASE_SECONDS
+            or base_now + lease_seconds <= base_now
+        ):
+            raise ValueError(
+                "retry time and delay must be finite; delay must be positive"
+            )
+        if not isinstance(job_id, str) or not isinstance(lease_token, str):
+            return False
+        with closing(self._connect()) as conn:
+            _begin_write(conn)
+            current = time.time() if requested_now is None else requested_now
+            expiry = current + lease_seconds
             cursor = conn.execute(
                 "UPDATE review_jobs SET updated_at = ?, lease_until = ? "
                 "WHERE job_id = ? AND state = 'processing' AND lease_token = ? "
