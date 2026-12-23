@@ -14,8 +14,9 @@ from delivery.github import GitHubApp
 
 
 class _Response:
-    def __init__(self, body):
+    def __init__(self, body, headers=None):
         self.body = body if isinstance(body, bytes) else json.dumps(body).encode()
+        self.headers = headers or {}
         self._offset = 0
 
     def __enter__(self):
@@ -238,6 +239,24 @@ def test_api_json_refuses_oversized_response(tmp_path, monkeypatch):
         app._api_json("GET", "/repos/o/r/pulls/1", 3)
 
 
+def test_api_json_decodes_gzipped_response_1495(tmp_path, monkeypatch):
+    """Regression #1495: GitHub _api_json must decode Content-Encoding:
+    gzip rather than failing json.loads with raw UnicodeDecodeError."""
+    import gzip
+
+    path, _ = _key_file(tmp_path)
+    payload = json.dumps({"ok": True}).encode()
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            return _Response(gzip.compress(payload), {"Content-Encoding": "gzip"})
+
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    app._opener = FakeOpener()
+    monkeypatch.setattr(app, "installation_token", lambda _installation_id: "tok")
+    assert app._api_json("GET", "/repos/o/r/pulls/1", 3) == {"ok": True}
+
+
 def test_adapter_json_recursion_is_value_error_821(tmp_path, monkeypatch):
     """Regression #821: deeply nested JSON made json.loads raise
     RecursionError out of the token mint and _api_json, escaping the
@@ -372,6 +391,26 @@ def test_app_id_must_be_positive(tmp_path):
     path, _ = _key_file(tmp_path)
     with pytest.raises(ValueError, match="positive decimal"):
         GitHubApp(app_id="0", private_key_path=path)
+
+
+def test_github_app_rejects_non_finite_bool_or_non_positive_timeout_252(tmp_path):
+    """Regression #252: NaN passed `timeout_s <= 0`, inf meant no timeout,
+    and bool is int. All non-finite/bool/non-positive values must raise
+    the constructor's named ValueError."""
+    path, _ = _key_file(tmp_path)
+    for bad in (
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        True,
+        False,
+        0,
+        -5.0,
+        None,
+        "10",
+    ):
+        with pytest.raises(ValueError, match="timeout_s"):
+            GitHubApp(app_id="12345", private_key_path=path, timeout_s=bad)
 
 
 def test_installation_token_is_cached_and_scoped_to_minimum_permissions(
@@ -643,10 +682,81 @@ def test_installation_token_registries_stay_bounded(tmp_path, monkeypatch):
     app._token_locks.update({i: threading.Lock() for i in range(1, cap + 1)})
     app._tokens.update({i: ("stale", float(now + 3600)) for i in range(1, cap + 1)})
     assert app.installation_token(cap + 1) == "tok"
-    assert len(app._token_locks) == 1 and len(app._tokens) == 1
-    # The new installation is cached after the clear.
+    # #798: overflow evicts only the oldest idle lock (and one old token),
+    # never clears the whole registry, so cached tokens for other
+    # installations survive instead of refetching.
+    assert len(app._token_locks) == cap
+    assert len(app._tokens) == cap
+    assert 1 not in app._token_locks and 2 in app._token_locks
+    assert app._tokens[2][0] == "stale"
+    # The new installation is cached.
     assert app.installation_token(cap + 1) == "tok"
     assert len(calls) == 1
+
+
+def test_installation_token_overflow_keeps_held_locks_and_cached_tokens_798(
+    tmp_path, monkeypatch
+):
+    """Regression #798: overflow used to clear every lock and token, so
+    an in-flight fetch lost its lock and a second caller minted
+    concurrently, and every other installation's cached token vanished.
+    Evict idle locks only; never drop a held lock, and keep unrelated
+    cached tokens."""
+    import threading
+
+    path, _ = _key_file(tmp_path)
+    now = 1_800_000_000
+    monkeypatch.setattr(github.time, "time", lambda: now)
+    expires = (
+        datetime.fromtimestamp(now + 3600, tz=timezone.utc)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+    slow_started = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            calls.append(request.full_url)
+            if "/installations/999/" in request.full_url:
+                slow_started.set()
+                assert release.wait(timeout=10)
+                return _Response({"token": "tok-999", "expires_at": expires})
+            return _Response({"token": "tok-other", "expires_at": expires})
+
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    app._opener = FakeOpener()
+    results = {}
+
+    def fetch(key, install):
+        results[key] = app.installation_token(install)
+
+    leader = threading.Thread(target=fetch, args=(1, 999))
+    leader.start()
+    assert slow_started.wait(timeout=5)
+    held = app._token_locks[999]
+
+    cap = github._MAX_TOKEN_LOCKS
+    # Fill the registry to the cap with idle locks + cached tokens; 999's
+    # held lock is in the registry alongside cap-1 idle ones.
+    app._token_locks.update({100000 + i: threading.Lock() for i in range(cap - 1)})
+    app._tokens.update(
+        {100000 + i: ("stale", float(now + 3600)) for i in range(cap - 1)}
+    )
+    assert app.installation_token(2000) == "tok-other"  # overflow
+    # The held lock was not evicted and unrelated tokens were not cleared.
+    assert app._token_locks[999] is held
+    assert app._tokens[100001][0] == "stale"
+
+    follower = threading.Thread(target=fetch, args=(2, 999))
+    follower.start()
+    release.set()
+    leader.join(timeout=5)
+    follower.join(timeout=5)
+    assert results == {1: "tok-999", 2: "tok-999"}
+    assert sum("/installations/999/" in url for url in calls) == 1
+    assert len(app._token_locks) <= cap
 
 
 def test_installation_token_late_store_does_not_regress_cache(tmp_path, monkeypatch):
@@ -684,8 +794,13 @@ def test_installation_token_late_store_does_not_regress_cache(tmp_path, monkeypa
     slow.start()
     assert slow_started.wait(timeout=5)
     cap = github._MAX_TOKEN_LOCKS
-    app._token_locks.update({100000 + i: threading.Lock() for i in range(cap)})
-    assert app.installation_token(2) == "tok-other"  # overflow clears registries
+    app._token_locks.update({100000 + i: threading.Lock() for i in range(cap - 1)})
+    # Overflow evicts an idle lock (not install 1's held lock), so evict
+    # install 1's lock/token explicitly to exercise the late-store guard.
+    assert app.installation_token(2) == "tok-other"
+    with app._lock:
+        app._token_locks.pop(1, None)
+        app._token_lock_refs.pop(1, None)
     assert app.installation_token(1) == "NEW-token"
     assert app._tokens[1][0] == "NEW-token"
     release.set()
@@ -1749,6 +1864,37 @@ def test_github_compare_pull_files_maps_and_validates(tmp_path, monkeypatch):
         assert raised, bad
 
 
+def test_github_compare_pull_files_refuses_non_forward_compare_745(
+    tmp_path, monkeypatch
+):
+    """Regression #745: a force-push backwards makes compare(prev, head)
+    return status=behind and the reverse diff. compare_pull_files must
+    refuse non-forward comparisons instead of handing the reverse diff
+    to the follow-up summary."""
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    diff = {"filename": "src/a.py", "patch": "@@ -1 +1 @@\n-x\n+y"}
+    non_forward = [
+        {"status": "behind", "merge_base_commit": {"sha": "a" * 40}, "files": [diff]},
+        {"status": "diverged", "merge_base_commit": {"sha": "c" * 40}, "files": [diff]},
+        {"status": "identical", "files": []},
+        {"status": "ahead", "merge_base_commit": {"sha": "c" * 40}, "files": [diff]},
+    ]
+    for payload in non_forward:
+        monkeypatch.setattr(app, "_api_json", lambda *a, _p=payload, **k: _p)
+        with pytest.raises(ValueError, match="not forward|merge base"):
+            app.compare_pull_files("owner/repo", 17, 3, "b" * 40, "a" * 40)
+    forward = {
+        "status": "ahead",
+        "merge_base_commit": {"sha": "b" * 40},
+        "files": [diff],
+    }
+    monkeypatch.setattr(app, "_api_json", lambda *a, **k: forward)
+    assert app.compare_pull_files("owner/repo", 17, 3, "b" * 40, "a" * 40) == [
+        {"filename": "src/a.py", "patch": "@@ -1 +1 @@\n-x\n+y"}
+    ]
+
+
 def test_list_reviews_normalizes_nonstring_bodies(tmp_path):
     """Regression #700: GitHub list_reviews must normalize body to
     str (else "") like the GitLab adapter — raw pass-through breaks
@@ -2467,6 +2613,34 @@ def test_list_open_pull_requests_exactly_at_page_bound_succeeds(tmp_path, monkey
             assert len(app.list_open_pull_requests("owner/repo", 3)) == 3000
 
 
+def test_get_file_contents_rejects_git_lfs_pointer_459(tmp_path, monkeypatch):
+    """Regression #459: a Git-LFS pointer stub is not file content."""
+    import base64 as _b64
+
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    pointer = b"version https://git-lfs.github.com/spec/v1\noid sha256:abc\nsize 1234\n"
+    responses = iter(
+        [
+            {
+                "type": "file",
+                "encoding": "base64",
+                "content": _b64.b64encode(pointer).decode(),
+                "size": len(pointer),
+            },
+            {
+                "type": "file",
+                "encoding": "base64",
+                "content": _b64.b64encode(b"real content\n").decode(),
+                "size": 13,
+            },
+        ]
+    )
+    monkeypatch.setattr(app, "_api_json", lambda *a, **k: next(responses))
+    assert app.get_file_contents("o/r", "a.py", "a" * 40, 3) is None
+    assert app.get_file_contents("o/r", "b.py", "a" * 40, 3) == "real content\n"
+
+
 @pytest.mark.parametrize(
     "method, record",
     [
@@ -2533,10 +2707,14 @@ def test_list_pull_files_fills_trailing_space_filename_from_diff(tmp_path, monke
     ]
 
 
-def test_list_installation_repos_uses_jwt_and_paginates_1780(tmp_path, monkeypatch):
-    """Regression #1780: repos with zero ledger history need app-JWT
-    discovery — GET /app/installations then each installation's
-    /repositories (paginated 100/page), returning (full_name, id)."""
+def test_list_installation_repos_uses_installation_tokens_and_paginates_1780(
+    tmp_path, monkeypatch
+):
+    """Regression #1780: repos with zero ledger history need discovery —
+    GET /app/installations (app JWT), then GET /installation/repositories
+    with each installation's own token (paginated 100/page), returning
+    (full_name, id). GitHub has no /app/installations/{id}/repositories:
+    calling it 404s and discovery silently never worked."""
     path, _ = _key_file(tmp_path)
     requests = []
 
@@ -2545,37 +2723,40 @@ def test_list_installation_repos_uses_jwt_and_paginates_1780(tmp_path, monkeypat
             requests.append(request)
             url = urlsplit(request.full_url)
             page = int(parse_qs(url.query)["page"][0])
+            auth = request.get_header("Authorization")
             if url.path == "/app/installations":
                 assert page == 1
+                assert auth == "Bearer app-jwt"
                 return _Response([{"id": 7}, {"id": 9}])
-            if url.path == "/app/installations/7/repositories":
+            if url.path == "/installation/repositories":
+                if auth == "Bearer token-9":
+                    return _Response(
+                        {
+                            "total_count": 1,
+                            "repositories": [{"full_name": "other/repo"}],
+                        }
+                    )
+                assert auth == "Bearer token-7"
                 if page == 1:
                     repos = [{"full_name": f"owner/r{i}"} for i in range(100)]
                     return _Response({"total_count": 101, "repositories": repos})
                 return _Response(
                     {"total_count": 101, "repositories": [{"full_name": "owner/last"}]}
                 )
-            if url.path == "/app/installations/9/repositories":
-                return _Response(
-                    {"total_count": 1, "repositories": [{"full_name": "other/repo"}]}
-                )
-            raise AssertionError(url.path)
+            raise github.urllib.error.HTTPError(
+                request.full_url, 404, "Not Found", {}, None
+            )
 
     monkeypatch.setattr(github.urllib.request, "build_opener", lambda *_: FakeOpener())
     app = GitHubApp(app_id="12345", private_key_path=path)
-    # Discovery must use the app JWT, never an installation token.
-    monkeypatch.setattr(
-        app, "installation_token", lambda _id: (_ for _ in ()).throw(AssertionError())
-    )
+    monkeypatch.setattr(app, "_make_jwt", lambda: "app-jwt")
+    monkeypatch.setattr(app, "installation_token", lambda i: f"token-{i}")
     pairs = app.list_installation_repos()
     assert len(pairs) == 102
     assert pairs[0] == ("owner/r0", 7)
     assert pairs[100] == ("owner/last", 7)
     assert pairs[101] == ("other/repo", 9)
-    assert all(
-        r.headers.get("Authorization", "").startswith("Bearer ") for r in requests
-    )
-    assert requests[0].method == "GET"
+    assert all(r.method == "GET" for r in requests)
 
 
 def test_list_installation_repos_rejects_malformed_pages_1780(tmp_path, monkeypatch):
@@ -2602,6 +2783,7 @@ def test_list_installation_repos_rejects_malformed_pages_1780(tmp_path, monkeypa
         github.urllib.request, "build_opener", lambda *_: BadRepoOpener()
     )
     app = GitHubApp(app_id="12345", private_key_path=path)
+    monkeypatch.setattr(app, "installation_token", lambda i: f"token-{i}")
     with pytest.raises(ValueError, match="invalid installation repositories"):
         app.list_installation_repos()
 
@@ -2622,6 +2804,7 @@ def test_list_installation_repos_rejects_malformed_envelope_1780(tmp_path, monke
         github.urllib.request, "build_opener", lambda *_: BadEnvelopeOpener()
     )
     app = GitHubApp(app_id="12345", private_key_path=path)
+    monkeypatch.setattr(app, "installation_token", lambda i: f"token-{i}")
     with pytest.raises(ValueError, match="invalid installation repositories"):
         app.list_installation_repos()
 
