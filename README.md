@@ -28,7 +28,7 @@
 ## Quick Start
 
 ### 1. Prerequisites
-- Python 3.12+
+- Python 3.12 (tested in CI; newer 3.x is not covered)
 - A GitHub App with **Pull requests: Read & Write**, **Contents: Read**, **Commit statuses: Read & Write**, **Issues: Read & Write**, **Webhooks: Active**
 - A local model server (Ollama, vLLM, llama.cpp) on `http://localhost:8080/v1` **or** an API key for a remote provider
 
