@@ -7909,6 +7909,59 @@ def test_writer_retries_locked_begin_until_peer_releases_1483(tmp_path, monkeypa
     assert job is not None
 
 
+def test_construction_retries_when_peer_holds_begin_immediate_1482(
+    tmp_path, monkeypatch
+):
+    """Regression #1482: a peer holding BEGIN IMMEDIATE past the
+    per-connection busy timeout made DeliveryStore() construction die
+    with 'database is locked'. Construction must retry the schema
+    transaction with backoff until the peer releases."""
+    import sqlite3
+    import threading
+    import time
+
+    path = tmp_path / "delivery.sqlite3"
+    DeliveryStore(path)  # create the ledger/schema first
+    holder = sqlite3.connect(path, timeout=0.05, check_same_thread=False)
+    holder.execute("BEGIN IMMEDIATE")
+    orig_connect = DeliveryStore._connect
+    begins = []
+
+    def fast_connect(self):
+        conn = orig_connect(self)
+        conn.execute("PRAGMA busy_timeout=50")
+        conn.set_trace_callback(
+            lambda sql: begins.append(sql) if sql == "BEGIN IMMEDIATE" else None
+        )
+        return conn
+
+    monkeypatch.setattr(DeliveryStore, "_connect", fast_connect)
+    # Isolate the schema transaction: PRAGMA journal_mode=WAL already
+    # waits/retries on its own and would mask a missing schema retry.
+    monkeypatch.setattr("delivery.store._set_wal_mode", lambda conn: None)
+
+    retried = []
+
+    def release():
+        # Hold the lock until a second BEGIN proves the first one failed.
+        deadline = time.monotonic() + 10
+        while len(begins) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        retried.append(len(begins) >= 2)
+        holder.rollback()
+        holder.close()
+
+    releaser = threading.Thread(target=release)
+    releaser.start()
+    try:
+        store = DeliveryStore(path)
+    finally:
+        releaser.join(timeout=15)
+    assert retried == [True]
+    assert store.path == path
+    assert store.pending_commands() == []
+
+
 def test_writer_lock_retry_gives_up_after_budget_1483(tmp_path, monkeypatch):
     """When the lock is held past the retry budget, the writer re-raises the
     original OperationalError (bounded — never retries forever)."""

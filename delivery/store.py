@@ -858,6 +858,10 @@ def _older_claim_row(queued_row, expired_row):
 _WRITE_LOCK_RETRY_TOTAL_S = 60.0
 _WRITE_LOCK_BACKOFF_S = (0.05, 0.1, 0.2, 0.4, 0.8, 1.0)
 
+# #1482: opening the store must also survive a peer that holds the write
+# lock for minutes (e.g. a dead-letter scan of a large backlog).
+_INIT_LOCK_TIMEOUT_S = 300.0
+
 
 def _begin_write(
     conn: sqlite3.Connection,
@@ -1396,7 +1400,7 @@ class DeliveryStore:
             _set_wal_mode(conn)
             conn.execute("PRAGMA foreign_keys=OFF")
             try:
-                conn.execute("BEGIN IMMEDIATE")
+                _begin_write(conn, total_s=_INIT_LOCK_TIMEOUT_S)
                 fk_before = {
                     tuple(row) for row in conn.execute("PRAGMA foreign_key_check")
                 }
@@ -1579,7 +1583,7 @@ class DeliveryStore:
 
         with closing(self._connect()) as conn:
             try:
-                conn.execute("BEGIN IMMEDIATE")
+                _begin_write(conn, total_s=_INIT_LOCK_TIMEOUT_S)
                 _rescue_indexed_columns(conn)
                 _dedupe_pascal_command_sources(conn)
                 _execute_schema(conn, _SCHEMA)
@@ -1811,7 +1815,7 @@ class DeliveryStore:
             # transaction) and stays off only for this migration.
             conn.execute("PRAGMA foreign_keys=OFF")
             try:
-                conn.execute("BEGIN IMMEDIATE")
+                _begin_write(conn, total_s=_INIT_LOCK_TIMEOUT_S)
                 job_columns = {
                     row[1] for row in conn.execute("PRAGMA table_info(review_jobs)")
                 }
@@ -2269,7 +2273,7 @@ class DeliveryStore:
                 # inits both see a pre-received_at ledger and the loser
                 # runs ALTER TABLE on the rebuilt table, raising
                 # "duplicate column name: received_at".
-                conn.execute("BEGIN IMMEDIATE")
+                _begin_write(conn, total_s=_INIT_LOCK_TIMEOUT_S)
                 columns = [
                     row[1] for row in conn.execute("PRAGMA table_info(review_jobs)")
                 ]
