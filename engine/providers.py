@@ -78,6 +78,7 @@ API costs one timeout window, not one per candidate.
 from __future__ import annotations
 
 import http.client
+import ipaddress
 import json
 import logging
 import math
@@ -1656,6 +1657,39 @@ def openai_cost_bounds(
     )
 
 
+def _is_local_endpoint(base_url: str) -> bool:
+    """True for plain HTTP to this machine, a private address, or a
+    dot-less service name (#1230).
+
+    Parses the URL instead of comparing string prefixes: a crafted
+    ``http://localhost:8080@evil.example/v1`` has host ``evil.example``
+    and is rejected (the old prefix check let it through, #178).
+    """
+    if not isinstance(base_url, str):
+        return False
+    try:
+        parts = urlsplit(base_url)
+        host = parts.hostname or ""
+    except ValueError:
+        return False
+    if (
+        parts.scheme != "http"
+        or parts.username is not None
+        or parts.password is not None
+        or not host
+    ):
+        return False
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        # "localhost" and Docker service names have no dot.
+        return host == "host.docker.internal" or "." not in host
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+        # ::ffff:8.8.8.8 reaches 8.8.8.8, so judge the IPv4 address.
+        address = address.ipv4_mapped
+    return address.is_loopback or address.is_private
+
+
 def direct_cost_bounds(
     provider: str, base_url: str, model: str, messages: list[dict]
 ) -> ProviderCostBounds:
@@ -1702,22 +1736,7 @@ def direct_cost_bounds(
             # same as direct OpenAI and NIM.
             quantization="not-reported",
         )
-    try:
-        parsed_local_url = urlsplit(base_url)
-        local_host = parsed_local_url.hostname
-    except ValueError:
-        parsed_local_url = None
-        local_host = None
-    if (
-        provider == "local"
-        and parsed_local_url is not None
-        and (
-            parsed_local_url.scheme == "http"
-            and parsed_local_url.username is None
-            and parsed_local_url.password is None
-            and local_host in {"localhost", "host.docker.internal", "127.0.0.1", "::1"}
-        )
-    ):
+    if provider == "local" and _is_local_endpoint(base_url):
         return ProviderCostBounds(
             prompt_rate=Decimal("0"),
             completion_rate=Decimal("0"),

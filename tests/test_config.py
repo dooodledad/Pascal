@@ -1306,7 +1306,7 @@ def test_readme_docker_example_hardens_container_1327():
     assert "--security-opt=no-new-privileges" in block
     assert "--read-only" in block
     assert "--tmpfs /tmp" in block
-    assert "-v pascal-data:/app/data" in block
+    assert '-v "$HOME/.config/pascal/data:/app/data"' in block
 
 
 def test_readme_docker_example_publishes_webhook_to_loopback_only_1556():

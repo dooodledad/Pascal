@@ -674,15 +674,38 @@ def test_malformed_scalar_types_raise_valueerror_267(tmp_path):
 
     # Non-JSON-serializable details raise ValueError before mutating rows.
     store.set_review_budget(job.job_id, "5")
-    assert store.reserve_attempt(job.job_id, "attempt-267", "0.10") is True
+    assert (
+        store.reserve_attempt(
+            job.job_id, "attempt-267", "0.10", lease_token=claim.lease_token, now=1000.5
+        )
+        is True
+    )
     with pytest.raises(ValueError):
-        store.record_attempt_response(job.job_id, "attempt-267", {"x": Decimal("1")})
+        store.record_attempt_response(
+            job.job_id,
+            "attempt-267",
+            {"x": Decimal("1")},
+            lease_token=claim.lease_token,
+            now=1000.5,
+        )
     with pytest.raises(ValueError):
         store.settle_attempt(
-            job.job_id, "attempt-267", "0.05", details={"x": Decimal("1")}
+            job.job_id,
+            "attempt-267",
+            "0.05",
+            details={"x": Decimal("1")},
+            lease_token=claim.lease_token,
+            now=1000.5,
         )
     assert (
-        store.settle_attempt(job.job_id, "attempt-267", "0.05", details={"x": "ok"})
+        store.settle_attempt(
+            job.job_id,
+            "attempt-267",
+            "0.05",
+            details={"x": "ok"},
+            lease_token=claim.lease_token,
+            now=1000.5,
+        )
         is True
     )
     assert store.finish(job.job_id, claim.lease_token, now=1001, state="complete")
@@ -1011,6 +1034,59 @@ def test_blocked_no_result_job_resurrects_only_on_explicit_retry(tmp_path):
     assert claim.attempt == 1
 
 
+def test_stale_blocked_job_requeues_on_new_same_head_delivery_1304(tmp_path):
+    """Regression #1304: a PR blocked because it was draft/closed when the
+    worker reached it must be reviewed again when ready_for_review or
+    reopen arrives for the same head (a new delivery id). The blocked row
+    has no stored result, so it resets to queued with a fresh attempt
+    budget instead of deduping forever."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    first = _enqueue(store, delivery_id="webhook-1")
+    claim = store.claim_next(worker_id="w", now=100.0, lease_seconds=30.0)
+    assert claim is not None and claim.job_id == first.job_id
+    assert (
+        store.finish(first.job_id, claim.lease_token, now=101.0, state="blocked")
+        is True
+    )
+    assert store.claim_next(worker_id="w", now=102.0) is None
+
+    ready = store.enqueue_review(
+        delivery_id="webhook-ready-for-review",
+        payload_sha256="b" * 64,
+        repo="owner/repo",
+        number=17,
+        head_sha="a" * 40,
+        installation_id=3,
+        prompt_version="v5",
+        requeue_blocked=True,
+    )
+    assert ready.created is False and ready.job_id == first.job_id
+    row = next(j for j in store.recent_jobs(limit=10) if j["job_id"] == first.job_id)
+    assert row["state"] == "queued"
+    assert row["attempt_count"] == 0
+    claim2 = store.claim_next(worker_id="w", now=103.0, lease_seconds=30.0)
+    assert claim2 is not None and claim2.job_id == first.job_id
+
+
+def test_stale_blocked_job_not_requeued_by_reconcile_sweep_1304(tmp_path):
+    """The #2031/#2101 sweep must not immediately resurrect a fresh stale
+    block; only a user-visible new webhook delivery (ready_for_review /
+    reopened) does."""
+    import time
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    first = _enqueue(store, delivery_id="webhook-1")
+    base = time.time()
+    claim = store.claim_next(worker_id="w", now=base, lease_seconds=30.0)
+    store.finish(first.job_id, claim.lease_token, now=base + 0.1, state="blocked")
+
+    sweep = _enqueue(store, delivery_id="reconcile:owner/repo#17@a", digest="c" * 64)
+    assert sweep.created is False and sweep.job_id == first.job_id
+    row = next(j for j in store.recent_jobs(limit=10) if j["job_id"] == first.job_id)
+    assert row["state"] == "blocked"
+    assert store.claim_next(worker_id="w", now=base + 0.2) is None
+
+
 def test_request_fingerprint_shape_is_validated(tmp_path):
     """#1600: reserve_attempt and request_response refuse non-SHA-256
     fingerprints at write/lookup time, before any row or scan depends on
@@ -1114,7 +1190,11 @@ def test_resurrection_settles_aged_orphaned_reservation_at_bound(tmp_path):
     # identical request, whose fingerprint the orphan superseded.
     assert (
         store.reserve_attempt(
-            first.job_id, "attempt-2", "0.10", request_fingerprint=fingerprint
+            first.job_id,
+            "attempt-2",
+            "0.10",
+            request_fingerprint=fingerprint,
+            lease_token=claim.lease_token,
         )
         is True
     )
@@ -1154,7 +1234,11 @@ def test_explicit_resurrection_settles_fresh_orphaned_reservation(tmp_path):
     assert claim is not None and claim.job_id == first.job_id
     assert (
         store.reserve_attempt(
-            first.job_id, "attempt-2", "0.10", request_fingerprint=fingerprint
+            first.job_id,
+            "attempt-2",
+            "0.10",
+            request_fingerprint=fingerprint,
+            lease_token=claim.lease_token,
         )
         is True
     )
@@ -2496,6 +2580,56 @@ def test_concurrent_attempt_reservations_cannot_overlap_one_review(tmp_path):
     assert store.spend_state(job.job_id)["reserved_usd"] == "0.30"
 
 
+def test_cap_totals_sql_aggregate_exact_and_corrupt_fail_closed_188(tmp_path):
+    """Regression #188: shared-cap totals are computed by one SQL
+    aggregate (no per-attempt fetchall/Python scan under BEGIN
+    IMMEDIATE), stay exact across many rows, preserve Decimal scale in
+    spend_cap_state, and fail closed on corrupt stored money text."""
+    from decimal import Decimal
+    from delivery.store import SpendError
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    store.register_spend_cap("campaign", "30.00")
+    job = _enqueue(store)
+    store.set_review_budget(job.job_id, "100.00", spend_cap_id="campaign")
+    for i in range(100):
+        a1, a2 = f"a{i}", f"b{i}"
+        assert store.reserve_attempt(job.job_id, a1, "0.10") is True
+        assert store.settle_attempt(job.job_id, a1, "0.10", details={}) is True
+        assert store.reserve_attempt(job.job_id, a2, "0.20") is True
+        assert store.settle_attempt(job.job_id, a2, "0.20", details={}) is True
+
+    conn = store._connect()
+    try:
+        totals = store._cap_totals(conn, "campaign")
+    finally:
+        conn.close()
+    # 100 * (0.10 + 0.20) = 30.00 exactly, scale preserved.
+    assert totals == (Decimal("30.00"), Decimal("0"))
+    assert str(totals[0]) == "30.00"
+    state = store.spend_cap_state("campaign")
+    assert state["charged_usd"] == "30.00"
+    assert state["blocked"] is True
+    # Cap is exactly exhausted: any further reservation is refused.
+    with pytest.raises(BudgetExceeded, match="shared spend cap"):
+        store.reserve_attempt(job.job_id, "over", "0.01")
+
+    # A corrupt bound amount must fail closed in both spend_cap_state and
+    # the reserve gate rather than silently aggregating to a number.
+    conn = sqlite3.connect(store.path)
+    conn.execute(
+        "UPDATE spend_attempts SET actual_usd = 'NaN' "
+        "WHERE job_id = ? AND attempt_id = 'a0'",
+        (job.job_id,),
+    )
+    conn.commit()
+    conn.close()
+    with pytest.raises(SpendError):
+        store.spend_cap_state("campaign")
+    with pytest.raises(SpendError):
+        store.reserve_attempt(job.job_id, "after-corrupt", "0.01")
+
+
 def test_concurrent_review_jobs_share_one_durable_spend_cap(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     store.register_spend_cap("week35", "0.001")
@@ -3324,7 +3458,12 @@ def test_corrupt_text_lease_until_fails_closed_across_lease_sites_1569(tmp_path)
     store.save_review_result(job.job_id, "marker-1", {"comments": []}, state="ready")
     claim = store.claim_next(worker_id="w", now=1000.0, lease_seconds=60)
     assert claim is not None
-    assert store.begin_review_post(job.job_id, "marker-1") is True
+    assert (
+        store.begin_review_post(
+            job.job_id, "marker-1", lease_token=claim.lease_token, now=1000.5
+        )
+        is True
+    )
     with sqlite3.connect(path) as conn:
         conn.execute(
             "UPDATE review_jobs SET lease_until = 'abc' WHERE job_id = ?",
@@ -4578,6 +4717,60 @@ def test_release_attempt_refuses_settled_attempt(tmp_path):
     # Control: releasing a still-reserved attempt works.
     assert store.reserve_attempt(job.job_id, "attempt-2", "0.10") is True
     assert store.release_attempt(job.job_id, "attempt-2", proof="never sent") is True
+
+
+def test_review_metrics_and_finding_clusters_stream_rows_462(tmp_path, monkeypatch):
+    """Regression #462: review_metrics and finding_clusters must iterate
+    the cursor instead of fetchall() on every posted result_json."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    comments = [
+        {
+            "path": "src/a.py",
+            "line": i + 1,
+            "body": "**[major/correctness] Repeated bug**\nDetails",
+        }
+        for i in range(3)
+    ]
+    store.save_review_result(job.job_id, "marker-462", {"comments": comments})
+    assert store.begin_review_post(job.job_id, "marker-462") is True
+    assert store.mark_review_posted(job.job_id, "marker-462", 42) is True
+
+    real_connect = store._connect
+
+    class NoFetchAllCursor:
+        def __init__(self, cur):
+            self._cur = cur
+
+        def fetchall(self):
+            raise AssertionError("materialized every result_json with fetchall()")
+
+        def __iter__(self):
+            return iter(self._cur)
+
+        def __getattr__(self, name):
+            return getattr(self._cur, name)
+
+    class NoFetchAllConn:
+        def __init__(self, conn):
+            self._conn = conn
+
+        def execute(self, *args, **kwargs):
+            return NoFetchAllCursor(self._conn.execute(*args, **kwargs))
+
+        def close(self):
+            self._conn.close()
+
+        def __getattr__(self, name):
+            return getattr(self._conn, name)
+
+    monkeypatch.setattr(store, "_connect", lambda: NoFetchAllConn(real_connect()))
+    metrics = store.review_metrics()
+    assert metrics["posted_reviews"] == 1
+    assert metrics["findings_total"] == 3
+    clusters = store.finding_clusters(min_occurrences=3)
+    assert len(clusters) == 1
+    assert clusters[0]["occurrences"] == 3
 
 
 def test_construction_fails_fast_on_corrupt_pages_1515(tmp_path):
@@ -7438,7 +7631,10 @@ def test_revert_review_post_requires_matching_lease_token_1564(tmp_path):
     marker = "marker-1564"
     store.save_review_result(job.job_id, marker, {"comments": []})
     claim = store.claim_next(worker_id="w")
-    assert store.begin_review_post(job.job_id, marker) is True
+    assert (
+        store.begin_review_post(job.job_id, marker, lease_token=claim.lease_token)
+        is True
+    )
     assert store.get_review_result(job.job_id)["state"] == "posting"
     assert store.revert_review_post(job.job_id, marker, "wrong-token") is False
     assert store.get_review_result(job.job_id)["state"] == "posting"
@@ -7816,6 +8012,183 @@ def test_nonunique_source_index_with_duplicate_rows_converges(tmp_path):
         source_comment_id=556,
         source_kind="issue_comment",
     )
+
+
+def test_stale_worker_cannot_reserve_settle_record_or_save_260(tmp_path):
+    """Regression #260: spend/post lifecycle methods ignored job state and
+    lease ownership, so a stale worker that lost its lease to a reclaim
+    could still reserve and settle real provider spend, save results and
+    claim/post a review. They must fence on processing + token + live lease
+    inside the same BEGIN IMMEDIATE, like finish/rearm."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    store.set_review_budget(job.job_id, "0.50")
+    w1 = store.claim_next(worker_id="w1", now=1000.0, lease_seconds=10.0)
+    w2 = store.claim_next(worker_id="w2", now=2000.0, lease_seconds=60.0)
+    assert w1 is not None and w2 is not None
+    assert w1.lease_token != w2.lease_token
+
+    # A stale worker using its old token cannot reserve.
+    assert (
+        store.reserve_attempt(
+            job.job_id, "a1", "0.10", lease_token=w1.lease_token, now=2001.0
+        )
+        is False
+    )
+    # An expired lease with the matching token is also refused.
+    assert (
+        store.reserve_attempt(
+            job.job_id, "a1", "0.10", lease_token=w2.lease_token, now=2061.0
+        )
+        is False
+    )
+    # The current lease owner can reserve.
+    assert (
+        store.reserve_attempt(
+            job.job_id, "a1", "0.10", lease_token=w2.lease_token, now=2001.0
+        )
+        is True
+    )
+    # Stale worker cannot record response identity or settle the charge.
+    assert (
+        store.record_attempt_response(
+            job.job_id,
+            "a1",
+            {"generation_id": "gen-stale"},
+            lease_token=w1.lease_token,
+            now=2002.0,
+        )
+        is False
+    )
+    assert (
+        store.settle_attempt(
+            job.job_id,
+            "a1",
+            "0.05",
+            details={"attestation_valid": True},
+            lease_token=w1.lease_token,
+            now=2002.0,
+        )
+        is False
+    )
+    attempt = store.spend_attempts(job.job_id)[0]
+    assert attempt["state"] == "reserved"
+    assert "generation_id" not in attempt["details"]
+    # Current owner records and settles.
+    assert (
+        store.record_attempt_response(
+            job.job_id,
+            "a1",
+            {"generation_id": "gen-current"},
+            lease_token=w2.lease_token,
+            now=2002.0,
+        )
+        is True
+    )
+    assert (
+        store.settle_attempt(
+            job.job_id,
+            "a1",
+            "0.05",
+            details={"attestation_valid": True},
+            lease_token=w2.lease_token,
+            now=2003.0,
+        )
+        is True
+    )
+
+    # Stale worker cannot save a result or claim the POST.
+    marker = "<!-- pascal:job -->"
+    result = {"summary": "s", "comments": [], "repo": "owner/repo", "number": 17}
+    assert (
+        store.save_review_result(
+            job.job_id, marker, result, lease_token=w1.lease_token, now=2004.0
+        )
+        is False
+    )
+    assert (
+        store.save_review_result(
+            job.job_id, marker, result, lease_token=w2.lease_token, now=2004.0
+        )
+        is True
+    )
+    assert (
+        store.begin_review_post(
+            job.job_id, marker, lease_token=w1.lease_token, now=2005.0
+        )
+        is False
+    )
+    assert (
+        store.begin_review_post(
+            job.job_id, marker, lease_token=w2.lease_token, now=2005.0
+        )
+        is True
+    )
+    assert (
+        store.mark_review_posted(
+            job.job_id, marker, 4242, lease_token=w2.lease_token, now=2006.0
+        )
+        is True
+    )
+    detail = store.get_review_result(job.job_id)
+    assert detail["state"] == "posted"
+    assert detail["review_id"] == 4242
+
+
+def test_terminal_job_cannot_spend_or_post_260(tmp_path):
+    """Regression #260: a dead-lettered (failed) or completed job could
+    still roll its result to posted and shadow the latest legitimate
+    review. Terminal jobs reject spend/post mutations even without a
+    lease token (the minimum fence for legacy callers)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    store.set_review_budget(job.job_id, "0.50")
+    claim = store.claim_next(worker_id="w", now=1000.0, lease_seconds=60.0)
+    assert claim is not None
+    marker = "<!-- pascal:job -->"
+    result = {"summary": "s", "comments": [], "repo": "owner/repo", "number": 17}
+    assert (
+        store.save_review_result(
+            job.job_id, marker, result, lease_token=claim.lease_token, now=1001.0
+        )
+        is True
+    )
+    assert store.finish(job.job_id, claim.lease_token, now=1002.0, state="failed")
+
+    # Even with a (now terminal) token and without a token, nothing moves.
+    for token in (claim.lease_token, None):
+        assert (
+            store.save_review_result(
+                job.job_id, "<!-- other -->", result, lease_token=token, now=1003.0
+            )
+            is False
+        )
+        assert (
+            store.begin_review_post(job.job_id, marker, lease_token=token, now=1003.0)
+            is False
+        )
+        assert (
+            store.mark_review_posted(
+                job.job_id, marker, 77, lease_token=token, now=1003.0
+            )
+            is False
+        )
+        assert (
+            store.reserve_attempt(
+                job.job_id, f"t-{token}", "0.10", lease_token=token, now=1003.0
+            )
+            is False
+        )
+    assert store.get_review_result(job.job_id)["state"] == "ready"
+    assert store.spend_attempts(job.job_id) == []
+
+    # A processing job also refuses a legacy no-token call (stale worker
+    # or caller that forgot to pass its lease token).
+    job2 = _enqueue(store, delivery_id="delivery-2", digest="b" * 64, head_sha="b" * 40)
+    store.set_review_budget(job2.job_id, "0.50")
+    claim2 = store.claim_next(worker_id="w2", now=1010.0, lease_seconds=60.0)
+    assert claim2 is not None and claim2.job_id == job2.job_id
+    assert store.reserve_attempt(job2.job_id, "legacy", "0.10", now=1011.0) is False
 
 
 def test_legacy_comment_feedback_without_primary_key_converges(tmp_path):
@@ -8378,7 +8751,12 @@ def test_rearm_review_post_refunds_attempt_count_513(tmp_path):
     now = 1000.0
     claim = store.claim_next(worker_id="w", now=now, max_attempts=1)
     assert claim is not None and claim.attempt == 1
-    assert store.begin_review_post(job.job_id, "marker-513") is True
+    assert (
+        store.begin_review_post(
+            job.job_id, "marker-513", lease_token=claim.lease_token, now=now
+        )
+        is True
+    )
     assert store.rearm_review_post(
         job.job_id, "marker-513", claim.lease_token, now=now + 1, retry_after_s=5.0
     )
@@ -9567,7 +9945,14 @@ def test_rearm_review_post_rejects_wrong_token_wrong_state_and_expired_lease_434
     assert claim is not None and claim.job_id == job.job_id
     token = claim.lease_token
     marker = "marker-434-a"
-    store.save_review_result(job.job_id, marker, {"comments": []}, state="ready")
+    store.save_review_result(
+        job.job_id,
+        marker,
+        {"comments": []},
+        state="ready",
+        lease_token=token,
+        now=105.0,
+    )
 
     def job_and_result():
         conn = store._connect()
@@ -9593,7 +9978,10 @@ def test_rearm_review_post_rejects_wrong_token_wrong_state_and_expired_lease_434
     )
     assert job_and_result() == (("processing", 110.0), "ready")
 
-    assert store.begin_review_post(job.job_id, marker) is True
+    assert (
+        store.begin_review_post(job.job_id, marker, lease_token=token, now=105.0)
+        is True
+    )
     assert job_and_result() == (("processing", 110.0), "posting")
 
     # Wrong token: refused, result stays posting, lease_until unchanged.
@@ -9627,8 +10015,20 @@ def test_rearm_review_post_rejects_wrong_token_wrong_state_and_expired_lease_434
     claim2 = store.claim_next(worker_id="w2", now=200.0, lease_seconds=10.0)
     assert claim2 is not None and claim2.job_id == job2.job_id
     marker2 = "marker-434-b"
-    store.save_review_result(job2.job_id, marker2, {"comments": []}, state="ready")
-    assert store.begin_review_post(job2.job_id, marker2) is True
+    store.save_review_result(
+        job2.job_id,
+        marker2,
+        {"comments": []},
+        state="ready",
+        lease_token=claim2.lease_token,
+        now=205.0,
+    )
+    assert (
+        store.begin_review_post(
+            job2.job_id, marker2, lease_token=claim2.lease_token, now=205.0
+        )
+        is True
+    )
     assert (
         store.rearm_review_post(
             job2.job_id, marker2, claim2.lease_token, now=205.0, retry_after_s=30.0
@@ -9662,7 +10062,12 @@ def test_rearm_review_post_rejects_wrong_token_state_and_expired_434(tmp_path):
     store.save_review_result(job.job_id, "marker-1", {"comments": []})
     claim = store.claim_next(worker_id="worker-a", now=100.0, lease_seconds=10.0)
     assert claim is not None and claim.job_id == job.job_id
-    assert store.begin_review_post(job.job_id, "marker-1") is True
+    assert (
+        store.begin_review_post(
+            job.job_id, "marker-1", lease_token=claim.lease_token, now=101.0
+        )
+        is True
+    )
     assert store.get_review_result(job.job_id)["state"] == "posting"
 
     # Wrong lease token: refused, result stays posting.
@@ -9701,7 +10106,12 @@ def test_rearm_review_post_rejects_wrong_token_state_and_expired_434(tmp_path):
     store.save_review_result(job3.job_id, "marker-3", {"comments": []})
     claim3 = store.claim_next(worker_id="worker-d", now=100.0, lease_seconds=10.0)
     assert claim3 is not None and claim3.job_id == job3.job_id
-    assert store.begin_review_post(job3.job_id, "marker-3") is True
+    assert (
+        store.begin_review_post(
+            job3.job_id, "marker-3", lease_token=claim3.lease_token, now=101.0
+        )
+        is True
+    )
     conn = sqlite3.connect(tmp_path / "delivery.sqlite3")
     conn.execute(
         "UPDATE review_jobs SET state = 'complete' WHERE job_id = ?", (job3.job_id,)
@@ -10345,6 +10755,7 @@ def _block_with_result(store, job, reason):
         {"comments": [], "outcome": "blocked"},
         state="blocked",
         reason=reason,
+        lease_token=claim.lease_token,
     )
     assert store.finish(job.job_id, claim.lease_token, state="blocked")
 

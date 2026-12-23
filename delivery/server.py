@@ -31,8 +31,13 @@ from engine.config import (
 from engine.prompt import PROMPT_VERSION
 
 from . import restore_child_signal_dispositions
+<<<<<<< HEAD
 from .store import DeliveryStore, StoreCorruptionError, WALHeaderInvalidError
 from .webhook import MAX_BODY_BYTES, handle_webhook
+=======
+from .store import DeliveryStore, StoreCorruptionError
+from .webhook import MAX_BODY_BYTES, clean_header_value, handle_webhook
+>>>>>>> origin/main
 
 logger = logging.getLogger(__name__)
 WEBHOOK_PATH = "/github/webhook"
@@ -1310,7 +1315,15 @@ def create_server(
             # so a wrong guess at line rate is throttled.
             if self._auth_remaining() > 0:
                 return False
-            provided = self.headers.get("X-Pascal-Secret", "")
+            raw = self.headers.get("X-Pascal-Secret", "")
+            # #1412: legal trailing OWS is trimmed (stdlib strips only
+            # leading OWS); an obs-folded/line-broken value is rejected.
+            provided = clean_header_value(raw)
+            if provided is None:
+                # Malformed, not a guess: it can never match, so it must not
+                # use up a real client's attempts.
+                logger.warning("rejected a line-folded X-Pascal-Secret header")
+                return False
             # Compare as bytes: str compare_digest raises TypeError on
             # non-ASCII headers (latin-1 decoded by http.server).
             try:
