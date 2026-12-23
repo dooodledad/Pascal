@@ -1435,6 +1435,31 @@ def test_webhook_route_rejects_overlong_content_length_header(tmp_path):
         server.server_close()
 
 
+def test_leading_blank_lines_before_request_line_are_ignored_1527(tmp_path):
+    """Regression #1527: RFC 7230 §3.5 says servers SHOULD ignore a
+    leading empty line; BaseHTTPRequestHandler closed with no response.
+    Leading CRLF/LF lines now precede a normally served request."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+        for prefix in (b"\r\n", b"\n", b"\r\n\r\n"):
+            with socket.create_connection(
+                ("127.0.0.1", server.server_port), timeout=5
+            ) as sock:
+                sock.sendall(
+                    prefix + b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                    b"Connection: close\r\n\r\n"
+                )
+                response = b""
+                while chunk := sock.recv(4096):
+                    response += chunk
+            head, _, body = response.partition(b"\r\n\r\n")
+            assert b" 200 " in head, response[:200]
+            assert json.loads(body)["status"] == "ok"
+    finally:
+        server.server_close()
+
+
 def test_set_env_model_refuses_model_with_line_breaks_or_quotes(tmp_path):
     """#889: _set_env_model must refuse a model containing line
     terminators/control chars, whitespace, or quotes. Interpolated

@@ -16,6 +16,7 @@ import sys
 import tempfile
 import threading
 import time
+from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import ParseResult, parse_qs, urlparse
@@ -1008,6 +1009,58 @@ def create_server(
             )
             self._header_watchdog.daemon = True
             self._header_watchdog.start()
+
+        def handle_one_request(self) -> None:
+            # RFC 7230 §3.5: a server SHOULD ignore at least one empty
+            # line received before the request-line (clients/proxies may
+            # prepend CRLF on connection reuse). BaseHTTPRequestHandler
+            # treats a blank first line as end-of-request and closes with
+            # no response (#1527). Skip leading CRLF/LF lines before
+            # dispatch; the rest matches the stdlib method, where
+            # parse_request() decides close_connection from the protocol
+            # version. The 65536 request-line bound still applies to the
+            # request line, and the skipped blank lines get the same
+            # cumulative bound so a stream of them cannot be used to
+            # read past it; the setup() header watchdog also covers
+            # their total time.
+            try:
+                skipped = 0
+                while True:
+                    self.raw_requestline = self.rfile.readline(65537)
+                    if len(self.raw_requestline) > 65536:
+                        self.requestline = ""
+                        self.request_version = ""
+                        self.command = ""
+                        self.send_error(HTTPStatus.REQUEST_URI_TOO_LONG)
+                        return
+                    if not self.raw_requestline:
+                        self.close_connection = True
+                        return
+                    if self.raw_requestline not in (b"\r\n", b"\n"):
+                        break
+                    skipped += len(self.raw_requestline)
+                    if skipped > 65536:
+                        self.requestline = ""
+                        self.request_version = ""
+                        self.command = ""
+                        self.send_error(HTTPStatus.REQUEST_URI_TOO_LONG)
+                        return
+                if not self.parse_request():
+                    # parse_request already sent the error response.
+                    return
+                mname = "do_" + self.command
+                if not hasattr(self, mname):
+                    self.send_error(
+                        HTTPStatus.NOT_IMPLEMENTED,
+                        "Unsupported method (%r)" % self.command,
+                    )
+                    return
+                getattr(self, mname)()
+                self.wfile.flush()
+            except TimeoutError as exc:
+                self.log_error("Request timed out: %r", exc)
+                self.close_connection = True
+                return
 
         def finish(self) -> None:
             # #1491: handle_one_request() reads the request line BEFORE
