@@ -6,6 +6,7 @@ import hashlib
 import logging
 import math
 import json
+import os
 import re
 import sqlite3
 import time
@@ -1382,7 +1383,10 @@ class DeliveryStore:
             with closing(self._connect()) as conn:
                 conn.execute("PRAGMA schema_version").fetchone()
             return
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        # #484: the ledger holds private diff quotes and journalled
+        # model responses; create its directory private and keep the
+        # database (and WAL/SHM side files) 0600 like the response cache.
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         # Migration: legacy narrower CHECK constraints (#1637).
         # CREATE TABLE IF NOT EXISTS no-ops on legacy DBs, so an old
         # review_results CHECK lacking 'posting'/'blocked' wedged
@@ -2520,6 +2524,18 @@ class DeliveryStore:
             conn.execute("PRAGMA query_only=ON")
         else:
             conn = sqlite3.connect(self.path, timeout=10.0)
+            # #484: SQLite creates the db/WAL/SHM with umask defaults;
+            # restrict them on every writable connect so secrets stay
+            # private (and pre-existing ledgers are tightened too).
+            for candidate in (
+                self.path,
+                Path(f"{self.path}-wal"),
+                Path(f"{self.path}-shm"),
+            ):
+                try:
+                    os.chmod(candidate, 0o600)
+                except OSError:
+                    pass  # absent, or a filesystem or owner that forbids it
         # #2136: decode-replace invalid UTF-8 TEXT on every connection.
         # The default strict text_factory raised OperationalError during
         # fetch on one corrupt cell, killing the worker's claim/reconcile
