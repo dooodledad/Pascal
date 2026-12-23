@@ -42,7 +42,7 @@ from engine.prompt import PROMPT_VERSION
 from engine.providers import _NoRedirectHandler
 from engine.safe_repr import log_safe
 
-from .github import MAX_CONTENT_BYTES, _read_bounded
+from .github import MAX_CONTENT_BYTES, _is_lfs_pointer, _read_bounded
 from .platform import PageBoundExceeded
 from .store import RESERVED_DELIVERY_PREFIXES, DeliveryConflict
 from .webhook import MAX_BODY_BYTES
@@ -99,7 +99,17 @@ class GitLabClient:
         # #2233: validation stripped surrounding whitespace but the raw
         # token was stored, sending `PRIVATE-TOKEN: <tok>\n` in the
         # request headers (InvalidHeader / 401). Store the trimmed form.
-        self._token = token.strip()
+        trimmed = token.strip()
+        # #1360: interior whitespace/control chars, non-latin-1 chars
+        # (e.g. lone surrogates) and NULs poison every request with a
+        # deferred ValueError/UnicodeEncodeError. Fail at construction.
+        if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in trimmed):
+            raise ValueError("GitLab token contains invalid characters")
+        try:
+            trimmed.encode("latin-1")
+        except UnicodeEncodeError as exc:
+            raise ValueError("GitLab token contains invalid characters") from exc
+        self._token = trimmed
         # #309: validate the base URL at construction like the worker's
         # env check (#1595) — an empty/scheme-less/whitespace value used
         # to construct fine and then fail every call with a transport
@@ -119,6 +129,11 @@ class GitLabClient:
             or not parts.hostname
         ):
             raise ValueError("GitLab base_url must be an http(s) URL with a host")
+        # #1360: a query or fragment would swallow every appended API path.
+        if parts.query or parts.fragment:
+            raise ValueError(
+                "GitLab base_url must be an http(s) URL without query or fragment"
+            )
         self._base = base_url.rstrip("/")
         # #1501: never send the instance-wide PRIVATE-TOKEN in plaintext to
         # a non-loopback http host. Loopback http stays for local dev.
@@ -427,6 +442,16 @@ class GitLabClient:
             raise ValueError("GitLab compare result incomplete (compare_timeout)")
         if any(not isinstance(d, dict) for d in result["diffs"]):
             raise ValueError("GitLab returned an invalid compare record")
+        # #745: compare(prev, head) after a force-push rewind has no
+        # commits reachable from head that are not in prev, yet returns
+        # the reversed tree diff. Treat a non-empty diffs list with an
+        # empty commits list as non-forward so the worker degrades to
+        # full-PR scope instead of narrating removed code as new work.
+        commits = result.get("commits")
+        if isinstance(commits, list) and not commits and result["diffs"]:
+            raise ValueError(
+                "GitLab compare is not forward (no commits from prior head)"
+            )
         return self._diffs_to_files(result["diffs"], mark_omitted=False)
 
     def get_file_contents(
@@ -453,6 +478,13 @@ class GitLabClient:
             raise
         if not isinstance(result, dict):
             return None
+        # #459: GitLab reports symlinks with mode 120000; the blob content
+        # is the link target path, not file text.
+        mode = result.get("mode")
+        if mode == "120000" or (
+            isinstance(mode, int) and not isinstance(mode, bool) and mode == 0o120000
+        ):
+            return None
         size = result.get("size")
         if (
             isinstance(size, int)
@@ -476,9 +508,13 @@ class GitLabClient:
         if len(raw) > MAX_CONTENT_BYTES or b"\x00" in raw:
             return None
         try:
-            return raw.decode("utf-8")
+            text = raw.decode("utf-8")
         except UnicodeDecodeError:
             return None
+        # #459: a Git-LFS pointer stub is not the file's content.
+        if _is_lfs_pointer(text):
+            return None
+        return text
 
     def list_directory(
         self, repo: str, path: str, ref: str, installation_id: int
@@ -1051,12 +1087,17 @@ def handle_gitlab_webhook(headers, body: bytes, secret: str, store) -> tuple[int
         )
         return 400, {"status": "invalid_delivery_id"}
     project = payload.get("project")
-    diff_refs = (
-        attrs.get("diff_refs") if isinstance(attrs.get("diff_refs"), dict) else {}
-    )
     repo = project.get("path_with_namespace") if isinstance(project, dict) else None
     number = attrs.get("iid")
-    head_sha = diff_refs.get("head_sha")
+    # #1217: GitLab's MR webhook never sends diff_refs (that is a REST
+    # API field); the head commit arrives as object_attributes.
+    # last_commit.id. Keep diff_refs.head_sha as a fallback for legacy
+    # captured payloads.
+    last_commit = attrs.get("last_commit")
+    head_sha = last_commit.get("id") if isinstance(last_commit, dict) else None
+    if not isinstance(head_sha, str) or not head_sha:
+        diff_refs = attrs.get("diff_refs")
+        head_sha = diff_refs.get("head_sha") if isinstance(diff_refs, dict) else None
     project_id = project.get("id") if isinstance(project, dict) else None
     if (
         not isinstance(repo, str)
