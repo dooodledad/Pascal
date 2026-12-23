@@ -149,7 +149,7 @@ def test_main_empty_key_path_returns_1_without_traceback(monkeypatch, capsys):
 def test_main_success_path_still_resends(monkeypatch, capsys, tmp_path):
     """The guard must not break the normal cron flow."""
     key = tmp_path / "key.pem"
-    key.write_bytes(b"fake-key")
+    key.write_bytes(_rsa_pem())
     monkeypatch.setenv("GITHUB_APP_ID", "12345")
     monkeypatch.setenv("GITHUB_APP_PRIVATE_KEY_PATH", str(key))
     monkeypatch.setattr(redeliver_module, "load_dotenv", lambda: None)
@@ -199,9 +199,21 @@ def test_main_returns_1_when_every_resend_post_fails_2461(
     assert "2 resend request(s) failed" in captured.err
 
 
+def _rsa_pem() -> bytes:
+    """A real key: GitHubApp parses it at construction (#307)."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    return rsa.generate_private_key(public_exponent=65537, key_size=2048).private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+
+
 def test_main_returns_0_when_all_resends_succeed_2461(monkeypatch, capsys, tmp_path):
     key = tmp_path / "key.pem"
-    key.write_bytes(b"fake-key")
+    key.write_bytes(_rsa_pem())
     app = FakeApp([{"id": 1, "guid": "a", "status": "failed"}])
     monkeypatch.setenv("GITHUB_APP_ID", "12345")
     monkeypatch.setenv("GITHUB_APP_PRIVATE_KEY_PATH", str(key))

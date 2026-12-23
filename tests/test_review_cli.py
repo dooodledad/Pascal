@@ -319,6 +319,9 @@ def test_fetch_diff_builds_expected_git_args():
             "--no-ext-diff",
             "--no-textconv",
             "--no-relative",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             "HEAD",
         ],
         [
@@ -328,6 +331,9 @@ def test_fetch_diff_builds_expected_git_args():
             "--no-ext-diff",
             "--no-textconv",
             "--no-relative",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             "--staged",
         ],
         [
@@ -337,9 +343,45 @@ def test_fetch_diff_builds_expected_git_args():
             "--no-ext-diff",
             "--no-textconv",
             "--no-relative",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             "main...HEAD",
         ],
     ]
+
+
+def test_fetch_diff_rejects_leading_dash_base_570():
+    """Regression #570: a base starting with '-' would be parsed by git
+    as an option (e.g. --base=--output=FILE diverts the diff to a file
+    and the CLI reports 'No changes to review.' exit 0). fetch_diff must
+    refuse it before spawning git."""
+    calls = []
+
+    def runner(args, **kwargs):
+        calls.append(args)
+        return _FakeResult(stdout=SAMPLE_DIFF)
+
+    with pytest.raises(RuntimeError, match="must not start with"):
+        cli.fetch_diff(base="--output=pwned", runner=runner)
+    assert calls == []
+
+
+def test_main_rejects_leading_dash_base_570(monkeypatch, capsys):
+    """Regression #570 twin: the CLI rejects a leading-dash --base with
+    a clean parser error instead of running git diff."""
+    import subprocess as _sp
+
+    def _run_should_not_happen(*args, **kwargs):
+        raise AssertionError("git must not be invoked for a leading-dash base")
+
+    monkeypatch.setattr(_sp, "run", _run_should_not_happen)
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--base=--output=pwned"])
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "--base" in err
+    assert "must not start with" in err
 
 
 def test_fetch_diff_unborn_head_diffs_against_empty_tree():
@@ -368,6 +410,9 @@ def test_fetch_diff_unborn_head_diffs_against_empty_tree():
             "--no-ext-diff",
             "--no-textconv",
             "--no-relative",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             cli._EMPTY_TREE_HASH,
         ],
     ]
@@ -395,6 +440,9 @@ def test_fetch_diff_unborn_head_uses_sha256_empty_tree_from_probe():
         "--no-ext-diff",
         "--no-textconv",
         "--no-relative",
+        "--no-color",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
         sha256_empty,
     ]
 
@@ -419,6 +467,9 @@ def test_fetch_diff_unborn_head_probe_failure_falls_back_to_sha1():
         "--no-ext-diff",
         "--no-textconv",
         "--no-relative",
+        "--no-color",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
         cli._EMPTY_TREE_HASH,
     ]
 
@@ -464,6 +515,9 @@ def test_fetch_diff_existing_head_keeps_default_surface():
             "--no-ext-diff",
             "--no-textconv",
             "--no-relative",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             "HEAD",
         ],
     ]
@@ -608,6 +662,51 @@ def test_main_empty_diff_skips_model(monkeypatch, capsys):
     assert "No changes to review." in capsys.readouterr().out
     assert cli.main(["--prompt-only"]) == 0
     assert capsys.readouterr().out.strip() == "[]"
+
+
+def test_main_empty_diff_names_untracked_files_559(tmp_path, monkeypatch, capsys):
+    """Regression #559: a brand-new untracked file made `git diff HEAD`
+    empty, so the pre-push gate printed 'No changes to review.' and exited
+    0 without hinting the new code was skipped."""
+
+    def git(*args):
+        subprocess.run(
+            ["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True
+        )
+
+    git("init", "-q")
+    git("config", "user.email", "t@example.com")
+    git("config", "user.name", "T")
+    (tmp_path / "tracked.py").write_text("x = 1\n")
+    git("add", "tracked.py")
+    git("commit", "-qm", "init")
+    (tmp_path / "brand_new.py").write_text("y = 2\n")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        cli,
+        "review_pr",
+        lambda pr, settings: (_ for _ in ()).throw(
+            AssertionError("empty diff must not call the model")
+        ),
+    )
+    assert cli.main([]) == 0
+    captured = capsys.readouterr()
+    assert "No changes to review." in captured.out
+    assert "untracked" in captured.err.lower()
+    assert "brand_new.py" in captured.err
+    # --prompt-only keeps stdout machine-readable; the note goes to stderr.
+    assert cli.main(["--prompt-only"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out.strip() == "[]"
+    assert "brand_new.py" in captured.err
+    # Ignored files are not flagged.
+    (tmp_path / ".gitignore").write_text("ignored.py\n")
+    (tmp_path / "ignored.py").write_text("z = 3\n")
+    git("add", ".gitignore")
+    git("commit", "-qm", "ignore")
+    (tmp_path / "brand_new.py").unlink()
+    assert cli.main([]) == 0
+    assert "ignored.py" not in capsys.readouterr().err
 
 
 def test_main_staged_and_base_are_mutually_exclusive(monkeypatch):
@@ -784,8 +883,16 @@ def test_main_fix_applies_suggestions_and_rereviews(monkeypatch, tmp_path, capsy
 
 
 def test_main_fix_respects_iteration_cap(monkeypatch, tmp_path, capsys):
+    # Each round must change the line: a repeat of the already-applied
+    # value is a no-op the loop skips (#572).
+    suggestions = iter(["v1", "v2", "v3"])
+
     def always_fixable():
-        return [_comment(path="src/a.py", line=1, title="again", suggestion="v")]
+        return [
+            _comment(
+                path="src/a.py", line=1, title="again", suggestion=next(suggestions)
+            )
+        ]
 
     calls = _fix_main_setup(
         monkeypatch, tmp_path, [always_fixable(), always_fixable(), always_fixable()]
@@ -825,6 +932,39 @@ def test_apply_suggestions_dedupes_same_path_line_by_confidence_646(tmp_path):
         assert len(applied) == 1
         assert (applied[0]["path"], applied[0]["line"]) == ("a.py", 1)
         assert (tmp_path / "a.py").read_text() == "HIGH\ny = 2\n"
+
+
+def test_apply_suggestions_skips_noop_suggestion_572(tmp_path, monkeypatch):
+    """Regression #572: a suggestion identical to the line it replaces
+    (after indent adjustment) is a no-op — not reported as applied, file
+    not rewritten, and it must not consume the per-iteration cap."""
+    a = tmp_path / "a.py"
+    a.write_text("x = 1\ny = 2\n")
+    echo = _comment(path="a.py", line=1, title="echo", suggestion="x = 1")
+    assert cli.apply_suggestions([echo], tmp_path, allowed_paths={"a.py"}) == []
+    assert a.read_text() == "x = 1\ny = 2\n"
+
+    # Indent-adjusted equality is a no-op too (multi-line file so the
+    # write path would otherwise be exercised).
+    b = tmp_path / "b.py"
+    b.write_text("def f():\n    x = 1\n")
+    indented = _comment(path="b.py", line=2, title="indent", suggestion="x = 1")
+    assert cli.apply_suggestions([indented], tmp_path, allowed_paths={"b.py"}) == []
+    assert b.read_text() == "def f():\n    x = 1\n"
+
+    # A no-op does not spend the cap: with cap=1 the real edit still applies.
+    monkeypatch.setattr(cli, "MAX_FIX_SUGGESTIONS_PER_ITERATION", 1)
+    c = tmp_path / "c.py"
+    c.write_text("keep = 1\nchange = 0\n")
+    noop = _comment(
+        path="c.py", line=1, title="noop", suggestion="keep = 1", confidence=0.99
+    )
+    real = _comment(
+        path="c.py", line=2, title="real", suggestion="change = 2", confidence=0.71
+    )
+    applied = cli.apply_suggestions([noop, real], tmp_path, allowed_paths={"c.py"})
+    assert [(x["path"], x["line"]) for x in applied] == [("c.py", 2)]
+    assert c.read_text() == "keep = 1\nchange = 2\n"
 
 
 def test_apply_suggestions_never_writes_outside_reviewed_diff():
@@ -1916,6 +2056,59 @@ def test_apply_suggestions_cap_counts_applied_not_considered():
         assert [(a["path"], a["line"]) for a in applied] == [("a.py", 3)]
 
 
+def test_main_fix_missing_check_command_aborts_before_model_rounds_464(
+    monkeypatch, tmp_path, capsys
+):
+    """Regression #464: a missing --check-command binary must fail fast
+    once a non-empty diff exists — before any billed model round or
+    suggestion apply — and be reported as a missing command, not as a
+    failed check (exit 127)."""
+    fixable = [_comment(path="src/a.py", line=1, title="fix me", suggestion="new")]
+    calls = _fix_main_setup(monkeypatch, tmp_path, [fixable])
+
+    def no_check(_cmd):
+        raise AssertionError("missing binary must be caught before running")
+
+    monkeypatch.setattr(cli, "_run_check_command", no_check)
+    rc = cli.main(["--fix", "--check-command", "pascal-no-such-binary-xyz --check"])
+    assert rc == 1
+    assert calls["prs"] == []
+    assert (tmp_path / "src" / "a.py").read_text() == "old\nkeep\n"
+    err = capsys.readouterr().err
+    assert "check command not found" in err.lower()
+    assert "pascal-no-such-binary-xyz" in err
+    assert "Check command failed" not in err
+
+
+def test_main_fix_malformed_check_command_aborts_before_model_rounds_464(
+    monkeypatch, tmp_path, capsys
+):
+    fixable = [_comment(path="src/a.py", line=1, title="fix me", suggestion="new")]
+    calls = _fix_main_setup(monkeypatch, tmp_path, [fixable])
+    rc = cli.main(["--fix", "--check-command", "echo 'unterminated"])
+    assert rc == 1
+    assert calls["prs"] == []
+    assert "invalid check command" in capsys.readouterr().err
+
+
+def test_main_fix_missing_check_command_stays_lazy_when_diff_empty_464(
+    monkeypatch, tmp_path, capsys
+):
+    """The preflight runs only once a non-empty diff exists: an empty
+    tree must not resolve settings or report the missing binary."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "fetch_diff", lambda **kw: "")
+    monkeypatch.setattr(
+        Settings, "from_env", classmethod(lambda cls, **kw: pytest.fail("settings"))
+    )
+    monkeypatch.setattr(cli, "review_pr", lambda pr, s: pytest.fail("review"))
+    rc = cli.main(["--fix", "--check-command", "pascal-no-such-binary-xyz --check"])
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "check command" not in captured.err.lower()
+    assert "No findings." in captured.out
+
+
 def test_apply_suggestions_cap_selects_in_confidence_order():
     """Review regression (#1244 follow-up): with >20 applicable
     suggestions the cap must be spent in CONFIDENCE order, not in
@@ -2287,6 +2480,109 @@ def test_git_output_is_decoded_as_utf8_under_ascii_parent_locale(tmp_path):
     assert proc.stdout.decode("utf-8") == "diff=café|check=café"
 
 
+def test_main_unicode_findings_under_ascii_stdout(monkeypatch):
+    """Regression #1486: valid Unicode findings crashed UnicodeEncodeError
+    on print under an ascii stdout locale, after the billed review."""
+    import io
+    import sys
+
+    original = sys.stdout
+    _stub_main(monkeypatch, [_comment(title="café bug")])
+    for argv in ([], ["--prompt-only"]):
+        buf = io.BytesIO()
+        fake = io.TextIOWrapper(buf, encoding="ascii", errors="strict")
+        monkeypatch.setattr(sys, "stdout", fake)
+        try:
+            assert cli.main(argv) == 0
+            fake.flush()
+            assert "café bug" in buf.getvalue().decode("utf-8")
+        finally:
+            # Detach the wrapper each iteration (Pascal review): avoids
+            # unflushed/unclosed TextIOWrapper warnings and leaves no
+            # stale object for the next loop pass.
+            fake.detach()
+            # Restore the real stdout before asserting so a failed
+            # assertion cannot leave the suite writing into a detached
+            # wrapper (and the error report stays visible).
+            monkeypatch.setattr(sys, "stdout", original)
+
+
+def test_print_findings_flushes_text_before_utf8_bytes(monkeypatch):
+    """Buffered text written earlier must stay ahead of UTF-8 findings."""
+    import io
+    import sys
+
+    buf = io.BytesIO()
+    fake = io.TextIOWrapper(buf, encoding="ascii", errors="strict")
+    monkeypatch.setattr(sys, "stdout", fake)
+    try:
+        fake.write("progress\n")
+        cli._print_findings("café bug")
+        assert buf.getvalue().decode("utf-8") == "progress\ncafé bug\n"
+    finally:
+        fake.detach()
+
+
+def test_print_findings_escapes_without_binary_buffer(monkeypatch):
+    """#1486 follow-up: a text-only stdout (no .buffer) under an ascii
+    codec must not raise — neither from print() nor from the fallback
+    building its escaped payload."""
+    import io
+    import sys
+
+    class TextOnly:
+        encoding = "ascii"
+        errors = "strict"
+
+        def __init__(self):
+            self.chunks = []
+
+        def write(self, data):
+            data.encode("ascii", "strict")  # model a strict ascii sink
+            self.chunks.append(data)
+
+        def flush(self):
+            pass
+
+    stream = TextOnly()
+    monkeypatch.setattr(sys, "stdout", stream)
+    # Callers pass format_findings() output, which has no trailing
+    # newline; _print_findings supplies it (both the byte and print
+    # paths), so the test input mirrors that contract (Pascal review).
+    cli._print_findings("café bug")
+    out = "".join(stream.chunks)
+    assert out == "caf\\xe9 bug\n"
+    assert out.isascii()
+    assert stream.encoding == "ascii"  # untouched by the fallback
+    del io
+
+
+def test_print_findings_unknown_codec_still_prints(monkeypatch):
+    """#1486 follow-up: an unknown encoding name makes encode() raise
+    LookupError; _print_findings must still print rather than raise."""
+    import sys
+
+    class TextOnly:
+        encoding = "not-a-real-codec"
+        errors = "strict"
+
+        def __init__(self):
+            self.chunks = []
+
+        def write(self, data):
+            self.chunks.append(data)
+
+        def flush(self):
+            pass
+
+    stream = TextOnly()
+    monkeypatch.setattr(sys, "stdout", stream)
+    cli._print_findings("café bug")
+    out = "".join(stream.chunks)
+    assert out == "caf\\xe9 bug\n"
+    assert out.isascii()
+
+
 def test_fetch_diff_pins_submodule_short_against_diff_submodule_config(tmp_path):
     """Regression #1659: with `diff.submodule=diff`, git diff recursed into
     a submodule and emitted ordinary file hunks for files inside the nested
@@ -2402,6 +2698,33 @@ def test_fetch_diff_ignores_repo_textconv_and_ext_diff_drivers(tmp_path):
     assert not marker.exists()
 
 
+def test_apply_suggestions_refuses_cr_only_and_vt_ff_segments_692(tmp_path):
+    """Regression #692: lines were split on LF only, so a CR-only file was
+    one 'line' and a line-1 suggestion destroyed the rest of the file;
+    VT/FF-segmented lines lost every following segment. The model's line
+    numbers follow splitlines(), so apply must refuse interior line
+    boundaries instead of overwriting unrelated content."""
+    cr_only = tmp_path / "cr.py"
+    cr_only.write_bytes(b"one\rtwo\rthree\r")
+    cr_nonewline = tmp_path / "cr2.py"
+    cr_nonewline.write_bytes(b"one\rtwo\rthree")
+    vff = tmp_path / "vff.py"
+    vff.write_bytes(b"one\x0ctwo\nthree\n")
+    applied = cli.apply_suggestions(
+        [
+            _comment(path="cr.py", line=1, title="cr", suggestion="ONE"),
+            _comment(path="cr2.py", line=1, title="cr2", suggestion="ONE"),
+            _comment(path="vff.py", line=1, title="vff", suggestion="ONE"),
+        ],
+        tmp_path,
+        allowed_paths={"cr.py", "cr2.py", "vff.py"},
+    )
+    assert applied == []
+    assert cr_only.read_bytes() == b"one\rtwo\rthree\r"
+    assert cr_nonewline.read_bytes() == b"one\rtwo\rthree"
+    assert vff.read_bytes() == b"one\x0ctwo\nthree\n"
+
+
 def test_main_fix_rejects_empty_check_command_at_parse_time_1432(monkeypatch, capsys):
     """Regression #1432: --check-command "" was falsy in _run_fix_loop,
     so the verification gate was silently skipped and the loop could
@@ -2446,3 +2769,37 @@ def test_apply_suggestions_skips_whitespace_only_suggestion_2625(tmp_path):
     assert len(applied) == 1
     assert applied[0]["line"] == 2
     assert (tmp_path / "a.py").read_text(encoding="utf-8") == "x = 1\n    y = 3\n"
+
+
+@pytest.mark.parametrize(
+    "config_key,config_value",
+    [
+        ("color.ui", "always"),
+        ("diff.mnemonicPrefix", "true"),
+        ("diff.external", os.path.abspath(__file__)),  # any executable: would emit junk
+    ],
+)
+def test_fetch_diff_pins_format_against_hostile_gitconfig(
+    tmp_path, config_key, config_value
+):
+    """Regression #556: local gitconfig color.ui=always / diff.external /
+    diff.mnemonicPrefix mangled `git diff` output (false-clean exit 0 or
+    w/ paths) because fetch_diff pinned no format flags."""
+
+    def git(*args):
+        subprocess.run(
+            ["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True
+        )
+
+    git("init", "-q")
+    git("config", "user.email", "t@example.com")
+    git("config", "user.name", "T")
+    (tmp_path / "a.py").write_text("x = 1\n")
+    git("add", "a.py")
+    git("commit", "-qm", "init")
+    (tmp_path / "a.py").write_text("x = 2\n")
+    git("config", config_key, config_value)
+    diff = cli.fetch_diff(cwd=str(tmp_path))
+    files = cli.parse_unified_diff(diff)
+    assert [f["filename"] for f in files] == ["a.py"]
+    assert "\x1b[" not in diff

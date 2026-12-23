@@ -271,6 +271,38 @@ def test_parse_rule_file_reads_block_list_paths():
     assert rule.severity == "blocker"
 
 
+def test_parse_rule_file_strips_comments_and_supports_multiline_flow_lists_230():
+    """Regression #230: trailing YAML comments broke inline lists and
+    severity scalars, and a flow list spanning lines emitted "[" as a
+    path glob (silently unscoping the rule)."""
+    rule = parse_rule_file(
+        "r.md",
+        "---\npaths: [a.py] # only a\nseverity: major # urgent\n---\nBody.\n",
+    )
+    assert rule.paths == ("a.py",)
+    assert rule.severity == "major"
+
+    multiline = parse_rule_file(
+        "r.md",
+        '---\npaths: [ # start\n  a.py,\n  "b # c.py",\n  d#e.py\n] # end\n'
+        "severity: minor # note\n---\nBody.\n",
+    )
+    assert multiline.paths == ("a.py", "b # c.py", "d#e.py")
+    assert multiline.severity == "minor"
+
+    # Unterminated flow list is rejected, not turned into a "[" glob.
+    unterminated = parse_rule_file(
+        "r.md", "---\npaths: [\n  a.py,\n  b.py\n---\nBody.\n"
+    )
+    assert unterminated.paths == ()
+
+    # Block-list items also drop trailing comments.
+    block = parse_rule_file(
+        "r.md", "---\npaths:\n  - a.py # comment\n  - b.py\n---\nBody.\n"
+    )
+    assert block.paths == ("a.py", "b.py")
+
+
 def test_parse_rule_file_drops_invalid_severity_and_unterminated_frontmatter():
     bad = parse_rule_file("r.md", "---\nseverity: CRITICAL\n---\nBody.\n")
     assert bad.severity is None
@@ -338,6 +370,19 @@ def _rules_for_files_reference(rules, files):
             [("*",), ("*mid*",), ("*.py",)],
             [{"filename": "xmidy.txt"}, {"filename": "a.py"}],
         ),
+        # Mixed-scope globs inside one rule (#1470 perf fix): the
+        # suffix-scoped and prefix-scoped globs must still select
+        # files either one matches, while non-matching files skip.
+        (
+            [("*.ext", "dir/**"), ("*.md", "src/**")],
+            [
+                {"filename": "dir/deep/a.c"},
+                {"filename": "notes.ext"},
+                {"filename": "src/x.py"},
+                {"filename": "README.md"},
+                {"filename": "other.txt"},
+            ],
+        ),
         # Character-class globs end the literal runs.
         (
             [("[a-c].txt",), ("src/[0-9].py",), ("x[]a].zz",)],
@@ -402,6 +447,60 @@ def test_rules_for_files_no_match_at_documented_caps():
     assert rules_for_files(rules, files) == []
 
 
+def test_rules_for_files_mixed_scope_globs_bucket_per_glob_1470():
+    """Regression #1470: a rule mixing `*.ext` and `dir/**` globs had no
+    common literal prefix/suffix, so the old rule-level bucketing left
+    it unbucketed and ran the full multi-alternative regex per
+    (rule x file). Per-glob bucketing must select exactly the files the
+    globs match and stay fast at the documented caps."""
+    import fnmatch
+    import time
+
+    from engine.rules import Rule
+
+    mixed = Rule(
+        source="mixed.md",
+        text="t",
+        paths=("*.ext", "dir/**"),
+    )
+    files = [
+        {"filename": "notes.ext"},
+        {"filename": "dir/a/b.py"},
+        {"filename": "dir\x5cwindows.txt"},
+        {"filename": "README.md"},
+    ]
+    expected = [
+        f["filename"]
+        for f in files
+        if any(fnmatch.fnmatch(f["filename"], g) for g in mixed.paths)
+    ]
+    got = [f["filename"] for f in files if rules_for_files([mixed], [f])]
+    assert got == expected == ["notes.ext", "dir/a/b.py"]
+
+    # Audit fixture shape: 53 rules x 100 globs (50 `*.extNNN` + 50
+    # `dirN/**`), 3000 distinct long files, no matches. Pre-fix this
+    # ran the 100-glob alternation regex per (rule x file) (~0.5s
+    # here); per-glob buckets reject cheaply (~0.006s). The bound is
+    # generous for slow CI but far below the old cost.
+    rules = [
+        Rule(
+            source=f"r{i}.md",
+            text="t",
+            paths=tuple(
+                [f"*.ext{j:03d}" for j in range(50)] + [f"dir{i}/**" for _ in range(50)]
+            ),
+        )
+        for i in range(53)
+    ]
+    many_files = [
+        {"filename": "src/" + "a" * 40 + f"/file{k}" + "b" * 40} for k in range(3000)
+    ]
+    started = time.perf_counter()
+    assert rules_for_files(rules, many_files) == []
+    elapsed = time.perf_counter() - started
+    assert elapsed < 0.2, f"mixed-scope bucketing regressed: {elapsed:.3f}s"
+
+
 class FakeRulesGitHub:
     def __init__(self, files, listing=None, fail_paths=()):
         self.files = files
@@ -421,6 +520,22 @@ class FakeRulesGitHub:
         self.refs.append(ref)
         assert path == ".pascal/rules"
         return self.listing
+
+
+def test_duplicate_paths_frontmatter_key_last_wins_consistently_508():
+    """Regression #508: a repeated paths: key merged in block form but
+    overwrote in inline form. Both syntaxes must agree: the last key
+    replaces the earlier scope."""
+    from engine.rules import parse_rule_file
+
+    cases = [
+        ("---\npaths:\n  - a.py\npaths:\n  - b.py\n---\nbody", ("b.py",)),
+        ("---\npaths: [a.py]\npaths:\n  - b.py\n---\nbody", ("b.py",)),
+        ("---\npaths: [a.py]\npaths: [b.py]\n---\nbody", ("b.py",)),
+        ("---\npaths:\n  - a.py\npaths: [b.py]\n---\nbody", ("b.py",)),
+    ]
+    for text, expected in cases:
+        assert parse_rule_file("r.md", text).paths == expected, text
 
 
 def test_fetch_repo_rules_reads_config_rules_and_auto_detected_files():
@@ -575,6 +690,53 @@ def test_parse_repo_config_caps_skip_paths_at_limit():
     assert len(config.skip_paths) == 100
     assert config.skip_paths[0] == "p0/**"
     assert config.skip_paths[-1] == "p99/**"
+
+
+def test_parse_rule_file_frontmatter_delimiter_trailing_comment_447():
+    """Regression #447: YAML document markers with a trailing comment must
+    still delimit frontmatter so path scoping holds and frontmatter never
+    leaks into the rule body."""
+    opened = parse_rule_file(
+        "r.md",
+        '--- # rules\npaths: ["src/**"]\nseverity: major\n---\nBody.\n',
+    )
+    assert opened.paths == ("src/**",)
+    assert opened.severity == "major"
+    assert opened.text == "Body."
+    # The delimiter is recognized as a marker: the scoped rule applies to
+    # src/ files and not to unrelated paths (no test-only wrapper API).
+    assert [
+        r.source for r in rules_for_files([opened], [{"filename": "src/a.py"}])
+    ] == ["r.md"]
+    assert rules_for_files([opened], [{"filename": "other.py"}]) == []
+
+    closed = parse_rule_file(
+        "r.md",
+        '---\npaths: ["src/**"]\nseverity: major\n--- # end\nBody.\n',
+    )
+    assert closed.paths == ("src/**",)
+    assert closed.severity == "major"
+    assert closed.text == "Body."
+    assert rules_for_files([closed], [{"filename": "other.py"}]) == []
+
+    # A non-delimiter line starting with dashes is not a marker.
+    plain = parse_rule_file("r.md", "----\nBody.\n")
+    assert plain.paths == ()
+    assert plain.text == "----\nBody."
+
+
+def test_parse_repo_config_strips_leading_bom_299():
+    """Regression #299: tomllib rejects a leading U+FEFF, so a BOM-saved
+    review.toml was discarded entirely (min_confidence/max_comments/
+    skip_paths silently not applied). Strip the BOM before parsing."""
+    bom = "\ufeff"
+    cfg = parse_repo_config(bom + "min_confidence = 0.9\nmax_comments = 4\n")
+    assert cfg.min_confidence == 0.9
+    assert cfg.max_comments == 4
+    cfg2 = parse_repo_config(bom + 'skip_paths = ["docs/**"]\n')
+    assert cfg2.skip_paths == ("docs/**",)
+    # Without a BOM behavior is unchanged.
+    assert parse_repo_config("min_confidence = 0.9\n").min_confidence == 0.9
 
 
 def test_parse_repo_config_caps_labels_at_limit():
