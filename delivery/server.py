@@ -886,6 +886,13 @@ def create_server(
     if not isinstance(secret, str) or not secret.strip():
         raise ValueError("GitHub webhook secret is required")
     secret = secret.strip()
+    # #1361: normalize + validate the platform like main() does; any
+    # near-miss used to fall through to the GitHub handler silently.
+    if not isinstance(platform, str):
+        raise ValueError("platform must be 'github' or 'gitlab'")
+    platform = platform.strip().lower()
+    if platform not in ("github", "gitlab"):
+        raise ValueError("platform must be 'github' or 'gitlab'")
     # Per-peer auth-failure state shared by all handler threads.
     auth_state: dict[str, dict] = {}
     auth_lock = threading.Lock()
