@@ -24,16 +24,17 @@ Known v1 limits (follow-ons, not silent gaps):
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import hmac
 import json
 import logging
+import math
 import re
 import sqlite3
 import urllib.error
 import urllib.request
 import ipaddress
+from collections.abc import Callable
 from datetime import datetime, timezone
 from urllib.parse import quote, urlencode, urlsplit
 
@@ -42,15 +43,27 @@ from engine.prompt import PROMPT_VERSION
 from engine.providers import _NoRedirectHandler
 from engine.safe_repr import log_safe
 
-from .github import MAX_CONTENT_BYTES, _read_bounded
+from .adapter_common import (
+    SHA_RE,
+    decode_file_content,
+    plain_names,
+    validate_content_path,
+    validate_number,
+    validate_ref,
+)
+from .github import _is_lfs_pointer, _read_bounded
 from .platform import PageBoundExceeded
 from .store import RESERVED_DELIVERY_PREFIXES, DeliveryConflict
-from .webhook import MAX_BODY_BYTES
+from .webhook import (
+    MAX_BODY_BYTES,
+    allowed_installations,
+    clean_header_value,
+    installation_authorized,
+)
 
 logger = logging.getLogger(__name__)
 
 _MAX_PAGES = 30
-_SHA_RE = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})")
 _PROJECT_PART_RE = re.compile(r"[A-Za-z0-9_.-]+")
 
 
@@ -99,7 +112,27 @@ class GitLabClient:
         # #2233: validation stripped surrounding whitespace but the raw
         # token was stored, sending `PRIVATE-TOKEN: <tok>\n` in the
         # request headers (InvalidHeader / 401). Store the trimmed form.
-        self._token = token.strip()
+        if (
+            isinstance(timeout_s, bool)
+            or not isinstance(timeout_s, (int, float))
+            or not math.isfinite(timeout_s)
+            or timeout_s <= 0
+        ):
+            # #252: GitLabClient stored float(timeout_s) unchecked —
+            # NaN/inf/negative/zero and None/str (raw TypeError) all
+            # escaped the constructor; mirror GitHubApp's guard.
+            raise ValueError("timeout_s must be a finite positive number")
+        trimmed = token.strip()
+        # #1360: interior whitespace/control chars, non-latin-1 chars
+        # (e.g. lone surrogates) and NULs poison every request with a
+        # deferred ValueError/UnicodeEncodeError. Fail at construction.
+        if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in trimmed):
+            raise ValueError("GitLab token contains invalid characters")
+        try:
+            trimmed.encode("latin-1")
+        except UnicodeEncodeError as exc:
+            raise ValueError("GitLab token contains invalid characters") from exc
+        self._token = trimmed
         # #309: validate the base URL at construction like the worker's
         # env check (#1595) — an empty/scheme-less/whitespace value used
         # to construct fine and then fail every call with a transport
@@ -119,6 +152,11 @@ class GitLabClient:
             or not parts.hostname
         ):
             raise ValueError("GitLab base_url must be an http(s) URL with a host")
+        # #1360: a query or fragment would swallow every appended API path.
+        if parts.query or parts.fragment:
+            raise ValueError(
+                "GitLab base_url must be an http(s) URL without query or fragment"
+            )
         self._base = base_url.rstrip("/")
         # #1501: never send the instance-wide PRIVATE-TOKEN in plaintext to
         # a non-loopback http host. Loopback http stays for local dev.
@@ -170,11 +208,6 @@ class GitLabClient:
             raise ValueError("repo must be a group/project path")
         return quote(repo, safe="")
 
-    @staticmethod
-    def _validate_number(number: int) -> None:
-        if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
-            raise ValueError("PR number must be a positive integer")
-
     def _paged_dicts(self, path: str, params: dict) -> list[dict]:
         results: list[dict] = []
 
@@ -201,7 +234,7 @@ class GitLabClient:
         return results
 
     def _get_mr(self, repo: str, number: int) -> dict:
-        self._validate_number(number)
+        validate_number(number)
         result = self._api_json(
             "GET",
             f"/projects/{self._project_path(repo)}/merge_requests/{number}",
@@ -220,7 +253,7 @@ class GitLabClient:
         payloads and lookup failures yield an empty list so positions
         fall back to ``old_path == new_path``.
         """
-        self._validate_number(number)
+        validate_number(number)
         try:
             return self._paged_dicts(
                 f"/projects/{self._project_path(repo)}/merge_requests/{number}/diffs",
@@ -265,13 +298,20 @@ class GitLabClient:
     def get_pull_request(self, repo: str, number: int, installation_id: int) -> dict:
         return self._mr_to_pr(self._get_mr(repo, number))
 
-    def list_open_pull_requests(self, repo: str, installation_id: int) -> list[dict]:
+    def list_open_pull_requests(
+        self,
+        repo: str,
+        installation_id: int,
+        *,
+        on_page: Callable[[], None] | None = None,
+    ) -> list[dict]:
         """Fetch every opened MR (#1772 reconciliation), protocol-shaped.
 
         Paging is inline rather than via `_paged_dicts` so the query
         rides in the same literal as the path: a bare .../merge_requests
         literal is the MR-creation shape the capability boundary bans
-        (#1772 review).
+        (#1772 review). ``on_page`` runs before each page fetch so the
+        worker can enforce its pass deadline mid-listing (#1782).
         """
         project = self._project_path(repo)
         mrs: list[dict] = []
@@ -288,6 +328,8 @@ class GitLabClient:
             return result
 
         for page in range(1, _MAX_PAGES + 1):
+            if on_page is not None:
+                on_page()
             result = fetch(page)
             mrs.extend(result)
             if len(result) < 100:
@@ -295,6 +337,8 @@ class GitLabClient:
         # Exactly _MAX_PAGES full pages: only an EMPTY probe page confirms
         # "exactly at the bound"; a partial probe page means >3000 records
         # and must raise instead of overshooting (#1806).
+        if on_page is not None:
+            on_page()
         if fetch(_MAX_PAGES + 1):
             raise PageBoundExceeded("GitLab response exceeds the supported page bound")
         return [self._mr_to_pr(mr) for mr in mrs]
@@ -387,7 +431,7 @@ class GitLabClient:
         installation_id: int,
         skip_globs: tuple[str, ...] = (),
     ) -> list[dict]:
-        self._validate_number(number)
+        validate_number(number)
         diffs = self._paged_dicts(
             f"/projects/{self._project_path(repo)}/merge_requests/{number}/diffs",
             {},
@@ -403,10 +447,9 @@ class GitLabClient:
         head_sha: str,
     ) -> list[dict]:
         """Diffs between two pinned refs (incremental diff, #634)."""
-        self._validate_number(number)
+        validate_number(number)
         for sha in (prev_head_sha, head_sha):
-            if not isinstance(sha, str) or not _SHA_RE.fullmatch(sha):
-                raise ValueError("compare ref must be a 40- or 64-character hex SHA")
+            validate_ref(sha, "compare")
         result = self._api_json(
             "GET",
             f"/projects/{self._project_path(repo)}/repository/compare?"
@@ -427,20 +470,23 @@ class GitLabClient:
             raise ValueError("GitLab compare result incomplete (compare_timeout)")
         if any(not isinstance(d, dict) for d in result["diffs"]):
             raise ValueError("GitLab returned an invalid compare record")
+        # #745: compare(prev, head) after a force-push rewind has no
+        # commits reachable from head that are not in prev, yet returns
+        # the reversed tree diff. Treat a non-empty diffs list with an
+        # empty commits list as non-forward so the worker degrades to
+        # full-PR scope instead of narrating removed code as new work.
+        commits = result.get("commits")
+        if isinstance(commits, list) and not commits and result["diffs"]:
+            raise ValueError(
+                "GitLab compare is not forward (no commits from prior head)"
+            )
         return self._diffs_to_files(result["diffs"], mark_omitted=False)
 
     def get_file_contents(
         self, repo: str, path: str, ref: str, installation_id: int
     ) -> str | None:
-        if (
-            not isinstance(path, str)
-            or not path
-            or path.startswith("/")
-            or any(part in (".", "..") for part in path.split("/"))
-        ):
-            raise ValueError("contents path must be repository-relative")
-        if not isinstance(ref, str) or not _SHA_RE.fullmatch(ref):
-            raise ValueError("contents ref must be a 40- or 64-character hex SHA")
+        validate_content_path(path)
+        validate_ref(ref)
         try:
             result = self._api_json(
                 "GET",
@@ -453,45 +499,24 @@ class GitLabClient:
             raise
         if not isinstance(result, dict):
             return None
-        size = result.get("size")
-        if (
-            isinstance(size, int)
-            and not isinstance(size, bool)
-            and size > MAX_CONTENT_BYTES
+        # #459: GitLab reports symlinks with mode 120000; the blob content
+        # is the link target path, not file text.
+        mode = result.get("mode")
+        if mode == "120000" or (
+            isinstance(mode, int) and not isinstance(mode, bool) and mode == 0o120000
         ):
             return None
-        if result.get("encoding") != "base64":
+        text = decode_file_content(result)
+        # #459: a Git-LFS pointer stub is not the file's content.
+        if text is None or _is_lfs_pointer(text):
             return None
-        content = result.get("content")
-        if not isinstance(content, str):
-            return None
-        try:
-            # validate=True (#587): the default silently discards
-            # non-alphabet bytes, turning garbage like "####" into a
-            # phantom empty file. Strip whitespace first (twin of the
-            # GitHub adapter); violations raise -> None.
-            raw = base64.b64decode("".join(content.split()), validate=True)
-        except (ValueError, TypeError):
-            return None
-        if len(raw) > MAX_CONTENT_BYTES or b"\x00" in raw:
-            return None
-        try:
-            return raw.decode("utf-8")
-        except UnicodeDecodeError:
-            return None
+        return text
 
     def list_directory(
         self, repo: str, path: str, ref: str, installation_id: int
     ) -> list[str]:
-        if (
-            not isinstance(path, str)
-            or not path
-            or path.startswith("/")
-            or any(part in (".", "..") for part in path.split("/"))
-        ):
-            raise ValueError("contents path must be repository-relative")
-        if not isinstance(ref, str) or not _SHA_RE.fullmatch(ref):
-            raise ValueError("contents ref must be a 40- or 64-character hex SHA")
+        validate_content_path(path)
+        validate_ref(ref)
         try:
             entries = self._paged_dicts(
                 f"/projects/{self._project_path(repo)}/repository/tree",
@@ -504,21 +529,13 @@ class GitLabClient:
             if exc.code == 404:
                 return []
             raise
-        return [
-            entry["name"]
-            for entry in entries
-            if entry.get("type") == "blob"
-            and isinstance(entry.get("name"), str)
-            and entry["name"]
-            and "/" not in entry["name"]
-            and entry["name"] not in (".", "..")
-        ]
+        return plain_names(entries, "blob")
 
     def get_issue(self, repo: str, number: int, installation_id: int) -> dict:
         # `number` is an ISSUE iid (linked-issue fetch), deliberately
         # not the MR iid every PR-scoped method here takes: GitLab
         # issues and merge requests have independent iid sequences.
-        self._validate_number(number)
+        validate_number(number)
         result = self._api_json(
             "GET",
             f"/projects/{self._project_path(repo)}/issues/{number}",
@@ -565,7 +582,7 @@ class GitLabClient:
         return self._username
 
     def list_reviews(self, repo: str, number: int, installation_id: int) -> list[dict]:
-        self._validate_number(number)
+        validate_number(number)
         reviews: list[dict] = []
         for note in self._mr_notes(repo, number):
             if note.get("system"):
@@ -611,8 +628,8 @@ class GitLabClient:
         comments: list[dict],
         event: str = "COMMENT",
     ) -> int:
-        self._validate_number(number)
-        if not isinstance(commit_id, str) or not _SHA_RE.fullmatch(commit_id):
+        validate_number(number)
+        if not isinstance(commit_id, str) or not SHA_RE.fullmatch(commit_id):
             raise ValueError("commit_id must be a 40- or 64-character hex SHA")
         if not isinstance(body, str) or not body.strip():
             raise ValueError("review body is required for the idempotency marker")
@@ -709,6 +726,17 @@ class GitLabClient:
                 # Deleted-line (LEFT) anchors reference the old version.
                 position["old_line" if side == "LEFT" else "new_line"] = line
                 positions.append({"body": comment["body"], "position": position})
+        else:
+            # #413: even a summary-only review or a clean-PR APPROVE must
+            # be pinned to the reviewed commit. GitLab's approve endpoint
+            # takes no commit, so checking the current head before posting
+            # anything is the only guard against approving a moved head.
+            diff_refs = self._get_mr(repo, number).get("diff_refs")
+            if (
+                not isinstance(diff_refs, dict)
+                or diff_refs.get("head_sha") != commit_id
+            ):
+                raise ValueError("GitLab merge request has no diff refs for positions")
         # Marker note FIRST (#23 review): recovery detects partial posts
         # via this note, so one failed discussion can never orphan the
         # already-posted ones without a marker or duplicate on retry.
@@ -801,7 +829,7 @@ class GitLabClient:
     def create_issue_comment(
         self, repo: str, number: int, installation_id: int, body: str
     ) -> int:
-        self._validate_number(number)
+        validate_number(number)
         if not isinstance(body, str) or not body.strip():
             raise ValueError("comment body is required")
         result = self._api_json(
@@ -822,7 +850,7 @@ class GitLabClient:
         *,
         since: str | None = None,
     ) -> list[dict]:
-        self._validate_number(number)
+        validate_number(number)
         # #369: the discussions endpoint has no server-side filter, so
         # apply `since` to each note's updated_at locally (notes without
         # a parseable updated_at are kept: fail-open, never drop valid
@@ -904,7 +932,7 @@ class GitLabClient:
         context: str = "pascal/review",
         target_url: str | None = None,
     ) -> None:
-        if not isinstance(sha, str) or not _SHA_RE.fullmatch(sha):
+        if not isinstance(sha, str) or not SHA_RE.fullmatch(sha):
             raise ValueError("status sha must be a 40- or 64-character hex SHA")
         state_map = {
             "pending": "pending",
@@ -951,6 +979,11 @@ class GitLabClient:
 _GITLAB_ACTIONS = {"open": "opened", "reopen": "reopened", "update": "synchronize"}
 
 
+_GITLAB_SINGLETON_HEADERS = frozenset(
+    {"x-gitlab-token", "x-gitlab-event-uuid", "x-gitlab-event"}
+)
+
+
 def handle_gitlab_webhook(headers, body: bytes, secret: str, store) -> tuple[int, dict]:
     """Verify and queue one GitLab merge-request event (#23).
 
@@ -971,7 +1004,16 @@ def handle_gitlab_webhook(headers, body: bytes, secret: str, store) -> tuple[int
         return 400, {"status": "invalid_body"}
     if len(body) > MAX_BODY_BYTES:
         return 413, {"status": "body_too_large"}
-    normalized = {str(k).lower(): str(v) for k, v in headers.items()}
+    normalized: dict[str, str] = {}
+    for key, value in headers.items():
+        name = str(key).lower()
+        cleaned = clean_header_value(value)
+        if cleaned is None:
+            if name in _GITLAB_SINGLETON_HEADERS:
+                logger.warning("gitlab webhook rejected: obs-fold in %s header", name)
+                return 400, {"status": "invalid_header"}
+            cleaned = ""
+        normalized[name] = cleaned
     provided = normalized.get("x-gitlab-token", "")
     try:
         authorized = hmac.compare_digest(
@@ -1035,12 +1077,17 @@ def handle_gitlab_webhook(headers, body: bytes, secret: str, store) -> tuple[int
         )
         return 400, {"status": "invalid_delivery_id"}
     project = payload.get("project")
-    diff_refs = (
-        attrs.get("diff_refs") if isinstance(attrs.get("diff_refs"), dict) else {}
-    )
     repo = project.get("path_with_namespace") if isinstance(project, dict) else None
     number = attrs.get("iid")
-    head_sha = diff_refs.get("head_sha")
+    # #1217: GitLab's MR webhook never sends diff_refs (that is a REST
+    # API field); the head commit arrives as object_attributes.
+    # last_commit.id. Keep diff_refs.head_sha as a fallback for legacy
+    # captured payloads.
+    last_commit = attrs.get("last_commit")
+    head_sha = last_commit.get("id") if isinstance(last_commit, dict) else None
+    if not isinstance(head_sha, str) or not head_sha:
+        diff_refs = attrs.get("diff_refs")
+        head_sha = diff_refs.get("head_sha") if isinstance(diff_refs, dict) else None
     project_id = project.get("id") if isinstance(project, dict) else None
     if (
         not isinstance(repo, str)
@@ -1053,6 +1100,17 @@ def handle_gitlab_webhook(headers, body: bytes, secret: str, store) -> tuple[int
         or project_id <= 0
     ):
         return 400, {"status": "invalid_payload"}
+    # #1351: enforce the same deployment allowlist as the GitHub
+    # handler before any project's MR is queued/billed. The GitLab
+    # tenancy key is the project id, consistent with enqueue_review.
+    allowed = allowed_installations()
+    if not installation_authorized(allowed, project_id):
+        logger.warning(
+            "gitlab webhook %s rejected: installation_not_allowed id=%r",
+            delivery_id,
+            project_id,
+        )
+        return 403, {"status": "installation_not_allowed"}
     try:
         result = store.enqueue_review(
             delivery_id=delivery_id,
@@ -1063,6 +1121,9 @@ def handle_gitlab_webhook(headers, body: bytes, secret: str, store) -> tuple[int
             installation_id=project_id,
             prompt_version=PROMPT_VERSION,
             pass_mode="single",
+            # #1304: reopen/open requeues a result-less blocked job for the
+            # same head (mirrors the GitHub ready_for_review/reopened path).
+            requeue_blocked=_GITLAB_ACTIONS.get(action) in ("opened", "reopened"),
         )
     except DeliveryConflict:
         return 409, {"status": "delivery_conflict"}

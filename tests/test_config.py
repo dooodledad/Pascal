@@ -1091,6 +1091,28 @@ def test_docs_do_not_promise_untested_python_versions_329():
     assert ci.count('python-version: "3.12"') == 2
 
 
+def test_ci_descriptions_match_workflow_326():
+    """Regression #326: SECURITY.md claimed Actions ran tests on every
+    push/PR (ci.yml only pushes to main) and omitted lint/docker; REVIEW.md
+    claimed ruff was not installed (it is pinned in requirements-dev.txt and
+    CI enforces ruff check + format --check). Keep docs aligned with
+    .github/workflows/ci.yml."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    security = (root / "SECURITY.md").read_text()
+    review = (root / "REVIEW.md").read_text()
+    ci_section = security.split("## CI / Supply Chain", 1)[1].split("\n## ", 1)[0]
+    assert "runs tests on every push/PR" not in security
+    assert "main" in ci_section
+    assert "pull request" in ci_section.lower()
+    for job in ("lint", "docker", "test"):
+        assert job in ci_section.lower(), job
+    assert "Lint (black/ruff) is not installed" not in review
+    assert "ruff check ." in review
+    assert "ruff format --check ." in review
+
+
 def test_env_example_model_examples_name_served_models():
     """Regression #771: .env.example advertised kimi-k3 / nemotron-3-ultra
     examples that the router refuses as not in the Hermes model set.
@@ -1241,6 +1263,25 @@ def test_readme_routing_prose_names_keyless_kilo_1423():
     assert "keyless" in env and "Kilo route (every cloud route ahead of it) fail" in env
 
 
+def test_docs_do_not_claim_nonexistent_direct_byok_providers_322():
+    """Regression #322: README and index.html listed direct
+    OpenAI/Anthropic/Google BYOK routes that the code never calls
+    (active ROUTES only carry OpenRouter/CrowLLM/Kilo plus the local
+    hatch; no OPENAI_API_KEY/ANTHROPIC_API_KEY/GOOGLE_API_KEY env is
+    read). Remove those providers from the BYOK/provider lists."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    readme = (root / "README.md").read_text()
+    index = (root / "index.html").read_text()
+    assert "Anthropic" not in readme
+    assert "Google" not in readme
+    assert "OpenAI, " not in readme
+    assert "Anthropic" not in index
+    assert "Google" not in index
+    assert "<li>OpenAI</li>" not in index
+
+
 def test_readme_docker_example_has_restart_policy_1555():
     """Regression #1555: the one-command docker run example must carry
     --restart unless-stopped, matching the supervision section's advice,
@@ -1265,7 +1306,7 @@ def test_readme_docker_example_hardens_container_1327():
     assert "--security-opt=no-new-privileges" in block
     assert "--read-only" in block
     assert "--tmpfs /tmp" in block
-    assert "-v pascal-data:/app/data" in block
+    assert '-v "$HOME/.config/pascal/data:/app/data"' in block
 
 
 def test_readme_docker_example_publishes_webhook_to_loopback_only_1556():
@@ -1277,6 +1318,36 @@ def test_readme_docker_example_publishes_webhook_to_loopback_only_1556():
     text = (Path(__file__).resolve().parent.parent / "README.md").read_text()
     assert "  -p 127.0.0.1:8765:8765 \\" in text
     assert "  -p 8765:8765 \\" not in text
+
+
+@pytest.mark.parametrize(
+    "raw", ["1_0", "\u0665", "+5", " 5", "5 ", "5\n", "0x10", "1,5"]
+)
+def test_env_float_rejects_non_strict_spellings_1274(monkeypatch, raw):
+    """Regression #1274: _env_float rejects Python/Unicode numeric
+    spellings and padding instead of silently coercing them."""
+    from engine.config import _env_float
+
+    monkeypatch.setenv("REVIEW_TEST_FLOAT", raw)
+    with pytest.raises(ValueError, match="REVIEW_TEST_FLOAT"):
+        _env_float("REVIEW_TEST_FLOAT", 1.0)
+
+
+@pytest.mark.parametrize(
+    "raw,expected", [("1200", 1200.0), ("0.7", 0.7), ("1e3", 1000.0), ("-2.5", -2.5)]
+)
+def test_env_float_accepts_strict_spellings_1274(monkeypatch, raw, expected):
+    from engine.config import _env_float
+
+    monkeypatch.setenv("REVIEW_TEST_FLOAT", raw)
+    assert _env_float("REVIEW_TEST_FLOAT", 1.0) == expected
+
+
+def test_env_float_unset_returns_default_1274(monkeypatch):
+    from engine.config import _env_float
+
+    monkeypatch.delenv("REVIEW_TEST_FLOAT", raising=False)
+    assert _env_float("REVIEW_TEST_FLOAT", 42.0) == 42.0
 
 
 def test_readme_config_table_lists_local_fallback_1424():
@@ -1369,6 +1440,48 @@ def test_readme_structure_tree_describes_entrypoint_supervision():
     assert "worker (fg)" not in tree_line
     assert "server (bg)" in tree_line
     assert "worker (bg)" in tree_line
+
+
+def test_readme_project_structure_lists_all_shipped_modules_331():
+    """Regression #331: README's Project Structure tree omitted whole
+    shipped surfaces (delivery/gitlab.py, webhook.py, platform.py,
+    review_payload.py, and scripts/review.py, report.py, draft_rules.py,
+    redeliver.py) and described scripts/ as only simple_review."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    tree = (root / "README.md").read_text().split("## Project Structure", 1)[1]
+    tree = tree.split("## Contributing", 1)[0]
+    for folder, expected in (
+        (
+            "delivery",
+            (
+                "server.py",
+                "worker.py",
+                "github.py",
+                "gitlab.py",
+                "store.py",
+                "webhook.py",
+                "platform.py",
+                "review_payload.py",
+                "entrypoint.sh",
+            ),
+        ),
+        (
+            "scripts",
+            (
+                "review.py",
+                "simple_review.py",
+                "report.py",
+                "draft_rules.py",
+                "redeliver.py",
+            ),
+        ),
+    ):
+        for name in expected:
+            assert (root / folder / name).exists(), (folder, name)
+            assert name in tree, name
+    assert "simple_review: one-off local review runner" not in tree
 
 
 def test_install_dir_dotenv_anchors_load(tmp_path, monkeypatch):

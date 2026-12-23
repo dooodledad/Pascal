@@ -51,7 +51,9 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 
 try:
@@ -160,6 +162,10 @@ def _http(
                 raw = providers.read_bounded(
                     resp, cap=_MAX_BODY_BYTES, timeout_s=_TIMEOUT_S
                 )
+            except providers.ContentEncodingError:
+                # #1495: an undecodable encoding is deterministic too —
+                # let the caller fail fast instead of mislabelling it.
+                raise
             except ValueError as e:
                 # #1497: a >cap success body is deterministic, not a blip.
                 raise _BodyTooLarge(str(e)) from e
@@ -215,7 +221,92 @@ def _claim_path(key: str) -> Path:
     return batch_dir() / f"{key}.json"
 
 
-def _read_claim(key: str) -> dict | None:
+def _batch_path(batch_id: object) -> str:
+    """URL path for one batch, with the id quoted as a single segment (#282).
+
+    A corrupt or planted claim's ``../../generation?id=...`` must not escape
+    ``/batches/``. Dots are encoded too, so that nothing on the way can
+    collapse a ``..`` segment.
+    """
+    segment = urllib.parse.quote(str(batch_id), safe="")
+    return "/batches/" + segment.replace(".", "%2E")
+
+
+# A claimant creates its file and writes it straight after, so a file that
+# still does not parse after this long was left by a crash.
+_TORN_CLAIM_AGE_S = 600.0
+
+
+def _clear_torn_claim(path: Path) -> None:
+    """Remove an unreadable claim that no live claimant can be writing (#428).
+
+    It names no batch, so keeping it would make every call for the key
+    stand down forever. A fresh one is left alone: its owner may be between
+    the O_EXCL create and the write. An mtime can only be compared with the
+    wall clock; that write takes milliseconds, so the clock would have to
+    jump ten minutes within them to mislead this.
+    """
+    try:
+        if time.time() - path.stat().st_mtime >= _TORN_CLAIM_AGE_S:
+            path.unlink()
+            logger.warning("batch claim %s was torn — cleared it", path.name)
+    except OSError:
+        pass
+
+
+def _owner_path(key: str) -> Path:
+    return batch_dir() / "owners" / f"{key}.owner"
+
+
+def _record_cached_owner(key: str, owner: str) -> None:
+    """Remember which (base_url, pin) produced a cached batch answer (#1540).
+
+    The batch key is pin-independent so a pin flip cannot double-bill,
+    but the cached answer still belongs to the provider that ran it. The
+    claim is cleared once the answer is filed, so this sidecar keeps the
+    ownership check available to later sweeps."""
+    path = _owner_path(key)
+    # Unique per writer: a reconcile sweep and a call() may record the same
+    # key at once.
+    tmp = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            tmp.write_text(owner, encoding="utf-8")
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+    except OSError as e:
+        logger.warning("batch owner record failed for %s (%s)", key, e)
+
+
+def _read_cached_owner(key: str) -> str | None:
+    try:
+        return _owner_path(key).read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+
+def cached_owner_allows(key: str, base_url: str, provider_only) -> bool:
+    """True when the cached batch answer at `key` may serve this caller (#1540).
+
+    A pin flip keeps the pin-independent key, so without this gate the
+    member sweep would hand a caller pinned to provider B an answer that
+    provider A produced (bypassing the #983 cross-pin refusal). Entries
+    with no owner record are treated as unpinned-only."""
+    recorded = _read_cached_owner(key)
+    expected = _owner_identity(base_url, provider_only)
+    if recorded is None:
+        return expected.endswith("|")
+    return recorded == expected
+
+
+# A claim file holding valid JSON that is not an object (#172), as opposed
+# to a missing or unreadable one (None).
+_CORRUPT_CLAIM = object()
+
+
+def _read_claim(key: str) -> dict | object | None:
     path = _claim_path(key)
     # #1590: never block on a non-regular file (FIFO, device); the
     # O_NONBLOCK open + fstat S_ISREG in cache.read_regular_text closes
@@ -229,14 +320,71 @@ def _read_claim(key: str) -> dict | None:
         # #688: deeply nested JSON raises RecursionError (not ValueError);
         # treat it as an unreadable claim so call() stands down instead of
         # raising a raw RecursionError that escapes the BatchError contract.
+        _clear_torn_claim(path)
         return None
-    # #688 residual: a claim file must hold a JSON object. A parser that
-    # accepts depth 5000 (newer CPython C decoders do) returns the nested
-    # array instead of raising, and any other non-object body parses
-    # cleanly too — either would reach claim.get(...) in call() and
-    # escape the BatchError contract as an AttributeError. reconcile()
-    # already skips non-dict claims; match it here.
-    return data if isinstance(data, dict) else None
+    # #688 residual: a claim file must hold a JSON object, or claim.get(...)
+    # escapes the BatchError contract as an AttributeError.
+    if not isinstance(data, dict):
+        _clear_torn_claim(path)
+        return _CORRUPT_CLAIM
+    return data
+
+
+# #461: reconcile() runs at every chat() entry (and per route / per file),
+# so re-reading and re-parsing every claim file each pass is a local tax
+# that grows with ledger age. Parse results are memoized by stat identity
+# (dev, ino, size, mtime_ns, ctime_ns): claim files are only written via
+# O_EXCL create or os.replace (_record), so any real change gets a new
+# identity and re-parses; untouched claims cost one stat per pass.
+_CLAIM_PARSE_CACHE: dict[str, tuple[tuple[int, ...], object]] = {}
+# Distinguishes an unreadable/unparseable claim file from valid JSON null
+# so non-dict claim handling stays the caller's existing contract.
+_UNREADABLE_CLAIM = object()
+# Read fine but is not JSON; cleared once it is too old to be mid-write (#428).
+_TORN_CLAIM = object()
+
+
+def _claim_identity(path: Path) -> tuple[int, ...] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _parsed_claim(path: Path) -> object:
+    """Claim JSON for a ledger file, memoized on its stat identity (#461)."""
+    # Absolute, so it already includes the ledger directory. A replaced file,
+    # or a symlink pointed at another one, has a new stat identity (stat()
+    # follows links, and ctime covers a reused inode) and re-parses.
+    cache_key = os.path.abspath(path)
+    identity = _claim_identity(path)
+    if identity is None:
+        _CLAIM_PARSE_CACHE.pop(cache_key, None)
+        return _UNREADABLE_CLAIM
+    cached = _CLAIM_PARSE_CACHE.get(cache_key)
+    if cached is not None and cached[0] == identity:
+        return cached[1]
+    # #1590: skip a non-regular entry (FIFO) without blocking;
+    # read_regular_text opens O_NONBLOCK and fstat-checks S_ISREG
+    # so a swap after the directory listing cannot wedge chat().
+    text = cache.read_regular_text(path)
+    if text is None:
+        # Transient read failure (EMFILE/EIO/EACCES blip) must NOT be
+        # memoized (#461 review): a write-once claim's stat identity
+        # never changes, so one failed read would make it permanently
+        # skippable for the life of the process.
+        return _UNREADABLE_CLAIM
+    try:
+        claim = json.loads(text)
+    except (ValueError, RecursionError):
+        # Unparseable content (including a 0-byte file, #428) is stable
+        # for this write-once file — safe to memoize. #688: deeply nested
+        # JSON raises RecursionError, which must not abort the pass.
+        logger.warning("batch reconcile: ignoring unreadable claim %s", path.name)
+        claim = _TORN_CLAIM
+    _CLAIM_PARSE_CACHE[cache_key] = (identity, claim)
+    return claim
 
 
 def _describe(value: object) -> str:
@@ -287,11 +435,13 @@ def _create_claim(key: str, owner: str = "") -> bool:
     path = _claim_path(key)
     ledger = path.parent
     try:
-        ledger.mkdir(parents=True, exist_ok=True)
+        # #484: the claim holds the prompt's custom_id/batch_id; keep
+        # the ledger directory and newly created claim file private.
+        ledger.mkdir(parents=True, exist_ok=True, mode=0o700)
     except OSError as exc:
         raise BatchError(f"failed to create batch claim for {key}: {exc}") from exc
     try:
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     except FileExistsError:
         return False
     except OSError as exc:
@@ -434,7 +584,8 @@ def _tombstone(key: str, claim: dict | None = None) -> None:
     are logged and never raised: the claim stays, and the next pass
     retries the tombstone.
     """
-    data = dict(claim) if isinstance(claim, dict) else (_read_claim(key) or {})
+    current = claim if isinstance(claim, dict) else _read_claim(key)
+    data = dict(current) if isinstance(current, dict) else {}
     data.setdefault("custom_id", key)
     data["dead"] = True
     data["dead_at"] = time.time()
@@ -562,6 +713,30 @@ def _extract(body, batch_id: str, custom_id: str) -> str:
     raise BatchError(f"completed batch {batch_label} has no result for {custom_label}")
 
 
+def _owned_cached(custom_id: str, owner: str) -> str | None:
+    """Cached answer for `custom_id`, refusing one owned by another pin (#1540)."""
+    cached = cache.read(custom_id)
+    if cached is None:
+        return None
+    recorded = _read_cached_owner(custom_id)
+    if recorded is not None:
+        if recorded != owner:
+            raise BatchError(
+                f"batch answer for {custom_id} belongs to {_describe(recorded)}, "
+                f"not {_describe(owner)} — refusing cross-pin reuse; delete "
+                f"{_owner_path(custom_id)} and {_claim_path(custom_id)} to reset "
+                "if intended"
+            )
+        return cached
+    if owner.endswith("|"):
+        return cached
+    raise BatchError(
+        f"batch answer for {custom_id} has no recorded provider owner, not "
+        f"{_describe(owner)} — refusing cross-pin reuse; delete "
+        f"{_claim_path(custom_id)} to reset if intended"
+    )
+
+
 def call(
     base_url: str,
     api_key: str,
@@ -600,10 +775,19 @@ def call(
         if any(not isinstance(p, str) for p in provider_only):
             raise TypeError("provider_only elements must be strings")
     owner = _owner_identity(base_url, provider_only)
-    cached = cache.read(custom_id)
+    cached = _owned_cached(custom_id, owner)
     if cached is not None:
         return cached
     claim = _read_claim(custom_id)
+    if claim is _CORRUPT_CLAIM:
+        # #172: valid JSON that is not an object (scalar/list/null, partial
+        # or corrupt write) must not crash on .get(); treat it like an
+        # unresolved claim and never resubmit.
+        raise BatchError(
+            f"unresolved batch claim for {custom_id} — the claim file is "
+            f"corrupt (not a JSON object); refusing to resubmit. Delete "
+            f"{_claim_path(custom_id)} to reset if you know it failed."
+        )
     if claim is not None and claim.get("owner") not in (None, owner):
         # #983: a claim made under a different provider pin/base_url
         # must not be adopted — polling it would bill the wrong route.
@@ -653,7 +837,7 @@ def call(
         except (TypeError, ValueError, RecursionError) as e:
             raise BatchError(f"invalid batch request payload: {e}") from e
         if not _create_claim(custom_id, owner):
-            cached = cache.read(custom_id)
+            cached = _owned_cached(custom_id, owner)
             if cached is not None:
                 return cached
             raise BatchError(
@@ -661,7 +845,7 @@ def call(
             )
         # Another caller may have finished and filed this request after our
         # initial cache read but before we acquired the now-cleared claim.
-        cached = cache.read(custom_id)
+        cached = _owned_cached(custom_id, owner)
         if cached is not None:
             _clear(custom_id)
             return cached
@@ -737,13 +921,18 @@ def call(
     deadline = time.monotonic() + wait_s
     while True:
         try:
-            status, body = _http("GET", base_url, api_key, f"/batches/{batch_id}")
+            status, body = _http("GET", base_url, api_key, _batch_path(batch_id))
         except _BodyTooLarge as e:
             # #1497: retrying the same oversize body cannot shrink it —
             # fail this route rather than re-downloading for the whole
             # wait budget. Claim is kept (the batch exists and billed).
             raise BatchError(
                 f"batch {batch_id} response exceeds the size cap: {e}"
+            ) from e
+        except providers.ContentEncodingError as e:
+            # #1495: the same undecodable body will not change on re-poll.
+            raise BatchError(
+                f"batch {batch_id} response could not be decoded: {e}"
             ) from e
         except Exception as e:  # noqa: BLE001 — poll blips are transient
             logger.warning(
@@ -790,6 +979,7 @@ def call(
                 )
                 return content
             if written:
+                _record_cached_owner(custom_id, owner)
                 _clear(custom_id, batch_id)
             else:
                 logger.warning(
@@ -857,23 +1047,18 @@ def reconcile(base_url: str, api_key: str) -> list[str]:
                 os.unlink(p)
         except OSError:
             continue
-    for p in sorted(ledger.glob("*.json")):
-        # #1590: skip a non-regular entry (FIFO) without blocking;
-        # read_regular_text opens O_NONBLOCK and fstat-checks S_ISREG
-        # so a swap after the directory listing cannot wedge chat().
-        text = cache.read_regular_text(p)
-        if text is None:
+    claim_paths = sorted(ledger.glob("*.json"))
+    for p in claim_paths:
+        claim = _parsed_claim(p)
+        if claim is _UNREADABLE_CLAIM:
             continue
-        try:
-            claim = json.loads(text)
-        except (ValueError, RecursionError):
-            # #688: one deeply nested claim file used to abort every
-            # reconcile pass with RecursionError before later claims ran.
-            logger.warning("batch reconcile: ignoring unreadable claim %s", p.name)
+        if claim is _TORN_CLAIM:
+            _clear_torn_claim(p)
             continue
         if not isinstance(claim, dict):
             # #1292: a valid-JSON non-dict claim must not abort the pass.
             logger.warning("batch reconcile: ignoring non-object claim %s", p.name)
+            _clear_torn_claim(p)
             continue
         # #424: the filename stem is the claim's identity (and the cache
         # key). An internal custom_id that disagrees is corrupt — skip it
@@ -911,7 +1096,7 @@ def reconcile(base_url: str, api_key: str) -> list[str]:
             # produce an answer; skip the poll forever.
             continue
         try:
-            status, body = _http("GET", base_url, api_key, f"/batches/{batch_id}")
+            status, body = _http("GET", base_url, api_key, _batch_path(batch_id))
         except Exception as e:  # noqa: BLE001 — next pass retries
             logger.warning(
                 "batch reconcile poll failed for %s (%s)", batch_id, log_safe(e)
@@ -969,11 +1154,18 @@ def reconcile(base_url: str, api_key: str) -> list[str]:
                 key,
             )
             continue
+        if isinstance(owner, str):
+            _record_cached_owner(key, owner)
         _clear(key, batch_id)
         filed.append(key)
         logger.info(
             "batch %s answered %s — filed into the response cache", batch_id, key
         )
+    # Drop cache entries for claims that left the ledger so a long-lived
+    # process does not retain stale parses forever (#461).
+    live = {os.path.abspath(p) for p in claim_paths}
+    for stale in [k for k in _CLAIM_PARSE_CACHE if k not in live]:
+        _CLAIM_PARSE_CACHE.pop(stale, None)
     return filed
 
 

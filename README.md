@@ -12,14 +12,14 @@
 
 ---
 
-**Pascal** is an open-source AI code review agent that runs on your infrastructure — hooked to your local model (Ollama, vLLM, llama.cpp) or any BYOK provider (OpenRouter, OpenAI, Anthropic, NVIDIA NIM, Nous, Google). It posts review comments directly to GitHub PRs via a GitHub App, with a precision-first approach that minimizes noise while catching real issues.
+**Pascal** is an open-source AI code review agent that runs on your infrastructure — hooked to your local model (Ollama, vLLM, llama.cpp) or any BYOK provider (OpenRouter, NVIDIA NIM, Nous). It posts review comments directly to GitHub PRs via a GitHub App, with a precision-first approach that minimizes noise while catching real issues.
 
 ## Why Pascal?
 
 | Feature | Pascal |
 |---------|--------|
 | **Local-first** | Run on your GPU via `http://localhost:8080/v1` — zero API costs. Local is primary when pinned (`REVIEW_MODEL=auto` or your local model id); the keyless Kilo route and any configured cloud fallbacks stay in the chain and receive the diff if the local route fails. For strict no-egress, pin the single-route `REVIEW_BASE_URL` hatch (see Local Model Setup) |
-| **BYOK** | Bring your own keys: OpenRouter, OpenAI, Anthropic, NVIDIA, Nous, Google |
+| **BYOK** | Bring your own keys: OpenRouter, NVIDIA, Nous |
 | **GitHub native** | Real GitHub App — posts inline comments, respects your repo permissions |
 | **Precision gates** | Confidence thresholds, category-aware filtering, spend caps per review |
 | **Deploy anywhere** | Single Docker image: `docker run -e ... pascal` — webhook server + worker in one container |
@@ -80,7 +80,12 @@ python -m delivery.worker --concurrency 4
 ### 6. Deploy with Docker (one command)
 ```bash
 docker build -t pascal .
+# The key must already be saved here (see GitHub App Setup): Docker creates
+# a directory in place of a missing file.
+test -f "$HOME/.config/pascal/private-key.pem"
+mkdir -p "$HOME/.config/pascal/data"
 docker run -d --restart unless-stopped \
+  --user "$(id -u):$(id -g)" \
   --cap-drop=ALL \
   --security-opt=no-new-privileges \
   --read-only \
@@ -94,11 +99,21 @@ docker run -d --restart unless-stopped \
   -e LOCAL_API_KEY=your-local-key \
   -e REVIEW_MODEL=auto \
   -e REVIEW_LOCAL_BASE_URL=http://host.docker.internal:8080/v1 \
-  -v /host/path/to/key.pem:/app/private-key.pem:ro \
-  -v pascal-data:/app/data \
+  -v "$HOME/.config/pascal/private-key.pem:/app/private-key.pem:ro" \
+  -v "$HOME/.config/pascal/data:/app/data" \
   -p 127.0.0.1:8765:8765 \
   pascal
 ```
+
+The image runs as the unprivileged `pascal` user (uid 10001) by default.
+A bind-mounted private key keeps its host uid and mode, so a correctly
+hardened `chmod 600` key owned by your host user is **not** readable by
+uid 10001. `--user "$(id -u):$(id -g)"` runs the container as your host
+user (making the 0600 key readable) and the host-owned data directory
+keeps `/app/data` writable for the SQLite ledger — do **not** `chmod 644`
+the key. (If you prefer the image's default uid 10001, make the mounted
+key and data path readable/writable by that uid instead, e.g. via
+`chown 10001:10001` on the host.)
 
 `--add-host=host.docker.internal:host-gateway` maps `host.docker.internal`
 to the host on Linux Docker Engine, where that hostname does not resolve
@@ -376,6 +391,12 @@ context_files = ["@file:openapi.yaml"]  # in-repo contract files fetched at the 
 linked_repos = ["owner/sibling"]       # also search these repos for call sites of symbols this diff defines (code-search context, capped)
 ```
 
+Note: cross-repo code search works on GitLab, but GitHub's code-search endpoint
+does not accept minted GitHub App installation tokens (no grantable app
+permission), so `linked_repos` is currently unavailable on GitHub — Pascal logs
+a warning once per linked repo per job when the configured search fails and
+continues the review without that context.
+
 Plain-language rules live in `.pascal/rules/*.md` (markdown body = rule text; optional frontmatter `paths: [...]` globs + `severity:`). `AGENTS.md`, `CLAUDE.md`, and `.cursorrules` at the repo root are auto-detected as always-applicable rules. Rules are injected into the prompt as untrusted data under a total size budget (8k chars).
 
 Config and rules are read from the PR's **base** branch head, not the PR head — so a PR cannot weaken its own review by editing `.pascal/` in the same PR; changes take effect once merged. Repeated findings in posted reviews can be mined into *draft* rules with `python -m scripts.draft_rules` (clusters same path+title across posted history; drafts are written to `./draft-rules/` for human review/import — never auto-enabled).
@@ -384,7 +405,7 @@ Config and rules are read from the PR's **base** branch head, not the PR head �
 
 When a PR title/body references an issue (`Closes #123`, `Fixes #1, #2`, `Refs #7`), Pascal fetches those issues (title/body/state, capped at 5 issues / 8k chars total) and injects them into the prompt as untrusted context, so findings can be checked against the stated intent. Missing or inaccessible issues are silently skipped.
 
-👍/👎 reactions on posted findings are recorded per finding (path + title) and aggregated per repo: findings reviewers repeatedly confirm or refute (≥3 reactions) re-enter later prompts as a capped feedback-memory window (`confirmed-useful` / `often-refuted`). Memory is prompt calibration only — it never changes model routing, budgets, or the precision gate. On re-review (each push), prior findings that no longer appear in the new review are listed as "Addressed in <sha>" in the review body, so fixed findings get a visible close-out signal (full GraphQL thread resolution is a follow-on).
+👍/👎 reactions on posted findings are recorded per finding (path + title) and aggregated per repo: findings reviewers repeatedly confirm or refute (≥3 reactions) re-enter later prompts as a capped feedback-memory window (`confirmed-useful` / `often-refuted`). Memory is prompt calibration only — it never changes model routing, budgets, or the precision gate. On re-review (each push), prior findings whose code changed since the last review and that are not raised again are listed as "Addressed in <sha>" in the review body, so fixed findings get a visible close-out signal (full GraphQL thread resolution is a follow-on).
 
 **Reaction feedback is untrusted, adversarial input.** GitHub's aggregate reaction counts include every account able to react — on a public repo that includes the PR author and any sockpuppet accounts — and the finding title is model-generated. A motivated actor can therefore plant reactions on one PR to steer the prompt memory on later PRs (prompt-integrity/calibration poisoning). Treat feedback memory strictly as best-effort calibration, never as a trusted or security-relevant signal; public-repo operators who consider this surface unacceptable should restrict Pascal to trusted/private repos (the polling is best-effort and never required for a review to run).
 
@@ -444,9 +465,19 @@ pascal/
 │   ├── server.py     # HTTP webhook ingress
 │   ├── worker.py     # Queue consumer, dry-run review
 │   ├── github.py     # GitHub App auth, PR fetch, review post
+│   ├── gitlab.py     # GitLab MR/issue client, webhook handling
+│   ├── webhook.py    # Authenticated GitHub pull-request webhook intake
+│   ├── adapter_common.py # Input checks shared by the GitHub and GitLab clients
+│   ├── platform.py   # Platform (GitHub/GitLab) dispatch selected by PASCAL_PLATFORM
+│   ├── review_payload.py # Validate findings against changed lines before review creation
 │   ├── store.py      # SQLite queue, leases, spend ledger
 │   └── entrypoint.sh # Docker: server (bg) + worker (bg), shell-supervised
-├── scripts/          # simple_review: one-off local review runner
+├── scripts/          # Operator + local CLIs
+│   ├── review.py     # Local pre-push review CLI (same engine/gate as the worker)
+│   ├── simple_review.py # One-off local review runner against a pr.jsonl record
+│   ├── report.py     # Aggregate delivery metrics from the ledger (JSON/CSV)
+│   ├── draft_rules.py # Propose draft rule files from repeated findings (draft-rules/)
+│   └── redeliver.py  # Re-enqueue missed/closed webhook deliveries
 └── tests/            # Unit + integration tests
 ```
 

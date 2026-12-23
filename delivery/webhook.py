@@ -117,7 +117,9 @@ def _command_re(app_slug: object = None) -> re.Pattern[str]:
     # paid review; `explain-1` swallowed the number as no argument), so
     # the boundary is a negative lookahead, not `\b`.
     return re.compile(
-        rf"@{mention}\s+(review|explain)(?![\w-])"
+        # #276: no word character before "@", so email addresses like
+        # "me@pascal review" do not trigger commands.
+        rf"(?<!\w)@{mention}\s+(review|explain)(?![\w-])"
         r"(?:[^\S\r\n\v\f\x1c-\x1e\u0085\u2028\u2029]+(\S+))?",
         re.IGNORECASE,
     )
@@ -164,6 +166,19 @@ def allowed_installations() -> frozenset[int] | None:
     return frozenset(ids)
 
 
+def installation_authorized(
+    allowed: frozenset[int] | None, installation_id: int | None
+) -> bool:
+    """Whether this deployment may act for ``installation_id`` (#1351).
+
+    Shared by the GitHub and GitLab handlers so PASCAL_ALLOWED_INSTALLATIONS
+    is a single default-deny boundary on both platforms. ``allowed is None``
+    means unrestricted; an empty set (unparsable value) denies everything
+    and must not be treated as falsy/open.
+    """
+    return allowed is None or installation_id in allowed
+
+
 def _installation_id_of(payload: dict) -> int | None:
     """The delivery's installation id, or None when absent/malformed."""
     installation = payload.get("installation")
@@ -173,6 +188,55 @@ def _installation_id_of(payload: dict) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int):
         return None
     return value
+
+
+def _inline_code_spans(text: str, start: int, end: int) -> list[tuple[int, int]]:
+    """Inline code in one paragraph: a backtick run up to the next equal run."""
+    runs = [(m.start(), m.end()) for m in re.finditer("`+", text[start:end])]
+    later: dict[int, list[int]] = {}
+    for index in range(len(runs) - 1, -1, -1):
+        later.setdefault(runs[index][1] - runs[index][0], []).append(index)
+    spans = []
+    index = 0
+    while index < len(runs):
+        left, right = runs[index]
+        before = text[start : start + left]
+        if (len(before) - len(before.rstrip("\\"))) % 2:
+            left += 1  # an escaped backtick is literal text, not a delimiter
+        closers = later.get(right - left, [])
+        while closers and closers[-1] <= index:
+            closers.pop()
+        if closers:
+            index = closers.pop()
+            spans.append((start + left, start + runs[index][1]))
+        index += 1
+    return spans
+
+
+def _code_spans(text: str) -> list[tuple[int, int]]:
+    """Offsets of fenced and inline code, where commands are quoted (#276)."""
+    spans: list[tuple[int, int]] = []
+    fence: str | None = None
+    fence_start = paragraph = position = 0
+    for line in text.split("\n"):
+        end = position + len(line) + 1
+        marker = re.match(r" {0,3}(`{3,}(?=[^`]*$)|~{3,})", line)
+        if fence is not None:
+            run = marker.group(1) if marker else ""
+            if run.startswith(fence) and not line[marker.end() :].strip():
+                spans.append((fence_start, end))
+                fence, paragraph = None, end
+        elif marker or not line.strip():
+            spans.extend(_inline_code_spans(text, paragraph, position))
+            paragraph = end
+            if marker:
+                fence, fence_start = marker.group(1), position
+        position = end
+    if fence is not None:
+        spans.append((fence_start, position))
+    else:
+        spans.extend(_inline_code_spans(text, paragraph, len(text)))
+    return spans
 
 
 def parse_pascal_command(
@@ -191,14 +255,39 @@ def parse_pascal_command(
     """
     if not isinstance(text, str):
         return None
-    match = _command_re(app_slug).search(text)
-    if match is None:
-        return None
-    return match.group(1).lower(), match.group(2)
+    # Match the original text, so an argument may itself be quoted as code.
+    code: list[tuple[int, int]] | None = None
+    for match in _command_re(app_slug).finditer(text):
+        if code is None:
+            code = _code_spans(text)
+        if not any(start <= match.start() < end for start, end in code):
+            return match.group(1).lower(), match.group(2)
+    return None
 
 
 def _response(status: int, value: str) -> tuple[int, dict[str, str]]:
     return status, {"status": value}
+
+
+def clean_header_value(value: object) -> str | None:
+    """Trim legal surrounding OWS from a presented header value (#1412).
+
+    RFC 9110 §5.5 allows leading/trailing SP/HTAB around a field value
+    (the stdlib parser strips only the leading side), so a valid signed
+    delivery with trailing whitespace on the signature/event/token
+    header used to fail closed. Returns None when the value carries a
+    CR/LF (obs-fold or injected line break), which is never legal in
+    HTTP/1.1 field values and must be rejected as 400.
+    """
+    text = str(value)
+    if "\r" in text or "\n" in text:
+        return None
+    return text.strip(" \t")
+
+
+_SINGLETON_HEADERS = frozenset(
+    {"x-github-event", "x-github-delivery", "x-hub-signature-256"}
+)
 
 
 def _delivery_id_refusal(delivery_id: str) -> tuple[int, dict[str, str]] | None:
@@ -246,7 +335,16 @@ def handle_webhook(
     if len(body) > MAX_BODY_BYTES:
         return _response(413, "body_too_large")
 
-    normalized = {str(key).lower(): str(value) for key, value in headers.items()}
+    normalized: dict[str, str] = {}
+    for key, value in headers.items():
+        name = str(key).lower()
+        cleaned = clean_header_value(value)
+        if cleaned is None:
+            if name in _SINGLETON_HEADERS:
+                logger.warning("webhook rejected: obs-fold in %s header (#1412)", name)
+                return _response(400, "invalid_header")
+            cleaned = ""
+        normalized[name] = cleaned
     delivery_id = normalized.get("x-github-delivery", "") or "unknown"
     event = normalized.get("x-github-event", "unknown")
     signature = normalized.get("x-hub-signature-256", "")
@@ -306,9 +404,7 @@ def handle_webhook(
     # identity and budget. Checked above the event fan-out so comment
     # commands are covered, not just pull_request deliveries.
     allowed = allowed_installations()
-    # `is not None`, not truthiness: an empty set (unparsable value) must deny
-    # every delivery, and `not frozenset()` is True — truthiness here fails open.
-    if allowed is not None and _installation_id_of(payload) not in allowed:
+    if not installation_authorized(allowed, _installation_id_of(payload)):
         logger.warning(
             "webhook %s event=%s rejected: installation_not_allowed id=%r",
             log_safe(delivery_id),
@@ -410,6 +506,10 @@ def handle_webhook(
             installation_id=installation_id,
             prompt_version=PROMPT_VERSION,
             pass_mode="single",  # webhook deliveries default to single-pass
+            # #1304: lifecycle events for an already-queued head requeue
+            # a result-less blocked job (e.g. PR was draft/closed when
+            # the worker reached it) instead of deduping forever.
+            requeue_blocked=action in ("opened", "reopened", "ready_for_review"),
             # #1226: a base-branch change reopens the same head under a
             # new incarnation: spawn inserts a fresh review_jobs row
             # carrying _BASE_EDIT_INCARNATION_STAMP (non-NULL, so it is
@@ -472,6 +572,19 @@ def _actor_login(value: object) -> str | None:
         return None
     value = value.strip()
     return value if _ACTOR_LOGIN_RE.fullmatch(value) else None
+
+
+def _stored_argument(argument: str | None) -> str | None:
+    """Fit a command argument into the store's 50-character column.
+
+    The command is still queued (#782), but a plain cut turned an over-long
+    index into a different one (#1445): sixty zeros and a 2 became finding
+    #0. The ellipsis keeps the cut from reading as a number, so the worker
+    answers with its usage reply.
+    """
+    if not argument:
+        return None
+    return argument if len(argument) <= 50 else argument[:49] + "\u2026"
 
 
 def _handle_comment_event(
@@ -560,6 +673,12 @@ def _handle_comment_event(
     installation = payload.get("installation")
     repo_name = repository.get("full_name") if isinstance(repository, dict) else None
     installation_id = installation.get("id") if isinstance(installation, dict) else None
+    # #517: source_comment_id is the command's exactly-once dedupe key;
+    # an invalid id must be rejected (400), not silently nulled — a NULL
+    # id disables record_command's ON CONFLICT dedupe, so a redelivery
+    # after a crash-before-response would queue and execute the same
+    # command twice.
+    source_comment_id = comment.get("id")
     if (
         not isinstance(repo_name, str)
         or isinstance(number, bool)
@@ -568,6 +687,9 @@ def _handle_comment_event(
         or isinstance(installation_id, bool)
         or not isinstance(installation_id, int)
         or installation_id <= 0
+        or isinstance(source_comment_id, bool)
+        or not isinstance(source_comment_id, int)
+        or source_comment_id <= 0
     ):
         logger.warning(
             "webhook %s rejected: invalid_payload (comment command)",
@@ -576,21 +698,17 @@ def _handle_comment_event(
         return _response(400, "invalid_payload")
 
     actor = login.strip()
-    source_comment_id = comment.get("id")
     try:
         command_id = store.record_command(
             repo=repo_name,
             number=number,
             installation_id=installation_id,
             command=verb,
-            argument=argument[:50] if argument else None,
+            argument=_stored_argument(argument),
             actor=_actor_login(actor),
+            # #1446: an id beyond SQLite int64 is stored as NULL.
             source_comment_id=(
-                source_comment_id
-                if isinstance(source_comment_id, int)
-                and not isinstance(source_comment_id, bool)
-                and 0 < source_comment_id <= 2**63 - 1
-                else None
+                source_comment_id if source_comment_id <= 2**63 - 1 else None
             ),
             # #346: GitHub allocates issue-comment and review-comment ids
             # from separate sequences, so the numeric id alone cannot

@@ -6,6 +6,7 @@ import hashlib
 import logging
 import math
 import json
+import os
 import re
 import sqlite3
 import time
@@ -36,6 +37,16 @@ _MAX_REVIEW_MARKER_CHARS = 2048
 # rounding. Validated in claim_next/renew_lease and the worker ctor.
 MAX_LEASE_SECONDS = 86400.0
 
+
+class StoreCorruptionError(sqlite3.DatabaseError):
+    """The ledger file failed SQLite's integrity check at startup (#1515).
+
+    A DatabaseError subclass so callers that already handle SQLite
+    failures still catch it; writable construction fails fast with this
+    named error instead of letting corruption surface mid-operation.
+    """
+
+
 # Terminal review-job states: once here a job is never claimed again,
 # so its dedupe row is the only ledger row that becomes safe to
 # prune once it is also older than the retention window (#455).
@@ -50,6 +61,9 @@ DEFAULT_MAX_ATTEMPTS = 5
 # 60s is ~12 missed ticks — a detectable stall without false positives
 # on a live-but-idle worker (#568).
 WORKER_HEARTBEAT_STALE_AFTER_S = 60.0
+# Bounded length for a heartbeat worker id (#672): padded/newline/100k
+# variants must not each collect their own immortal-or-stale row.
+_WORKER_ID_MAX_CHARS = 200
 # A reserved spend attempt older than this at job resurrection (#1838)
 # is settled at its reservation bound instead of blocking the
 # resurrected job forever: every provider send is hard-timeout-bounded
@@ -157,6 +171,48 @@ def _is_finite(value) -> bool:
         return math.isfinite(value)
     except (OverflowError, TypeError):
         return False
+
+
+def _write_now(now) -> float:
+    """Resolve and validate the clock for a fenced lifecycle mutation."""
+    current = time.time() if now is None else _to_float(now)
+    if not _is_finite(current):
+        raise ValueError("now must be a finite timestamp")
+    return current
+
+
+def _lease_write_allowed(
+    conn, job_id: str, lease_token: str | None, current: float
+) -> bool:
+    """Return True when a spend/post mutation is fenced onto a live owner.
+
+    Terminal jobs (complete/blocked/failed) never allow spend or result
+    mutations, even without a token. A queued job has no owner yet, so a
+    legacy token-less direct-ledger caller is allowed; once the job is
+    processing the caller must present the exact live lease token, checked
+    inside the caller's BEGIN IMMEDIATE like finish/rearm_review_post (#260).
+    """
+    row = conn.execute(
+        "SELECT state, lease_token, lease_until FROM review_jobs WHERE job_id = ?",
+        (job_id,),
+    ).fetchone()
+    if row is None:
+        # Missing rows keep each caller's established error surface.
+        return True
+    state, token, lease_until = row
+    if state == "queued":
+        return lease_token is None
+    if state != "processing":
+        return False
+    if not isinstance(lease_token, str) or not lease_token:
+        return False
+    return (
+        token == lease_token
+        and isinstance(lease_until, (int, float))
+        and not isinstance(lease_until, bool)
+        and _is_finite(lease_until)
+        and lease_until > current
+    )
 
 
 def _aged_transient_block(conn, job_id: str, now: float, updated_at) -> bool:
@@ -675,6 +731,12 @@ CREATE INDEX IF NOT EXISTS idx_review_jobs_claim
 -- job_id LIMIT 1 into one ordered seek. IF NOT EXISTS migrates old DBs.
 CREATE INDEX IF NOT EXISTS idx_review_jobs_queued_order
     ON review_jobs(state, created_at, job_id);
+-- recent_jobs() orders the never-pruned review_jobs by (created_at DESC,
+-- job_id DESC) with a LIMIT (#518); without this index SQLite full-scans
+-- the table and builds a temp B-tree on every dashboard status/history
+-- load.
+CREATE INDEX IF NOT EXISTS idx_review_jobs_recent
+    ON review_jobs(created_at DESC, job_id DESC);
 -- known_repos() aggregates MAX(updated_at) per (repo, installation_id)
 -- every sweep (#1793): a covering index lets that GROUP BY stream
 -- without scanning the whole ledger or building a temp B-tree.
@@ -764,10 +826,15 @@ CREATE INDEX IF NOT EXISTS idx_pascal_commands_pending
 -- Companion covering index for known_repos() (#1793).
 CREATE INDEX IF NOT EXISTS idx_pascal_commands_repo_install_created
     ON pascal_commands(repo, installation_id, created_at);
--- idx_pascal_commands_source is created in __init__ AFTER the
--- source_kind column migration (#402): putting it in _SCHEMA failed on
--- pre-source_kind DBs because CREATE INDEX cannot reference a column
--- the legacy table does not have yet.
+-- The kind-scoped unique source index (#346) is created by init's
+-- migration AFTER the source_kind column is added (#402: the legacy
+-- table lacks it) and legacy rows are backfilled/deduped, under a name
+-- distinct from the pre-#346 idx_pascal_commands_source (#494): reusing
+-- the old name made a downgraded pre-#346 binary's
+-- `CREATE INDEX IF NOT EXISTS idx_pascal_commands_source (repo,
+-- source_comment_id)` a silent no-op, so its `ON CONFLICT(repo,
+-- source_comment_id)` upserts all failed with "does not match any
+-- PRIMARY KEY or UNIQUE constraint". Never reuse that legacy name here.
 CREATE TABLE IF NOT EXISTS comment_feedback (
     repo           TEXT NOT NULL,
     number         INTEGER NOT NULL CHECK (number > 0),
@@ -780,9 +847,20 @@ CREATE TABLE IF NOT EXISTS comment_feedback (
     finding_title  TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (repo, number, comment_id, sentiment)
 );
+-- feedback_memory()'s finding_key index is created by init's migration
+-- (#522) AFTER any legacy-missing finding_key column is added — creating
+-- it here would fail on a legacy comment_feedback table without that
+-- column (#1636 class).
 CREATE TABLE IF NOT EXISTS worker_heartbeats (
     worker_id TEXT PRIMARY KEY,
     last_seen REAL NOT NULL
+);
+-- #2448: once-per-job marker that the "review in progress" commit
+-- status was actually posted. Lets a retry after an attempt-1 crash
+-- before the status POST publish it, while #2205 retries stay quiet.
+CREATE TABLE IF NOT EXISTS review_job_pending_status (
+    job_id    TEXT PRIMARY KEY,
+    posted_at REAL NOT NULL
 );
 """
 
@@ -840,6 +918,10 @@ def _older_claim_row(queued_row, expired_row):
 _WRITE_LOCK_RETRY_TOTAL_S = 60.0
 _WRITE_LOCK_BACKOFF_S = (0.05, 0.1, 0.2, 0.4, 0.8, 1.0)
 
+# #1482: opening the store must also survive a peer that holds the write
+# lock for minutes (e.g. a dead-letter scan of a large backlog).
+_INIT_LOCK_TIMEOUT_S = 300.0
+
 
 def _begin_write(
     conn: sqlite3.Connection,
@@ -876,6 +958,10 @@ def _begin_write(
             attempt += 1
 
 
+class StoreOpenError(ValueError):
+    """The delivery ledger could not be opened or initialised (#1514)."""
+
+
 def _set_wal_mode(conn: sqlite3.Connection, *, timeout_s: float = 10.0) -> None:
     deadline = time.monotonic() + timeout_s
     while True:
@@ -888,6 +974,24 @@ def _set_wal_mode(conn: sqlite3.Connection, *, timeout_s: float = 10.0) -> None:
             if "locked" not in str(exc).lower() or time.monotonic() >= deadline:
                 raise
             time.sleep(0.01)
+
+
+def _verify_store_integrity(conn: sqlite3.Connection) -> None:
+    """Fail writable construction on file/page corruption (#1515).
+
+    ``PRAGMA quick_check`` scans every b-tree and index page; without it
+    a corrupt leaf/index passed construction and later raised raw
+    DatabaseError from unrelated reads while enqueues kept succeeding.
+    """
+    try:
+        rows = [row[0] for row in conn.execute("PRAGMA quick_check").fetchall()]
+    except sqlite3.DatabaseError as exc:
+        raise StoreCorruptionError(
+            f"delivery store failed integrity check: {exc}"
+        ) from exc
+    if rows != ["ok"]:
+        detail = rows[0] if rows else "no result"
+        raise StoreCorruptionError(f"delivery store failed integrity check: {detail}")
 
 
 def _rescue_indexed_columns(conn: sqlite3.Connection) -> None:
@@ -1314,6 +1418,22 @@ class DeliveryStore:
     def __init__(
         self, path: str | Path = "data/delivery.sqlite3", *, read_only: bool = False
     ):
+        # #1514: corrupt/unopenable ledgers raise a named ValueError at
+        # construction rather than leaking raw sqlite3 errors into the
+        # worker/server startup traceback; both mains map it to a clean
+        # SystemExit mirroring their config handling.
+        try:
+            self._initialize(path, read_only=read_only)
+        except StoreCorruptionError:
+            raise  # already named and explained (#1515)
+        except sqlite3.Error as exc:
+            raise StoreOpenError(
+                f"cannot open delivery store {Path(path).expanduser()}: {exc}"
+            ) from exc
+
+    def _initialize(
+        self, path: str | Path = "data/delivery.sqlite3", *, read_only: bool = False
+    ):
         # #552: a blank path must be rejected before Path() normalizes it
         # ("" -> "." which dies as a raw sqlite OperationalError, "   "
         # silently creates a space-named ledger in the cwd).
@@ -1337,12 +1457,217 @@ class DeliveryStore:
         if read_only:
             if not self.path.is_file():
                 raise FileNotFoundError(f"read-only store does not exist: {self.path}")
+            # #1514: probe readability now instead of deferring the raw
+            # DatabaseError to the first query on a corrupt file.
+            with closing(self._connect()) as conn:
+                conn.execute("PRAGMA schema_version").fetchone()
             return
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        # #484: the ledger holds private diff quotes and journalled
+        # model responses; create its directory private and keep the
+        # database (and WAL/SHM side files) 0600 like the response cache.
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        # Migration: legacy narrower CHECK constraints (#1637).
+        # CREATE TABLE IF NOT EXISTS no-ops on legacy DBs, so an old
+        # review_results CHECK lacking 'posting'/'blocked' wedged
+        # begin_review_post (and claim_next's dead-letter UPDATE) with
+        # raw IntegrityError, and an old spend_attempts CHECK lacking
+        # 'breach' turned an overrun settle into raw IntegrityError and
+        # left the attempt reserved forever. Rebuild each table when its
+        # stored DDL lacks the widened token, intersecting columns so an
+        # extra old column never wedges the copy (#973 pattern).
+        # #2201: this must run BEFORE the startup repairs below
+        # (_rescue_indexed_columns writes 'breach', marker dedupe writes
+        # 'blocked'); otherwise a legacy narrow CHECK raises raw
+        # IntegrityError in the first transaction and every boot fails.
         with closing(self._connect()) as conn:
             _set_wal_mode(conn)
+            _verify_store_integrity(conn)
+            conn.execute("PRAGMA foreign_keys=OFF")
             try:
-                conn.execute("BEGIN IMMEDIATE")
+                _begin_write(conn, total_s=_INIT_LOCK_TIMEOUT_S)
+                fk_before = {
+                    tuple(row) for row in conn.execute("PRAGMA foreign_key_check")
+                }
+                rr_row = conn.execute(
+                    "SELECT sql FROM sqlite_master "
+                    "WHERE type = 'table' AND name = 'review_results'"
+                ).fetchone()
+                rr_sql = rr_row[0] if rr_row and rr_row[0] else ""
+                if rr_sql and ("posting" not in rr_sql or "blocked" not in rr_sql):
+                    new_columns = [
+                        "job_id",
+                        "marker",
+                        "result_json",
+                        "state",
+                        "review_id",
+                        "reason",
+                        "created_at",
+                        "updated_at",
+                    ]
+                    indexes = []
+                    for _row in conn.execute(
+                        "SELECT name, sql FROM sqlite_master "
+                        "WHERE type = 'index' AND tbl_name = 'review_results' "
+                        "AND sql IS NOT NULL"
+                    ):
+                        _cols = [
+                            r[2]
+                            for r in conn.execute(f"PRAGMA index_info({_row[0]!r})")
+                        ]
+                        if any(c not in new_columns for c in _cols):
+                            continue
+                        indexes.append(_row[1])
+                    columns = [
+                        row[1]
+                        for row in conn.execute("PRAGMA table_info(review_results)")
+                        if row[1] in new_columns
+                    ]
+                    column_list = ", ".join(columns)
+                    conn.execute("DROP TABLE IF EXISTS review_results_new")
+                    conn.execute(
+                        "CREATE TABLE review_results_new ("
+                        "job_id TEXT PRIMARY KEY REFERENCES review_jobs(job_id), "
+                        # #2201: no UNIQUE here — a legacy table may hold
+                        # duplicate markers, and the marker dedupe runs in
+                        # the following transaction (now that the widened
+                        # CHECK accepts 'blocked') before uq_review_results_marker
+                        # is restored there.
+                        "marker TEXT NOT NULL, "
+                        "result_json TEXT NOT NULL, "
+                        "state TEXT NOT NULL CHECK (state IN "
+                        "('dry_run', 'ready', 'posting', 'posted', 'blocked')), "
+                        "review_id INTEGER, reason TEXT, "
+                        "created_at REAL NOT NULL, updated_at REAL NOT NULL"
+                        ")"
+                    )
+                    conn.execute(
+                        f"INSERT INTO review_results_new ({column_list}) "
+                        f"SELECT {column_list} FROM review_results"
+                    )
+                    conn.execute("DROP TABLE review_results")
+                    conn.execute(
+                        "ALTER TABLE review_results_new RENAME TO review_results"
+                    )
+                    for index_sql in indexes:
+                        if "uq_review_results_marker" in index_sql:
+                            continue
+                        try:
+                            conn.execute(index_sql)
+                        except sqlite3.OperationalError as exc:
+                            logger.warning(
+                                "skipping legacy review_results index during "
+                                "rebuild: %s",
+                                exc,
+                            )
+                    # Restore the marker uniqueness invariant right here
+                    # (unconditionally, after deduping any legacy
+                    # duplicates) rather than relying on the later repair
+                    # transaction.
+                    _dedupe_review_result_markers(conn)
+                    conn.execute(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS uq_review_results_marker "
+                        "ON review_results(marker)"
+                    )
+                sa_row = conn.execute(
+                    "SELECT sql FROM sqlite_master "
+                    "WHERE type = 'table' AND name = 'spend_attempts'"
+                ).fetchone()
+                sa_sql = sa_row[0] if sa_row and sa_row[0] else ""
+                if sa_sql and "breach" not in sa_sql:
+                    new_columns = [
+                        "job_id",
+                        "attempt_id",
+                        "reserved_usd",
+                        "actual_usd",
+                        "state",
+                        "details_json",
+                        "created_at",
+                        "settled_at",
+                    ]
+                    indexes = []
+                    for _row in conn.execute(
+                        "SELECT name, sql FROM sqlite_master "
+                        "WHERE type = 'index' AND tbl_name = 'spend_attempts' "
+                        "AND sql IS NOT NULL"
+                    ):
+                        _cols = [
+                            r[2]
+                            for r in conn.execute(f"PRAGMA index_info({_row[0]!r})")
+                        ]
+                        if any(c not in new_columns for c in _cols):
+                            continue
+                        indexes.append(_row[1])
+                    columns = [
+                        row[1]
+                        for row in conn.execute("PRAGMA table_info(spend_attempts)")
+                        if row[1] in new_columns
+                    ]
+                    column_list = ", ".join(columns)
+                    select_list = column_list
+                    if "state" not in columns:
+                        # #2201: pre-state legacy tables (repaired by
+                        # _rescue_indexed_columns later) lack the NOT NULL
+                        # state column the widened table declares; seed
+                        # 'reserved' and let the #1976 rescue backfill it
+                        # from actual_usd in the next transaction.
+                        column_list = f"{column_list}, state"
+                        select_list = f"{select_list}, 'reserved'"
+                    conn.execute("DROP TABLE IF EXISTS spend_attempts_new")
+                    conn.execute(
+                        "CREATE TABLE spend_attempts_new ("
+                        "job_id TEXT NOT NULL REFERENCES review_jobs(job_id), "
+                        "attempt_id TEXT NOT NULL, "
+                        "reserved_usd TEXT NOT NULL, "
+                        "actual_usd TEXT, "
+                        "state TEXT NOT NULL CHECK (state IN "
+                        "('reserved', 'settled', 'not_sent', 'breach')), "
+                        "details_json TEXT NOT NULL, "
+                        "created_at REAL NOT NULL, settled_at REAL, "
+                        "PRIMARY KEY (job_id, attempt_id)"
+                        ")"
+                    )
+                    conn.execute(
+                        f"INSERT INTO spend_attempts_new ({column_list}) "
+                        f"SELECT {select_list} FROM spend_attempts"
+                    )
+                    conn.execute("DROP TABLE spend_attempts")
+                    conn.execute(
+                        "ALTER TABLE spend_attempts_new RENAME TO spend_attempts"
+                    )
+                    for index_sql in indexes:
+                        try:
+                            conn.execute(index_sql)
+                        except sqlite3.OperationalError as exc:
+                            logger.warning(
+                                "skipping legacy spend_attempts index during "
+                                "rebuild: %s",
+                                exc,
+                            )
+                fk_after = {
+                    tuple(row) for row in conn.execute("PRAGMA foreign_key_check")
+                }
+                introduced = fk_after - fk_before
+                if introduced:
+                    raise RuntimeError(
+                        "foreign key check failed after check-constraint migration"
+                    )
+                if fk_before:
+                    logger.warning(
+                        "%d pre-existing foreign key violation(s) "
+                        "tolerated during check-constraint migration "
+                        "(not introduced by the rebuild)",
+                        len(fk_before),
+                    )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.execute("PRAGMA foreign_keys=ON")
+
+        with closing(self._connect()) as conn:
+            try:
+                _begin_write(conn, total_s=_INIT_LOCK_TIMEOUT_S)
                 _rescue_indexed_columns(conn)
                 _dedupe_pascal_command_sources(conn)
                 _execute_schema(conn, _SCHEMA)
@@ -1390,36 +1715,34 @@ class DeliveryStore:
                 # review-comment id sequences. Backfill pre-existing
                 # rows as issue_comment (the dominant @pascal source;
                 # a redelivered legacy review-comment webhook would
-                # simply re-queue, never silently drop) and swap in the
-                # kind-scoped index. This is gated on the stored index
-                # definition, not column presence, so it is re-runnable:
-                # an interrupted init between the ALTER and the swap
-                # (ALTER autocommits; the rest lands at commit) is
-                # repaired by the next init instead of stranding the DB
-                # on the old index, which would break every upsert.
-                source_index_row = conn.execute(
-                    "SELECT sql FROM sqlite_master "
-                    "WHERE type = 'index' AND name = 'idx_pascal_commands_source'"
-                ).fetchone()
-                source_index_sql = source_index_row[0] if source_index_row else ""
-                if "source_kind" not in source_index_sql:
-                    conn.execute(
-                        "UPDATE pascal_commands SET source_kind = 'issue_comment' "
-                        "WHERE source_comment_id IS NOT NULL "
-                        "AND source_kind IS NULL"
-                    )
-                    conn.execute("DROP INDEX IF EXISTS idx_pascal_commands_source")
-                    conn.execute(
-                        "CREATE UNIQUE INDEX IF NOT EXISTS idx_pascal_commands_source "
-                        "ON pascal_commands(repo, source_kind, source_comment_id) "
-                        "WHERE source_comment_id IS NOT NULL "
-                        "AND source_kind IS NOT NULL"
-                    )
-                # #1639: gate on uniqueness structurally, not on the
-                # stored index SQL substring — a legacy index with the
-                # right columns but non-unique passes a substring check
-                # yet leaves record_command's ON CONFLICT arbiter with
-                # no matching unique constraint, killing every command.
+                # simply re-queue, never silently drop) and ensure the
+                # kind-scoped unique index exists.
+                #
+                # #494: the kind-scoped index lives under its OWN name
+                # (idx_pascal_commands_source_kind), never the pre-#346
+                # name (idx_pascal_commands_source). A downgraded old
+                # binary runs `CREATE INDEX IF NOT EXISTS
+                # idx_pascal_commands_source ON (repo, source_comment_id)`
+                # in its init and then `ON CONFLICT(repo, source_comment_id)`
+                # on every @pascal command; if HEAD's kind-scoped index
+                # kept the shared name, the old binary's CREATE was a
+                # silent no-op and every command insert failed the
+                # conflict-arbiter check. Drop the legacy-named index
+                # (any shape — the old two-column one or a prior HEAD
+                # kind-scoped one) so the legacy name is free again, and
+                # create/reuse the new-named kind-scoped unique index.
+                # All of this is re-runnable: an interrupted init is
+                # repaired on the next start.
+                conn.execute(
+                    "UPDATE pascal_commands SET source_kind = 'issue_comment' "
+                    "WHERE source_comment_id IS NOT NULL "
+                    "AND source_kind IS NULL"
+                )
+                conn.execute("DROP INDEX IF EXISTS idx_pascal_commands_source")
+                # #1639: gate on uniqueness structurally, not on a
+                # stored-SQL substring — a legacy index with the right
+                # columns but non-unique would leave record_command's
+                # ON CONFLICT arbiter with no matching unique constraint.
                 has_source_unique = False
                 for _idx in conn.execute("PRAGMA index_list(pascal_commands)"):
                     # (seq, name, unique, origin, partial)
@@ -1428,14 +1751,19 @@ class DeliveryStore:
                     _cols = [
                         r[2] for r in conn.execute(f"PRAGMA index_info({_idx[1]!r})")
                     ]
-                    if _cols == ["repo", "source_kind", "source_comment_id"]:
+                    if _idx[1] == "idx_pascal_commands_source_kind" and _cols == [
+                        "repo",
+                        "source_kind",
+                        "source_comment_id",
+                    ]:
                         has_source_unique = True
                         break
                 if not has_source_unique:
                     _dedupe_pascal_command_sources(conn)
-                    conn.execute("DROP INDEX IF EXISTS idx_pascal_commands_source")
+                    conn.execute("DROP INDEX IF EXISTS idx_pascal_commands_source_kind")
                     conn.execute(
-                        "CREATE UNIQUE INDEX IF NOT EXISTS idx_pascal_commands_source "
+                        "CREATE UNIQUE INDEX IF NOT EXISTS "
+                        "idx_pascal_commands_source_kind "
                         "ON pascal_commands(repo, source_kind, source_comment_id) "
                         "WHERE source_comment_id IS NOT NULL "
                         "AND source_kind IS NOT NULL"
@@ -1461,6 +1789,16 @@ class DeliveryStore:
                         conn.execute(
                             f"ALTER TABLE comment_feedback ADD COLUMN {column} {ddl}"
                         )
+                # #522: feedback_memory filters repo + finding_key and
+                # groups by finding_key on every job attempt; without
+                # this index SQLite scans every repo row and builds a
+                # temp B-tree for the GROUP BY (the table is never
+                # pruned). Created here so legacy tables have the
+                # finding_key column first.
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_comment_feedback_repo_finding "
+                    "ON comment_feedback(repo, finding_key)"
+                )
                 # #1640: a legacy comment_feedback table created without
                 # the composite PRIMARY KEY opened fine, but every
                 # record_feedback raised ON CONFLICT arbiter error
@@ -1561,7 +1899,7 @@ class DeliveryStore:
             # transaction) and stays off only for this migration.
             conn.execute("PRAGMA foreign_keys=OFF")
             try:
-                conn.execute("BEGIN IMMEDIATE")
+                _begin_write(conn, total_s=_INIT_LOCK_TIMEOUT_S)
                 job_columns = {
                     row[1] for row in conn.execute("PRAGMA table_info(review_jobs)")
                 }
@@ -2019,7 +2357,7 @@ class DeliveryStore:
                 # inits both see a pre-received_at ledger and the loser
                 # runs ALTER TABLE on the rebuilt table, raising
                 # "duplicate column name: received_at".
-                conn.execute("BEGIN IMMEDIATE")
+                _begin_write(conn, total_s=_INIT_LOCK_TIMEOUT_S)
                 columns = [
                     row[1] for row in conn.execute("PRAGMA table_info(review_jobs)")
                 ]
@@ -2244,176 +2582,6 @@ class DeliveryStore:
             finally:
                 conn.execute("PRAGMA foreign_keys=ON")
 
-        # Migration: legacy narrower CHECK constraints (#1637).
-        # CREATE TABLE IF NOT EXISTS no-ops on legacy DBs, so an old
-        # review_results CHECK lacking 'posting'/'blocked' wedged
-        # begin_review_post (and claim_next's dead-letter UPDATE) with
-        # raw IntegrityError, and an old spend_attempts CHECK lacking
-        # 'breach' turned an overrun settle into raw IntegrityError and
-        # left the attempt reserved forever. Rebuild each table when its
-        # stored DDL lacks the widened token, intersecting columns so an
-        # extra old column never wedges the copy (#973 pattern).
-        with closing(self._connect()) as conn:
-            conn.execute("PRAGMA foreign_keys=OFF")
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                fk_before = {
-                    tuple(row) for row in conn.execute("PRAGMA foreign_key_check")
-                }
-                rr_row = conn.execute(
-                    "SELECT sql FROM sqlite_master "
-                    "WHERE type = 'table' AND name = 'review_results'"
-                ).fetchone()
-                rr_sql = rr_row[0] if rr_row and rr_row[0] else ""
-                if rr_sql and ("posting" not in rr_sql or "blocked" not in rr_sql):
-                    new_columns = [
-                        "job_id",
-                        "marker",
-                        "result_json",
-                        "state",
-                        "review_id",
-                        "reason",
-                        "created_at",
-                        "updated_at",
-                    ]
-                    indexes = []
-                    for _row in conn.execute(
-                        "SELECT name, sql FROM sqlite_master "
-                        "WHERE type = 'index' AND tbl_name = 'review_results' "
-                        "AND sql IS NOT NULL"
-                    ):
-                        _cols = [
-                            r[2]
-                            for r in conn.execute(f"PRAGMA index_info({_row[0]!r})")
-                        ]
-                        if any(c not in new_columns for c in _cols):
-                            continue
-                        indexes.append(_row[1])
-                    columns = [
-                        row[1]
-                        for row in conn.execute("PRAGMA table_info(review_results)")
-                        if row[1] in new_columns
-                    ]
-                    column_list = ", ".join(columns)
-                    conn.execute("DROP TABLE IF EXISTS review_results_new")
-                    conn.execute(
-                        "CREATE TABLE review_results_new ("
-                        "job_id TEXT PRIMARY KEY REFERENCES review_jobs(job_id), "
-                        "marker TEXT NOT NULL UNIQUE, "
-                        "result_json TEXT NOT NULL, "
-                        "state TEXT NOT NULL CHECK (state IN "
-                        "('dry_run', 'ready', 'posting', 'posted', 'blocked')), "
-                        "review_id INTEGER, reason TEXT, "
-                        "created_at REAL NOT NULL, updated_at REAL NOT NULL"
-                        ")"
-                    )
-                    conn.execute(
-                        f"INSERT INTO review_results_new ({column_list}) "
-                        f"SELECT {column_list} FROM review_results"
-                    )
-                    conn.execute("DROP TABLE review_results")
-                    conn.execute(
-                        "ALTER TABLE review_results_new RENAME TO review_results"
-                    )
-                    for index_sql in indexes:
-                        if "uq_review_results_marker" in index_sql:
-                            continue
-                        try:
-                            conn.execute(index_sql)
-                        except sqlite3.OperationalError as exc:
-                            logger.warning(
-                                "skipping legacy review_results index during "
-                                "rebuild: %s",
-                                exc,
-                            )
-                sa_row = conn.execute(
-                    "SELECT sql FROM sqlite_master "
-                    "WHERE type = 'table' AND name = 'spend_attempts'"
-                ).fetchone()
-                sa_sql = sa_row[0] if sa_row and sa_row[0] else ""
-                if sa_sql and "breach" not in sa_sql:
-                    new_columns = [
-                        "job_id",
-                        "attempt_id",
-                        "reserved_usd",
-                        "actual_usd",
-                        "state",
-                        "details_json",
-                        "created_at",
-                        "settled_at",
-                    ]
-                    indexes = []
-                    for _row in conn.execute(
-                        "SELECT name, sql FROM sqlite_master "
-                        "WHERE type = 'index' AND tbl_name = 'spend_attempts' "
-                        "AND sql IS NOT NULL"
-                    ):
-                        _cols = [
-                            r[2]
-                            for r in conn.execute(f"PRAGMA index_info({_row[0]!r})")
-                        ]
-                        if any(c not in new_columns for c in _cols):
-                            continue
-                        indexes.append(_row[1])
-                    columns = [
-                        row[1]
-                        for row in conn.execute("PRAGMA table_info(spend_attempts)")
-                        if row[1] in new_columns
-                    ]
-                    column_list = ", ".join(columns)
-                    conn.execute("DROP TABLE IF EXISTS spend_attempts_new")
-                    conn.execute(
-                        "CREATE TABLE spend_attempts_new ("
-                        "job_id TEXT NOT NULL REFERENCES review_jobs(job_id), "
-                        "attempt_id TEXT NOT NULL, "
-                        "reserved_usd TEXT NOT NULL, "
-                        "actual_usd TEXT, "
-                        "state TEXT NOT NULL CHECK (state IN "
-                        "('reserved', 'settled', 'not_sent', 'breach')), "
-                        "details_json TEXT NOT NULL, "
-                        "created_at REAL NOT NULL, settled_at REAL, "
-                        "PRIMARY KEY (job_id, attempt_id)"
-                        ")"
-                    )
-                    conn.execute(
-                        f"INSERT INTO spend_attempts_new ({column_list}) "
-                        f"SELECT {column_list} FROM spend_attempts"
-                    )
-                    conn.execute("DROP TABLE spend_attempts")
-                    conn.execute(
-                        "ALTER TABLE spend_attempts_new RENAME TO spend_attempts"
-                    )
-                    for index_sql in indexes:
-                        try:
-                            conn.execute(index_sql)
-                        except sqlite3.OperationalError as exc:
-                            logger.warning(
-                                "skipping legacy spend_attempts index during "
-                                "rebuild: %s",
-                                exc,
-                            )
-                fk_after = {
-                    tuple(row) for row in conn.execute("PRAGMA foreign_key_check")
-                }
-                introduced = fk_after - fk_before
-                if introduced:
-                    raise RuntimeError(
-                        "foreign key check failed after check-constraint migration"
-                    )
-                if fk_before:
-                    logger.warning(
-                        "%d pre-existing foreign key violation(s) "
-                        "tolerated during check-constraint migration "
-                        "(not introduced by the rebuild)",
-                        len(fk_before),
-                    )
-                conn.commit()
-            except Exception:
-                conn.rollback()
-                raise
-            finally:
-                conn.execute("PRAGMA foreign_keys=ON")
-
         # #2213: plain (non-partial) tuple lookup index for the per-head
         # probes (enqueue_review existing-head lookup, head_leftover,
         # has_other_prompt_version_jobs). idx_review_jobs_head is partial
@@ -2436,6 +2604,18 @@ class DeliveryStore:
             conn.execute("PRAGMA query_only=ON")
         else:
             conn = sqlite3.connect(self.path, timeout=10.0)
+            # #484: SQLite creates the db/WAL/SHM with umask defaults;
+            # restrict them on every writable connect so secrets stay
+            # private (and pre-existing ledgers are tightened too).
+            for candidate in (
+                self.path,
+                Path(f"{self.path}-wal"),
+                Path(f"{self.path}-shm"),
+            ):
+                try:
+                    os.chmod(candidate, 0o600)
+                except OSError:
+                    pass  # absent, or a filesystem or owner that forbids it
         # #2136: decode-replace invalid UTF-8 TEXT on every connection.
         # The default strict text_factory raised OperationalError during
         # fetch on one corrupt cell, killing the worker's claim/reconcile
@@ -2524,6 +2704,7 @@ class DeliveryStore:
         received_at: float | None = None,
         explicit_retry: bool = False,
         spawn: bool = False,
+        requeue_blocked: bool = False,
     ) -> EnqueueResult:
         """Persist a webhook delivery and one job per PR head/prompt version.
 
@@ -2554,6 +2735,8 @@ class DeliveryStore:
             raise ValueError("explicit_retry must be a bool")
         if not isinstance(spawn, bool):
             raise ValueError("spawn must be a bool")
+        if not isinstance(requeue_blocked, bool):
+            raise ValueError("requeue_blocked must be a bool")
         if spawn and explicit_retry:
             raise ValueError("spawn and explicit_retry are mutually exclusive")
         repo, head_sha = self._validate(
@@ -2810,6 +2993,16 @@ class DeliveryStore:
                             and (
                                 explicit_retry
                                 or allow_draft
+                                # #1304: a blocked result-less job (the PR
+                                # was draft/closed when the worker reached
+                                # it) is not permanently unreviewable — a
+                                # new same-head webhook delivery for a
+                                # lifecycle action (ready_for_review /
+                                # reopened / opened) requeues it so the same
+                                # head is reviewed without a new push.
+                                # Reconcile sweeps and plain redeliveries
+                                # keep the aged-transient gate.
+                                or (requeue_blocked and same_head_delivery)
                                 # #2031/#2101: a transient failure blocks the
                                 # job with no result and no deterministic
                                 # answer (one 502 after the send, a chain of
@@ -3489,6 +3682,64 @@ class DeliveryStore:
                 raise ValueError(
                     "renewal time and lease must be finite; lease must be positive"
                 )
+            # #493: never shorten lease_until. After a backward clock
+            # step every stored expiry is > current, so an unconditional
+            # `lease_until = current + lease_seconds` wrote an expiry
+            # earlier than the existing one; when the clock was restored
+            # the healthy in-flight lease expired instantly and another
+            # worker could reclaim mid-review. MAX keeps the later of
+            # the two (lease_until is non-null thanks to the predicate).
+            cursor = conn.execute(
+                "UPDATE review_jobs SET updated_at = ?, "
+                "lease_until = MAX(lease_until, ?) "
+                "WHERE job_id = ? AND state = 'processing' AND lease_token = ? "
+                "AND typeof(lease_until) IN ('integer', 'real') "
+                "AND lease_until > ?",
+                (current, expiry, job_id, lease_token, current),
+            )
+            conn.commit()
+            return cursor.rowcount == 1
+
+    def shorten_lease(
+        self,
+        job_id: str,
+        lease_token: str,
+        *,
+        now: float | None = None,
+        lease_seconds: float,
+    ) -> bool:
+        """Set a live lease to end at now + lease_seconds, for retry backoff.
+
+        Unlike renew_lease this may move the deadline earlier. It also moves
+        it later when less than the delay is left, or the retry would come
+        before its backoff is over. An expired
+        lease is left alone, because another worker may own the job by now.
+        """
+        self._ensure_writable()
+        requested_now = None if now is None else _to_float(now)
+        base_now = requested_now if requested_now is not None else time.time()
+        if (
+            isinstance(lease_seconds, bool)
+            or not isinstance(lease_seconds, (int, float))
+            or (requested_now is not None and not _is_finite(requested_now))
+            or not _is_finite(lease_seconds)
+            or lease_seconds <= 0
+            or (
+                requested_now is not None
+                and not _is_finite(requested_now + lease_seconds)
+            )
+            or lease_seconds > MAX_LEASE_SECONDS
+            or base_now + lease_seconds <= base_now
+        ):
+            raise ValueError(
+                "retry time and delay must be finite; delay must be positive"
+            )
+        if not isinstance(job_id, str) or not isinstance(lease_token, str):
+            return False
+        with closing(self._connect()) as conn:
+            _begin_write(conn)
+            current = time.time() if requested_now is None else requested_now
+            expiry = current + lease_seconds
             cursor = conn.execute(
                 "UPDATE review_jobs SET updated_at = ?, lease_until = ? "
                 "WHERE job_id = ? AND state = 'processing' AND lease_token = ? "
@@ -3802,30 +4053,6 @@ class DeliveryStore:
             return None
         return row[0] if row is not None else None
 
-    @staticmethod
-    def _cap_attempt_rows(conn: sqlite3.Connection, cap_id: str):
-        """Spend attempts governed by a shared cap (#182).
-
-        Includes jobs bound directly through review_spend_caps and jobs
-        bound only through a benchmark experiment mapped to the cap. A job
-        carrying both bindings to the same cap is counted once.
-        """
-        rows = conn.execute(_CAP_JOINED_ATTEMPTS_SQL, (cap_id,)).fetchall()
-        try:
-            extra = conn.execute(
-                "SELECT a.state, a.reserved_usd, a.actual_usd "
-                "FROM spend_attempts a "
-                "JOIN review_budgets r ON r.job_id = a.job_id "
-                "JOIN benchmark_spend_experiment_caps b "
-                "ON b.experiment_id = r.benchmark_experiment_id "
-                "WHERE b.spend_cap_id = ? AND r.job_id NOT IN "
-                "(SELECT job_id FROM review_spend_caps WHERE cap_id = ?)",
-                (cap_id, cap_id),
-            ).fetchall()
-        except sqlite3.OperationalError:
-            extra = []
-        return rows + extra
-
     def set_review_budget(
         self,
         job_id: str,
@@ -3961,6 +4188,49 @@ class DeliveryStore:
         finally:
             conn.close()
 
+    @staticmethod
+    def _cap_totals(conn: sqlite3.Connection, cap_id: str) -> tuple[Decimal, Decimal]:
+        """(charged, reserved) of every attempt under a shared cap (#188).
+
+        Fetching each attempt into Python under BEGIN IMMEDIATE stalled
+        enqueue_review behind the write lock, so SQLite groups equal
+        amounts and only the distinct ones are parsed. The sum itself stays
+        in Decimal: a REAL sum would round money. Corrupt stored text still
+        fails closed in _finite_money_text.
+        """
+        columns = "a.state AS state, a.reserved_usd AS reserved_usd, "
+        columns += "a.actual_usd AS actual_usd"
+        direct = (
+            f"SELECT {columns} FROM spend_attempts a JOIN review_spend_caps j "
+            "ON j.job_id = a.job_id WHERE j.cap_id = ?"
+        )
+        # Jobs bound only through a benchmark experiment mapped to the cap
+        # count too; a job carrying both bindings is counted once (#182).
+        benchmark = (
+            f"SELECT {columns} FROM spend_attempts a "
+            "JOIN review_budgets r ON r.job_id = a.job_id "
+            "JOIN benchmark_spend_experiment_caps b "
+            "ON b.experiment_id = r.benchmark_experiment_id "
+            "WHERE b.spend_cap_id = ? AND r.job_id NOT IN "
+            "(SELECT job_id FROM review_spend_caps WHERE cap_id = ?)"
+        )
+        source, params = f"{direct} UNION ALL {benchmark}", (cap_id,) * 3
+        try:
+            conn.execute(f"{source} LIMIT 0", params)
+        except sqlite3.OperationalError:
+            source, params = direct, (cap_id,)
+        totals = {"charged": Decimal("0"), "reserved": Decimal("0")}
+        for state, amount, count in conn.execute(
+            "SELECT a.state, CASE WHEN a.state = 'reserved' THEN a.reserved_usd "
+            f"ELSE a.actual_usd END AS amount, COUNT(*) FROM ({source}) a "
+            "WHERE a.state IN ('reserved', 'settled', 'breach') "
+            "GROUP BY a.state, amount",
+            params,
+        ):
+            bucket = "reserved" if state == "reserved" else "charged"
+            totals[bucket] += _finite_money_text(amount) * count
+        return totals["charged"], totals["reserved"]
+
     def reserve_attempt(
         self,
         job_id: str,
@@ -3968,6 +4238,8 @@ class DeliveryStore:
         amount_usd,
         *,
         request_fingerprint: str | None = None,
+        lease_token: str | None = None,
+        now: float | None = None,
     ) -> bool:
         """Durably reserve a bounded RPC charge before the transport is called."""
         self._ensure_writable()
@@ -3978,10 +4250,13 @@ class DeliveryStore:
         amount = _money(amount_usd, allow_zero=True)
         if not isinstance(job_id, str):
             raise ValueError("review budget must be configured before model work")
-        now = time.time()
+        current = _write_now(now)
         conn = self._connect()
         try:
             _begin_write(conn)
+            if not _lease_write_allowed(conn, job_id, lease_token, current):
+                conn.commit()
+                return False
             budget = conn.execute(
                 "SELECT limit_usd, benchmark_experiment_id FROM review_budgets "
                 "WHERE job_id = ?",
@@ -4127,20 +4402,13 @@ class DeliveryStore:
             for cap in caps:
                 if cap[2] != "open":
                     raise BudgetExceeded("shared spend cap is closed")
-                cap_rows = self._cap_attempt_rows(conn, cap[0])
                 # #398: one job's per-attempt overrun (breach) is that
                 # job's problem — it stays blocked on its own next
                 # reserve above. For the shared cap the breach actual is
                 # simply part of what was charged, so the cap blocks only
                 # when its own limit is exhausted.
-                cap_used = sum(
-                    (
-                        _finite_money_text(reserved if state == "reserved" else actual)
-                        for state, reserved, actual in cap_rows
-                        if state in {"reserved", "settled", "breach"}
-                    ),
-                    Decimal("0"),
-                )
+                charged, reserved = self._cap_totals(conn, cap[0])
+                cap_used = charged + reserved
                 if cap_used + amount > _finite_money_text(cap[1]):
                     raise BudgetExceeded(
                         "attempt reservation exceeds remaining shared spend cap"
@@ -4163,7 +4431,7 @@ class DeliveryStore:
                         separators=(",", ":"),
                         allow_nan=False,
                     ),
-                    now,
+                    current,
                 ),
             )
             conn.commit()
@@ -4181,6 +4449,8 @@ class DeliveryStore:
         actual_usd,
         *,
         details: dict,
+        lease_token: str | None = None,
+        now: float | None = None,
     ) -> bool:
         """Atomically persist charge/attestation and release unused reservation."""
         self._ensure_writable()
@@ -4189,11 +4459,14 @@ class DeliveryStore:
             raise ValueError("settlement details must be a JSON object")
         if not isinstance(job_id, str) or not isinstance(attempt_id, str):
             raise KeyError("unknown spend attempt")
-        now = time.time()
+        current = _write_now(now)
         conn = self._connect()
         overrun = False
         try:
             _begin_write(conn)
+            if not _lease_write_allowed(conn, job_id, lease_token, current):
+                conn.commit()
+                return False
             row = conn.execute(
                 "SELECT reserved_usd, actual_usd, state, details_json FROM spend_attempts "
                 "WHERE job_id = ? AND attempt_id = ?",
@@ -4243,7 +4516,7 @@ class DeliveryStore:
                     _money_text(actual),
                     "breach" if overrun else "settled",
                     details_json,
-                    now,
+                    current,
                     job_id,
                     attempt_id,
                 ),
@@ -4263,6 +4536,9 @@ class DeliveryStore:
         job_id: str,
         attempt_id: str,
         details: dict,
+        *,
+        lease_token: str | None = None,
+        now: float | None = None,
     ) -> bool:
         """Write response identity before cost lookup so a crash is recoverable."""
         self._ensure_writable()
@@ -4270,9 +4546,13 @@ class DeliveryStore:
             raise ValueError("response identity must be a non-empty JSON object")
         if not isinstance(job_id, str) or not isinstance(attempt_id, str):
             raise KeyError("unknown spend attempt")
+        current = _write_now(now)
         conn = self._connect()
         try:
             _begin_write(conn)
+            if not _lease_write_allowed(conn, job_id, lease_token, current):
+                conn.commit()
+                return False
             row = conn.execute(
                 "SELECT state, details_json FROM spend_attempts "
                 "WHERE job_id = ? AND attempt_id = ?",
@@ -4285,12 +4565,20 @@ class DeliveryStore:
                     "response identity must precede settlement"
                 )
             prior_details = _loads_spend_details(row[1])
-            combined_details = prior_details | _normalize_detail_keys(details)
-            if "generation_id" in prior_details:
-                if prior_details == combined_details:
-                    conn.commit()
-                    return False
-                raise SpendSettlementConflict("attempt response identity changed")
+            normalized_details = _normalize_detail_keys(details)
+            combined_details = prior_details | normalized_details
+            # #259: a recorded detail key is immutable — a second record
+            # call may add new keys but must never rewrite an existing one
+            # (in particular the reserved request_fingerprint, which would
+            # otherwise let the answer be reused under a fingerprint that
+            # was never reserved). Exact replays are idempotent regardless
+            # of whether generation_id is present yet.
+            for key, value in normalized_details.items():
+                if key in prior_details and prior_details[key] != value:
+                    raise SpendSettlementConflict("attempt response identity changed")
+            if prior_details == combined_details:
+                conn.commit()
+                return False
             details_json = _dumps_json(combined_details)
             conn.execute(
                 "UPDATE spend_attempts SET details_json = ? "
@@ -4436,16 +4724,21 @@ class DeliveryStore:
             raise ValueError("review budget has not been configured")
         conn = self._connect()
         try:
-            budget = conn.execute(
-                "SELECT limit_usd FROM review_budgets WHERE job_id = ?", (job_id,)
-            ).fetchone()
-            if budget is None:
-                raise ValueError("review budget has not been configured")
-            rows = conn.execute(
-                "SELECT state, reserved_usd, actual_usd FROM spend_attempts "
-                "WHERE job_id = ?",
-                (job_id,),
-            ).fetchall()
+            # #399: same snapshot for the budget and attempt rows.
+            conn.execute("BEGIN")
+            try:
+                budget = conn.execute(
+                    "SELECT limit_usd FROM review_budgets WHERE job_id = ?", (job_id,)
+                ).fetchone()
+                if budget is None:
+                    raise ValueError("review budget has not been configured")
+                rows = conn.execute(
+                    "SELECT state, reserved_usd, actual_usd FROM spend_attempts "
+                    "WHERE job_id = ?",
+                    (job_id,),
+                ).fetchall()
+            finally:
+                conn.rollback()  # read-only: just end the snapshot
         finally:
             conn.close()
         charged = sum(
@@ -4489,30 +4782,20 @@ class DeliveryStore:
             )
         conn = self._connect()
         try:
-            cap = conn.execute(
-                "SELECT limit_usd, status FROM spend_caps WHERE cap_id = ?", (cap_id,)
-            ).fetchone()
-            if cap is None:
-                raise KeyError(f"unknown shared spend cap {cap_id!r}")
-            rows = self._cap_attempt_rows(conn, cap_id)
+            # #399: same snapshot for the cap row and its attempt rows.
+            conn.execute("BEGIN")
+            try:
+                cap = conn.execute(
+                    "SELECT limit_usd, status FROM spend_caps WHERE cap_id = ?",
+                    (cap_id,),
+                ).fetchone()
+                if cap is None:
+                    raise KeyError(f"unknown shared spend cap {cap_id!r}")
+                charged, reserved = self._cap_totals(conn, cap_id)
+            finally:
+                conn.rollback()  # read-only: just end the snapshot
         finally:
             conn.close()
-        charged = sum(
-            (
-                _finite_money_text(actual)
-                for state, _, actual in rows
-                if state in {"settled", "breach"} and actual is not None
-            ),
-            Decimal("0"),
-        )
-        reserved = sum(
-            (
-                _finite_money_text(amount)
-                for state, amount, _ in rows
-                if state == "reserved"
-            ),
-            Decimal("0"),
-        )
         limit = _finite_money_text(cap[0])
         return {
             "limit_usd": cap[0],
@@ -4533,6 +4816,8 @@ class DeliveryStore:
         *,
         state: str = "ready",
         reason: str | None = None,
+        lease_token: str | None = None,
+        now: float | None = None,
     ) -> bool:
         """Persist an immutable review result before dry-run or any GitHub POST."""
         self._ensure_writable()
@@ -4553,10 +4838,13 @@ class DeliveryStore:
         if not isinstance(job_id, str):
             raise KeyError("unknown review job")
         result_json = _dumps_json(result)
-        now = time.time()
+        current = _write_now(now)
         conn = self._connect()
         try:
             _begin_write(conn)
+            if not _lease_write_allowed(conn, job_id, lease_token, current):
+                conn.commit()
+                return False
             if (
                 conn.execute(
                     "SELECT 1 FROM review_jobs WHERE job_id = ?", (job_id,)
@@ -4579,7 +4867,7 @@ class DeliveryStore:
                 "INSERT INTO review_results "
                 "(job_id, marker, result_json, state, reason, created_at, updated_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (job_id, marker, result_json, state, reason, now, now),
+                (job_id, marker, result_json, state, reason, current, current),
             )
             conn.commit()
             return True
@@ -4691,14 +4979,25 @@ class DeliveryStore:
             "updated_at": row[5],
         }
 
-    def begin_review_post(self, job_id: str, marker: str) -> bool:
+    def begin_review_post(
+        self,
+        job_id: str,
+        marker: str,
+        *,
+        lease_token: str | None = None,
+        now: float | None = None,
+    ) -> bool:
         """Atomically claim the only POST; an uncertain claim is never resent."""
         self._ensure_writable()
         if not isinstance(job_id, str):
             raise KeyError("review result does not exist")
+        current = _write_now(now)
         conn = self._connect()
         try:
             _begin_write(conn)
+            if not _lease_write_allowed(conn, job_id, lease_token, current):
+                conn.commit()
+                return False
             row = conn.execute(
                 "SELECT marker, state FROM review_results WHERE job_id = ?",
                 (job_id,),
@@ -4713,7 +5012,7 @@ class DeliveryStore:
             conn.execute(
                 "UPDATE review_results SET state = 'posting', updated_at = ? "
                 "WHERE job_id = ? AND state = 'ready'",
-                (time.time(), job_id),
+                (current, job_id),
             )
             conn.commit()
             return True
@@ -4926,7 +5225,15 @@ class DeliveryStore:
         finally:
             conn.close()
 
-    def mark_review_posted(self, job_id: str, marker: str, review_id: int) -> bool:
+    def mark_review_posted(
+        self,
+        job_id: str,
+        marker: str,
+        review_id: int,
+        *,
+        lease_token: str | None = None,
+        now: float | None = None,
+    ) -> bool:
         self._ensure_writable()
         if (
             isinstance(review_id, bool)
@@ -4940,6 +5247,7 @@ class DeliveryStore:
             raise ValueError("review_id must be a positive integer")
         if not isinstance(job_id, str):
             raise KeyError("review result does not exist")
+        current = _write_now(now)
         conn = self._connect()
         try:
             _begin_write(conn)
@@ -4951,6 +5259,13 @@ class DeliveryStore:
                 raise KeyError("review result does not exist")
             if row[0] != marker:
                 raise SpendSettlementConflict("review marker does not match")
+            # #490: an in-flight POST that outlives its lease still created the
+            # review, so its id is recorded; any other state needs the lease.
+            if row[1] != "posting" and not _lease_write_allowed(
+                conn, job_id, lease_token, current
+            ):
+                conn.commit()
+                return False
             if row[1] == "posted":
                 if row[2] == review_id:
                     conn.commit()
@@ -4963,7 +5278,7 @@ class DeliveryStore:
             conn.execute(
                 "UPDATE review_results SET state = 'posted', review_id = ?, updated_at = ? "
                 "WHERE job_id = ?",
-                (review_id, time.time(), job_id),
+                (review_id, current, job_id),
             )
             conn.commit()
             return True
@@ -5271,6 +5586,10 @@ class DeliveryStore:
           so a very late redelivery of an old comment re-queues it —
           by then the answer it would recompute has long been
           superseded.
+        * ``worker_heartbeats`` — deleted once older than the
+          liveness staleness threshold (#672) or dated further ahead
+          than that, whatever ``max_age_seconds`` is: liveness ignores
+          both, and heartbeat rows must not grow forever.
 
         ``review_jobs``, ``review_results``, ``spend_attempts`` and
         ``comment_feedback`` are deliberately untouched: jobs are
@@ -5327,6 +5646,14 @@ class DeliveryStore:
                 "AND processed_at < ?",
                 (cutoff,),
             ).rowcount
+            heartbeats = conn.execute(
+                "DELETE FROM worker_heartbeats WHERE last_seen < ? OR last_seen > ?",
+                # Not the caller's window: a stale heartbeat has no use.
+                (
+                    current - WORKER_HEARTBEAT_STALE_AFTER_S,
+                    current + WORKER_HEARTBEAT_STALE_AFTER_S,
+                ),
+            ).rowcount
             # #481: scrub raw model responses from attempts that can no
             # longer be reused (terminal job + past the window). The
             # row itself, its costs, state and attestation fields stay
@@ -5351,7 +5678,11 @@ class DeliveryStore:
                     (_dumps_json(details), job_id, attempt_id),
                 )
             conn.commit()
-        return {"webhook_deliveries": deliveries, "pascal_commands": commands}
+        return {
+            "webhook_deliveries": deliveries,
+            "pascal_commands": commands,
+            "worker_heartbeats": heartbeats,
+        }
 
     def _latest_posted_review_row(self, repo: str, number: int):
         """(result_json, created_at) of the newest POSTED review result."""
@@ -5389,24 +5720,59 @@ class DeliveryStore:
             return []
         return [c for c in comments if isinstance(c, dict)]
 
-    def latest_review_posted_at(self, repo: str, number: int) -> float | None:
-        """created_at of the newest POSTED review result (#369).
+    def _polled_reviews(self, repo: str, number: int) -> list[tuple[float, list]]:
+        """(created_at, comments) of the newest 5 non-empty POSTED reviews.
 
-        Anchors the reaction-feedback poll's ``since`` filter to the
-        review whose findings latest_review_comments returns; None when
-        there is no valid posted result.
+        Reaction feedback polling must match against findings from earlier
+        rounds too (#1306): a later clean APPROVE review has no comments
+        and used to shadow the PR's earlier findings. The scan is bounded;
+        ordering matches _latest_posted_review_row (#400).
         """
-        row = self._latest_posted_review_row(repo, number)
-        if row is None:
-            return None
-        created_at = row[1]
-        if (
-            isinstance(created_at, bool)
-            or not isinstance(created_at, (int, float))
-            or not math.isfinite(created_at)
-        ):
-            return None
-        return created_at
+        repo = self._validate_command(repo, number, require_number=True)
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT r.result_json, r.created_at FROM review_results r "
+                "JOIN review_jobs j ON j.job_id = r.job_id "
+                "WHERE j.repo = ? AND j.number = ? AND r.state = 'posted' "
+                "AND typeof(r.updated_at) IN ('integer', 'real') "
+                "AND r.updated_at > -9e999 AND r.updated_at < 9e999 "
+                "AND typeof(r.created_at) IN ('integer', 'real') "
+                "AND r.created_at > -9e999 AND r.created_at < 9e999 "
+                "ORDER BY r.updated_at DESC, r.created_at DESC LIMIT 50",
+                (repo, number),
+            ).fetchall()
+        reviews: list[tuple[float, list]] = []
+        for raw, created_at in rows:
+            result = _loads_result_json(raw)
+            items = result.get("comments") if isinstance(result, dict) else None
+            if not isinstance(items, list):
+                continue
+            found = [c for c in items if isinstance(c, dict)]
+            if found:
+                reviews.append((created_at, found))
+                if len(reviews) >= 5:
+                    break
+        return reviews
+
+    def polled_review_comments(self, repo: str, number: int) -> list[dict]:
+        """Findings whose reactions are polled, newest review first (#1306).
+
+        A finding repeated unchanged in several rounds is returned once.
+        Explain still uses latest_review_comments (single newest review).
+        """
+        comments: list[dict] = []
+        for _created_at, found in self._polled_reviews(repo, number):
+            comments.extend(c for c in found if c not in comments)
+        return comments
+
+    def polled_reviews_posted_at(self, repo: str, number: int) -> float | None:
+        """created_at of the oldest review polled_review_comments covers.
+
+        Anchors the reaction-feedback poll's ``since`` filter (#369); a
+        newer anchor would filter out the earlier rounds' comments.
+        """
+        reviews = self._polled_reviews(repo, number)
+        return min((created_at for created_at, _ in reviews), default=None)
 
     def known_repos(self) -> list[tuple[str, int]]:
         """Distinct (repo, installation_id) pairs ever delivered (#1772).
@@ -5826,13 +6192,92 @@ class DeliveryStore:
         since_value = float(since) if since is not None else None
         severity_re = re.compile(r"^\*\*\[(blocker|major|minor|nit)/")
         with closing(self._connect()) as conn:
+            # #399: one read transaction, so that both SELECTs see the same
+            # snapshot; closing the connection ends it.
+            conn.execute("BEGIN")
+            # #462: iterate the cursors: fetchall() held every posted
+            # result_json in memory at once.
             job_rows = conn.execute(
                 "SELECT j.repo, j.state, j.created_at, r.state, r.result_json "
                 "FROM review_jobs j LEFT JOIN review_results r ON r.job_id = j.job_id "
                 "WHERE (? IS NULL OR (j.created_at >= ? AND j.created_at <= ?)) "
                 "ORDER BY j.created_at",
                 (since_value, since_value, _now),
-            ).fetchall()
+            )
+            repos: dict[str, dict] = {}
+            daily: dict[str, dict] = {}
+            findings_by_severity = {
+                "blocker": 0,
+                "major": 0,
+                "minor": 0,
+                "nit": 0,
+                "unknown": 0,
+            }
+
+            jobs_by_state: dict[str, int] = {}
+            total_jobs = 0
+            for repo_name, job_state, created_at, result_state, result_json in job_rows:
+                total_jobs += 1
+                # #1463: a BLOB-typed repo is unusable for the per-repo
+                # breakdown (JSON TypeError, CSV literal b'...' corruption,
+                # mixed sort TypeError); it still contributes to the global
+                # aggregates and per-day series.
+                repo_ok = isinstance(repo_name, str)
+                jobs_by_state[job_state] = jobs_by_state.get(job_state, 0) + 1
+                repo_entry = (
+                    repos.setdefault(
+                        repo_name,
+                        {
+                            "repo": repo_name,
+                            "jobs": 0,
+                            "completed": 0,
+                            "posted_reviews": 0,
+                            "findings_total": 0,
+                            "findings_by_severity": {
+                                "blocker": 0,
+                                "major": 0,
+                                "minor": 0,
+                                "nit": 0,
+                                "unknown": 0,
+                            },
+                            "cost_usd": "0",
+                        },
+                    )
+                    if repo_ok
+                    else None
+                )
+                if repo_entry is not None:
+                    repo_entry["jobs"] += 1
+                    if job_state == "complete":
+                        repo_entry["completed"] += 1
+                    if result_state == "posted":
+                        repo_entry["posted_reviews"] += 1
+                day = _metrics_day(created_at)
+                day_entry = daily.setdefault(
+                    day, {"day": day, "jobs": 0, "findings": 0, "cost_usd": "0"}
+                )
+                day_entry["jobs"] += 1
+                if result_state == "posted" and result_json:
+                    result = _loads_result_json(result_json)
+                    comments = (
+                        result.get("comments") if isinstance(result, dict) else None
+                    )
+                    if isinstance(comments, list):
+                        for comment in comments:
+                            if not isinstance(comment, dict):
+                                continue
+                            body = (
+                                comment.get("body")
+                                if isinstance(comment.get("body"), str)
+                                else ""
+                            )
+                            match = severity_re.match(body)
+                            severity = match.group(1) if match else "unknown"
+                            findings_by_severity[severity] += 1
+                            if repo_entry is not None:
+                                repo_entry["findings_by_severity"][severity] += 1
+                                repo_entry["findings_total"] += 1
+                            day_entry["findings"] += 1
             cost_rows = conn.execute(
                 "SELECT j.repo, j.created_at, a.actual_usd "
                 "FROM spend_attempts a JOIN review_jobs j ON j.job_id = a.job_id "
@@ -5840,133 +6285,63 @@ class DeliveryStore:
                 "AND a.actual_usd IS NOT NULL "
                 "AND (? IS NULL OR (j.created_at >= ? AND j.created_at <= ?))",
                 (since_value, since_value, _now),
-            ).fetchall()
-        repos: dict[str, dict] = {}
-        daily: dict[str, dict] = {}
-        findings_by_severity = {
-            "blocker": 0,
-            "major": 0,
-            "minor": 0,
-            "nit": 0,
-            "unknown": 0,
-        }
-
-        jobs_by_state: dict[str, int] = {}
-        for repo_name, job_state, created_at, result_state, result_json in job_rows:
-            # #1463: a BLOB-typed repo is unusable for the per-repo
-            # breakdown (JSON TypeError, CSV literal b'...' corruption,
-            # mixed sort TypeError); it still contributes to the global
-            # aggregates and per-day series.
-            repo_ok = isinstance(repo_name, str)
-            jobs_by_state[job_state] = jobs_by_state.get(job_state, 0) + 1
-            repo_entry = (
-                repos.setdefault(
-                    repo_name,
-                    {
-                        "repo": repo_name,
-                        "jobs": 0,
-                        "completed": 0,
-                        "posted_reviews": 0,
-                        "findings_total": 0,
-                        "findings_by_severity": {
-                            "blocker": 0,
-                            "major": 0,
-                            "minor": 0,
-                            "nit": 0,
-                            "unknown": 0,
-                        },
-                        "cost_usd": "0",
-                    },
-                )
-                if repo_ok
-                else None
             )
-            if repo_entry is not None:
-                repo_entry["jobs"] += 1
-                if job_state == "complete":
-                    repo_entry["completed"] += 1
-                if result_state == "posted":
-                    repo_entry["posted_reviews"] += 1
-            day = _metrics_day(created_at)
-            day_entry = daily.setdefault(
-                day, {"day": day, "jobs": 0, "findings": 0, "cost_usd": "0"}
-            )
-            day_entry["jobs"] += 1
-            if result_state == "posted" and result_json:
-                result = _loads_result_json(result_json)
-                comments = result.get("comments") if isinstance(result, dict) else None
-                if isinstance(comments, list):
-                    for comment in comments:
-                        if not isinstance(comment, dict):
-                            continue
-                        body = (
-                            comment.get("body")
-                            if isinstance(comment.get("body"), str)
-                            else ""
+            with localcontext() as ctx:
+                ctx.prec = 50
+                total_cost = Decimal("0")
+                for repo_name, created_at, actual in cost_rows:
+                    # Canonical settled amounts are _money_text output:
+                    # finite, non-negative, plain decimal text (#992).
+                    if (
+                        not isinstance(actual, str)
+                        or actual != actual.strip()
+                        or "_" in actual
+                    ):
+                        continue
+                    try:
+                        amount = Decimal(actual)
+                    except InvalidOperation:
+                        continue
+                    if (
+                        not amount.is_finite()
+                        or amount.is_signed()
+                        or amount >= _MAX_SANE_STORED_USD
+                    ):
+                        continue
+                    # #1462: require canonical writer text (_money_text output,
+                    # a pure `format(value, "f")` with no quantisation — so
+                    # `0.00`/`0.20` round-trip exactly; Pascal #1462 review)
+                    # so exponent/plus/leading-dot/zero-padded spellings
+                    # (1e2, +1.50, .5, 00.50) never silently skew settled totals.
+                    # Bound the exponent BEFORE formatting (Pascal review):
+                    # _money_text expands the full fixed-point form, so a
+                    # finite, unsigned '1e-999999999' below _MAX_SANE_STORED_USD
+                    # would materialise a ~1GB string here before the equality
+                    # check rejected it.
+                    if amount.adjusted() < -1000 or _money_text(amount) != actual:
+                        continue
+                    # #1390: a finite but exponent-huge amount (1e10000000)
+                    # passed the #992 shape checks then overflowed the
+                    # accumulation (decimal.Overflow / TypeError) and killed
+                    # the whole metrics read. Bound the magnitude.
+                    if amount != 0 and amount.adjusted() > 308:
+                        continue
+                    total_cost += amount
+                    # #1463: non-str repo rows still count toward the global
+                    # and per-day totals; only per-repo attribution skips.
+                    if isinstance(repo_name, str) and repo_name in repos:
+                        repos[repo_name]["cost_usd"] = str(
+                            Decimal(repos[repo_name]["cost_usd"]) + amount
                         )
-                        match = severity_re.match(body)
-                        severity = match.group(1) if match else "unknown"
-                        findings_by_severity[severity] += 1
-                        if repo_entry is not None:
-                            repo_entry["findings_by_severity"][severity] += 1
-                            repo_entry["findings_total"] += 1
-                        day_entry["findings"] += 1
-        with localcontext() as ctx:
-            ctx.prec = 50
-            total_cost = Decimal("0")
-            for repo_name, created_at, actual in cost_rows:
-                # Canonical settled amounts are _money_text output:
-                # finite, non-negative, plain decimal text (#992).
-                if (
-                    not isinstance(actual, str)
-                    or actual != actual.strip()
-                    or "_" in actual
-                ):
-                    continue
-                try:
-                    amount = Decimal(actual)
-                except InvalidOperation:
-                    continue
-                if (
-                    not amount.is_finite()
-                    or amount.is_signed()
-                    or amount >= _MAX_SANE_STORED_USD
-                ):
-                    continue
-                # #1462: require canonical writer text (_money_text output,
-                # a pure `format(value, "f")` with no quantisation — so
-                # `0.00`/`0.20` round-trip exactly; Pascal #1462 review)
-                # so exponent/plus/leading-dot/zero-padded spellings
-                # (1e2, +1.50, .5, 00.50) never silently skew settled totals.
-                # Bound the exponent BEFORE formatting (Pascal review):
-                # _money_text expands the full fixed-point form, so a
-                # finite, unsigned '1e-999999999' below _MAX_SANE_STORED_USD
-                # would materialise a ~1GB string here before the equality
-                # check rejected it.
-                if amount.adjusted() < -1000 or _money_text(amount) != actual:
-                    continue
-                # #1390: a finite but exponent-huge amount (1e10000000)
-                # passed the #992 shape checks then overflowed the
-                # accumulation (decimal.Overflow / TypeError) and killed
-                # the whole metrics read. Bound the magnitude.
-                if amount != 0 and amount.adjusted() > 308:
-                    continue
-                total_cost += amount
-                # #1463: non-str repo rows still count toward the global
-                # and per-day totals; only per-repo attribution skips.
-                if isinstance(repo_name, str) and repo_name in repos:
-                    repos[repo_name]["cost_usd"] = str(
-                        Decimal(repos[repo_name]["cost_usd"]) + amount
+                    day = _metrics_day(created_at)
+                    day_entry = daily.setdefault(
+                        day, {"day": day, "jobs": 0, "findings": 0, "cost_usd": "0"}
                     )
-                day = _metrics_day(created_at)
-                day_entry = daily.setdefault(
-                    day, {"day": day, "jobs": 0, "findings": 0, "cost_usd": "0"}
-                )
-                day_entry["cost_usd"] = str(Decimal(day_entry["cost_usd"]) + amount)
-            cost_total_text = str(total_cost)
+                    day_entry["cost_usd"] = str(Decimal(day_entry["cost_usd"]) + amount)
+                cost_total_text = str(total_cost)
         return {
             "jobs_by_state": jobs_by_state,
-            "total_jobs": len(job_rows),
+            "total_jobs": total_jobs,
             "posted_reviews": sum(r["posted_reviews"] for r in repos.values()),
             "findings_by_severity": findings_by_severity,
             "findings_total": sum(findings_by_severity.values()),
@@ -5997,86 +6372,91 @@ class DeliveryStore:
         if repo is not None:
             repo = self._validate_command(repo)
         with closing(self._connect()) as conn:
+            # #462: iterate the cursor instead of holding every result_json.
             rows = conn.execute(
                 "SELECT j.repo, j.job_id, j.created_at, r.result_json "
                 "FROM review_results r JOIN review_jobs j ON j.job_id = r.job_id "
                 "WHERE r.state = 'posted' AND (? IS NULL OR j.repo = ?) "
                 "ORDER BY j.created_at",
                 (repo, repo),
-            ).fetchall()
-        clusters: dict[tuple[str, str, str], dict] = {}
-        severity_rank = {"blocker": 0, "major": 1, "minor": 2, "nit": 3}
-        for repo_name, job_id, raw_created_at, result_json in rows:
-            # #1387: normalize per-row created_at before comparing —
-            # a legacy/corrupt TEXT (or non-finite) timestamp crashed
-            # the >= comparison with raw TypeError and leaked a text
-            # last_seen. Unusable timestamps count as epoch 0.
-            try:
-                created_at = float(raw_created_at)
-            except (TypeError, ValueError, OverflowError):
-                created_at = 0.0
-            if not _is_finite(created_at):
-                created_at = 0.0
-            result = _loads_result_json(result_json)
-            if not isinstance(result, dict):
-                continue
-            comments = result.get("comments") if isinstance(result, dict) else None
-            if not isinstance(comments, list):
-                continue
-            for comment in comments:
-                if not isinstance(comment, dict):
+            )
+            clusters: dict[tuple[str, str, str], dict] = {}
+            severity_rank = {"blocker": 0, "major": 1, "minor": 2, "nit": 3}
+            for repo_name, job_id, raw_created_at, result_json in rows:
+                # #1387: normalize per-row created_at before comparing —
+                # a legacy/corrupt TEXT (or non-finite) timestamp crashed
+                # the >= comparison with raw TypeError and leaked a text
+                # last_seen. Unusable timestamps count as epoch 0.
+                try:
+                    created_at = float(raw_created_at)
+                except (TypeError, ValueError, OverflowError):
+                    created_at = 0.0
+                if not _is_finite(created_at):
+                    created_at = 0.0
+                result = _loads_result_json(result_json)
+                if not isinstance(result, dict):
                     continue
-                path = comment.get("path")
-                body = comment.get("body")
-                if not isinstance(path, str) or not path or not isinstance(body, str):
+                comments = result.get("comments") if isinstance(result, dict) else None
+                if not isinstance(comments, list):
                     continue
-                # Shared finding-line parse (#991): don't split on the
-                # first line (titles may contain newlines/form-feeds
-                # before the closing **). The category is read up to the
-                # first ] and the closing ** must end the title block
-                # (next line is blank or end-of-text, with only inline
-                # whitespace allowed after **), so a ] or ** inside the
-                # title itself does not truncate it. A ] *inside* the
-                # category is unrecoverable for the reader — that half
-                # is fixed at the emitter (#991/#212): build_inline_comments
-                # strips ] from the category it writes.
-                header = parse_finding_header(body)
-                if header is None:
-                    continue
-                severity, title = header
-                normalized = " ".join(title.lower().split())
-                key = (repo_name, path, normalized)
-                cluster = clusters.setdefault(
-                    key,
-                    {
-                        "repo": repo_name,
-                        "path": path,
-                        "title": title,
-                        "occurrences": 0,
-                        "jobs": set(),
-                        "severities": {},
-                        "last_seen": created_at,
-                        "last_line": comment.get("line")
-                        if isinstance(comment.get("line"), int)
-                        and not isinstance(comment.get("line"), bool)
-                        and comment.get("line", 0) > 0
-                        else 0,
-                    },
-                )
-                cluster["occurrences"] += 1
-                cluster["jobs"].add(job_id)
-                cluster["severities"][severity] = (
-                    cluster["severities"].get(severity, 0) + 1
-                )
-                if created_at >= cluster["last_seen"]:
-                    cluster["last_seen"] = created_at
-                    _line = comment.get("line")
+                for comment in comments:
+                    if not isinstance(comment, dict):
+                        continue
+                    path = comment.get("path")
+                    body = comment.get("body")
                     if (
-                        isinstance(_line, int)
-                        and not isinstance(_line, bool)
-                        and _line > 0
+                        not isinstance(path, str)
+                        or not path
+                        or not isinstance(body, str)
                     ):
-                        cluster["last_line"] = _line
+                        continue
+                    # Shared finding-line parse (#991): don't split on the
+                    # first line (titles may contain newlines/form-feeds
+                    # before the closing **). The category is read up to the
+                    # first ] and the closing ** must end the title block
+                    # (next line is blank or end-of-text, with only inline
+                    # whitespace allowed after **), so a ] or ** inside the
+                    # title itself does not truncate it. A ] *inside* the
+                    # category is unrecoverable for the reader — that half
+                    # is fixed at the emitter (#991/#212): build_inline_comments
+                    # strips ] from the category it writes.
+                    header = parse_finding_header(body)
+                    if header is None:
+                        continue
+                    severity, title = header
+                    normalized = " ".join(title.lower().split())
+                    key = (repo_name, path, normalized)
+                    cluster = clusters.setdefault(
+                        key,
+                        {
+                            "repo": repo_name,
+                            "path": path,
+                            "title": title,
+                            "occurrences": 0,
+                            "jobs": set(),
+                            "severities": {},
+                            "last_seen": created_at,
+                            "last_line": comment.get("line")
+                            if isinstance(comment.get("line"), int)
+                            and not isinstance(comment.get("line"), bool)
+                            and comment.get("line", 0) > 0
+                            else 0,
+                        },
+                    )
+                    cluster["occurrences"] += 1
+                    cluster["jobs"].add(job_id)
+                    cluster["severities"][severity] = (
+                        cluster["severities"].get(severity, 0) + 1
+                    )
+                    if created_at >= cluster["last_seen"]:
+                        cluster["last_seen"] = created_at
+                        _line = comment.get("line")
+                        if (
+                            isinstance(_line, int)
+                            and not isinstance(_line, bool)
+                            and _line > 0
+                        ):
+                            cluster["last_line"] = _line
         ranked = []
         for cluster in clusters.values():
             if cluster["occurrences"] < min_occurrences:
@@ -6103,16 +6483,32 @@ class DeliveryStore:
     def record_worker_heartbeat(
         self, worker_id: str, *, now: float | None = None
     ) -> None:
-        """Record a worker liveness tick (#568).
+        """Record a worker liveness tick (#568, #672).
 
         Upserted per worker id; the freshest row across workers is the
-        pipeline's liveness signal. Refuses blank ids and non-finite
-        times so a corrupt tick can never masquerade as fresh.
+        pipeline's liveness signal. Ids are stripped and bounded (no
+        control characters) so padding/newline/oversized variants
+        cannot accumulate separate rows, and `now` must be a real
+        finite number — bool/str/non-finite values are refused instead
+        of coercing (`True` -> 1.0, `"1000"` -> 1000.0) so a corrupt
+        tick can never masquerade as fresh.
         """
         self._ensure_writable()
-        if not isinstance(worker_id, str) or not worker_id.strip():
+        if not isinstance(worker_id, str):
             raise ValueError("worker_id is required")
-        current = time.time() if now is None else _to_float(now)
+        normalized = worker_id.strip()
+        if not normalized:
+            raise ValueError("worker_id is required")
+        if len(normalized) > _WORKER_ID_MAX_CHARS or any(
+            ord(ch) < 0x20 or ord(ch) == 0x7F for ch in normalized
+        ):
+            raise ValueError("worker_id is invalid")
+        if now is None:
+            current = time.time()
+        else:
+            if isinstance(now, bool) or not isinstance(now, (int, float)):
+                raise ValueError("heartbeat time must be a real number")
+            current = _to_float(now)
         if not _is_finite(current):
             raise ValueError("heartbeat time must be finite")
         with closing(self._connect()) as conn:
@@ -6134,19 +6530,59 @@ class DeliveryStore:
                 "AND last_seen > -1e308 AND last_seen < 1e308 "
                 "AND last_seen > excluded.last_seen "
                 "THEN last_seen ELSE excluded.last_seen END",
-                (worker_id, current),
+                (normalized, current),
+            )
+            conn.commit()
+
+    def pending_status_posted(self, job_id: str) -> bool:
+        """True when this job's pending commit status was recorded posted (#2448)."""
+        if not isinstance(job_id, str) or not job_id:
+            return False
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT 1 FROM review_job_pending_status WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+        return row is not None
+
+    def record_pending_status_posted(
+        self, job_id: str, *, now: float | None = None
+    ) -> None:
+        """Record that this job's pending commit status was posted (#2448)."""
+        self._ensure_writable()
+        if not isinstance(job_id, str) or not job_id:
+            raise ValueError("job_id is required")
+        current = time.time() if now is None else _to_float(now)
+        if not _is_finite(current):
+            raise ValueError("status time must be finite")
+        with closing(self._connect()) as conn:
+            conn.execute(
+                "INSERT INTO review_job_pending_status (job_id, posted_at) "
+                "VALUES (?, ?) ON CONFLICT(job_id) DO UPDATE SET "
+                "posted_at = excluded.posted_at",
+                (job_id, current),
             )
             conn.commit()
 
     def worker_liveness(self, *, now: float | None = None) -> dict:
-        """Freshest worker heartbeat and its age (#568).
+        """Freshest worker heartbeat and its age (#568, #672).
 
         `worker_alive` is True iff some worker ticked within
         WORKER_HEARTBEAT_STALE_AFTER_S. With no heartbeat ever
         recorded, age/last_seen are None and the worker reads dead —
         a never-started worker must not look healthy.
+
+        Rows dated further ahead than that same window (a backward clock
+        step or a corrupt tick) are ignored: taking MAX(last_seen) at face value let one
+        far-future tick make a genuinely dead worker read alive
+        indefinitely.
         """
-        current = time.time() if now is None else _to_float(now)
+        if now is None:
+            current = time.time()
+        else:
+            if isinstance(now, bool) or not isinstance(now, (int, float)):
+                raise ValueError("liveness time must be a real number")
+            current = _to_float(now)
         if not _is_finite(current):
             raise ValueError("liveness time must be finite")
         # #1389: legacy/corrupt rows can hold non-numeric or non-finite
@@ -6164,8 +6600,13 @@ class DeliveryStore:
                 number = float(value)
             except (TypeError, ValueError, OverflowError):
                 continue
-            if _is_finite(number):
-                numeric.append(number)
+            # A future-dated row (clock step, corrupt tick) must not make a
+            # dead worker read alive; slight clock skew still counts as now.
+            if (
+                _is_finite(number)
+                and number <= current + WORKER_HEARTBEAT_STALE_AFTER_S
+            ):
+                numeric.append(min(number, current))
         if not numeric:
             return {
                 "worker_alive": False,

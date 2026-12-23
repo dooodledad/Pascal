@@ -89,6 +89,67 @@ def test_parse_unified_diff_recognizes_combined_diff_cc():
     assert "++new\n" in files[0]["patch"]
 
 
+def test_parse_unified_diff_treats_submodule_pointer_change_as_patchless():
+    """Regression #1660: a gitlink (mode 160000) pointer change parsed as a
+    1-line text patch of `Subproject commit` hashes, billing a review and
+    putting `sub` into --fix's allowed paths where apply no-ops. It must
+    stay present with an empty patch, like binary/mode-only entries."""
+    diff = (
+        "diff --git a/sub b/sub\n"
+        "index 1111111..2222222 160000\n"
+        "--- a/sub\n"
+        "+++ b/sub\n"
+        "@@ -1 +1 @@\n"
+        "-Subproject commit 1111111111111111111111111111111111111111\n"
+        "+Subproject commit 2222222222222222222222222222222222222222\n"
+        "diff --git a/q.py b/q.py\n"
+        "--- a/q.py\n"
+        "+++ b/q.py\n"
+        "@@ -1 +1 @@\n"
+        "-old\n"
+        "+new\n"
+    )
+    files = cli.parse_unified_diff(diff)
+    by_name = {f["filename"]: f["patch"] for f in files}
+    assert by_name["sub"] == ""
+    assert by_name["q.py"].startswith("@@ -1 +1 @@")
+    assert "+new" in by_name["q.py"]
+
+    # A dirty-submodule working-tree marker is also patchless.
+    dirty = (
+        "diff --git a/sub b/sub\n"
+        "--- a/sub\n"
+        "+++ b/sub\n"
+        "@@ -1 +1 @@\n"
+        "-Subproject commit 1111111111111111111111111111111111111111\n"
+        "+Subproject commit 1111111111111111111111111111111111111111-dirty\n"
+    )
+    parsed = cli.parse_unified_diff(dirty)
+    assert [(f["filename"], f["patch"]) for f in parsed] == [("sub", "")]
+
+
+def test_parse_unified_diff_keeps_regular_patch_with_subproject_commit_line_2665():
+    """Regression #2665: the belt-and-braces gitlink check fired on any
+    added/removed line starting with 'Subproject commit ' and wiped an
+    ordinary file's accumulated hunks. Only an all-gitlink pseudo-hunk
+    is cleared; a regular file keeps the line as normal patch text."""
+    diff = (
+        "diff --git a/docs/fixture.md b/docs/fixture.md\n"
+        "--- a/docs/fixture.md\n"
+        "+++ b/docs/fixture.md\n"
+        "@@ -1,2 +1,3 @@\n"
+        " Some text\n"
+        "+Subproject commit 1111111111111111111111111111111111111111\n"
+        " more text\n"
+    )
+    parsed = cli.parse_unified_diff(diff)
+    assert len(parsed) == 1
+    assert parsed[0]["filename"] == "docs/fixture.md"
+    assert parsed[0]["patch"].startswith("@@ -1,2 +1,3 @@")
+    assert "+Subproject commit " in parsed[0]["patch"]
+    assert " more text" in parsed[0]["patch"]
+
+
 def test_parse_unified_diff_combined_after_normal_does_not_corrupt():
     """#449: a combined entry following a normal file must not be
     appended to the previous file's patch."""
@@ -592,7 +653,12 @@ def test_fetch_diff_raises_with_stderr_on_git_failure():
 
 
 def _stub_main(monkeypatch, comments, diff=SAMPLE_DIFF):
+    from engine.rules import RepoConfig
+
     monkeypatch.setattr(cli, "fetch_diff", lambda **kw: diff)
+    monkeypatch.setattr(
+        cli, "load_repo_context", lambda *a, **kw: (RepoConfig(), [], [])
+    )
     monkeypatch.setattr(Settings, "from_env", classmethod(lambda cls, **kw: object()))
     captured = {}
 
@@ -752,6 +818,51 @@ def test_apply_suggestions_skips_non_numeric_confidence_and_unhashable_path(tmp_
     applied_good = cli.apply_suggestions([good], root, allowed_paths={"a.py"})
     assert [a["path"] for a in applied_good] == ["a.py"]
     assert [a["line"] for a in applied_good] == [2]
+
+
+def test_lone_surrogates_in_comments_never_crash_apply_or_output_312(tmp_path):
+    """Regression #312: JSON model output can decode to lone UTF-16
+    surrogates (e.g. "\ud800"), which cannot be UTF-8 encoded. --fix
+    writes raised UnicodeEncodeError mid-loop after earlier files were
+    applied, and printed/JSON output raised too (losing all findings).
+    Comment sanitizes lone surrogates to U+FFFD at construction."""
+    from engine.reviewer import to_comment
+
+    raw = json.loads('["\\ud800 title"]')[0]
+    assert "\ud800" in raw
+    from_model = to_comment(
+        {
+            "path": "a.py",
+            "line": 1,
+            "severity": "minor",
+            "category": "correctness",
+            "title": raw,
+            "body": "ok " + raw,
+            "confidence": 0.9,
+            "suggestion": raw + "broken",
+        }
+    )
+    assert from_model is not None
+    assert "\ud800" not in from_model.title
+    assert "\ud800" not in from_model.body
+    assert "\ud800" not in from_model.suggestion
+    assert "\ufffd" in from_model.title
+
+    bad = _comment(
+        path="a.py",
+        line=1,
+        title="bad \ud800 title",
+        body="body \ud800",
+        suggestion="\ud800broken",
+    )
+    assert "\ud800" not in bad.title and "\ud800" not in bad.body
+    assert bad.suggestion == "\ufffdbroken"
+    for prompt_only in (True, False):
+        cli.format_findings([bad], prompt_only=prompt_only).encode("utf-8")
+    (tmp_path / "a.py").write_text("old\nkeep\n")
+    applied = cli.apply_suggestions([bad], tmp_path, allowed_paths={"a.py"})
+    assert [a["line"] for a in applied] == [1]
+    assert (tmp_path / "a.py").read_text() == "\ufffdbroken\nkeep\n"
 
 
 def test_apply_suggestions_replaces_lines_bottom_up_and_skips_unsafe():
@@ -1320,6 +1431,39 @@ def test_run_check_command_bounds_oversized_output():
     assert elapsed < 60  # streamed, not buffered-then-sliced
 
 
+@pytest.mark.skipif(
+    __import__("os").name == "nt",
+    reason="POSIX-only check primitives (killpg/start_new_session)",
+)
+def test_run_check_command_setsid_escapee_keeps_output_and_shared_deadline_314(
+    monkeypatch,
+):
+    """Regression #314: a start_new_session descendant holding the pipes
+    after the check parent exits must not discard the parent's output
+    (the tail is published incrementally) and must not stall 5s per
+    reader (both readers share one join deadline)."""
+    import sys
+    import time
+
+    monkeypatch.setattr(cli, "_CHECK_READER_JOIN_S", 1.0, raising=False)
+    script = (
+        "import subprocess,sys\n"
+        'print("PARENT-OUT", flush=True)\n'
+        'subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"],'
+        " start_new_session=True)\n"
+    )
+    cmd = f"{shlex.quote(sys.executable)} -c '{script}'"
+    started = time.monotonic()
+    returncode, output = cli._run_check_command(cmd)
+    elapsed = time.monotonic() - started
+    assert returncode == 0, (returncode, output)
+    assert "PARENT-OUT" in output, output
+    # Old code joined each reader for 5s (10s total) and lost the tail;
+    # the patched join budget is 1.0s SHARED, so a still-running escapee
+    # must cost at most one deadline (sequential joins would take ~2s).
+    assert elapsed < 1.8, elapsed
+
+
 def test_drain_tail_keeps_only_bounded_tail():
     """Direct drain proof: 100k fed in -> exactly the bounded tail."""
     import io
@@ -1515,6 +1659,115 @@ def test_run_check_command_keyboard_interrupt_kills_child_538(monkeypatch):
     assert real.poll() is not None, "check child survived KeyboardInterrupt"
     for sig, handler in before.items():
         assert _signal.getsignal(sig) is handler
+
+
+def _cli_recording_popen(monkeypatch, wrapper_cls=None):
+    real_popen = cli.subprocess.Popen
+    created = []
+    if wrapper_cls is None:
+
+        def popen(*args, **kwargs):
+            proc = real_popen(*args, **kwargs)
+            created.append(proc)
+            return proc
+
+    else:
+
+        def popen(*args, **kwargs):
+            wrapper = wrapper_cls(real_popen, *args, **kwargs)
+            created.append(wrapper)
+            return wrapper
+
+    monkeypatch.setattr(cli.subprocess, "Popen", popen)
+    return created
+
+
+def _cli_kill_leftover(proc):
+    import signal
+
+    if proc is not None and proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except Exception:  # noqa: BLE001 — best-effort test cleanup
+            pass
+
+
+def test_run_check_command_kills_child_on_keyboard_interrupt_786(monkeypatch):
+    """Regression #786: Ctrl-C during wait() left the check child orphaned
+    in its own session and the CLI signal handlers installed."""
+    import signal
+    import sys
+
+    before = {sig: signal.getsignal(sig) for sig in (signal.SIGHUP, signal.SIGTERM)}
+
+    class InterruptingPopen:
+        def __init__(self, real_popen, *args, **kwargs):
+            self._proc = real_popen(*args, **kwargs)
+            self._interrupted = False
+
+        def __getattr__(self, name):
+            return getattr(self._proc, name)
+
+        def wait(self, timeout=None):
+            if not self._interrupted:
+                self._interrupted = True
+                raise KeyboardInterrupt
+            return self._proc.wait(timeout=timeout)
+
+    created = _cli_recording_popen(monkeypatch, InterruptingPopen)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            cli._run_check_command(
+                f"{shlex.quote(sys.executable)} -c 'import time; time.sleep(30)'"
+            )
+        proc = created[0]._proc
+        assert proc.poll() is not None, "check child orphaned after interrupt"
+        assert cli._active_check_proc.proc is None
+        for sig, handler in before.items():
+            assert signal.getsignal(sig) is handler
+    finally:
+        for wrapper in created:
+            _cli_kill_leftover(wrapper._proc)
+        cli._active_check_proc.proc = None
+
+
+def test_run_check_command_kills_child_on_reader_start_failure_786(monkeypatch):
+    """Regression #786: a reader.start() failure escaped before cleanup,
+    orphaning the child and leaving the active-proc marker set."""
+    import signal
+    import sys
+    import threading
+
+    real_thread = threading.Thread
+    starts = {"n": 0}
+
+    class FailingSecondThread(real_thread):
+        def start(self):
+            starts["n"] += 1
+            if starts["n"] == 2:
+                raise RuntimeError("can't start new thread")
+            super().start()
+
+    before = {sig: signal.getsignal(sig) for sig in (signal.SIGHUP, signal.SIGTERM)}
+    monkeypatch.setattr(cli.threading, "Thread", FailingSecondThread)
+    created = _cli_recording_popen(monkeypatch)
+    try:
+        with pytest.raises(RuntimeError, match="can't start new thread"):
+            cli._run_check_command(
+                f"{shlex.quote(sys.executable)} -c 'import time; time.sleep(30)'"
+            )
+        assert created[0].poll() is not None, "check child orphaned after start failure"
+        assert cli._active_check_proc.proc is None
+        for sig, handler in before.items():
+            assert signal.getsignal(sig) is handler
+    finally:
+        for proc in created:
+            _cli_kill_leftover(proc)
+        cli._active_check_proc.proc = None
 
 
 def test_run_check_command_missing_binary_is_127():
@@ -2304,6 +2557,179 @@ def test_main_fix_from_subdirectory_never_overwrites_colliding_path_693(
     assert "applied 1 suggestion(s)" in capsys.readouterr().err
 
 
+def _git_repo(tmp_path, files, *, message="init"):
+    """Create a real git repo in tmp_path with the given files committed."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+
+    def git(*args):
+        subprocess.run(
+            ["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True
+        )
+
+    git("init", "-q")
+    git("config", "user.email", "t@example.com")
+    git("config", "user.name", "T")
+    for path, text in files.items():
+        target = tmp_path / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+    git("add", "-A")
+    git("commit", "-qm", message)
+    return git
+
+
+def test_load_repo_context_reads_base_side_config_rules_and_contracts_1307(tmp_path):
+    """Regression #1307: the local CLI ignored .pascal config/rules.
+    load_repo_context must read review.toml, .pascal/rules/*.md, auto
+    rule files and config contracts from the BASE side (git show), not
+    the working tree — a change under review cannot weaken itself."""
+    _git_repo(
+        tmp_path,
+        {
+            ".pascal/review.toml": (
+                "min_confidence = 0.9\n"
+                "allow_nits = true\n"
+                "max_comments = 3\n"
+                'skip_paths = ["docs/**"]\n'
+                'context_files = ["openapi.yaml"]\n'
+            ),
+            ".pascal/rules/style.md": (
+                '---\npaths: ["src/**"]\nseverity: major\n---\nUse explicit returns.\n'
+            ),
+            "AGENTS.md": "Be careful.\n",
+            "openapi.yaml": "openapi: 3.0.0\n",
+        },
+    )
+    # Working-tree edits/untracked files must NOT be picked up.
+    (tmp_path / ".pascal/review.toml").write_text(
+        "min_confidence = 0.1\nallow_nits = false\n"
+    )
+    (tmp_path / ".pascal/rules/local.md").write_text("working tree rule\n")
+
+    config, rules, contracts = cli.load_repo_context("HEAD", cwd=str(tmp_path))
+    assert config.min_confidence == 0.9
+    assert config.allow_nits is True
+    assert config.max_comments == 3
+    assert config.skip_paths == ("docs/**",)
+    assert [r.source for r in rules] == [".pascal/rules/style.md", "AGENTS.md"]
+    style = rules[0]
+    assert style.paths == ("src/**",)
+    assert style.severity == "major"
+    assert style.text == "Use explicit returns."
+    assert rules[1].text == "Be careful."
+    assert contracts == [{"source": "openapi.yaml", "text": "openapi: 3.0.0\n"}]
+
+
+def test_main_applies_repo_config_skip_rules_and_effective_settings_1307(
+    monkeypatch, tmp_path
+):
+    """Regression #1307: main() must mirror the worker — skip_paths
+    filters the diff, rules_for_files payloads ride on pr, and
+    effective_settings applies min_confidence/allow_nits/max_comments."""
+    _git_repo(
+        tmp_path,
+        {
+            ".pascal/review.toml": (
+                "min_confidence = 0.95\n"
+                "allow_nits = true\n"
+                "max_comments = 2\n"
+                'skip_paths = ["docs/**"]\n'
+            ),
+            ".pascal/rules/src.md": ('---\npaths: ["src/**"]\n---\nRule for src.\n'),
+        },
+    )
+    diff = (
+        "diff --git a/src/a.py b/src/a.py\n"
+        "--- a/src/a.py\n+++ b/src/a.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"
+        "diff --git a/docs/readme.md b/docs/readme.md\n"
+        "--- a/docs/readme.md\n+++ b/docs/readme.md\n@@ -1 +1 @@\n-a\n+b\n"
+    )
+    captured = {}
+
+    def fake_review(pr, settings):
+        captured["pr"] = pr
+        captured["settings"] = settings
+        return []
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "fetch_diff", lambda **kw: diff)
+    monkeypatch.setattr(
+        Settings,
+        "from_env",
+        classmethod(
+            lambda cls, **kw: Settings(
+                base_url="u",
+                api_key="k",
+                model="m",
+                min_confidence=0.5,
+                allow_nits=False,
+            )
+        ),
+    )
+    monkeypatch.setattr(cli, "review_pr", fake_review)
+    assert cli.main([]) == 0
+    pr = captured["pr"]
+    assert [f["filename"] for f in pr["files"]] == ["src/a.py"]
+    assert [r["source"] for r in pr["rules"]] == [".pascal/rules/src.md"]
+    assert pr["rules"][0]["text"] == "Rule for src."
+    settings = captured["settings"]
+    assert settings.min_confidence == 0.95
+    assert settings.allow_nits is True
+    assert settings.max_comments == 2
+
+
+def test_main_all_paths_skipped_reports_no_changes_1307(monkeypatch, tmp_path):
+    """skip_paths removing every changed file must behave like an empty
+    diff: no model call, "No changes to review."."""
+    _git_repo(
+        tmp_path,
+        {".pascal/review.toml": 'skip_paths = ["docs/**"]\n'},
+    )
+    diff = (
+        "diff --git a/docs/readme.md b/docs/readme.md\n"
+        "--- a/docs/readme.md\n+++ b/docs/readme.md\n@@ -1 +1 @@\n-a\n+b\n"
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "fetch_diff", lambda **kw: diff)
+    monkeypatch.setattr(
+        Settings,
+        "from_env",
+        classmethod(
+            lambda cls, **kw: Settings(
+                base_url="u",
+                api_key="k",
+                model="m",
+                min_confidence=0.5,
+                allow_nits=False,
+            )
+        ),
+    )
+
+    def fail_review(pr, settings):
+        raise AssertionError("skipped-to-empty diff must not call the model")
+
+    monkeypatch.setattr(cli, "review_pr", fail_review)
+    assert cli.main([]) == 0
+
+
+def test_main_loads_repo_context_from_base_ref_1307(monkeypatch):
+    """--base REF is the base side for config/rules (not HEAD)."""
+    from engine.rules import RepoConfig
+
+    seen = {}
+
+    def fake_load(ref="HEAD", **kw):
+        seen["ref"] = ref
+        return RepoConfig(), [], []
+
+    monkeypatch.setattr(cli, "fetch_diff", lambda **kw: SAMPLE_DIFF)
+    monkeypatch.setattr(cli, "load_repo_context", fake_load)
+    monkeypatch.setattr(Settings, "from_env", classmethod(lambda cls, **kw: object()))
+    monkeypatch.setattr(cli, "review_pr", lambda pr, settings: [])
+    assert cli.main(["--base", "origin/main"]) == 0
+    assert seen["ref"] == "origin/main"
+
+
 def test_apply_suggestions_revalidates_symlink_swap_before_replace(
     tmp_path, monkeypatch
 ):
@@ -2803,3 +3229,18 @@ def test_fetch_diff_pins_format_against_hostile_gitconfig(
     files = cli.parse_unified_diff(diff)
     assert [f["filename"] for f in files] == ["a.py"]
     assert "\x1b[" not in diff
+
+
+@pytest.mark.parametrize("kind,sign", [("new", "+"), ("deleted", "-")])
+def test_added_or_deleted_submodule_is_patchless_1660(kind, sign):
+    """Adding or removing a submodule carries the mode on its own line."""
+    diff = (
+        "diff --git a/vendor/lib b/vendor/lib\n"
+        f"{kind} file mode 160000\n"
+        "index 0000000..1234567\n"
+        "@@ -0,0 +1 @@\n"
+        f"{sign}Subproject commit {'1' * 40}\n"
+        "\\ No newline at end of file\n"
+    )
+    [entry] = cli.parse_unified_diff(diff)
+    assert entry == {"filename": "vendor/lib", "patch": ""}
