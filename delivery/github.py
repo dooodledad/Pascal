@@ -14,6 +14,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote, urlencode
@@ -859,7 +860,7 @@ class GitHubApp:
         repo: str,
         installation_id: int,
         *,
-        on_page=None,
+        on_page: Callable[[], None] | None = None,
     ) -> list[dict]:
         """Fetch every open PR (#1772 reconciliation).
 
