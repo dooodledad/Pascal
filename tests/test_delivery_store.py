@@ -2796,6 +2796,54 @@ def test_response_identity_is_durable_before_cost_settlement(tmp_path):
         )
 
 
+def test_record_attempt_response_cannot_overwrite_reserved_fingerprint_259(tmp_path):
+    """Regression #259: the first record_attempt_response call merged
+    details unchecked, overwriting the reserved request_fingerprint and
+    accepting conflicting replays unless generation_id was already set."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store, delivery_id="d-259", digest="d" * 64)
+    store.set_review_budget(job.job_id, "0.50")
+    fp_a, fp_b = "a" * 64, "b" * 64
+    assert (
+        store.reserve_attempt(job.job_id, "attempt-1", "0.20", request_fingerprint=fp_a)
+        is True
+    )
+    with pytest.raises(SpendSettlementConflict, match="identity changed"):
+        store.record_attempt_response(
+            job.job_id,
+            "attempt-1",
+            {
+                "request_fingerprint": fp_b,
+                "generation_id": "g1",
+                "response_content": "ANS",
+                "attestation_valid": True,
+            },
+        )
+    details = store.spend_attempts(job.job_id)[0]["details"]
+    assert details == {"request_fingerprint": fp_a}
+
+    good = {
+        "request_fingerprint": fp_a,
+        "generation_id": "g1",
+        "response_content": "ANS",
+        "attestation_valid": True,
+    }
+    assert store.record_attempt_response(job.job_id, "attempt-1", good) is True
+    assert store.record_attempt_response(job.job_id, "attempt-1", good) is False
+    assert (
+        store.settle_attempt(job.job_id, "attempt-1", "0.05", details={"model": "m"})
+        is True
+    )
+
+    # Watermark merge is also guarded without generation_id: replaying the
+    # same details is idempotent, changing an existing key is refused.
+    assert store.reserve_attempt(job.job_id, "attempt-2", "0.10") is True
+    assert store.record_attempt_response(job.job_id, "attempt-2", {"foo": 1}) is True
+    assert store.record_attempt_response(job.job_id, "attempt-2", {"foo": 1}) is False
+    with pytest.raises(SpendSettlementConflict, match="identity changed"):
+        store.record_attempt_response(job.job_id, "attempt-2", {"foo": 2})
+
+
 def test_review_result_and_post_claim_are_durable_and_single_writer(tmp_path):
     path = tmp_path / "delivery.sqlite3"
     store = DeliveryStore(path)
@@ -6772,6 +6820,93 @@ def test_legacy_duplicate_marker_prefers_already_posted_row_over_newer_in_flight
     assert newer["reason"] == "duplicate legacy review marker"
 
 
+def test_legacy_narrow_checks_open_with_pending_rescue_and_marker_dedupe_2201(
+    tmp_path,
+):
+    """Regression #2201: the #1637 CHECK-widening rebuild ran after
+    _rescue_indexed_columns and _dedupe_review_result_markers, so legacy
+    narrow CHECKs rejected the 'breach'/'blocked' startup repairs with raw
+    IntegrityError and every boot failed. Both shapes must open."""
+
+    # 1) legacy spend_attempts CHECK lacks 'breach': a reserved row with
+    # actual_usd > reserved_usd is repaired to 'breach' at startup.
+    path = tmp_path / "spend.sqlite3"
+    store = DeliveryStore(path)
+    job = _enqueue(store)
+    store.set_review_budget(job.job_id, "0.50")
+    store.reserve_attempt(job.job_id, "attempt-1", "0.10")
+    conn = sqlite3.connect(path)
+    conn.execute("PRAGMA foreign_keys=OFF")
+    conn.executescript(
+        "CREATE TABLE spend_attempts_legacy ("
+        "job_id TEXT NOT NULL REFERENCES review_jobs(job_id), "
+        "attempt_id TEXT NOT NULL, reserved_usd TEXT NOT NULL, "
+        "actual_usd TEXT, "
+        "state TEXT NOT NULL CHECK (state IN ('reserved', 'settled', 'not_sent')), "
+        "details_json TEXT NOT NULL, created_at REAL NOT NULL, settled_at REAL, "
+        "PRIMARY KEY (job_id, attempt_id));"
+        "INSERT INTO spend_attempts_legacy SELECT job_id, attempt_id, "
+        "reserved_usd, '0.50', 'reserved', details_json, created_at, settled_at "
+        "FROM spend_attempts;"
+        "DROP TABLE spend_attempts;"
+        "ALTER TABLE spend_attempts_legacy RENAME TO spend_attempts;"
+    )
+    conn.commit()
+    conn.close()
+    reopened = DeliveryStore(path)
+    conn = sqlite3.connect(path)
+    state = conn.execute(
+        "SELECT state FROM spend_attempts WHERE attempt_id = 'attempt-1'"
+    ).fetchone()
+    conn.close()
+    assert state == ("breach",)
+    assert reopened is not None
+
+    # 2) legacy review_results CHECK lacks 'blocked': two duplicate-marker
+    # ready rows force the marker dedupe to write state='blocked' at startup.
+    path2 = tmp_path / "results.sqlite3"
+    store2 = DeliveryStore(path2)
+    first = _enqueue(store2)
+    second = _enqueue(
+        store2, delivery_id="delivery-2", digest="b" * 64, head_sha="b" * 40
+    )
+    conn = sqlite3.connect(path2)
+    conn.execute("PRAGMA foreign_keys=OFF")
+    conn.executescript(
+        "CREATE TABLE review_results_legacy ("
+        "job_id TEXT PRIMARY KEY REFERENCES review_jobs(job_id), "
+        "marker TEXT NOT NULL, "
+        "result_json TEXT NOT NULL, "
+        "state TEXT NOT NULL CHECK (state IN ('dry_run', 'ready', 'posted')), "
+        "review_id INTEGER, reason TEXT, "
+        "created_at REAL NOT NULL, updated_at REAL NOT NULL);"
+        "DROP TABLE review_results;"
+        "ALTER TABLE review_results_legacy RENAME TO review_results;"
+    )
+    conn.execute(
+        "INSERT INTO review_results (job_id, marker, result_json, state, "
+        "reason, created_at, updated_at) VALUES (?, 'm1', '{}', 'ready', NULL, 1, 1)",
+        (first.job_id,),
+    )
+    conn.execute(
+        "INSERT INTO review_results (job_id, marker, result_json, state, "
+        "reason, created_at, updated_at) VALUES (?, 'm1', '{}', 'ready', NULL, 1, 1)",
+        (second.job_id,),
+    )
+    conn.commit()
+    conn.close()
+    reopened2 = DeliveryStore(path2)
+    conn = sqlite3.connect(path2)
+    rows = conn.execute(
+        "SELECT job_id, marker, state FROM review_results ORDER BY job_id"
+    ).fetchall()
+    conn.close()
+    assert len(rows) == 2
+    assert len({r[1] for r in rows}) == 2, rows
+    assert any(r[2] == "blocked" for r in rows), rows
+    assert reopened2 is not None
+
+
 def test_legacy_duplicate_blob_review_markers_converge_on_init(tmp_path):
     """Regression #2125: a legacy ledger holding two rows with the same
     BLOB marker reached _dedupe_review_result_markers with bytes and
@@ -7413,16 +7548,20 @@ def test_nonunique_pascal_commands_source_index_is_recreated_unique(tmp_path):
     conn = sqlite3.connect(path)
     try:
         unique = False
+        names = set()
         for idx in conn.execute("PRAGMA index_list(pascal_commands)"):
-            if idx[1] == "idx_pascal_commands_source" and idx[2]:
+            names.add(idx[1])
+            if idx[1] == "idx_pascal_commands_source_kind" and idx[2]:
                 cols = [
                     r[2]
                     for r in conn.execute(
-                        "PRAGMA index_info(idx_pascal_commands_source)"
+                        "PRAGMA index_info(idx_pascal_commands_source_kind)"
                     )
                 ]
                 unique = cols == ["repo", "source_kind", "source_comment_id"]
         assert unique
+        # #494: the legacy name is freed for a downgraded binary.
+        assert "idx_pascal_commands_source" not in names
     finally:
         conn.close()
 
@@ -8564,6 +8703,79 @@ def test_claim_next_dead_lettered_out_param_only_after_commit_401(
     assert [dl.job_id for dl in out2] == [job.job_id]
 
 
+def test_downgrade_pre346_record_command_upsert_works_on_head_db_494(tmp_path):
+    """Regression #494: HEAD's kind-scoped unique index reused the
+    pre-#346 name idx_pascal_commands_source, so a downgraded old
+    binary's `CREATE UNIQUE INDEX IF NOT EXISTS idx_pascal_commands_source
+    ON pascal_commands(repo, source_comment_id) WHERE source_comment_id
+    IS NOT NULL` was a silent no-op and every pre-#346 record_command
+    `ON CONFLICT(repo, source_comment_id) ... DO NOTHING` failed with
+    "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE
+    constraint" — killing all @pascal commands after a rollback. HEAD
+    must leave the legacy name unused and keep its kind-scoped index
+    under idx_pascal_commands_source_kind."""
+    path = tmp_path / "head.sqlite3"
+    store = DeliveryStore(path)
+    assert (
+        store.record_command(
+            repo="owner/repo",
+            number=17,
+            installation_id=3,
+            command="review",
+            source_comment_id=555,
+            source_kind="issue_comment",
+        )
+        is not None
+    )
+    with sqlite3.connect(path) as conn:
+        indexes = {
+            row[1]: row[2] for row in conn.execute("PRAGMA index_list(pascal_commands)")
+        }
+        assert "idx_pascal_commands_source" not in indexes
+        assert "idx_pascal_commands_source_kind" in indexes
+        cols = [
+            r[2]
+            for r in conn.execute("PRAGMA index_info(idx_pascal_commands_source_kind)")
+        ]
+        assert cols == ["repo", "source_kind", "source_comment_id"]
+
+        # The downgraded pre-#346 binary's init statement: this must
+        # actually create its index (not be shadowed by a same-named
+        # kind-scoped one).
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_pascal_commands_source "
+            "ON pascal_commands(repo, source_comment_id) "
+            "WHERE source_comment_id IS NOT NULL"
+        )
+        legacy_cols = [
+            r[2] for r in conn.execute("PRAGMA index_info(idx_pascal_commands_source)")
+        ]
+        assert legacy_cols == ["repo", "source_comment_id"]
+        # ...and its pre-#346 @pascal record_command upsert must work.
+        cur = conn.execute(
+            "INSERT INTO pascal_commands "
+            "(command_id, repo, number, installation_id, command, "
+            "argument, actor, source_comment_id, source_kind, created_at) "
+            "VALUES ('old-1', 'owner/repo', 18, 3, 'review', NULL, "
+            "'alice', 556, NULL, 1.0) "
+            "ON CONFLICT(repo, source_comment_id) "
+            "WHERE source_comment_id IS NOT NULL DO NOTHING"
+        )
+        assert cur.rowcount == 1
+        # Replaying the same old command dedupes instead of raising.
+        cur = conn.execute(
+            "INSERT INTO pascal_commands "
+            "(command_id, repo, number, installation_id, command, "
+            "argument, actor, source_comment_id, source_kind, created_at) "
+            "VALUES ('old-2', 'owner/repo', 18, 3, 'review', NULL, "
+            "'alice', 556, NULL, 2.0) "
+            "ON CONFLICT(repo, source_comment_id) "
+            "WHERE source_comment_id IS NOT NULL DO NOTHING"
+        )
+        assert cur.rowcount == 0
+        conn.commit()
+
+
 def test_parse_reconcile_head_key_rejects_non_ascii_digits(tmp_path):
     """Regression #2347: the parser's contract is None for a malformed
     id, but `str.isdigit()` accepted characters `int()` rejects ('²'
@@ -8616,7 +8828,7 @@ def test_init_opens_pre_source_kind_db_without_index_402(tmp_path):
     with sqlite3.connect(path) as conn:
         idx = conn.execute(
             "SELECT sql FROM sqlite_master WHERE type='index' "
-            "AND name='idx_pascal_commands_source'"
+            "AND name='idx_pascal_commands_source_kind'"
         ).fetchone()
     assert idx is not None and "source_kind" in idx[0]
 
@@ -8625,7 +8837,7 @@ def test_init_opens_pre_source_kind_db_without_index_402(tmp_path):
     with sqlite3.connect(tmp_path / "fresh.sqlite3") as conn:
         idx = conn.execute(
             "SELECT sql FROM sqlite_master WHERE type='index' "
-            "AND name='idx_pascal_commands_source'"
+            "AND name='idx_pascal_commands_source_kind'"
         ).fetchone()
     assert idx is not None and "source_kind" in idx[0]
     assert fresh.pending_commands() == []
@@ -8938,6 +9150,88 @@ def test_rearm_review_post_rejects_wrong_token_wrong_state_and_expired_lease_434
         )
         is False
     )
+
+
+def test_rearm_review_post_rejects_wrong_token_state_and_expired_434(tmp_path):
+    """Regression #434: rearm_review_post must require the owning lease
+    token, a posting result, a processing job, and a live lease."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    store.save_review_result(job.job_id, "marker-1", {"comments": []})
+    claim = store.claim_next(worker_id="worker-a", now=100.0, lease_seconds=10.0)
+    assert claim is not None and claim.job_id == job.job_id
+    assert store.begin_review_post(job.job_id, "marker-1") is True
+    assert store.get_review_result(job.job_id)["state"] == "posting"
+
+    # Wrong lease token: refused, result stays posting.
+    assert (
+        store.rearm_review_post(
+            job.job_id, "marker-1", "WRONG-TOKEN", now=105.0, retry_after_s=5.0
+        )
+        is False
+    )
+    assert store.get_review_result(job.job_id)["state"] == "posting"
+
+    # Correct token but expired lease (lease_until == 110): refused.
+    assert (
+        store.rearm_review_post(
+            job.job_id, "marker-1", claim.lease_token, now=110.0, retry_after_s=5.0
+        )
+        is False
+    )
+    assert store.get_review_result(job.job_id)["state"] == "posting"
+
+    # Not in posting state: a ready result cannot be rearmed.
+    job2 = _enqueue(store, delivery_id="delivery-2", number=18)
+    store.save_review_result(job2.job_id, "marker-2", {"comments": []})
+    claim2 = store.claim_next(worker_id="worker-b", now=100.0, lease_seconds=10.0)
+    assert claim2 is not None and claim2.job_id == job2.job_id
+    assert (
+        store.rearm_review_post(
+            job2.job_id, "marker-2", claim2.lease_token, now=105.0, retry_after_s=5.0
+        )
+        is False
+    )
+
+    # Processing job required: move a posting job out of processing while
+    # keeping the owning token and a live lease; rearm must still refuse.
+    job3 = _enqueue(store, delivery_id="delivery-3", number=19)
+    store.save_review_result(job3.job_id, "marker-3", {"comments": []})
+    claim3 = store.claim_next(worker_id="worker-d", now=100.0, lease_seconds=10.0)
+    assert claim3 is not None and claim3.job_id == job3.job_id
+    assert store.begin_review_post(job3.job_id, "marker-3") is True
+    conn = sqlite3.connect(tmp_path / "delivery.sqlite3")
+    conn.execute(
+        "UPDATE review_jobs SET state = 'complete' WHERE job_id = ?", (job3.job_id,)
+    )
+    conn.commit()
+    conn.close()
+    assert (
+        store.rearm_review_post(
+            job3.job_id, "marker-3", claim3.lease_token, now=105.0, retry_after_s=5.0
+        )
+        is False
+    )
+    assert store.get_review_result(job3.job_id)["state"] == "posting"
+
+    # Control: owning token, posting state, live lease rearms and defers.
+    assert (
+        store.rearm_review_post(
+            job.job_id, "marker-1", claim.lease_token, now=105.0, retry_after_s=10.0
+        )
+        is True
+    )
+    assert store.get_review_result(job.job_id)["state"] == "ready"
+    # The lease moved from the original 110 to 115. Take job2 out of the
+    # running (job3 is already complete) so only this job can be claimed.
+    with sqlite3.connect(tmp_path / "delivery.sqlite3") as conn:
+        conn.execute(
+            "UPDATE review_jobs SET state = 'complete' WHERE job_id = ?",
+            (job2.job_id,),
+        )
+    assert store.claim_next(worker_id="worker-c", now=114.0, lease_seconds=10.0) is None
+    reclaimed = store.claim_next(worker_id="worker-c", now=115.0, lease_seconds=10.0)
+    assert reclaimed is not None and reclaimed.job_id == job.job_id
 
 
 def test_recent_jobs_surfaces_verify_skipped_1775(tmp_path):
