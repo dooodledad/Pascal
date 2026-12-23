@@ -140,6 +140,9 @@ jobs:
           {
             echo "### Slowest tests"
             echo '```'
-            sed -n '/slowest .* durations/,$p' pytest-output.txt | head -40 || true
+            # No output file if a step before the tests failed.
+            if [ -f pytest-output.txt ]; then
+              sed -n '/slowest .* durations/,$p' pytest-output.txt | head -40
+            fi
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
