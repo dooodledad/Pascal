@@ -864,6 +864,15 @@ def apply_suggestions(
         target, lines, real_line_count, _ = loaded
         if not 1 <= comment.line <= real_line_count:
             continue
+        # #692: lines are split on LF only, so a CR-only file is one
+        # "line" and VT/FF can sit inside a segment. Replacing such a
+        # target line with a single-line suggestion would overwrite
+        # content beyond the boundary the prompt/gate numbers against
+        # (or drop following segments), so refuse interior line breaks.
+        target_line = lines[comment.line - 1]
+        target_core = target_line[:-1] if target_line.endswith("\r") else target_line
+        if any(ch in target_core for ch in ("\r", "\x0b", "\x0c")):
+            continue
         if reviewed_snapshot is not None:
             # #1618: the suggestion was authored against the reviewed
             # snapshot. If the file changed during the billed review
