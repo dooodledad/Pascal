@@ -16,6 +16,8 @@ a database, and a missing ledger is a clean error (exit 1).
 
 from __future__ import annotations
 
+from scripts._cli import quiet_broken_pipe
+
 import argparse
 import csv
 import json
@@ -23,16 +25,29 @@ import os
 import sqlite3
 import sys
 import time
+import unicodedata
 
 from delivery.store import DeliveryStore
 
 
+_CSV_FORMULA_TRIGGERS = "=+-@|%"
+
+
 def _neutralize_csv_field(value):
-    """Prefix spreadsheet formula triggers with ' (#989)."""
+    """Prefix spreadsheet formula triggers with ' (#989, #1300).
+
+    Invisible/whitespace/control prefixes (BOM, zero-width joiners,
+    VT/FF/LF/NUL) are skipped before the trigger check because
+    spreadsheets strip them before evaluating a cell, and ``|``/``%``
+    are formula triggers per OWASP CSV-injection guidance.
+    """
     if isinstance(value, str) and value:
-        stripped = value.lstrip(" \t\r")
-        if stripped[:1] in ("=", "+", "-", "@", "\t", "\r"):
-            return "'" + value
+        for ch in value:
+            if ch.isspace() or unicodedata.category(ch) in ("Cc", "Cf"):
+                continue
+            if ch in _CSV_FORMULA_TRIGGERS:
+                return "'" + value
+            break
     return value
 
 
@@ -55,6 +70,7 @@ def _csv_rows(metrics: dict) -> list[dict]:
     ]
 
 
+@quiet_broken_pipe
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="report",
@@ -78,6 +94,8 @@ def main(argv: list[str] | None = None) -> int:
         help="ledger path (default: $REVIEW_DELIVERY_DB or data/delivery.sqlite3)",
     )
     args = parser.parse_args(argv)
+    if args.db is not None and not args.db.strip():
+        parser.error("--db must not be empty")
     if args.since_days is not None and args.since_days < 0:
         parser.error("--since-days must be >= 0")
     # Bound the window before the float arithmetic below: a 400-digit
