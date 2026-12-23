@@ -656,9 +656,13 @@ def fetch_linked_issues(
         by_number = dict(collected)
 
     fetched: list[dict] = []
-    budget = total_chars
+    # The serialized payload is the JSON LIST of entries, so it also
+    # carries the "[]" brackets and one "," per separator (#641): charge
+    # that envelope up front (2 + 1 per entry) so the whole json.dumps
+    # output, not just the sum of the entries, stays within total_chars.
+    budget = max(total_chars - 2, 0)
     for number in selected:
-        if budget <= 0:
+        if budget <= 1:
             break
         issue = by_number.get(number)
         # Response identity is type-strict (#1721): True == 1 and
@@ -683,12 +687,13 @@ def fetch_linked_issues(
             # the budget through an oversized state string. GitHub
             # states are short enums, so a small fixed byte cap is safe.
             entry["state"] = _utf8_prefix(state, min(_MAX_STATE_BYTES, budget))
-        # Not even an empty-title/body entry fits in what remains.
-        if _utf8_len(json.dumps(entry, ensure_ascii=False)) > budget:
+        # Not even an empty-title/body entry fits in what remains
+        # (leaving the 1-byte separator charge below).
+        if _utf8_len(json.dumps(entry, ensure_ascii=False)) + 1 > budget:
             break
-        shell = _fit_json_field(entry, "title", title, budget)
-        body = _utf8_prefix(body, min(per_issue_chars, max(budget - shell, 0)))
-        size = _fit_json_field(entry, "body", body, budget)
-        budget -= size
+        shell = _fit_json_field(entry, "title", title, budget - 1)
+        body = _utf8_prefix(body, min(per_issue_chars, max(budget - 1 - shell, 0)))
+        size = _fit_json_field(entry, "body", body, budget - 1)
+        budget -= size + 1
         fetched.append(entry)
     return fetched
