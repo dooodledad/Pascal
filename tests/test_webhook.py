@@ -2,6 +2,8 @@ import hashlib
 import hmac
 import json
 
+import pytest
+
 from delivery.store import DeliveryStore
 from delivery.webhook import (
     ALLOWED_INSTALLATIONS_ENV,
@@ -167,6 +169,17 @@ def test_issue_comment_review_command_is_queued_for_worker(tmp_path):
     assert pending[0]["source_comment_id"] == 555
     # Nothing is enqueued as a review job by the webhook itself.
     assert store.claim_next(worker_id="test") is None
+
+
+def test_parse_pascal_command_rejects_unicode_line_separator_argument_2459():
+    """Pascal review of #2459: \\s matched U+0085/U+2028/U+2029, so an
+    argument after a Unicode line break was parsed as if same-line."""
+    for brk in ("\u0085", "\u2028", "\u2029"):
+        assert parse_pascal_command(f"@pascal explain{brk}2") == ("explain", None)
+        assert parse_pascal_command(f"@pascal explain\u00a0{brk}2") == (
+            "explain",
+            None,
+        )
 
 
 def test_parse_pascal_command_argument_stays_on_command_line():
@@ -335,6 +348,30 @@ def test_bot_login_mention_queues_on_real_payload_shape(tmp_path, monkeypatch):
     headers, raw = _request(payload, delivery="d-badenv", event="issue_comment")
     assert handle_webhook(headers, raw, SECRET, store) == (202, {"status": "ignored"})
     assert len(store.pending_commands()) == 2
+
+
+def test_long_pascal_argument_is_truncated_and_queued_782(tmp_path):
+    """Regression #782: a long @pascal explain argument must be truncated
+    to the store's 50-char cap and queued (202), not passed through to
+    record_command where the cap raises and the webhook 400s, silently
+    losing the command. Mutation-verified: deleting the [:50] slice makes
+    handle_webhook return 400 invalid_payload with nothing pending."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    long_arg = "x" * 70
+    headers, raw = _request(
+        _comment_payload(body=f"@pascal explain {long_arg}"),
+        event="issue_comment",
+        delivery="delivery-long-arg",
+    )
+    assert handle_webhook(headers, raw, SECRET, store) == (
+        202,
+        {"status": "command_queued"},
+    )
+    pending = store.pending_commands()
+    assert len(pending) == 1
+    assert pending[0]["command"] == "explain"
+    assert pending[0]["argument"] == "x" * 50
+    assert len(pending[0]["argument"]) == 50
 
 
 def test_review_comment_explain_command_carries_argument(tmp_path):
@@ -563,6 +600,146 @@ def test_valid_signature_with_deep_json_or_huge_int_is_bad_request_1288(
     assert body["status"] == "invalid_json"
 
 
+@pytest.mark.parametrize("bad_id", [None, "oops", 0, -5, True, 1.5, [555]])
+def test_comment_command_rejects_invalid_source_comment_id_517(tmp_path, bad_id):
+    """Regression #517: an invalid comment.id was silently converted to
+    None, which disables record_command's ON CONFLICT dedupe — a
+    redelivery after a crash-before-response queued the same command
+    twice. Invalid ids must be a strict 400 like the number/installation."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    payload = _comment_payload()
+    if bad_id is None:
+        payload["comment"].pop("id", None)
+    else:
+        payload["comment"]["id"] = bad_id
+    for delivery in ("dup-1", "dup-2"):
+        headers, raw = _request(payload, delivery=delivery, event="issue_comment")
+        status, body = handle_webhook(headers, raw, SECRET, store)
+        assert status == 400, (bad_id, status, body)
+        assert body == {"status": "invalid_payload"}
+    assert store.pending_commands() == []
+
+
+def test_base_branch_edit_queues_fresh_review_1226(tmp_path):
+    """Regression #1226: an edited event changing the base branch must
+    queue a new review for the same head; title-only edits stay ignored."""
+    import sqlite3
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    headers, raw = _request(_payload("opened"), delivery="d-open")
+    assert handle_webhook(headers, raw, SECRET, store) == (202, {"status": "queued"})
+
+    base_payload = _payload("edited")
+    base_payload["changes"] = {"base": {"ref": {"from": "release"}}}
+    headers, raw = _request(base_payload, delivery="d-base")
+    assert handle_webhook(headers, raw, SECRET, store) == (202, {"status": "queued"})
+    with sqlite3.connect(store.path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM review_jobs").fetchone()[0] == 2
+        rows = conn.execute(
+            "SELECT state, received_at FROM review_jobs ORDER BY rowid"
+        ).fetchall()
+    # The edited event spawned a distinct incarnation (stamped
+    # received_at) while the original opened row is untouched; the
+    # worker re-fetches the PR by head, so this re-reviews the new diff.
+    assert rows[0][0] == "queued"
+    assert rows[1][0] == "queued"
+    assert rows[1][1] is not None
+    assert rows[1][1] != rows[0][1]
+
+    title_payload = _payload("edited")
+    title_payload["changes"] = {"title": {"from": "old"}}
+    headers, raw = _request(title_payload, delivery="d-title")
+    assert handle_webhook(headers, raw, SECRET, store) == (202, {"status": "ignored"})
+    with sqlite3.connect(store.path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM review_jobs").fetchone()[0] == 2
+
+
+def test_repeated_base_branch_edits_queue_distinct_incarnations_1226(tmp_path):
+    """Regression #1226 review: the constant incarnation stamp does not
+    collapse repeated base edits — the partial head-key unique index only
+    covers received_at IS NULL, so each edit inserts its own queued row
+    and every incarnation is claimable (no ramp)."""
+    import sqlite3
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    headers, raw = _request(_payload("opened"), delivery="d-open")
+    assert handle_webhook(headers, raw, SECRET, store) == (202, {"status": "queued"})
+    for i in range(2, 5):
+        base_payload = _payload("edited")
+        base_payload["changes"] = {"base": {"ref": {"from": "release"}}}
+        headers, raw = _request(base_payload, delivery=f"d-base-{i}")
+        assert handle_webhook(headers, raw, SECRET, store) == (
+            202,
+            {"status": "queued"},
+        )
+    with sqlite3.connect(store.path) as conn:
+        rows = conn.execute(
+            "SELECT job_id, state, received_at FROM review_jobs ORDER BY rowid"
+        ).fetchall()
+    assert len(rows) == 4
+    assert len({r[0] for r in rows}) == 4
+    assert all(r[1] == "queued" for r in rows)
+    claims = [store.claim_next(worker_id="w") for _ in range(5)]
+    assert sum(1 for c in claims if c is not None) == 4
+
+
+def test_webhook_ignore_paths_without_delivery_id_are_ignored_847(tmp_path):
+    """Regression #847: the GitHub delivery-id check sat above the
+    action/draft/comment ignore paths, so ignored payloads without an
+    X-GitHub-Delivery header returned 400 missing_delivery_id while
+    GitLab (#806) returned 202 ignored. Ignore paths must win even
+    without the header; only a queueable delivery still refuses 400."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+
+    def send(payload, *, event="pull_request", delivery=None):
+        headers, raw = _request(payload, event=event)
+        if delivery is None:
+            headers.pop("X-GitHub-Delivery", None)
+        else:
+            headers["X-GitHub-Delivery"] = delivery
+        return handle_webhook(headers, raw, SECRET, store)
+
+    # Non-queueable actions and drafts are ignored without the header.
+    assert send(_payload("closed")) == (202, {"status": "ignored"})
+    draft = _payload("opened")
+    draft["pull_request"]["draft"] = True
+    assert send(draft) == (202, {"status": "ignored"})
+
+    # Comment ignore paths (wrong action, bot author, non-command body).
+    deleted = _comment_payload(action="deleted")
+    assert send(deleted, event="issue_comment") == (202, {"status": "ignored"})
+    bot = _comment_payload()
+    bot["comment"]["user"] = {"login": "pascal-review[bot]", "type": "Bot"}
+    assert send(bot, event="issue_comment") == (202, {"status": "ignored"})
+    chat = _comment_payload(body="thanks!")
+    assert send(chat, event="issue_comment") == (202, {"status": "ignored"})
+
+    # Queueable PR/comment payloads still refuse a missing delivery id.
+    assert send(_payload()) == (400, {"status": "missing_delivery_id"})
+    assert send(_comment_payload(), event="issue_comment") == (
+        400,
+        {"status": "missing_delivery_id"},
+    )
+
+    # Reserved prefixes are still refused on queueable deliveries.
+    assert send(_payload(), delivery="reconcile:spoofed") == (
+        400,
+        {"status": "invalid_delivery_id"},
+    )
+    assert send(
+        _comment_payload(), event="issue_comment", delivery="command:spoofed"
+    ) == (400, {"status": "invalid_delivery_id"})
+
+    # And a well-formed queueable delivery still queues exactly once.
+    assert send(_payload(), delivery="d-847") == (202, {"status": "queued"})
+    assert send(_payload(), delivery="d-847") == (202, {"status": "duplicate"})
+    assert send(_comment_payload(), event="issue_comment", delivery="d-847-cmd") == (
+        202,
+        {"status": "command_queued"},
+    )
+    assert store.claim_next(worker_id="w") is not None
+
+
 def test_whitespace_delivery_id_is_rejected_1565(tmp_path):
     """Regression #1565: a whitespace-only X-GitHub-Delivery id passed the
     missing-id check and collided on the store dedupe key, dropping distinct
@@ -589,6 +766,24 @@ def test_reused_delivery_id_with_different_signed_payload_conflicts(tmp_path):
         409,
         {"status": "delivery_conflict"},
     )
+
+
+def test_lone_surrogate_secret_returns_401_not_raise_1315(tmp_path):
+    """Regression #1315: a configured secret with a lone surrogate
+    (surrogateescape env decoding) made secret.encode('utf-8') raise
+    UnicodeEncodeError on every delivery, turning into a 500 through the
+    server. It must be a structured 401 invalid_signature."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    headers = {
+        "X-GitHub-Event": "pull_request",
+        "X-GitHub-Delivery": "surrogate-1315",
+        "X-Hub-Signature-256": "sha256=" + "0" * 64,
+    }
+    assert handle_webhook(headers, b"{}", "\udcffsecret", store) == (
+        401,
+        {"status": "invalid_signature"},
+    )
+    assert store.claim_next(worker_id="w") is None
 
 
 def test_comment_command_ignores_malformed_user_shapes(tmp_path):
@@ -676,6 +871,31 @@ def test_comment_command_requires_trusted_author_association(tmp_path):
             {"status": "command_queued"},
         ), assoc
         assert len(store.pending_commands()) == 1
+
+
+def test_webhook_logs_sanitize_untrusted_headers_486(tmp_path, caplog):
+    """Regression #486: pre-signature rejection logs delivery_id/event
+    with %s; raw CRLF/ANSI in those headers must not inject control chars
+    (forged log lines or terminal escapes) into operator logs."""
+    import logging
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    headers = {
+        "X-GitHub-Event": "pull_request\r\n2027-01-01 FAKE INFO event",
+        "X-GitHub-Delivery": "abc\x1b[31mRED-ALERT\x1b[0m\r\nFAKE delivery",
+        "X-Hub-Signature-256": "sha256=bad",
+    }
+    with caplog.at_level(logging.WARNING, logger="delivery.webhook"):
+        code, _ = handle_webhook(headers, b"{}", SECRET, store)
+    assert code == 401
+    msgs = [
+        r.getMessage() for r in caplog.records if "invalid_signature" in r.getMessage()
+    ]
+    assert msgs
+    msg = msgs[-1]
+    for ch in ("\r", "\n", "\x1b"):
+        assert ch not in msg
+    assert "RED-ALERT" in msg and "FAKE" in msg
 
 
 def test_comment_event_ignores_missing_or_nondict_comment(tmp_path):
@@ -798,3 +1018,208 @@ def test_read_only_store_reports_queue_unavailable_not_invalid_payload_1526(tmp_
         503,
         {"status": "queue_unavailable"},
     )
+
+
+def test_parse_pascal_command_unicode_whitespace_and_newline_1488():
+    """Regression #1488: same-line Unicode horizontal whitespace (NBSP,
+    em-space) and mention-verb newline must parse; newline arguments
+    stay deliberately unparsed."""
+    assert parse_pascal_command("@pascal\u00a0explain\u00a02") == ("explain", "2")
+    assert parse_pascal_command("@pascal explain\u00a02") == ("explain", "2")
+    assert parse_pascal_command("@pascal\u2003review") == ("review", None)
+    assert parse_pascal_command("@pascal\nexplain 2") == ("explain", "2")
+    assert parse_pascal_command("@pascal explain\n2") == ("explain", None)
+    # Every str.splitlines() boundary is a newline for the separator too.
+    for sep in ("\v", "\f", "\x1c", "\x1d", "\x1e", "\u0085", "\u2028", "\u2029"):
+        assert parse_pascal_command(f"@pascal explain{sep}2") == ("explain", None)
+
+
+def test_webhook_missing_delivery_id_rejected_and_not_queued_430(tmp_path):
+    """Regression #430: a correctly signed delivery with no
+    X-GitHub-Delivery header must be rejected as missing_delivery_id,
+    not queued under 'unknown'."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    headers, body = _request(_payload())
+    headers.pop("X-GitHub-Delivery")
+    assert handle_webhook(headers, body, SECRET, store) == (
+        400,
+        {"status": "missing_delivery_id"},
+    )
+    # Whitespace-only id takes the same rejection (#1565).
+    headers2, body2 = _request(_payload(), delivery="   ")
+    assert handle_webhook(headers2, body2, SECRET, store) == (
+        400,
+        {"status": "missing_delivery_id"},
+    )
+    assert store.claim_next(worker_id="worker") is None
+
+
+def test_webhook_invalid_payload_type_guards_430(tmp_path):
+    """Regression #430: non-dict JSON, missing/non-dict head,
+    non-dict installation/repository and non-bool draft must all return
+    400 invalid_payload instead of queueing or crashing."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+
+    # Non-dict top-level JSON.
+    body = b"[1, 2, 3]"
+    signature = hmac.new(SECRET.encode(), body, hashlib.sha256).hexdigest()
+    headers = {
+        "X-GitHub-Event": "pull_request",
+        "X-GitHub-Delivery": "d-nondict",
+        "X-Hub-Signature-256": f"sha256={signature}",
+    }
+    assert handle_webhook(headers, body, SECRET, store) == (
+        400,
+        {"status": "invalid_payload"},
+    )
+
+    # Missing head.
+    no_head = _payload()
+    del no_head["pull_request"]["head"]
+    headers, body = _request(no_head, delivery="d-nohead")
+    assert handle_webhook(headers, body, SECRET, store) == (
+        400,
+        {"status": "invalid_payload"},
+    )
+
+    # Non-dict installation / repository.
+    for field in ("installation", "repository"):
+        bad = _payload()
+        bad[field] = "junk"
+        headers, body = _request(bad, delivery=f"d-bad-{field}")
+        assert handle_webhook(headers, body, SECRET, store) == (
+            400,
+            {"status": "invalid_payload"},
+        )
+
+    # Non-boolean draft.
+    bad_draft = _payload()
+    bad_draft["pull_request"]["draft"] = "true"
+    headers, body = _request(bad_draft, delivery="d-baddraft")
+    assert handle_webhook(headers, body, SECRET, store) == (
+        400,
+        {"status": "invalid_payload"},
+    )
+    assert store.claim_next(worker_id="worker") is None
+
+
+def test_allowed_installations_oversized_entry_log_is_bounded_1529(caplog, monkeypatch):
+    """Regression #1529: decimal-but-unusable entries (0*5000 or
+    >4300-digit int()) must be truncated in the warning like the
+    non-decimal sibling, not logged in full on every delivery."""
+    import logging
+
+    from delivery.webhook import allowed_installations
+
+    with caplog.at_level(logging.WARNING, logger="delivery.webhook"):
+        for raw in ("0" * 5000, "9" * 5000):
+            caplog.clear()
+            monkeypatch.setenv(ALLOWED_INSTALLATIONS_ENV, raw)
+            assert allowed_installations() == frozenset()
+            monkeypatch.delenv(ALLOWED_INSTALLATIONS_ENV, raising=False)
+            assert caplog.records
+            for record in caplog.records:
+                message = record.getMessage()
+                assert "0" * 51 not in message and "9" * 51 not in message
+                assert len(message) < 300
+
+
+def test_source_comment_id_over_int64_is_nulled_and_queued_1446(tmp_path):
+    """Regression #1446: a comment id above SQLite's signed 64-bit max
+    reached record_command and raised, so the webhook returned 400 on
+    every redelivery and dropped the command forever. Overflow ids must
+    take the same NULL-and-queue path as every other invalid id."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+
+    def post(cid, delivery):
+        payload = _comment_payload()
+        payload["comment"]["id"] = cid
+        headers, raw = _request(payload, delivery=delivery, event="issue_comment")
+        return handle_webhook(headers, raw, SECRET, store)
+
+    assert post(2**63, "overflow-id") == (202, {"status": "command_queued"})
+    pending = store.pending_commands()
+    assert len(pending) == 1
+    assert pending[0]["source_comment_id"] is None
+    # Control: the largest representable id is still stored verbatim.
+    assert post(2**63 - 1, "max-id") == (202, {"status": "command_queued"})
+    pending = store.pending_commands()
+    assert any(cmd["source_comment_id"] == 2**63 - 1 for cmd in pending)
+
+
+def test_comment_user_without_login_is_ignored_1442(tmp_path):
+    """Regression #1442: type=="User" with a missing/non-string/empty
+    login queued a command with actor=None; it must be ignored like every
+    other malformed user shape, while a real User+login still queues."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    cases = [
+        {"type": "User"},
+        {"type": "User", "login": None},
+        {"type": "User", "login": 123},
+        {"type": "User", "login": ["alice"]},
+        {"type": "User", "login": ""},
+        {"type": "User", "login": "   "},
+    ]
+    for i, user in enumerate(cases):
+        payload = _comment_payload()
+        payload["comment"]["user"] = user
+        headers, raw = _request(payload, delivery=f"nologin-{i}", event="issue_comment")
+        assert handle_webhook(headers, raw, SECRET, store) == (
+            202,
+            {"status": "ignored"},
+        ), user
+    assert store.pending_commands() == []
+    headers, raw = _request(
+        _comment_payload(), delivery="login-ok", event="issue_comment"
+    )
+    assert handle_webhook(headers, raw, SECRET, store) == (
+        202,
+        {"status": "command_queued"},
+    )
+    assert [c["actor"] for c in store.pending_commands()] == ["alice"]
+
+
+def test_hyphen_glued_verb_suffix_is_ignored_1444(tmp_path):
+    """Regression #1444: a hyphen after the verb is not a separator —
+    `review-foo` spent a paid review and `explain-1` lost its number.
+    Word-char and hyphen-glued suffixes must not match a command."""
+    for text in (
+        "@pascal review-foo",
+        "@pascal review-2",
+        "@pascal explain-1",
+        "@pascal explain-x",
+    ):
+        assert parse_pascal_command(text) is None, text
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    headers, raw = _request(
+        _comment_payload(body="@pascal review-foo"),
+        delivery="hyphen-glued",
+        event="issue_comment",
+    )
+    assert handle_webhook(headers, raw, SECRET, store) == (202, {"status": "ignored"})
+    assert store.pending_commands() == []
+    # Controls: punctuation/space boundaries still parse.
+    assert parse_pascal_command("@pascal review, now") == ("review", None)
+    assert parse_pascal_command("@pascal explain 1") == ("explain", "1")
+
+
+def test_comment_actor_login_sanitised_at_record_time_1443(tmp_path):
+    """Regression #1443: malformed logins (newline/@/spaces/overlong)
+    must not be stored as the command actor; a well-formed login is."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+
+    def queue(login, delivery, comment_id):
+        payload = _comment_payload(body="@pascal review")
+        payload["comment"]["id"] = comment_id
+        payload["comment"]["user"] = {"login": login, "type": "User"}
+        headers, raw = _request(payload, delivery=delivery, event="issue_comment")
+        return handle_webhook(headers, raw, SECRET, store)
+
+    for i, login in enumerate(["alice\n@victim", " alice bob ", "@victim", "a" * 40]):
+        assert queue(login, f"bad-login-{i}", 700 + i) == (
+            202,
+            {"status": "command_queued"},
+        )
+    assert queue("good-user", "good-login", 800) == (202, {"status": "command_queued"})
+    actors = [cmd["actor"] for cmd in store.pending_commands()]
+    assert actors == [None, None, None, None, "good-user"]
