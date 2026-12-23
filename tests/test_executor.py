@@ -394,6 +394,20 @@ def test_run_check_bare_name_not_shadowed_by_planted_workspace_binary(
         assert "PLANTED-EXECUTED" not in result.evidence_text()
 
 
+def test_run_check_iterator_raising_mid_iteration_returns_error_1480(tmp_path):
+    """Regression #1480: only TypeError was caught around tuple(argv), so
+    an iterator raising RuntimeError mid-iteration escaped run_check's
+    never-raises contract."""
+
+    def badgen():
+        yield "/bin/echo"
+        raise RuntimeError("boom mid-iteration")
+
+    result = run_check(badgen(), workspace=tmp_path)
+    assert result.returncode is None
+    assert result.error == "argv must be an iterable of strings"
+
+
 def test_ephemeral_workspace_path_repr_refuses_unrepresentable_key():
     """#1627: a huge-int or deeply nested path key must raise the documented
     ValueError (via _describe), not a raw ValueError/RecursionError from repr."""
@@ -731,3 +745,17 @@ def test_run_check_post_kill_wait_is_bounded_566(tmp_path, monkeypatch):
     assert stub.wait_calls[0] == 0.5
     assert stub.wait_calls[1] is not None
     assert 0 < stub.wait_calls[1] <= executor_mod.KILL_WAIT_TIMEOUT_S
+
+
+def test_ephemeral_workspace_cleanup_survives_taken_names_1435():
+    """A check that creates the names the cleanup used to move directories
+    to must not leave its tree behind."""
+    from pathlib import Path
+
+    with ephemeral_workspace({"a.py": "x = 1\n"}) as root:
+        for i in range(1, 6):
+            taken = Path(root) / f".pascal-cleanup-{i}"
+            (taken / "sub").mkdir(parents=True)
+            (taken / "sub" / "f.txt").write_text("x")
+        (Path(root) / "d" / "e" / "f").mkdir(parents=True)
+    assert not Path(root).exists()

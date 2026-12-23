@@ -31,6 +31,7 @@ import contextlib
 import math
 import numbers
 import os
+import secrets
 import shlex
 import shutil
 import signal
@@ -203,7 +204,9 @@ def run_check(
         )
     try:
         argv = tuple(argv)
-    except TypeError:
+    except Exception:  # noqa: BLE001 — iterator may raise anything mid-iteration
+        # #1480: run_check never raises for ordinary failures; an iterator
+        # raising mid-materialization is refused like a non-iterable.
         return ExecutionResult(
             None, "", "", False, "argv must be an iterable of strings"
         )
@@ -363,6 +366,8 @@ def _remove_tree_iterative(root: Path) -> None:
         return
     try:
         moved = 0
+        # Unguessable, so a check cannot have taken the name already.
+        prefix = f".pascal-cleanup-{secrets.token_hex(8)}"
         pending = []
         for name, is_dir in _entries(root_fd):
             if is_dir:
@@ -385,7 +390,7 @@ def _remove_tree_iterative(root: Path) -> None:
                                 continue
                             os.chmod(child, 0o700, dir_fd=fd)
                             moved += 1
-                            target = f".pascal-cleanup-{moved}"
+                            target = f"{prefix}-{moved}"
                             os.rename(child, target, src_dir_fd=fd, dst_dir_fd=root_fd)
                             pending.append(target)
                 finally:
