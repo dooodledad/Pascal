@@ -320,6 +320,37 @@ def test_dockerignore_excludes_nested_pycache_and_egg_info():
         assert not _dockerignore_ignored(path, patterns), path
 
 
+def test_docker_deploy_supports_0600_host_private_key_416():
+    """Regression #416: the documented docker run bind-mounts a chmod 600
+    host key, which the image's default uid 10001 cannot read. The README
+    recipe must run as the host uid (--user) with a host-owned data dir,
+    and the CI smoke must use a 0600 runner-owned key so the mismatch is
+    caught."""
+    readme = (REPO_ROOT / "README.md").read_text()
+    docker_block = readme.split("### 6. Deploy with Docker", 1)[1].split(
+        "## GitHub App Setup", 1
+    )[0]
+    assert '--user "$(id -u):$(id -g)"' in docker_block
+    assert 'mkdir -p "$HOME/.config/pascal/data"' in docker_block
+    assert '-v "$HOME/.config/pascal/data:/app/data"' in docker_block
+    assert (
+        '-v "$HOME/.config/pascal/private-key.pem:/app/private-key.pem:ro"'
+        in docker_block
+    )
+    assert "chmod 600" in docker_block
+    assert "chmod 644" in docker_block  # explicitly warned against
+    assert "pascal-data:/app/data" not in docker_block
+    ci = (REPO_ROOT / ".github/workflows/ci.yml").read_text()
+    docker_job = ci.split("  docker:", 1)[1].split("  test:", 1)[0]
+    assert 'chmod 600 "$RUNNER_TEMP/gh-key.pem"' in docker_job
+    assert '--user "$(id -u):$(id -g)"' in docker_job
+    assert '-v "$RUNNER_TEMP/pascal-data:/app/data"' in docker_job
+    assert 'mkdir -p "$RUNNER_TEMP/pascal-data"' in docker_job
+    # The default user is read from the image that this job builds.
+    assert "docker build -t pascal-delivery:test ." in docker_job
+    assert "'{{.Config.User}}' pascal-delivery:test)" in docker_job
+
+
 def test_both_loopback_curls_bypass_proxy():
     """Regression #701 (+ #531 follow-up): both loopback curl probes —
     the Dockerfile HEALTHCHECK and the entrypoint's readiness wait —
