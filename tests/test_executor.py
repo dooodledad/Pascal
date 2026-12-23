@@ -1,6 +1,7 @@
 """TDD for engine.executor bounded check execution (issue #25)."""
 
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -677,3 +678,20 @@ def test_run_check_post_kill_wait_is_bounded_566(tmp_path, monkeypatch):
     assert stub.wait_calls[0] == 0.5
     assert stub.wait_calls[1] is not None
     assert 0 < stub.wait_calls[1] <= executor_mod.KILL_WAIT_TIMEOUT_S
+
+
+def test_ephemeral_workspace_rejects_nfc_nfd_filename_collision_1438():
+    """Regression #1438: APFS stores both spellings of a name as one file,
+    so the check ran against whichever content was written last."""
+    nfc, nfd = "caf\u00e9.py", "cafe\u0301.py"
+    for files in (
+        {nfc: "a", nfd: "b"},
+        {nfd: "a", nfc: "b"},
+        {nfc: "a", nfd + "/x.py": "b"},
+        {nfd + "/x.py": "a", nfc: "b"},
+    ):
+        with pytest.raises(ValueError):
+            with ephemeral_workspace(files):
+                pass
+    with ephemeral_workspace({nfd: "a", "b.py": "b"}) as root:
+        assert (Path(root) / nfc).read_text() == "a"

@@ -25,6 +25,24 @@ def test_parse_linked_issue_numbers_keywords_and_lists():
     assert parse_linked_issue_numbers("Closes #1 and fixes #1 again") == [1]
 
 
+def test_parse_linked_issue_numbers_colon_and_amp_semicolon_separators_297():
+    """Regression #297: the tail regex allowed only [ \t], #N, ',' and
+    'and', so 'Closes: #12', 'Closes #12 & #13', 'Closes #12; #13' and
+    singular 'Reference #12' silently dropped linked issues."""
+    assert parse_linked_issue_numbers("Closes: #12") == [12]
+    assert parse_linked_issue_numbers("Closes: #12, #13") == [12, 13]
+    assert parse_linked_issue_numbers("Closes:#12") == [12]
+    assert parse_linked_issue_numbers("Closes #12 & #13") == [12, 13]
+    assert parse_linked_issue_numbers("Closes #12; #13") == [12, 13]
+    assert parse_linked_issue_numbers("Fixes #1, #2, and #3") == [1, 2, 3]
+    assert parse_linked_issue_numbers("Reference #12") == [12]
+    assert parse_linked_issue_numbers("Referenced #14, referenced #15") == [14, 15]
+    assert parse_linked_issue_numbers("Ref #16") == [16]
+    # Control: separators still stay on the keyword's line.
+    assert parse_linked_issue_numbers("Closes #12 &\n#13") == [12]
+    assert parse_linked_issue_numbers("Closes #12 android #13") == [12]
+
+
 def test_linked_issues_require_ascii_digits():
     assert parse_linked_issue_numbers("Closes #١٢٣") == []
     assert parse_linked_issue_numbers("Fixes #१२३") == []
@@ -432,6 +450,43 @@ def test_parse_linked_issue_numbers_accepts_unicode_horizontal_whitespace_1417()
     for sep in ("\u2028", "\u2029", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85"):
         assert parse_linked_issue_numbers(f"Closes #1{sep}#2") == [1], repr(sep)
         assert parse_linked_issue_numbers(f"Closes{sep}#7") == [], repr(sep)
+
+
+def test_parse_linked_issue_numbers_singular_ref_reference_446():
+    """Regression #446: singular ref/reference keywords link like plurals."""
+    from engine.linked_issues import parse_linked_issue_numbers
+
+    assert parse_linked_issue_numbers("ref #7") == [7]
+    assert parse_linked_issue_numbers("reference #8") == [8]
+    assert parse_linked_issue_numbers("refs #9") == [9]
+    assert parse_linked_issue_numbers("references #10") == [10]
+    assert parse_linked_issue_numbers("Ref #11 and References #12") == [11, 12]
+
+
+def test_fetch_linked_issues_whole_list_serialization_fits_budget_641():
+    """Regression #641: the fetcher charged each entry's serialized size
+    but not the JSON list envelope ("[]" plus one "," per separator), so
+    the serialized payload returned to the prompt could exceed the
+    documented total by a few bytes. The whole json.dumps(list) must fit."""
+    import json
+
+    from engine.linked_issues import _utf8_len
+
+    class GitHub:
+        def get_issue(self, repo, number, installation_id):
+            return {
+                "number": number,
+                "title": "T" * 100,
+                "body": "B" * 4000,
+                "state": "open",
+            }
+
+    fetched = fetch_linked_issues(GitHub(), "owner/repo", [1, 2, 3, 4, 5], 3)
+    assert len(fetched) >= 1
+    assert _utf8_len(json.dumps(fetched, ensure_ascii=False)) <= MAX_LINKED_TOTAL_CHARS
+    # A budget too small for the brackets yields nothing, never a 2-byte
+    # overrun.
+    assert fetch_linked_issues(GitHub(), "owner/repo", [1], 3, total_chars=2) == []
 
 
 def test_parse_linked_issue_numbers_tilde_fence_needs_at_least_opener_run_2290():

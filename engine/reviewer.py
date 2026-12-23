@@ -34,6 +34,7 @@ from .prompt import (
     build_messages_v16,
     build_messages_checklist,
 )
+from .prompt import build_payload_files
 from .schema import Comment
 from .executor import ephemeral_workspace, parse_check_command, run_check
 from .verify import VERIFY_PROMPT_VERSION, build_verify_messages
@@ -83,6 +84,39 @@ def _first_wins_object(pairs: list[tuple[str, object]]) -> dict:
 def _loads_first_wins(text: str):
     """json.loads with the shared first-wins duplicate-key policy (#1608)."""
     return json.loads(text, object_pairs_hook=_first_wins_object)
+
+
+def _loads_first_json_object(text: str) -> dict | None:
+    """First decodable JSON object envelope in model output (#721).
+
+    Prose before/after the v15/v16 envelope may contain braces (``hope
+    {this helps}`` or a leading ``{draft}``). Slicing from the first
+    ``{`` to the last ``}`` pulls those braces into the JSON text and
+    fails the decode, silently dropping summary/effort/merge_risk/
+    intent/proof. Try ``raw_decode`` at each ``{`` instead: prefer the
+    first object carrying the envelope's ``findings``/``summary`` key
+    so an unrelated small JSON object in prose cannot shadow it, fall
+    back to the first decodable object, and return None when nothing
+    decodes.
+    """
+    decoder = json.JSONDecoder(object_pairs_hook=_first_wins_object)
+    fallback: dict | None = None
+    pos = text.find("{")
+    while pos != -1:
+        try:
+            value, _end = decoder.raw_decode(text, pos)
+        except (json.JSONDecodeError, ValueError, RecursionError):
+            # ValueError covers digit-limited huge ints; RecursionError
+            # covers deeply nested output (#1240/#1967).
+            pos = text.find("{", pos + 1)
+            continue
+        if isinstance(value, dict):
+            if "findings" in value or "summary" in value:
+                return value
+            if fallback is None:
+                fallback = value
+        pos = text.find("{", pos + 1)
+    return fallback
 
 
 def _loads_first_json_array(text: str) -> list | None:
@@ -361,6 +395,10 @@ def _review_files_batch(
     """Review a batch of files in a single call."""
     prompt_version = settings.prompt_version
     build, kind = _builder_parser(prompt_version)
+    # #1393: if the payload builder drops every file (e.g. non-string
+    # patches), skip the billed call instead of sending an empty payload.
+    if not build_payload_files(files):
+        return []
     messages = build(
         pr.get("title", ""),
         pr.get("body") or "",
@@ -577,8 +615,8 @@ def parse_review_v15(text: str, pr: dict) -> tuple[str, list[dict], dict]:
     v8 array parser with empty summary/extras, so a model that emits a
     bare array (or garbage) still yields findings.
     """
-    data = _extract_json_container(text, "{", dict)
-    if data is not None:
+    if "{" in text:
+        data = _loads_first_json_object(text)
         if isinstance(data, dict):
             # Walkthrough fields are computed from the parsed dict
             # first (#1671): findings absent/non-list must not discard
@@ -730,6 +768,12 @@ def to_comment(d: dict) -> Comment | None:
             return None
     if not math.isfinite(confidence):
         return None
+    # #509: out-of-range confidence is rejected, not clamped. Clamping
+    # >1 up to 1.0 promoted a 0-10-scale model value (5/10 = a coin
+    # flip) to manufactured certainty that passed the strictest
+    # nit/style gates; [0, 1] is the only valid scale.
+    if not 0.0 <= confidence <= 1.0:
+        return None
     # Normalize case/padding before validation (#155): the model
     # emits "BLOCKER"/" Style " freely; case-sensitive membership
     # degraded BLOCKER to "minor" (wrong sort/cap priority) and let
@@ -827,7 +871,7 @@ def to_comment(d: dict) -> Comment | None:
         # expert-agreement treated as genuine agreement.
         title=title,
         body=body,
-        confidence=min(max(confidence, 0.0), 1.0),
+        confidence=confidence,
         reasoning=_text("reasoning").strip(),
         suggestion=suggestion,
     )
@@ -916,6 +960,13 @@ def _apply_verification(
     except (SpendAttemptUnsettled, SpendBreachError):
         # Spend-integrity failures are terminal/deliberate state, never an
         # ordinary verify failure (#337, #668): let the worker map them.
+        raise
+    except SpendAttemptUnsettled:
+        # #337: spend-integrity failures are never swallowed — the
+        # request may have been accepted/billed, so the worker's
+        # SpendAttemptUnsettled handler (retry_later awaiting
+        # reconciliation, else blocked) must see it. Ordinary provider
+        # errors keep the deliberate fail-open below.
         raise
     except Exception:
         return fail("verify chat failed")
@@ -1262,7 +1313,14 @@ def review_pr_per_file(pr: dict, settings: Settings, *, budget=None) -> list[Com
     # batch failed, so a total failure still surfaces to the worker.
     all_comments = []
     failures: list[Exception] = []
+    succeeded = 0
     for batch in batches:
+        # #1311: isolate each batch like experts mode (#654) — one
+        # batch's provider/transport/parse failure must not discard
+        # findings already paid for by sibling batches. Spend-integrity
+        # failures still propagate immediately, and a review where
+        # every batch failed propagates the first failure instead of
+        # returning a false-clean empty result.
         try:
             batch_comments = _review_files_batch(
                 pr, batch, settings, budget=batch_budget
@@ -1270,15 +1328,15 @@ def review_pr_per_file(pr: dict, settings: Settings, *, budget=None) -> list[Com
         except SpendAttemptUnsettled:
             raise
         except Exception as exc:  # noqa: BLE001 — one batch down ≠ review down
+            paths = [file_path_key(f) for f in batch if isinstance(f, dict)]
             logger.warning(
-                "per-file batch (%d file(s)) failed (%s)",
-                len(batch),
-                type(exc).__name__,
+                "per-file batch failed (%s) for %s", type(exc).__name__, paths
             )
             failures.append(exc)
             continue
+        succeeded += 1
         all_comments.extend(batch_comments)
-    if failures and len(failures) == len(batches):
+    if succeeded == 0 and failures:
         raise failures[0]
 
     # Union + dedupe by (path, line), keeping highest confidence,

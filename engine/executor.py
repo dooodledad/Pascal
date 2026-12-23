@@ -36,6 +36,7 @@ import signal
 import subprocess
 import tempfile
 import threading
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -382,6 +383,14 @@ def ephemeral_workspace(files: dict[str, str]):
             raise ValueError(
                 f"workspace content for {_describe(relative)} is not UTF-8 encodable"
             ) from None
+        # #1438: APFS resolves the NFC and NFD spellings of a name to one
+        # file, so writing both silently lost one file's content.
+        relative = unicodedata.normalize("NFC", relative)
+        if relative in seen_targets:
+            raise ValueError(
+                f"workspace path {_describe(relative)} is given twice "
+                "(Unicode-equivalent spellings)"
+            )
         if relative in seen_dirs:
             raise ValueError(
                 f"workspace path {_describe(relative)} collides with file {_describe(seen_dirs[relative])}"

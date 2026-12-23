@@ -1100,6 +1100,41 @@ def test_rules_payload_skips_empty_text_entries():
     assert _rules_payload([_Rule()]) == []
 
 
+def test_pr_title_and_body_capped_in_prompt_payload_293():
+    """Regression #293: a 100k-char title/body passed verbatim into the
+    prompt payload, bypassing the line/patch budgets and crowding out the
+    diff. The shared payload boundary caps both with a truncation marker."""
+    from engine.prompt import MAX_PR_BODY_CHARS, MAX_PR_TITLE_CHARS
+
+    title = "T" + "t" * 100000
+    body = "B" + "b" * 100000
+    message = build_messages(title, body, [{"path": "a.py", "patch": "+x=1"}])[1][
+        "content"
+    ]
+    payload = _payload(message)
+    assert 0 < len(payload["title"]) <= MAX_PR_TITLE_CHARS
+    assert payload["title"].endswith("... [truncated]")
+    assert 0 < len(payload["description"]) <= MAX_PR_BODY_CHARS
+    assert payload["description"].endswith("... [truncated]")
+    assert len(message) < 20000
+
+    # Expert/checklist/v16 builders share the same payload boundary.
+    v16_payload = _payload(
+        build_messages_v16("T" * 5000, "B" * 5000, [{"path": "a.py", "patch": "+x"}])[
+            1
+        ]["content"]
+    )
+    assert len(v16_payload["title"]) <= MAX_PR_TITLE_CHARS
+    assert len(v16_payload["description"]) <= MAX_PR_BODY_CHARS
+
+    # Short inputs are untouched.
+    short = _payload(
+        build_messages("ttl", "desc", [{"path": "a.py", "patch": "+x"}])[1]["content"]
+    )
+    assert short["title"] == "ttl"
+    assert short["description"] == "desc"
+
+
 def test_linked_issues_payload_drops_nonpositive_numbers():
     """#931: linked issues with number <= 0 are dropped at the prompt
     boundary, never injected as #0/#-3."""
@@ -1152,6 +1187,56 @@ def test_linked_issues_payload_enforces_total_budget_234():
     assert all(e["body"].encode("utf-8").decode("utf-8") == e["body"] for e in cjk)
 
 
+def test_memory_payload_enforces_total_budget_233():
+    """Regression #233: _memory_payload capped each field but had no
+    entry-count or total budget, so 2,000 max-size valid entries passed
+    through verbatim (~1.79M JSON chars)."""
+    from engine.prompt import (
+        MAX_MEMORY_ENTRIES,
+        MAX_MEMORY_TOTAL_CHARS,
+        _memory_payload,
+        _utf8_len,
+    )
+
+    entries = [
+        {
+            "path": "p" * 500,
+            "finding_title": "t" * 300,
+            "signal": "confirmed-useful",
+            "positive": 1,
+            "negative": 0,
+        }
+        for _ in range(2000)
+    ]
+    payload = _memory_payload(entries)
+    assert payload
+    assert len(payload) <= MAX_MEMORY_ENTRIES
+    assert len(payload) < len(entries)
+    charged = sum(_utf8_len(e["path"]) + _utf8_len(e["finding_title"]) for e in payload)
+    assert charged <= MAX_MEMORY_TOTAL_CHARS
+    assert payload[0]["path"] == "p" * 500
+    # Serialized budget stays bounded (entry count caps key overhead).
+    assert len(json.dumps(payload)) < 100_000
+
+    # CJK text is charged in UTF-8 bytes.
+    cjk = _memory_payload(
+        [
+            {
+                "path": "中" * 500,
+                "finding_title": "中" * 300,
+                "signal": "often-refuted",
+                "positive": 0,
+                "negative": 4,
+            }
+            for _ in range(50)
+        ]
+    )
+    assert cjk
+    charged_cjk = sum(_utf8_len(e["path"]) + _utf8_len(e["finding_title"]) for e in cjk)
+    assert charged_cjk <= MAX_MEMORY_TOTAL_CHARS
+    assert all(e["path"].encode("utf-8").decode("utf-8") == e["path"] for e in cjk)
+
+
 def test_memory_payload_drops_negative_counts():
     """#932: entries with negative positive/negative counts are dropped
     at the prompt boundary, never injected into the payload."""
@@ -1179,6 +1264,26 @@ def test_memory_payload_drops_negative_counts():
         assert _memory_payload([bad]) == []
     # Zero counts are valid controls.
     assert _memory_payload([dict(good, positive=0, negative=0)])[0]["positive"] == 0
+
+
+def test_zero_cap_files_do_not_emit_over_budget_truncation_markers_296():
+    """Regression #296: with thousands of files, _compute_caps assigns 0
+    lines to many of them, but _truncate(patch, 0) still emitted one
+    marker line per zero-cap file — 3000 files shipped 3000 patch lines
+    against a 1500-line budget. Zero-cap entries must not ship (dropped),
+    so actual payload patch lines stay within MAX_TOTAL_LINES."""
+    files = [
+        {"path": f"f{i}.py", "patch": "@@ -1 +1,2 @@\n-a\n+b\n+c"} for i in range(3000)
+    ]
+    payload = _payload(build_messages("t", "b", files)[1]["content"])
+    patch_lines = sum(len(f["patch"].splitlines()) for f in payload["files"])
+    assert patch_lines <= MAX_TOTAL_LINES, patch_lines
+    assert all(f["patch"] for f in payload["files"])
+
+    # Control: a normal-sized set still carries every file.
+    small = _files([3] * 5)
+    kept = _payload(build_messages("t", "b", small)[1]["content"])
+    assert [f["path"] for f in kept["files"]] == [f"f{i}.py" for i in range(5)]
 
 
 def test_linked_and_memory_payload_drop_huge_digit_int_fields_300():
