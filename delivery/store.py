@@ -1387,9 +1387,7 @@ class DeliveryStore:
         # IntegrityError in the first transaction and every boot fails.
         with closing(self._connect()) as conn:
             _set_wal_mode(conn)
-<<<<<<< HEAD
             _verify_store_integrity(conn)
-=======
             conn.execute("PRAGMA foreign_keys=OFF")
             try:
                 conn.execute("BEGIN IMMEDIATE")
@@ -1574,7 +1572,6 @@ class DeliveryStore:
                 conn.execute("PRAGMA foreign_keys=ON")
 
         with closing(self._connect()) as conn:
->>>>>>> origin/main
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 _rescue_indexed_columns(conn)
