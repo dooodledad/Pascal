@@ -1390,6 +1390,48 @@ def test_readme_structure_tree_describes_entrypoint_supervision():
     assert "worker (bg)" in tree_line
 
 
+def test_readme_project_structure_lists_all_shipped_modules_331():
+    """Regression #331: README's Project Structure tree omitted whole
+    shipped surfaces (delivery/gitlab.py, webhook.py, platform.py,
+    review_payload.py, and scripts/review.py, report.py, draft_rules.py,
+    redeliver.py) and described scripts/ as only simple_review."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    tree = (root / "README.md").read_text().split("## Project Structure", 1)[1]
+    tree = tree.split("## Contributing", 1)[0]
+    for folder, expected in (
+        (
+            "delivery",
+            (
+                "server.py",
+                "worker.py",
+                "github.py",
+                "gitlab.py",
+                "store.py",
+                "webhook.py",
+                "platform.py",
+                "review_payload.py",
+                "entrypoint.sh",
+            ),
+        ),
+        (
+            "scripts",
+            (
+                "review.py",
+                "simple_review.py",
+                "report.py",
+                "draft_rules.py",
+                "redeliver.py",
+            ),
+        ),
+    ):
+        for name in expected:
+            assert (root / folder / name).exists(), (folder, name)
+            assert name in tree, name
+    assert "simple_review: one-off local review runner" not in tree
+
+
 def test_install_dir_dotenv_anchors_load(tmp_path, monkeypatch):
     """Regression #809: load_dotenv() with install_dir=True reads the
     .env beside the engine package (the Pascal install), never the

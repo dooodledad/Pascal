@@ -444,9 +444,18 @@ pascal/
 │   ├── server.py     # HTTP webhook ingress
 │   ├── worker.py     # Queue consumer, dry-run review
 │   ├── github.py     # GitHub App auth, PR fetch, review post
+│   ├── gitlab.py     # GitLab MR/issue client, webhook handling
+│   ├── webhook.py    # Authenticated GitHub pull-request webhook intake
+│   ├── platform.py   # Platform (GitHub/GitLab) dispatch selected by PASCAL_PLATFORM
+│   ├── review_payload.py # Validate findings against changed lines before review creation
 │   ├── store.py      # SQLite queue, leases, spend ledger
 │   └── entrypoint.sh # Docker: server (bg) + worker (bg), shell-supervised
-├── scripts/          # simple_review: one-off local review runner
+├── scripts/          # Operator + local CLIs
+│   ├── review.py     # Local pre-push review CLI (same engine/gate as the worker)
+│   ├── simple_review.py # One-off local review runner against a pr.jsonl record
+│   ├── report.py     # Aggregate delivery metrics from the ledger (JSON/CSV)
+│   ├── draft_rules.py # Propose draft rule files from repeated findings (draft-rules/)
+│   └── redeliver.py  # Re-enqueue missed/closed webhook deliveries
 └── tests/            # Unit + integration tests
 ```
 
