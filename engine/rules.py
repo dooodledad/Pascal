@@ -905,13 +905,22 @@ def fetch_repo_rules(
         rule = parse_rule_file(source, text)
         if not rule.text:
             return
-        kept = _utf8_prefix(rule.text, budget)
+        # #408: charge the serialized frontmatter (source/paths/severity,
+        # as they ship in the prompt payload) in addition to the body, so
+        # a tiny body cannot smuggle huge path lists past the budget.
+        payload = {**rule.as_payload(), "text": ""}
+        frontmatter_bytes = _utf8_len(json.dumps(payload, ensure_ascii=False))
+        kept = _utf8_prefix(rule.text, max(0, budget - frontmatter_bytes))
+        if not kept:
+            # No room for any of the body: skip the rule rather than
+            # emitting an empty one.
+            return
         rule = replace(
             rule,
             text=kept,
             truncated=rule.truncated or _utf8_len(kept) < _utf8_len(rule.text),
         )
-        budget -= _utf8_len(kept)
+        budget -= frontmatter_bytes + _utf8_len(kept)
         rules.append(rule)
 
     try:

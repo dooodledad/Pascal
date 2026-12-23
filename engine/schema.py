@@ -23,6 +23,20 @@ def is_finite_number(value: object) -> bool:
         return False
 
 
+def _safe_text(value: str) -> str:
+    """Replace lone UTF-16 surrogates with U+FFFD (#312).
+
+    JSON model output can decode to unpaired surrogates (e.g. "\\ud800");
+    they cannot be encoded as UTF-8, so writing a --fix suggestion,
+    printing findings or serializing them raised UnicodeEncodeError.
+    U+FFFD is valid UTF-8 and safe to store/post. Returns `value`
+    unchanged (same object) when there are no surrogates.
+    """
+    if any(0xD800 <= ord(ch) <= 0xDFFF for ch in value):
+        return "".join("\ufffd" if 0xD800 <= ord(ch) <= 0xDFFF else ch for ch in value)
+    return value
+
+
 @dataclass(frozen=True)
 class Comment:
     """A single finding the engine wants to post on a PR.
@@ -41,6 +55,26 @@ class Comment:
     reasoning: str = ""
     expert_origin: str = ""
     suggestion: str = ""  # optional single-added-line replacement; emitted as a GitHub suggestion block
+
+    def __post_init__(self) -> None:
+        # #312: sanitize lone surrogates at the Comment boundary so every
+        # downstream writer/serializer/print gets UTF-8-encodable text.
+        # Non-strings are left alone: gate.is_well_formed drops those.
+        for field in (
+            "path",
+            "severity",
+            "category",
+            "title",
+            "body",
+            "reasoning",
+            "expert_origin",
+            "suggestion",
+        ):
+            value = getattr(self, field)
+            if isinstance(value, str):
+                fixed = _safe_text(value)
+                if fixed is not value:
+                    object.__setattr__(self, field, fixed)
 
     def sort_key(self) -> tuple:
         """Blockers first, then by confidence, then stable by location.

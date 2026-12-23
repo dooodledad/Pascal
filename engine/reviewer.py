@@ -917,6 +917,11 @@ def _exec_evidence(pr: dict, settings: Settings) -> str:
         # the gate applies, via file_path_key (#1040).
         path = file_path_key(f)
         context = f.get("context")
+        # #443: the executor contract requires full head content; a file
+        # cut mid-text by the context char budget would fabricate false
+        # check failures, so it is excluded from the workspace.
+        if f.get("context_truncated") is True:
+            continue
         if isinstance(path, str) and path and isinstance(context, str) and context:
             files[path] = context
     if not files:
@@ -1296,6 +1301,19 @@ def review_pr_experts(pr: dict, settings: Settings, *, budget=None) -> list[Comm
     return _maybe_verify(comments, pr, settings, verify_budget)
 
 
+# Envelope walkthrough fields parse_review_v15 / _parse_versioned can set
+# on pr (#340): parsed on a scratch copy per batch in per-file mode.
+_WALKTHROUGH_KEYS = (
+    "summary",
+    "effort",
+    "merge_risk",
+    "intent",
+    "proof",
+    "update_summary",
+)
+_MERGE_RISK_ORDER = {"low": 0, "medium": 1, "high": 2}
+
+
 def review_pr_per_file(pr: dict, settings: Settings, *, budget=None) -> list[Comment]:
     """Review PR by processing files in focused batches, then union + dedupe."""
     all_files = _normalized_patch_files(pr)
@@ -1326,6 +1344,13 @@ def review_pr_per_file(pr: dict, settings: Settings, *, budget=None) -> list[Com
     # logged and collected, and only raised (the first one) when every
     # batch failed, so a total failure still surfaces to the worker.
     all_comments = []
+    # #340: parse each batch's v15/v16 envelope against a scratch copy so
+    # batch 1's summary/effort/merge_risk do not permanently stick on the
+    # shared pr dict; aggregate the per-batch walkthrough extras below.
+    summaries: list[str] = []
+    efforts: list[int] = []
+    risks: list[str] = []
+    first_strings: dict[str, str] = {}
     failures: list[Exception] = []
     succeeded = 0
     for batch in batches:
@@ -1335,9 +1360,12 @@ def review_pr_per_file(pr: dict, settings: Settings, *, budget=None) -> list[Com
         # failures still propagate immediately, and a review where
         # every batch failed propagates the first failure instead of
         # returning a false-clean empty result.
+        scratch = {
+            key: value for key, value in pr.items() if key not in _WALKTHROUGH_KEYS
+        }
         try:
             batch_comments = _review_files_batch(
-                pr, batch, settings, budget=batch_budget
+                scratch, batch, settings, budget=batch_budget
             )
         except SpendAttemptUnsettled:
             raise
@@ -1350,8 +1378,32 @@ def review_pr_per_file(pr: dict, settings: Settings, *, budget=None) -> list[Com
             continue
         succeeded += 1
         all_comments.extend(batch_comments)
+        summary = scratch.get("summary")
+        if isinstance(summary, str) and summary.strip():
+            summaries.append(summary.strip())
+        effort = scratch.get("effort")
+        if isinstance(effort, int) and not isinstance(effort, bool):
+            efforts.append(effort)
+        risk = scratch.get("merge_risk")
+        if risk in _MERGE_RISK_ORDER:
+            risks.append(risk)
+        for key in ("intent", "proof", "update_summary"):
+            value = scratch.get(key)
+            if isinstance(value, str) and value.strip() and key not in first_strings:
+                first_strings[key] = value
     if succeeded == 0 and failures:
         raise failures[0]
+    # One whole-PR walkthrough from every batch: summaries are joined in
+    # batch order, effort is the max estimate, merge_risk the highest of
+    # low/medium/high. Caller-provided values still win.
+    if summaries and not pr.get("summary"):
+        pr["summary"] = " ".join(dict.fromkeys(summaries))
+    if efforts and "effort" not in pr:
+        pr["effort"] = max(efforts)
+    if risks and "merge_risk" not in pr:
+        pr["merge_risk"] = max(risks, key=_MERGE_RISK_ORDER.__getitem__)
+    for key, value in first_strings.items():
+        pr.setdefault(key, value)
 
     # Union + dedupe by (path, line), keeping highest confidence,
     # then re-apply the per-PR cap (#149), then verify the capped

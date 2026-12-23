@@ -12,8 +12,9 @@ from delivery.store import DeliveryStore
 
 
 class _Response:
-    def __init__(self, body):
+    def __init__(self, body, headers=None):
         self.body = body if isinstance(body, bytes) else json.dumps(body).encode()
+        self.headers = headers or {}
         self._offset = 0
 
     def __enter__(self):
@@ -82,6 +83,22 @@ def test_gitlab_api_json_closes_http_error_response_789():
     assert excinfo.value.code == 404
     assert excinfo.value.headers["X-Probe"] == "1"
     assert fp.closed
+
+
+def test_api_json_decodes_gzipped_response_1495():
+    """Regression #1495: GitLab _api_json shares GitHub's bounded reader
+    and must decode gzipped JSON bodies."""
+    import gzip
+
+    payload = json.dumps({"ok": True}).encode()
+
+    class Opener:
+        def open(self, request, timeout):
+            return _Response(gzip.compress(payload), {"Content-Encoding": "gzip"})
+
+    client = GitLabClient("tok")
+    client._opener = Opener()
+    assert client._api_json("GET", "/user") == {"ok": True}
 
 
 def test_gitlab_client_strips_token_before_storing_and_sending():
@@ -1215,6 +1232,31 @@ def test_compare_pull_files_maps_diffs_between_refs():
         assert raised, bad
 
 
+def test_compare_pull_files_refuses_non_forward_compare_745():
+    """Regression #745: GitLab compare with diffs but no commits between
+    the prior head and the current head is a backward/rewind compare
+    whose diffs are reversed; refuse it like other incomplete compares."""
+    diff = {
+        "new_path": "src/a.py",
+        "old_path": "src/a.py",
+        "diff": "--- a/src/a.py\n+++ b/src/a.py\n@@ -1 +1 @@\n+x\n",
+    }
+    backward = _client([("/repository/compare", {"commits": [], "diffs": [diff]})])
+    with pytest.raises(ValueError, match="not forward"):
+        backward.compare_pull_files("g/p", 7, 1, "b" * 40, "a" * 40)
+    forward = _client(
+        [
+            (
+                "/repository/compare",
+                {"commits": [{"id": "a" * 40}], "diffs": [diff]},
+            )
+        ]
+    )
+    assert forward.compare_pull_files("g/p", 7, 1, "b" * 40, "a" * 40) == [
+        {"filename": "src/a.py", "patch": "@@ -1 +1 @@\n+x\n"}
+    ]
+
+
 def test_compare_pull_files_refuses_incomplete_timeout_result():
     """Regression #804: GitLab flags timed-out compares with
     compare_timeout; the diffs array may then be incomplete (files
@@ -2115,6 +2157,34 @@ def test_gitlab_webhook_whitespace_secret_rejected_and_padded_stripped_1363(tmp_
         handle_gitlab_webhook(headers, body, "   ", store)
     headers, body = _gitlab_request(_mr_payload(), token="tok124")
     assert handle_gitlab_webhook(headers, body, " tok124\n", store) == (
+        202,
+        {"status": "queued"},
+    )
+
+
+def test_gitlab_webhook_enforces_allowed_installations_1351(tmp_path, monkeypatch):
+    """Regression #1351: PASCAL_ALLOWED_INSTALLATIONS was enforced only
+    on the GitHub path; the GitLab handler queued any project id. It
+    must reject non-allowlisted and unparsable (deny-all) values with
+    403 installation_not_allowed before enqueue."""
+    from delivery.webhook import ALLOWED_INSTALLATIONS_ENV
+
+    store = DeliveryStore(tmp_path / "s.sqlite3")
+    headers, body = _gitlab_request(_mr_payload())  # project id 42
+    monkeypatch.setenv(ALLOWED_INSTALLATIONS_ENV, "999")
+    assert handle_gitlab_webhook(headers, body, "secret", store) == (
+        403,
+        {"status": "installation_not_allowed"},
+    )
+    assert store.claim_next(worker_id="w") is None
+    monkeypatch.setenv(ALLOWED_INSTALLATIONS_ENV, "not-an-id")
+    assert handle_gitlab_webhook(headers, body, "secret", store) == (
+        403,
+        {"status": "installation_not_allowed"},
+    )
+    assert store.claim_next(worker_id="w") is None
+    monkeypatch.setenv(ALLOWED_INSTALLATIONS_ENV, "42")
+    assert handle_gitlab_webhook(headers, body, "secret", store) == (
         202,
         {"status": "queued"},
     )
