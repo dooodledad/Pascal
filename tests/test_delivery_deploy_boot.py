@@ -202,6 +202,33 @@ def test_runtime_requirements_are_exact_pinned_203():
         ), f"runtime dep not exact-pinned: {line!r}"
 
 
+def test_dev_requirements_are_exact_pinned():
+    """Regression #766: requirements-dev.txt floated pytest (>=) and httpx2
+    (>=,<3) while ruff was exact-pinned, so every CI run resolved fresh and
+    could break main with no repo change. Pytest, ruff and httpx2 must be
+    exact-pinned with `==`; dependabot-pip proposes bumps."""
+    import re
+
+    lines = [
+        line.strip()
+        for line in (REPO_ROOT / "requirements-dev.txt").read_text().splitlines()
+        if line.strip() and not line.strip().startswith(("#", "-"))
+    ]
+    pins: dict[str, str] = {}
+    for line in lines:
+        m = re.match(r"^([A-Za-z0-9_.-]+)(.*)$", line)
+        assert m, f"unparsable requirements line: {line!r}"
+        name = m.group(1).lower()
+        assert name not in pins, f"{name} is listed twice"
+        pins[name] = m.group(2).strip()
+    for name in ("pytest", "ruff", "httpx2"):
+        assert name in pins, name
+        assert re.fullmatch(r"==[0-9][A-Za-z0-9.+-]*", pins[name]), (
+            name,
+            pins[name],
+        )
+
+
 def _dockerignore_ignored(path: str, patterns: list[str]) -> bool:
     """Minimal matcher for the pattern shapes .dockerignore uses:
     patterns without a slash anchor at the context root; `**/`
