@@ -3515,12 +3515,13 @@ def test_check_provider_sequence_rejects_non_iterable_and_mapping_2497(bad):
         )
 
 
-<<<<<<< HEAD
 def test_fetch_endpoints_lone_surrogate_model_id_degrades_333():
     """quote() cannot encode a lone surrogate; it must not raise."""
     assert (
         providers.fetch_endpoints("https://openrouter.ai/api/v1", "a/\ud800", "k") == []
-=======
+    )
+
+
 def test_decode_content_encoding_refuses_a_second_gzip_member_1495():
     """Only the first member was decoded and the rest silently dropped."""
     import gzip
@@ -3531,5 +3532,4 @@ def test_decode_content_encoding_refuses_a_second_gzip_member_1495():
     assert (
         providers.decode_content_encoding(gzip.compress(b"a" * 100), "gzip", cap=100)
         == b"a" * 100
->>>>>>> origin/main
     )
