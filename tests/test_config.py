@@ -1241,6 +1241,25 @@ def test_readme_routing_prose_names_keyless_kilo_1423():
     assert "keyless" in env and "Kilo route (every cloud route ahead of it) fail" in env
 
 
+def test_docs_do_not_claim_nonexistent_direct_byok_providers_322():
+    """Regression #322: README and index.html listed direct
+    OpenAI/Anthropic/Google BYOK routes that the code never calls
+    (active ROUTES only carry OpenRouter/CrowLLM/Kilo plus the local
+    hatch; no OPENAI_API_KEY/ANTHROPIC_API_KEY/GOOGLE_API_KEY env is
+    read). Remove those providers from the BYOK/provider lists."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    readme = (root / "README.md").read_text()
+    index = (root / "index.html").read_text()
+    assert "Anthropic" not in readme
+    assert "Google" not in readme
+    assert "OpenAI, " not in readme
+    assert "Anthropic" not in index
+    assert "Google" not in index
+    assert "<li>OpenAI</li>" not in index
+
+
 def test_readme_docker_example_has_restart_policy_1555():
     """Regression #1555: the one-command docker run example must carry
     --restart unless-stopped, matching the supervision section's advice,
