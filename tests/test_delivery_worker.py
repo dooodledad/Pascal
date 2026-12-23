@@ -12740,6 +12740,22 @@ def test_reconcile_examined_cap_cursor_stays_absolute_with_offset_2178(tmp_path)
     assert worker._reconcile_cursor == 5
 
 
+def test_worker_loop_once_empty_queue_logs_info_463(caplog):
+    """Regression #463: --once on an empty queue exited 0 silently; it
+    must emit an INFO line saying no queued job was found."""
+
+    class EmptyWorker:
+        def run_once(self, *, once=False):
+            assert once is True
+            return None
+
+    with caplog.at_level(logging.INFO, logger="delivery.worker"):
+        caplog.clear()
+        assert run_worker_loop(EmptyWorker(), once=True) is None
+    infos = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+    assert any("no queued delivery job" in msg for msg in infos), infos
+
+
 def test_reconcile_every_repo_swept_despite_busy_first_repo_2178(tmp_path):
     """Regression #2178 (deployment shape): known_repos() is ordered
     most-recently-active first, so the busiest repo (Pascal, >cap open
