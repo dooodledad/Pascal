@@ -7778,6 +7778,36 @@ def test_followup_compare_failure_falls_back_to_full_summary(tmp_path, monkeypat
     assert "update_files" not in stored["result"]
 
 
+def test_followup_compare_behind_degrades_to_full_summary_745(tmp_path, monkeypatch):
+    """Regression #745: a non-forward (behind) compare is refused by the
+    adapter; the worker must degrade to full-PR scope and never feed the
+    reverse diff or list removed files as changes since last review."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    _seed_prior_posted(store)
+    github = _UpdateFakeGitHub(
+        update_files=[
+            {"filename": "src/risky_new_code.py", "patch": "@@ -1 +0,0 @@\n-x"}
+        ],
+        compare_error=ValueError("GitHub compare is not forward (status='behind')"),
+    )
+    seen = []
+    monkeypatch.setattr("delivery.worker.review_pr", _capturing_review(store, seen))
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "dry_run"
+    assert seen and "update_diff" not in seen[0]
+    stored = store.get_review_result(job.job_id)
+    assert "previous_head_sha" not in stored["result"]
+    assert "update_files" not in stored["result"]
+
+
 def test_first_round_review_has_no_update_scope(tmp_path, monkeypatch):
     """Regression #634: no prior posted review means no compare
     call, no update_diff, and no stored update metadata."""
