@@ -12,8 +12,16 @@ import sqlite3
 from collections.abc import Mapping
 
 from engine.prompt import PROMPT_VERSION
+from engine.safe_repr import log_safe
 
 from .store import RESERVED_DELIVERY_PREFIXES, DeliveryConflict, DeliveryStore
+
+# #1226: a base-branch edit spawns a fresh incarnation of the same head.
+# 0.0 mirrors worker._NO_TAKEOVER_RAMP ("roam-free, claimable at once"):
+# it is a non-NULL stamp, so the partial head-key unique index (WHERE
+# received_at IS NULL) never collides — repeated base edits each insert a
+# distinct queued row, and loading takes the newest by rowid.
+_BASE_EDIT_INCARNATION_STAMP = 0.0
 
 logger = logging.getLogger(__name__)
 
@@ -98,8 +106,20 @@ def _command_re(app_slug: object = None) -> re.Pattern[str]:
         slug = "pascal"  # unusable slug: plain mention only
     alternatives = "pascal" if slug == "pascal" else rf"(?:pascal|{re.escape(slug)})"
     mention = rf"{alternatives}(?:\[bot\])?"
+    # #1488: same-line Unicode horizontal whitespace (NBSP/em-space) for
+    # the argument separator; mention-to-verb may wrap onto the next line.
+    # #2459 (Pascal review): \s also matches the Unicode line separators
+    # NEL (U+0085), LS (U+2028) and PS (U+2029), and the separator class
+    # is also bounded to exclude the other str.splitlines() boundaries
+    # (VT, FF, FS/GS/RS) — an argument on a new line must stay unparsed.
+    # #1444: the verb boundary must reject word chars AND hyphens.
+    # `\b` fired on hyphen-glued compound tokens (`review-foo` spent a
+    # paid review; `explain-1` swallowed the number as no argument), so
+    # the boundary is a negative lookahead, not `\b`.
     return re.compile(
-        rf"@{mention}[ \t]+(review|explain)\b(?:[ \t]+(\S+))?", re.IGNORECASE
+        rf"@{mention}\s+(review|explain)(?![\w-])"
+        r"(?:[^\S\r\n\v\f\x1c-\x1e\u0085\u2028\u2029]+(\S+))?",
+        re.IGNORECASE,
     )
 
 
@@ -137,7 +157,7 @@ def allowed_installations() -> frozenset[int] | None:
             logger.warning(
                 "%s: ignoring unusable entry %r (expected a positive integer)",
                 ALLOWED_INSTALLATIONS_ENV,
-                part,
+                part[:50],
             )
             continue
         ids.add(value)
@@ -181,7 +201,7 @@ def _response(status: int, value: str) -> tuple[int, dict[str, str]]:
     return status, {"status": value}
 
 
-def clean_header_value(value: object) -> str | None:
+def clean_header_value(value: str) -> str | None:
     """Trim legal surrounding OWS from a presented header value (#1412).
 
     RFC 9110 §5.5 allows leading/trailing SP/HTAB around a field value
@@ -191,8 +211,6 @@ def clean_header_value(value: object) -> str | None:
     CR/LF (obs-fold or injected line break), which is never legal in
     HTTP/1.1 field values and must be rejected as 400.
     """
-    if not isinstance(value, str):
-        value = str(value)
     if "\r" in value or "\n" in value:
         return None
     return value.strip(" \t")
@@ -201,6 +219,31 @@ def clean_header_value(value: object) -> str | None:
 _SINGLETON_HEADERS = frozenset(
     {"x-github-event", "x-github-delivery", "x-hub-signature-256"}
 )
+
+
+def _delivery_id_refusal(delivery_id: str) -> tuple[int, dict[str, str]] | None:
+    """Refuse unusable delivery ids, or None when the id is usable.
+
+    Called below every ignore path (#847, mirroring GitLab #806) but
+    still before enqueue, so ignore-shaped payloads need no delivery
+    header while queueable deliveries do.
+    """
+    if not delivery_id or not delivery_id.strip() or delivery_id == "unknown":
+        # #1565: a whitespace-only id is truthy and would collide on the
+        # store's dedupe key, dropping distinct signed deliveries.
+        logger.warning(
+            "webhook delivery=%s missing x-github-delivery", log_safe(delivery_id)
+        )
+        return _response(400, "missing_delivery_id")
+    if delivery_id.startswith(RESERVED_DELIVERY_PREFIXES):
+        # #2234: X-GitHub-Delivery is caller-controlled and not covered
+        # by the body HMAC; internal reconcile:/command:/takeover: ids
+        # must never be impersonated from outside.
+        logger.warning(
+            "webhook %s rejected: invalid_delivery_id", log_safe(delivery_id)
+        )
+        return _response(400, "invalid_delivery_id")
+    return None
 
 
 def handle_webhook(
@@ -236,36 +279,35 @@ def handle_webhook(
     delivery_id = normalized.get("x-github-delivery", "") or "unknown"
     event = normalized.get("x-github-event", "unknown")
     signature = normalized.get("x-hub-signature-256", "")
-    expected = (
-        "sha256=" + hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
-    )
+    # #1315: a lone-surrogate secret (POSIX env decoded with
+    # surrogateescape) raised UnicodeEncodeError on every delivery and
+    # surfaced as a 500. Degrade to the structured refusal like GitLab.
+    try:
+        secret_bytes = secret.encode("utf-8")
+    except UnicodeEncodeError:
+        logger.warning(
+            "webhook %s rejected: configured secret is not UTF-8 encodable",
+            delivery_id,
+        )
+        return _response(401, "invalid_signature")
+    expected = "sha256=" + hmac.new(secret_bytes, body, hashlib.sha256).hexdigest()
     if not hmac.compare_digest(
         signature.encode("utf-8", errors="surrogatepass"), expected.encode("utf-8")
     ):
         logger.warning(
             "webhook %s event=%s rejected: invalid_signature",
-            delivery_id,
-            event,
+            log_safe(delivery_id),
+            log_safe(event),
         )
         return _response(401, "invalid_signature")
 
     if event != "pull_request" and event not in COMMENT_EVENTS:
         logger.info(
-            "webhook %s event=%s ignored (unsupported event)", delivery_id, event
+            "webhook %s event=%s ignored (unsupported event)",
+            log_safe(delivery_id),
+            log_safe(event),
         )
         return _response(202, "ignored")
-    if not delivery_id or not delivery_id.strip() or delivery_id == "unknown":
-        # #1565: a whitespace-only id is truthy and would collide on the
-        # store's dedupe key, dropping distinct signed deliveries.
-        logger.warning("webhook delivery=%s missing x-github-delivery", delivery_id)
-        return _response(400, "missing_delivery_id")
-    if delivery_id.startswith(RESERVED_DELIVERY_PREFIXES):
-        # #2234: X-GitHub-Delivery is caller-controlled and not covered
-        # by the body HMAC; internal reconcile:/command:/takeover: ids
-        # must never be impersonated from outside.
-        logger.warning("webhook %s rejected: invalid_delivery_id", delivery_id)
-        return _response(400, "invalid_delivery_id")
-
     try:
         payload = json.loads(body)
     except (UnicodeDecodeError, ValueError, RecursionError):
@@ -273,11 +315,17 @@ def handle_webhook(
         # (>4300 digits) raise plain ValueError and deeply nested
         # bodies raise RecursionError — both deterministic parse
         # failures must be a 400 like GitLab's twin (#389), not a 500.
-        logger.warning("webhook %s event=%s rejected: invalid_json", delivery_id, event)
+        logger.warning(
+            "webhook %s event=%s rejected: invalid_json",
+            log_safe(delivery_id),
+            log_safe(event),
+        )
         return _response(400, "invalid_json")
     if not isinstance(payload, dict):
         logger.warning(
-            "webhook %s event=%s rejected: invalid_payload", delivery_id, event
+            "webhook %s event=%s rejected: invalid_payload",
+            log_safe(delivery_id),
+            log_safe(event),
         )
         return _response(400, "invalid_payload")
 
@@ -292,8 +340,8 @@ def handle_webhook(
     if allowed is not None and _installation_id_of(payload) not in allowed:
         logger.warning(
             "webhook %s event=%s rejected: installation_not_allowed id=%r",
-            delivery_id,
-            event,
+            log_safe(delivery_id),
+            log_safe(event),
             _installation_id_of(payload),
         )
         return _response(403, "installation_not_allowed")
@@ -305,6 +353,15 @@ def handle_webhook(
     pr = payload.get("pull_request")
     installation = payload.get("installation")
     repository = payload.get("repository")
+    # #1226: editing a PR's base branch changes the diff, so it must
+    # queue a fresh review even though the head SHA is unchanged. A
+    # title/body edit has no changes.base and stays ignored.
+    changes = payload.get("changes")
+    base_edit = (
+        action == "edited"
+        and isinstance(changes, dict)
+        and changes.get("base") is not None
+    )
     # #2267: the payload is untrusted JSON, so `action` can be a
     # list/dict — set membership hashes it and raises a raw TypeError
     # out of the handler (do_POST catches it as a 500, not this
@@ -312,30 +369,43 @@ def handle_webhook(
     # action at all.
     if (
         not isinstance(action, str)
-        or action not in SUPPORTED_ACTIONS
+        or (action not in SUPPORTED_ACTIONS and not base_edit)
         or not isinstance(pr, dict)
     ):
-        logger.info("webhook %s action=%r ignored", delivery_id, action)
+        logger.info(
+            "webhook %s action=%r ignored", log_safe(delivery_id), log_safe(action)
+        )
         return _response(202, "ignored")
     if "draft" in pr and not isinstance(pr["draft"], bool):
         # Truthy non-boolean draft values (1, "true") previously queued a
         # review of a draft PR; the field is strictly a boolean in GitHub's
         # payload, so reject malformed types like other payload fields (#1528).
-        logger.warning("webhook %s rejected: invalid_payload (draft)", delivery_id)
+        logger.warning(
+            "webhook %s rejected: invalid_payload (draft)", log_safe(delivery_id)
+        )
         return _response(400, "invalid_payload")
     if pr.get("draft") is True:
-        logger.info("webhook %s action=%s ignored: draft", delivery_id, action)
+        logger.info(
+            "webhook %s action=%s ignored: draft",
+            log_safe(delivery_id),
+            log_safe(action),
+        )
         return _response(202, "ignored")
+    # #847: the delivery-id refusal sits below every ignore path
+    # (mirroring GitLab #806), still before enqueue.
+    refusal = _delivery_id_refusal(delivery_id)
+    if refusal is not None:
+        return refusal
     if not isinstance(installation, dict) or not isinstance(repository, dict):
         logger.warning(
             "webhook %s rejected: invalid_payload (missing installation/repo)",
-            delivery_id,
+            log_safe(delivery_id),
         )
         return _response(400, "invalid_payload")
     head = pr.get("head")
     if not isinstance(head, dict):
         logger.warning(
-            "webhook %s rejected: invalid_payload (missing head)", delivery_id
+            "webhook %s rejected: invalid_payload (missing head)", log_safe(delivery_id)
         )
         return _response(400, "invalid_payload")
     repo_name = repository.get("full_name")
@@ -352,10 +422,10 @@ def handle_webhook(
     ):
         logger.warning(
             "webhook %s rejected: invalid_payload repo=%r pr=%r head=%r",
-            delivery_id,
-            repo_name,
+            log_safe(delivery_id),
+            log_safe(repo_name),
             number,
-            head_sha,
+            log_safe(head_sha),
         )
         return _response(400, "invalid_payload")
 
@@ -369,43 +439,68 @@ def handle_webhook(
             installation_id=installation_id,
             prompt_version=PROMPT_VERSION,
             pass_mode="single",  # webhook deliveries default to single-pass
+            # #1226: a base-branch change reopens the same head under a
+            # new incarnation: spawn inserts a fresh review_jobs row
+            # carrying _BASE_EDIT_INCARNATION_STAMP (non-NULL, so it is
+            # outside the partial head-key unique index; every repeat
+            # edit gets its own row), claimable at once, while the old
+            # job's result/spend ledger stays immutable.
+            spawn=base_edit,
+            received_at=_BASE_EDIT_INCARNATION_STAMP if base_edit else None,
         )
     except DeliveryConflict:
-        logger.warning("webhook %s delivery_conflict", delivery_id)
+        logger.warning("webhook %s delivery_conflict", log_safe(delivery_id))
         return _response(409, "delivery_conflict")
     except ValueError:
         if getattr(store, "read_only", False):
-            logger.error("webhook %s queue_unavailable (read-only store)", delivery_id)
+            logger.error(
+                "webhook %s queue_unavailable (read-only store)", log_safe(delivery_id)
+            )
             return _response(503, "queue_unavailable")
-        logger.warning("webhook %s rejected: invalid_payload (enqueue)", delivery_id)
+        logger.warning(
+            "webhook %s rejected: invalid_payload (enqueue)", log_safe(delivery_id)
+        )
         return _response(400, "invalid_payload")
     except sqlite3.Error:
         # Do not acknowledge work that was not durably queued.
         # NOTE: GitHub does NOT automatically redeliver failed
         # deliveries — scripts/redeliver.py (cron) resends them
         # within GitHub's 3-day manual-redelivery window (#1237).
-        logger.error("webhook %s queue_unavailable", delivery_id, exc_info=True)
+        logger.error(
+            "webhook %s queue_unavailable", log_safe(delivery_id), exc_info=True
+        )
         return _response(503, "queue_unavailable")
 
     if result.duplicate_delivery or not result.created:
         logger.info(
             "webhook %s action=%s %s#%s duplicate (already queued)",
-            delivery_id,
-            action,
-            repo_name,
+            log_safe(delivery_id),
+            log_safe(action),
+            log_safe(repo_name),
             number,
         )
         return _response(202, "duplicate")
     logger.info(
         "webhook %s action=%s %s#%s queued job=%s head=%s",
-        delivery_id,
-        action,
-        repo_name,
+        log_safe(delivery_id),
+        log_safe(action),
+        log_safe(repo_name),
         number,
         result.job_id,
-        head_sha[:12],
+        log_safe(head_sha[:12]),
     )
     return _response(202, "queued")
+
+
+_ACTOR_LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
+
+
+def _actor_login(value: object) -> str | None:
+    """Validate a comment author login at record time (#1443)."""
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    return value if _ACTOR_LOGIN_RE.fullmatch(value) else None
 
 
 def _handle_comment_event(
@@ -437,6 +532,12 @@ def _handle_comment_event(
     # user, missing or unknown type, lowercase "bot") is treated as
     # untrusted noise rather than a command with actor=None.
     if not isinstance(user, dict) or user.get("type") != "User":
+        return _response(202, "ignored")
+    # #1442: a type=="User" record without a non-empty string login is an
+    # unrecognized shape — default-deny like #703 instead of queueing a
+    # command with actor=None (an anonymous review-spend trigger).
+    login = user.get("login")
+    if not isinstance(login, str) or not login.strip():
         return _response(202, "ignored")
     # #1919: require the commenter to be associated with the repo
     # (owner/member/collaborator). The payload's author_association is
@@ -478,6 +579,12 @@ def _handle_comment_event(
             return _response(202, "ignored")
         number = pr.get("number")
 
+    # #847: queueable comment commands still require a usable delivery id
+    # after every comment ignore path above.
+    refusal = _delivery_id_refusal(delivery_id)
+    if refusal is not None:
+        return refusal
+
     repository = payload.get("repository")
     installation = payload.get("installation")
     repo_name = repository.get("full_name") if isinstance(repository, dict) else None
@@ -492,11 +599,12 @@ def _handle_comment_event(
         or installation_id <= 0
     ):
         logger.warning(
-            "webhook %s rejected: invalid_payload (comment command)", delivery_id
+            "webhook %s rejected: invalid_payload (comment command)",
+            log_safe(delivery_id),
         )
         return _response(400, "invalid_payload")
 
-    actor = user.get("login") if isinstance(user, dict) else None
+    actor = login.strip()
     source_comment_id = comment.get("id")
     try:
         command_id = store.record_command(
@@ -505,12 +613,12 @@ def _handle_comment_event(
             installation_id=installation_id,
             command=verb,
             argument=argument[:50] if argument else None,
-            actor=actor if isinstance(actor, str) else None,
+            actor=_actor_login(actor),
             source_comment_id=(
                 source_comment_id
                 if isinstance(source_comment_id, int)
                 and not isinstance(source_comment_id, bool)
-                and source_comment_id > 0
+                and 0 < source_comment_id <= 2**63 - 1
                 else None
             ),
             # #346: GitHub allocates issue-comment and review-comment ids
@@ -520,17 +628,21 @@ def _handle_comment_event(
         )
     except ValueError:
         if getattr(store, "read_only", False):
-            logger.error("webhook %s queue_unavailable (read-only store)", delivery_id)
+            logger.error(
+                "webhook %s queue_unavailable (read-only store)", log_safe(delivery_id)
+            )
             return _response(503, "queue_unavailable")
         return _response(400, "invalid_payload")
     except sqlite3.Error:
-        logger.error("webhook %s queue_unavailable", delivery_id, exc_info=True)
+        logger.error(
+            "webhook %s queue_unavailable", log_safe(delivery_id), exc_info=True
+        )
         return _response(503, "queue_unavailable")
     logger.info(
         "webhook %s command=%s %s#%s queued command=%s",
-        delivery_id,
+        log_safe(delivery_id),
         verb,
-        repo_name,
+        log_safe(repo_name),
         number,
         command_id,
     )

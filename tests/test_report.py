@@ -228,6 +228,32 @@ def test_csv_rows_neutralize_formula_injection():
     assert rows[1]["repo"].startswith("'")
 
 
+@pytest.mark.parametrize(
+    "value",
+    [
+        "|calc",
+        "%cmd",
+        "\ufeff=cmd",
+        "\u200b=cmd",
+        "\u200c=cmd",
+        "\u200d=cmd",
+        "\x0b=cmd",
+        "\x0c=cmd",
+        "\n=cmd",
+        "\x00=cmd",
+    ],
+)
+def test_neutralize_csv_field_invisible_prefix_and_pipe_percent_1300(value):
+    """Regression #1300: leading |/% and invisible/control prefixes in
+    front of a formula trigger must be neutralized with a single quote."""
+    assert report_mod._neutralize_csv_field(value) == "'" + value
+
+
+def test_neutralize_csv_field_leaves_plain_values_alone_1300():
+    assert report_mod._neutralize_csv_field("owner/repo") == "owner/repo"
+    assert report_mod._neutralize_csv_field("") == ""
+
+
 def test_review_metrics_since_filter(tmp_path):
     db_path = _seed(tmp_path)
     store = DeliveryStore(db_path, read_only=True)
@@ -330,6 +356,31 @@ def test_report_cli_huge_since_days_is_clean_error(tmp_path, capsys):
     assert exc.value.code == 2
     err = capsys.readouterr().err
     assert "--since-days" in err
+    assert "Traceback" not in err
+
+
+def test_report_rejects_empty_db_flag_420(capsys):
+    """Regression #420: --db '' must error, not silently use the default."""
+    with pytest.raises(SystemExit) as excinfo:
+        report_mod.main(["--db", ""])
+    assert excinfo.value.code == 2
+    assert "--db must not be empty" in capsys.readouterr().err
+    with pytest.raises(SystemExit) as excinfo:
+        report_mod.main(["--db", "   "])
+    assert excinfo.value.code == 2
+
+
+@pytest.mark.parametrize("raw", ["-1", "-365"])
+def test_report_cli_negative_since_days_is_usage_error_680(tmp_path, capsys, raw):
+    """Regression #680: --since-days < 0 must be rejected as a parser
+    usage error (exit 2), not silently produce an empty future-dated
+    report with exit 0 if the guard is deleted."""
+    db_path = _seed(tmp_path)
+    with pytest.raises(SystemExit) as exc:
+        report_mod.main(["--db", str(db_path), "--since-days", raw])
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "--since-days must be >= 0" in err
     assert "Traceback" not in err
 
 
