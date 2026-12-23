@@ -3417,3 +3417,26 @@ def test_list_pull_files_invalid_filename_on_counted_change_is_omitted_1359(
         ],
     )
     assert app.list_pull_files("owner/repo", 17, 3) == [{"filename": "", "patch": ""}]
+
+
+def test_scoped_token_eviction_keeps_a_lock_in_use_198(tmp_path, monkeypatch):
+    """Dropping a held lock would let two threads mint for the same key."""
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    monkeypatch.setattr(github, "_MAX_TOKEN_LOCKS", 2)
+    monkeypatch.setattr(
+        app,
+        "_mint_installation_token",
+        lambda installation_id, permissions: (
+            f"tok-{installation_id}",
+            github.time.time() + 3600,
+        ),
+    )
+    for installation_id in (1, 2):
+        app._scoped_installation_token(installation_id, "issues", {})
+    held = app._scoped_locks[(1, "issues")]
+    with held:
+        assert app._scoped_installation_token(3, "issues", {}) == "tok-3"
+        assert app._scoped_locks[(1, "issues")] is held
+        assert (2, "issues") not in app._scoped_locks
+        assert (2, "issues") not in app._scoped_tokens

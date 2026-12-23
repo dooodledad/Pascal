@@ -428,7 +428,7 @@ class GitHubApp:
                     self._token_lock_refs.pop(installation_id, None)
 
     def _mint_installation_token(
-        self, installation_id: int, permissions: dict[str, str], now: float
+        self, installation_id: int, permissions: dict[str, str]
     ) -> tuple[str, float]:
         """Mint one installation token with the given permissions.
 
@@ -478,7 +478,7 @@ class GitHubApp:
 
     def _fetch_installation_token(self, installation_id: int, now: float) -> str:
         token, expiry = self._mint_installation_token(
-            installation_id, _BASE_TOKEN_PERMISSIONS, now
+            installation_id, _BASE_TOKEN_PERMISSIONS
         )
         # #797: refresh the clock after the HTTP fetch so a slow fetch
         # cannot cache a token that is already inside the skew window.
@@ -538,7 +538,6 @@ class GitHubApp:
         ):
             raise ValueError("installation_id must be a positive integer")
         key = (installation_id, scope)
-        now = time.time()
         with self._lock:
             cached = self._scoped_tokens.get(key)
             if _cached_token_valid(cached, time.time(), time.monotonic()):
@@ -546,8 +545,12 @@ class GitHubApp:
             scope_lock = self._scoped_locks.get(key)
             if scope_lock is None:
                 if len(self._scoped_locks) >= _MAX_TOKEN_LOCKS:
-                    self._scoped_locks.clear()
-                    self._scoped_tokens.clear()
+                    # Keep a lock that is in use, or a second thread could
+                    # fetch a token for the same key.
+                    idle = [k for k, v in self._scoped_locks.items() if not v.locked()]
+                    for old in idle:
+                        del self._scoped_locks[old]
+                        self._scoped_tokens.pop(old, None)
                 scope_lock = threading.Lock()
                 self._scoped_locks[key] = scope_lock
         with scope_lock:
@@ -557,7 +560,7 @@ class GitHubApp:
                     return cached[0]
             try:
                 token, expiry = self._mint_installation_token(
-                    installation_id, permissions, now
+                    installation_id, permissions
                 )
             except urllib.error.HTTPError as exc:
                 if exc.code != 422:
