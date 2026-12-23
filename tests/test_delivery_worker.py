@@ -108,11 +108,14 @@ class FakeGitHub:
 def _fake_review(store, head_sha="a" * 40):
     def review(_pr, _settings, *, budget):
         attempt_id = "model-attempt"
-        store.reserve_attempt(budget.job_id, attempt_id, "0.001")
+        store.reserve_attempt(
+            budget.job_id, attempt_id, "0.001", lease_token=budget.lease_token
+        )
         store.record_attempt_response(
             budget.job_id,
             attempt_id,
             {"generation_id": "gen-test", "response_content": "[]"},
+            lease_token=budget.lease_token,
         )
         store.settle_attempt(
             budget.job_id,
@@ -130,6 +133,7 @@ def _fake_review(store, head_sha="a" * 40):
                 "actual_cost_usd": "0.0005",
                 "attestation_valid": True,
             },
+            lease_token=budget.lease_token,
         )
         return [
             Comment(
@@ -281,11 +285,14 @@ def test_worker_blocks_malformed_cost_attestation_before_post(tmp_path, monkeypa
     github = FakeGitHub()
 
     def invalid_cost_review(_pr, _settings, *, budget):
-        store.reserve_attempt(budget.job_id, "model-attempt", "0.001")
+        store.reserve_attempt(
+            budget.job_id, "model-attempt", "0.001", lease_token=budget.lease_token
+        )
         store.record_attempt_response(
             budget.job_id,
             "model-attempt",
             {"generation_id": "gen-test", "response_content": "[]"},
+            lease_token=budget.lease_token,
         )
         store.settle_attempt(
             budget.job_id,
@@ -303,6 +310,7 @@ def test_worker_blocks_malformed_cost_attestation_before_post(tmp_path, monkeypa
                 "actual_cost_usd": "not-a-number",
                 "attestation_valid": True,
             },
+            lease_token=budget.lease_token,
         )
         return [
             Comment(
@@ -339,7 +347,9 @@ def test_worker_blocks_unrecoverable_ambiguous_model_send(tmp_path, monkeypatch)
     github = FakeGitHub()
 
     def timed_out_after_send(_pr, _settings, *, budget):
-        store.reserve_attempt(budget.job_id, "ambiguous", "0.001")
+        store.reserve_attempt(
+            budget.job_id, "ambiguous", "0.001", lease_token=budget.lease_token
+        )
         raise SpendAttemptUnsettled("request may have been accepted")
 
     monkeypatch.setattr("delivery.worker.review_pr", timed_out_after_send)
@@ -871,11 +881,14 @@ def test_successful_live_post_records_remote_review_id(tmp_path, monkeypatch):
 def _no_findings_review(store, head_sha="a" * 40):
     def review(_pr, _settings, *, budget):
         attempt_id = "model-attempt"
-        store.reserve_attempt(budget.job_id, attempt_id, "0.001")
+        store.reserve_attempt(
+            budget.job_id, attempt_id, "0.001", lease_token=budget.lease_token
+        )
         store.record_attempt_response(
             budget.job_id,
             attempt_id,
             {"generation_id": "gen-test", "response_content": "[]"},
+            lease_token=budget.lease_token,
         )
         store.settle_attempt(
             budget.job_id,
@@ -893,6 +906,7 @@ def _no_findings_review(store, head_sha="a" * 40):
                 "actual_cost_usd": "0.0005",
                 "attestation_valid": True,
             },
+            lease_token=budget.lease_token,
         )
         return []
 
@@ -4569,7 +4583,9 @@ def test_worker_hands_a_provably_not_sent_block_on_to_a_takeover(tmp_path, monke
     github = StatusGitHub()
 
     def refused(_pr, _settings, *, budget):
-        assert store.reserve_attempt(budget.job_id, "refused-1", "0.001")
+        assert store.reserve_attempt(
+            budget.job_id, "refused-1", "0.001", lease_token=budget.lease_token
+        )
         assert store.release_attempt(
             budget.job_id,
             "refused-1",
@@ -4768,7 +4784,8 @@ def test_worker_resumes_under_changed_env_budget_without_conflict(
         max_completion_tokens=100,
         lease_seconds=1.0,
     )
-    first = worker_a.run_once(worker_id="test", now=1000.0)
+    t0 = time.time()
+    first = worker_a.run_once(worker_id="test", now=t0)
     assert first is not None and first["status"] == "dry_run"
     # Simulate a crash before finish(): re-queue the job with its stored
     # dry_run result and the budget row at the original 0.50 limit.
@@ -4788,7 +4805,7 @@ def test_worker_resumes_under_changed_env_budget_without_conflict(
         budget_usd="0.75",
         max_completion_tokens=100,
     )
-    result = worker_b.run_once(worker_id="test", now=2000.0)
+    result = worker_b.run_once(worker_id="test", now=t0 + 11)
     assert result is not None and result["status"] == "dry_run"
     assert store.spend_state(job.job_id)["limit_usd"] == "0.50"
 
@@ -4950,11 +4967,19 @@ def _seed_stored_review(store, comments):
     )
     claim = store.claim_next(worker_id="seed")
     assert claim is not None and claim.job_id == seed.job_id
+    now = time.time()
     store.save_review_result(
-        claim.job_id, "seed-marker", {"comments": comments}, state="ready"
+        claim.job_id,
+        "seed-marker",
+        {"comments": comments},
+        state="ready",
+        lease_token=claim.lease_token,
+        now=now,
     )
-    store.mark_review_posted(claim.job_id, "seed-marker", 42)
-    store.finish(claim.job_id, claim.lease_token, now=time.time(), state="complete")
+    store.mark_review_posted(
+        claim.job_id, "seed-marker", 42, lease_token=claim.lease_token, now=now
+    )
+    store.finish(claim.job_id, claim.lease_token, now=now, state="complete")
 
 
 def test_compose_explain_reply_degrades_huge_int_line():
@@ -5599,11 +5624,19 @@ def test_reactions_on_another_recent_pr_are_recorded(tmp_path, monkeypatch):
     )
     claim = store.claim_next(worker_id="seed")
     assert claim is not None and claim.job_id == other.job_id
+    now = time.time()
     store.save_review_result(
-        claim.job_id, "other-marker", {"comments": [_STORED_FINDING]}, state="ready"
+        claim.job_id,
+        "other-marker",
+        {"comments": [_STORED_FINDING]},
+        state="ready",
+        lease_token=claim.lease_token,
+        now=now,
     )
-    store.mark_review_posted(claim.job_id, "other-marker", 41)
-    store.finish(claim.job_id, claim.lease_token, now=time.time(), state="complete")
+    store.mark_review_posted(
+        claim.job_id, "other-marker", 41, lease_token=claim.lease_token, now=now
+    )
+    store.finish(claim.job_id, claim.lease_token, now=now, state="complete")
 
     class OtherPrGitHub(ConversationalGitHub):
         def list_review_comments(self, repo, number, installation_id, *, since=None):
@@ -6453,8 +6486,11 @@ def test_finish_uses_finish_time_clock_not_claim_snapshot_187(tmp_path, monkeypa
     base_review = _fake_review(store)
 
     def slow_review(pr, settings, *, budget):
-        clock["now"] = 1200.0  # lease_until was 1000 + 100; expired
-        return base_review(pr, settings, budget=budget)
+        findings = base_review(pr, settings, budget=budget)
+        # lease_until was 1000 + 100; expired. Advance after the spend,
+        # which #260 fences on the live lease.
+        clock["now"] = 1200.0
+        return findings
 
     monkeypatch.setattr("delivery.worker.review_pr", slow_review)
     worker = DeliveryWorker(
@@ -8812,11 +8848,14 @@ def test_worker_blocks_unhashable_limit_parameter_attempt(tmp_path, monkeypatch)
     github = FakeGitHub()
 
     def bad_details_review(_pr, _settings, *, budget):
-        store.reserve_attempt(budget.job_id, "model-attempt", "0.001")
+        store.reserve_attempt(
+            budget.job_id, "model-attempt", "0.001", lease_token=budget.lease_token
+        )
         store.record_attempt_response(
             budget.job_id,
             "model-attempt",
             {"generation_id": "gen-test", "response_content": "[]"},
+            lease_token=budget.lease_token,
         )
         store.settle_attempt(
             budget.job_id,
@@ -8834,6 +8873,7 @@ def test_worker_blocks_unhashable_limit_parameter_attempt(tmp_path, monkeypatch)
                 "actual_cost_usd": "0.0005",
                 "attestation_valid": True,
             },
+            lease_token=budget.lease_token,
         )
         return [
             Comment(
@@ -9385,7 +9425,9 @@ def test_deliver_dry_run_blocks_stored_result_before_finishing_job(tmp_path):
         "attestation": {"valid": True},
         "outcome": "ready",
     }
-    store.save_review_result(job.job_id, marker, result, state="ready")
+    store.save_review_result(
+        job.job_id, marker, result, state="ready", lease_token=claim.lease_token
+    )
     github = FakeGitHub()
     worker = DeliveryWorker(
         store,
@@ -10608,8 +10650,12 @@ def test_reconcile_skips_head_reviewed_under_older_prompt_version(tmp_path):
         "marker-old-version",
         {"summary": "ok", "findings": []},
         state="ready",
+        lease_token=claim.lease_token,
+        now=1000.5,
     )
-    store.mark_review_posted(old.job_id, "marker-old-version", 42)
+    store.mark_review_posted(
+        old.job_id, "marker-old-version", 42, lease_token=claim.lease_token, now=1000.5
+    )
     store.finish(old.job_id, claim.lease_token, state="complete", now=2000.0)
     github = ReconcilingGitHub([_open_pull(2, sha)])
     worker = DeliveryWorker(
@@ -10695,9 +10741,16 @@ def test_reconcile_skips_old_prompt_version_head_only_when_result_posted(tmp_pat
     claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=1000.0)
     assert claim is not None and claim.job_id == old.job_id
     store.save_review_result(
-        old.job_id, "marker-old", {"summary": "ok", "findings": []}, state="ready"
+        old.job_id,
+        "marker-old",
+        {"summary": "ok", "findings": []},
+        state="ready",
+        lease_token=claim.lease_token,
+        now=1000.5,
     )
-    store.mark_review_posted(old.job_id, "marker-old", 42)
+    store.mark_review_posted(
+        old.job_id, "marker-old", 42, lease_token=claim.lease_token, now=1000.5
+    )
     store.finish(old.job_id, claim.lease_token, state="complete", now=2000.0)
     assert store.has_other_prompt_version_jobs("owner/repo", 3, sha, PROMPT_VERSION)
     github = ReconcilingGitHub([_open_pull(3, sha)])
@@ -11947,9 +12000,16 @@ def test_reconcile_noop_precheck_keeps_resurrection_and_conflicts(tmp_path):
     claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=1000.0)
     assert claim is not None and claim.job_id == done.job_id
     store.save_review_result(
-        done.job_id, "m", {"summary": "ok", "findings": []}, state="ready"
+        done.job_id,
+        "m",
+        {"summary": "ok", "findings": []},
+        state="ready",
+        lease_token=claim.lease_token,
+        now=1000.5,
     )
-    store.mark_review_posted(done.job_id, "m", 1)
+    store.mark_review_posted(
+        done.job_id, "m", 1, lease_token=claim.lease_token, now=1000.5
+    )
     store.finish(done.job_id, claim.lease_token, state="complete", now=2000.0)
 
     items = [
@@ -13819,9 +13879,15 @@ def test_worker_polls_reactions_on_earlier_round_after_clean_approve_1306(
     claim = store.claim_next(worker_id="seed2")
     assert claim is not None and claim.job_id == clean.job_id
     store.save_review_result(
-        claim.job_id, "clean-marker", {"comments": []}, state="ready"
+        claim.job_id,
+        "clean-marker",
+        {"comments": []},
+        state="ready",
+        lease_token=claim.lease_token,
     )
-    store.mark_review_posted(claim.job_id, "clean-marker", 43)
+    store.mark_review_posted(
+        claim.job_id, "clean-marker", 43, lease_token=claim.lease_token
+    )
     store.finish(claim.job_id, claim.lease_token, now=time.time(), state="complete")
 
     _job(store)
@@ -14028,10 +14094,20 @@ def test_worker_retries_unparseable_output_only_when_it_was_free(
 
     def garbage(_pr, _settings, *, budget):
         calls.append(budget.job_id)
-        store.reserve_attempt(budget.job_id, "refused-route", "0.001")
+        store.reserve_attempt(
+            budget.job_id, "refused-route", "0.001", lease_token=budget.lease_token
+        )
         assert store.release_attempt(budget.job_id, "refused-route", proof="502")
-        store.reserve_attempt(budget.job_id, "model-attempt", "0.001")
-        store.settle_attempt(budget.job_id, "model-attempt", cost, details={})
+        store.reserve_attempt(
+            budget.job_id, "model-attempt", "0.001", lease_token=budget.lease_token
+        )
+        store.settle_attempt(
+            budget.job_id,
+            "model-attempt",
+            cost,
+            details={},
+            lease_token=budget.lease_token,
+        )
         raise UnparseableReviewError("model returned unparseable review output")
 
     monkeypatch.setattr("delivery.worker.review_pr", garbage)
