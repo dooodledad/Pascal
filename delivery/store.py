@@ -173,6 +173,48 @@ def _is_finite(value) -> bool:
         return False
 
 
+def _write_now(now) -> float:
+    """Resolve and validate the clock for a fenced lifecycle mutation."""
+    current = time.time() if now is None else _to_float(now)
+    if not _is_finite(current):
+        raise ValueError("now must be a finite timestamp")
+    return current
+
+
+def _lease_write_allowed(
+    conn, job_id: str, lease_token: str | None, current: float
+) -> bool:
+    """Return True when a spend/post mutation is fenced onto a live owner.
+
+    Terminal jobs (complete/blocked/failed) never allow spend or result
+    mutations, even without a token. A queued job has no owner yet, so a
+    legacy token-less direct-ledger caller is allowed; once the job is
+    processing the caller must present the exact live lease token, checked
+    inside the caller's BEGIN IMMEDIATE like finish/rearm_review_post (#260).
+    """
+    row = conn.execute(
+        "SELECT state, lease_token, lease_until FROM review_jobs WHERE job_id = ?",
+        (job_id,),
+    ).fetchone()
+    if row is None:
+        # Missing rows keep each caller's established error surface.
+        return True
+    state, token, lease_until = row
+    if state == "queued":
+        return lease_token is None
+    if state != "processing":
+        return False
+    if not isinstance(lease_token, str) or not lease_token:
+        return False
+    return (
+        token == lease_token
+        and isinstance(lease_until, (int, float))
+        and not isinstance(lease_until, bool)
+        and _is_finite(lease_until)
+        and lease_until > current
+    )
+
+
 def _aged_transient_block(conn, job_id: str, now: float, updated_at) -> bool:
     """True when a blocked, result-less job failed transiently (#2031/#2101).
 
@@ -2666,6 +2708,7 @@ class DeliveryStore:
         received_at: float | None = None,
         explicit_retry: bool = False,
         spawn: bool = False,
+        requeue_blocked: bool = False,
     ) -> EnqueueResult:
         """Persist a webhook delivery and one job per PR head/prompt version.
 
@@ -2696,6 +2739,8 @@ class DeliveryStore:
             raise ValueError("explicit_retry must be a bool")
         if not isinstance(spawn, bool):
             raise ValueError("spawn must be a bool")
+        if not isinstance(requeue_blocked, bool):
+            raise ValueError("requeue_blocked must be a bool")
         if spawn and explicit_retry:
             raise ValueError("spawn and explicit_retry are mutually exclusive")
         repo, head_sha = self._validate(
@@ -2952,6 +2997,16 @@ class DeliveryStore:
                             and (
                                 explicit_retry
                                 or allow_draft
+                                # #1304: a blocked result-less job (the PR
+                                # was draft/closed when the worker reached
+                                # it) is not permanently unreviewable — a
+                                # new same-head webhook delivery for a
+                                # lifecycle action (ready_for_review /
+                                # reopened / opened) requeues it so the same
+                                # head is reviewed without a new push.
+                                # Reconcile sweeps and plain redeliveries
+                                # keep the aged-transient gate.
+                                or (requeue_blocked and same_head_delivery)
                                 # #2031/#2101: a transient failure blocks the
                                 # job with no result and no deterministic
                                 # answer (one 502 after the send, a chain of
@@ -4002,30 +4057,6 @@ class DeliveryStore:
             return None
         return row[0] if row is not None else None
 
-    @staticmethod
-    def _cap_attempt_rows(conn: sqlite3.Connection, cap_id: str):
-        """Spend attempts governed by a shared cap (#182).
-
-        Includes jobs bound directly through review_spend_caps and jobs
-        bound only through a benchmark experiment mapped to the cap. A job
-        carrying both bindings to the same cap is counted once.
-        """
-        rows = conn.execute(_CAP_JOINED_ATTEMPTS_SQL, (cap_id,)).fetchall()
-        try:
-            extra = conn.execute(
-                "SELECT a.state, a.reserved_usd, a.actual_usd "
-                "FROM spend_attempts a "
-                "JOIN review_budgets r ON r.job_id = a.job_id "
-                "JOIN benchmark_spend_experiment_caps b "
-                "ON b.experiment_id = r.benchmark_experiment_id "
-                "WHERE b.spend_cap_id = ? AND r.job_id NOT IN "
-                "(SELECT job_id FROM review_spend_caps WHERE cap_id = ?)",
-                (cap_id, cap_id),
-            ).fetchall()
-        except sqlite3.OperationalError:
-            extra = []
-        return rows + extra
-
     def set_review_budget(
         self,
         job_id: str,
@@ -4161,6 +4192,49 @@ class DeliveryStore:
         finally:
             conn.close()
 
+    @staticmethod
+    def _cap_totals(conn: sqlite3.Connection, cap_id: str) -> tuple[Decimal, Decimal]:
+        """(charged, reserved) of every attempt under a shared cap (#188).
+
+        Fetching each attempt into Python under BEGIN IMMEDIATE stalled
+        enqueue_review behind the write lock, so SQLite groups equal
+        amounts and only the distinct ones are parsed. The sum itself stays
+        in Decimal: a REAL sum would round money. Corrupt stored text still
+        fails closed in _finite_money_text.
+        """
+        columns = "a.state AS state, a.reserved_usd AS reserved_usd, "
+        columns += "a.actual_usd AS actual_usd"
+        direct = (
+            f"SELECT {columns} FROM spend_attempts a JOIN review_spend_caps j "
+            "ON j.job_id = a.job_id WHERE j.cap_id = ?"
+        )
+        # Jobs bound only through a benchmark experiment mapped to the cap
+        # count too; a job carrying both bindings is counted once (#182).
+        benchmark = (
+            f"SELECT {columns} FROM spend_attempts a "
+            "JOIN review_budgets r ON r.job_id = a.job_id "
+            "JOIN benchmark_spend_experiment_caps b "
+            "ON b.experiment_id = r.benchmark_experiment_id "
+            "WHERE b.spend_cap_id = ? AND r.job_id NOT IN "
+            "(SELECT job_id FROM review_spend_caps WHERE cap_id = ?)"
+        )
+        source, params = f"{direct} UNION ALL {benchmark}", (cap_id,) * 3
+        try:
+            conn.execute(f"{source} LIMIT 0", params)
+        except sqlite3.OperationalError:
+            source, params = direct, (cap_id,)
+        totals = {"charged": Decimal("0"), "reserved": Decimal("0")}
+        for state, amount, count in conn.execute(
+            "SELECT a.state, CASE WHEN a.state = 'reserved' THEN a.reserved_usd "
+            f"ELSE a.actual_usd END AS amount, COUNT(*) FROM ({source}) a "
+            "WHERE a.state IN ('reserved', 'settled', 'breach') "
+            "GROUP BY a.state, amount",
+            params,
+        ):
+            bucket = "reserved" if state == "reserved" else "charged"
+            totals[bucket] += _finite_money_text(amount) * count
+        return totals["charged"], totals["reserved"]
+
     def reserve_attempt(
         self,
         job_id: str,
@@ -4168,6 +4242,8 @@ class DeliveryStore:
         amount_usd,
         *,
         request_fingerprint: str | None = None,
+        lease_token: str | None = None,
+        now: float | None = None,
     ) -> bool:
         """Durably reserve a bounded RPC charge before the transport is called."""
         self._ensure_writable()
@@ -4178,10 +4254,13 @@ class DeliveryStore:
         amount = _money(amount_usd, allow_zero=True)
         if not isinstance(job_id, str):
             raise ValueError("review budget must be configured before model work")
-        now = time.time()
+        current = _write_now(now)
         conn = self._connect()
         try:
             _begin_write(conn)
+            if not _lease_write_allowed(conn, job_id, lease_token, current):
+                conn.commit()
+                return False
             budget = conn.execute(
                 "SELECT limit_usd, benchmark_experiment_id FROM review_budgets "
                 "WHERE job_id = ?",
@@ -4327,20 +4406,13 @@ class DeliveryStore:
             for cap in caps:
                 if cap[2] != "open":
                     raise BudgetExceeded("shared spend cap is closed")
-                cap_rows = self._cap_attempt_rows(conn, cap[0])
                 # #398: one job's per-attempt overrun (breach) is that
                 # job's problem — it stays blocked on its own next
                 # reserve above. For the shared cap the breach actual is
                 # simply part of what was charged, so the cap blocks only
                 # when its own limit is exhausted.
-                cap_used = sum(
-                    (
-                        _finite_money_text(reserved if state == "reserved" else actual)
-                        for state, reserved, actual in cap_rows
-                        if state in {"reserved", "settled", "breach"}
-                    ),
-                    Decimal("0"),
-                )
+                charged, reserved = self._cap_totals(conn, cap[0])
+                cap_used = charged + reserved
                 if cap_used + amount > _finite_money_text(cap[1]):
                     raise BudgetExceeded(
                         "attempt reservation exceeds remaining shared spend cap"
@@ -4363,7 +4435,7 @@ class DeliveryStore:
                         separators=(",", ":"),
                         allow_nan=False,
                     ),
-                    now,
+                    current,
                 ),
             )
             conn.commit()
@@ -4381,6 +4453,8 @@ class DeliveryStore:
         actual_usd,
         *,
         details: dict,
+        lease_token: str | None = None,
+        now: float | None = None,
     ) -> bool:
         """Atomically persist charge/attestation and release unused reservation."""
         self._ensure_writable()
@@ -4389,11 +4463,14 @@ class DeliveryStore:
             raise ValueError("settlement details must be a JSON object")
         if not isinstance(job_id, str) or not isinstance(attempt_id, str):
             raise KeyError("unknown spend attempt")
-        now = time.time()
+        current = _write_now(now)
         conn = self._connect()
         overrun = False
         try:
             _begin_write(conn)
+            if not _lease_write_allowed(conn, job_id, lease_token, current):
+                conn.commit()
+                return False
             row = conn.execute(
                 "SELECT reserved_usd, actual_usd, state, details_json FROM spend_attempts "
                 "WHERE job_id = ? AND attempt_id = ?",
@@ -4443,7 +4520,7 @@ class DeliveryStore:
                     _money_text(actual),
                     "breach" if overrun else "settled",
                     details_json,
-                    now,
+                    current,
                     job_id,
                     attempt_id,
                 ),
@@ -4463,6 +4540,9 @@ class DeliveryStore:
         job_id: str,
         attempt_id: str,
         details: dict,
+        *,
+        lease_token: str | None = None,
+        now: float | None = None,
     ) -> bool:
         """Write response identity before cost lookup so a crash is recoverable."""
         self._ensure_writable()
@@ -4470,9 +4550,13 @@ class DeliveryStore:
             raise ValueError("response identity must be a non-empty JSON object")
         if not isinstance(job_id, str) or not isinstance(attempt_id, str):
             raise KeyError("unknown spend attempt")
+        current = _write_now(now)
         conn = self._connect()
         try:
             _begin_write(conn)
+            if not _lease_write_allowed(conn, job_id, lease_token, current):
+                conn.commit()
+                return False
             row = conn.execute(
                 "SELECT state, details_json FROM spend_attempts "
                 "WHERE job_id = ? AND attempt_id = ?",
@@ -4711,27 +4795,11 @@ class DeliveryStore:
                 ).fetchone()
                 if cap is None:
                     raise KeyError(f"unknown shared spend cap {cap_id!r}")
-                rows = self._cap_attempt_rows(conn, cap_id)
+                charged, reserved = self._cap_totals(conn, cap_id)
             finally:
                 conn.rollback()  # read-only: just end the snapshot
         finally:
             conn.close()
-        charged = sum(
-            (
-                _finite_money_text(actual)
-                for state, _, actual in rows
-                if state in {"settled", "breach"} and actual is not None
-            ),
-            Decimal("0"),
-        )
-        reserved = sum(
-            (
-                _finite_money_text(amount)
-                for state, amount, _ in rows
-                if state == "reserved"
-            ),
-            Decimal("0"),
-        )
         limit = _finite_money_text(cap[0])
         return {
             "limit_usd": cap[0],
@@ -4752,6 +4820,8 @@ class DeliveryStore:
         *,
         state: str = "ready",
         reason: str | None = None,
+        lease_token: str | None = None,
+        now: float | None = None,
     ) -> bool:
         """Persist an immutable review result before dry-run or any GitHub POST."""
         self._ensure_writable()
@@ -4772,10 +4842,13 @@ class DeliveryStore:
         if not isinstance(job_id, str):
             raise KeyError("unknown review job")
         result_json = _dumps_json(result)
-        now = time.time()
+        current = _write_now(now)
         conn = self._connect()
         try:
             _begin_write(conn)
+            if not _lease_write_allowed(conn, job_id, lease_token, current):
+                conn.commit()
+                return False
             if (
                 conn.execute(
                     "SELECT 1 FROM review_jobs WHERE job_id = ?", (job_id,)
@@ -4798,7 +4871,7 @@ class DeliveryStore:
                 "INSERT INTO review_results "
                 "(job_id, marker, result_json, state, reason, created_at, updated_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (job_id, marker, result_json, state, reason, now, now),
+                (job_id, marker, result_json, state, reason, current, current),
             )
             conn.commit()
             return True
@@ -4910,14 +4983,25 @@ class DeliveryStore:
             "updated_at": row[5],
         }
 
-    def begin_review_post(self, job_id: str, marker: str) -> bool:
+    def begin_review_post(
+        self,
+        job_id: str,
+        marker: str,
+        *,
+        lease_token: str | None = None,
+        now: float | None = None,
+    ) -> bool:
         """Atomically claim the only POST; an uncertain claim is never resent."""
         self._ensure_writable()
         if not isinstance(job_id, str):
             raise KeyError("review result does not exist")
+        current = _write_now(now)
         conn = self._connect()
         try:
             _begin_write(conn)
+            if not _lease_write_allowed(conn, job_id, lease_token, current):
+                conn.commit()
+                return False
             row = conn.execute(
                 "SELECT marker, state FROM review_results WHERE job_id = ?",
                 (job_id,),
@@ -4932,7 +5016,7 @@ class DeliveryStore:
             conn.execute(
                 "UPDATE review_results SET state = 'posting', updated_at = ? "
                 "WHERE job_id = ? AND state = 'ready'",
-                (time.time(), job_id),
+                (current, job_id),
             )
             conn.commit()
             return True
@@ -5145,7 +5229,15 @@ class DeliveryStore:
         finally:
             conn.close()
 
-    def mark_review_posted(self, job_id: str, marker: str, review_id: int) -> bool:
+    def mark_review_posted(
+        self,
+        job_id: str,
+        marker: str,
+        review_id: int,
+        *,
+        lease_token: str | None = None,
+        now: float | None = None,
+    ) -> bool:
         self._ensure_writable()
         if (
             isinstance(review_id, bool)
@@ -5159,6 +5251,7 @@ class DeliveryStore:
             raise ValueError("review_id must be a positive integer")
         if not isinstance(job_id, str):
             raise KeyError("review result does not exist")
+        current = _write_now(now)
         conn = self._connect()
         try:
             _begin_write(conn)
@@ -5170,6 +5263,13 @@ class DeliveryStore:
                 raise KeyError("review result does not exist")
             if row[0] != marker:
                 raise SpendSettlementConflict("review marker does not match")
+            # #490: an in-flight POST that outlives its lease still created the
+            # review, so its id is recorded; any other state needs the lease.
+            if row[1] != "posting" and not _lease_write_allowed(
+                conn, job_id, lease_token, current
+            ):
+                conn.commit()
+                return False
             if row[1] == "posted":
                 if row[2] == review_id:
                     conn.commit()
@@ -5182,7 +5282,7 @@ class DeliveryStore:
             conn.execute(
                 "UPDATE review_results SET state = 'posted', review_id = ?, updated_at = ? "
                 "WHERE job_id = ?",
-                (review_id, time.time(), job_id),
+                (review_id, current, job_id),
             )
             conn.commit()
             return True

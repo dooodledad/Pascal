@@ -1149,6 +1149,9 @@ def handle_gitlab_webhook(headers, body: bytes, secret: str, store) -> tuple[int
             installation_id=project_id,
             prompt_version=PROMPT_VERSION,
             pass_mode="single",
+            # #1304: reopen/open requeues a result-less blocked job for the
+            # same head (mirrors the GitHub ready_for_review/reopened path).
+            requeue_blocked=_GITLAB_ACTIONS.get(action) in ("opened", "reopened"),
         )
     except DeliveryConflict:
         return 409, {"status": "delivery_conflict"}

@@ -476,6 +476,10 @@ def handle_webhook(
             installation_id=installation_id,
             prompt_version=PROMPT_VERSION,
             pass_mode="single",  # webhook deliveries default to single-pass
+            # #1304: lifecycle events for an already-queued head requeue
+            # a result-less blocked job (e.g. PR was draft/closed when
+            # the worker reached it) instead of deduping forever.
+            requeue_blocked=action in ("opened", "reopened", "ready_for_review"),
             # #1226: a base-branch change reopens the same head under a
             # new incarnation: spawn inserts a fresh review_jobs row
             # carrying _BASE_EDIT_INCARNATION_STAMP (non-NULL, so it is
@@ -538,6 +542,19 @@ def _actor_login(value: object) -> str | None:
         return None
     value = value.strip()
     return value if _ACTOR_LOGIN_RE.fullmatch(value) else None
+
+
+def _stored_argument(argument: str | None) -> str | None:
+    """Fit a command argument into the store's 50-character column.
+
+    The command is still queued (#782), but a plain cut turned an over-long
+    index into a different one (#1445): sixty zeros and a 2 became finding
+    #0. The ellipsis keeps the cut from reading as a number, so the worker
+    answers with its usage reply.
+    """
+    if not argument:
+        return None
+    return argument if len(argument) <= 50 else argument[:49] + "\u2026"
 
 
 def _handle_comment_event(
@@ -657,7 +674,7 @@ def _handle_comment_event(
             number=number,
             installation_id=installation_id,
             command=verb,
-            argument=argument[:50] if argument else None,
+            argument=_stored_argument(argument),
             actor=_actor_login(actor),
             # #1446: an id beyond SQLite int64 is stored as NULL.
             source_comment_id=(

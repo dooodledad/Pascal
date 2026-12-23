@@ -790,11 +790,11 @@ def test_ci_caches_pip_dependencies_1326():
     """Regression #1326: every setup-python step cold-installed
     requirements-dev.txt with no pip cache, so each PR paid full
     dependency resolution and a transient PyPI failure could fail the
-    merge gate. Both lint and test setup-python steps must enable
+    merge gate. Every setup-python step must enable
     cache: pip keyed on requirements-dev.txt."""
     ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     blocks = ci.split("actions/setup-python")[1:]
-    assert len(blocks) == 2
+    assert len(blocks) == 3
     for block in blocks:
         step = block.split("\n      - ", 1)[0]
         assert "cache: pip" in step
@@ -821,7 +821,12 @@ def test_coverage_tooling_and_ci_report_1319():
     reqs = (ROOT / "requirements-dev.txt").read_text(encoding="utf-8")
     assert "pytest-cov" in reqs
     ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-    [pytest_run] = [line for line in ci.splitlines() if "python -m pytest" in line]
+    # Only the main test job measures coverage; shipped-python repeats the suite.
+    test_job = re.split(r"^  (?=[\w-]+:$)", ci, flags=re.MULTILINE)
+    (test_job,) = [job for job in test_job if job.startswith("test:")]
+    (pytest_run,) = [
+        line for line in test_job.splitlines() if "python -m pytest" in line
+    ]
     assert "--cov=engine" in pytest_run
     assert "--cov=delivery" in pytest_run
 

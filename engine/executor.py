@@ -318,24 +318,41 @@ def run_check(
             daemon=True,
         ),
     ]
-    for reader in readers:
-        reader.start()
     timed_out = False
+    # #786: a second reader.start() failure, KeyboardInterrupt during wait()
+    # or any other non-timeout error used to skip the kill entirely and
+    # orphan the child in its own session with no timeout left to bound it.
     try:
-        returncode = proc.wait(timeout=timeout_s)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        _kill_group(proc)
-        # #566: never wait unbounded here. A refused or ineffective
-        # SIGKILL leaves a live child, and a bare wait() would block
-        # this worker thread forever (the scripts/review.py twin
-        # already bounds the same wait). On expiry the check is still
-        # reported as timed out — the reader joins below stop waiting
-        # shortly after on their own bounds.
+        for reader in readers:
+            reader.start()
         try:
-            returncode = proc.wait(timeout=KILL_WAIT_TIMEOUT_S)
+            returncode = proc.wait(timeout=timeout_s)
         except subprocess.TimeoutExpired:
-            returncode = None
+            timed_out = True
+            _kill_group(proc)
+            # #566: never wait unbounded here. A refused or ineffective
+            # SIGKILL leaves a live child, and a bare wait() would block
+            # this worker thread forever (the scripts/review.py twin
+            # already bounds the same wait). On expiry the check is still
+            # reported as timed out — the reader joins below stop waiting
+            # shortly after on their own bounds.
+            try:
+                returncode = proc.wait(timeout=KILL_WAIT_TIMEOUT_S)
+            except subprocess.TimeoutExpired:
+                returncode = None
+    except BaseException:
+        _kill_group(proc)
+        # A second Ctrl-C while reaping must not skip the cleanup below. The
+        # first exception is raised again after it, so the caller still stops.
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError, KeyboardInterrupt):
+            proc.wait(timeout=KILL_WAIT_TIMEOUT_S)
+        for reader in readers:
+            if reader.ident is not None:
+                reader.join(timeout=2)
+        for stream in (proc.stdout, proc.stderr):
+            with contextlib.suppress(OSError, ValueError):
+                stream.close()
+        raise
     # Kill the group on BOTH paths: a child that exits while leaving a
     # background descendant holding the pipes would otherwise block the
     # readers forever and leak the descendant past the check.
