@@ -2382,6 +2382,109 @@ def test_git_output_is_decoded_as_utf8_under_ascii_parent_locale(tmp_path):
     assert proc.stdout.decode("utf-8") == "diff=café|check=café"
 
 
+def test_main_unicode_findings_under_ascii_stdout(monkeypatch):
+    """Regression #1486: valid Unicode findings crashed UnicodeEncodeError
+    on print under an ascii stdout locale, after the billed review."""
+    import io
+    import sys
+
+    original = sys.stdout
+    _stub_main(monkeypatch, [_comment(title="café bug")])
+    for argv in ([], ["--prompt-only"]):
+        buf = io.BytesIO()
+        fake = io.TextIOWrapper(buf, encoding="ascii", errors="strict")
+        monkeypatch.setattr(sys, "stdout", fake)
+        try:
+            assert cli.main(argv) == 0
+            fake.flush()
+            assert "café bug" in buf.getvalue().decode("utf-8")
+        finally:
+            # Detach the wrapper each iteration (Pascal review): avoids
+            # unflushed/unclosed TextIOWrapper warnings and leaves no
+            # stale object for the next loop pass.
+            fake.detach()
+            # Restore the real stdout before asserting so a failed
+            # assertion cannot leave the suite writing into a detached
+            # wrapper (and the error report stays visible).
+            monkeypatch.setattr(sys, "stdout", original)
+
+
+def test_print_findings_flushes_text_before_utf8_bytes(monkeypatch):
+    """Buffered text written earlier must stay ahead of UTF-8 findings."""
+    import io
+    import sys
+
+    buf = io.BytesIO()
+    fake = io.TextIOWrapper(buf, encoding="ascii", errors="strict")
+    monkeypatch.setattr(sys, "stdout", fake)
+    try:
+        fake.write("progress\n")
+        cli._print_findings("café bug")
+        assert buf.getvalue().decode("utf-8") == "progress\ncafé bug\n"
+    finally:
+        fake.detach()
+
+
+def test_print_findings_escapes_without_binary_buffer(monkeypatch):
+    """#1486 follow-up: a text-only stdout (no .buffer) under an ascii
+    codec must not raise — neither from print() nor from the fallback
+    building its escaped payload."""
+    import io
+    import sys
+
+    class TextOnly:
+        encoding = "ascii"
+        errors = "strict"
+
+        def __init__(self):
+            self.chunks = []
+
+        def write(self, data):
+            data.encode("ascii", "strict")  # model a strict ascii sink
+            self.chunks.append(data)
+
+        def flush(self):
+            pass
+
+    stream = TextOnly()
+    monkeypatch.setattr(sys, "stdout", stream)
+    # Callers pass format_findings() output, which has no trailing
+    # newline; _print_findings supplies it (both the byte and print
+    # paths), so the test input mirrors that contract (Pascal review).
+    cli._print_findings("café bug")
+    out = "".join(stream.chunks)
+    assert out == "caf\\xe9 bug\n"
+    assert out.isascii()
+    assert stream.encoding == "ascii"  # untouched by the fallback
+    del io
+
+
+def test_print_findings_unknown_codec_still_prints(monkeypatch):
+    """#1486 follow-up: an unknown encoding name makes encode() raise
+    LookupError; _print_findings must still print rather than raise."""
+    import sys
+
+    class TextOnly:
+        encoding = "not-a-real-codec"
+        errors = "strict"
+
+        def __init__(self):
+            self.chunks = []
+
+        def write(self, data):
+            self.chunks.append(data)
+
+        def flush(self):
+            pass
+
+    stream = TextOnly()
+    monkeypatch.setattr(sys, "stdout", stream)
+    cli._print_findings("café bug")
+    out = "".join(stream.chunks)
+    assert out == "caf\\xe9 bug\n"
+    assert out.isascii()
+
+
 def test_fetch_diff_pins_submodule_short_against_diff_submodule_config(tmp_path):
     """Regression #1659: with `diff.submodule=diff`, git diff recursed into
     a submodule and emitted ordinary file hunks for files inside the nested
