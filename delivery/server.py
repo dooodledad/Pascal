@@ -256,7 +256,15 @@ DEFAULT_WEBHOOK_PORT = 8765
 
 
 def _env_port() -> int:
-    port = int(os.environ.get("GITHUB_WEBHOOK_PORT", str(DEFAULT_WEBHOOK_PORT)))
+    raw = os.environ.get("GITHUB_WEBHOOK_PORT", str(DEFAULT_WEBHOOK_PORT))
+    # #1448: strict ASCII-decimal only. int() also accepts surrounding
+    # whitespace, a leading '+', and underscore separators, which the
+    # shell probes (entrypoint.sh / Dockerfile HEALTHCHECK) interpolate
+    # raw into a curl URL and reject — killing a healthy server after
+    # the readiness loop. One contract both sides agree on.
+    if not raw or not raw.isascii() or not raw.isdigit():
+        raise ValueError(f"GITHUB_WEBHOOK_PORT must be a decimal integer, got {raw!r}")
+    port = int(raw)
     # Out-of-range values passed straight to the socket bind: 0 binds
     # an ephemeral port the entrypoint/healthcheck never probes (a
     # healthy-looking process that is permanently "unhealthy"), and
@@ -672,7 +680,9 @@ tr:hover td{background:rgba(34,211,238,.05)}
   // a throw here must never abort the IIFE and leave Load/Save inert.
   var storedSecret = null;
   function readSecret() {
-    try { return sessionStorage.getItem('pascal-secret'); } catch (e) { return storedSecret; }
+    // The value typed on this page wins: storage may have refused it.
+    if (storedSecret !== null) return storedSecret;
+    try { return sessionStorage.getItem('pascal-secret'); } catch (e) { return null; }
   }
   function writeSecret(value) {
     storedSecret = value;
@@ -721,10 +731,12 @@ tr:hover td{background:rgba(34,211,238,.05)}
     return table;
   }
   var loadSeq = 0;
+  var loadsInFlight = 0;
   function load() {
     // Sequence guard (#996): a slow first load must not overwrite a
     // second load's fresher snapshot when responses reorder.
     var seq = ++loadSeq;
+    loadsInFlight += 1;
     document.getElementById('error').textContent = '';
     api('/api/status').then(function (status) {
       if (seq !== loadSeq) return null;
@@ -799,6 +811,8 @@ tr:hover td{background:rgba(34,211,238,.05)}
     }).catch(function (err) {
       if (seq !== loadSeq) return;
       document.getElementById('error').textContent = 'Failed to load: ' + err.message;
+    }).finally(function () {
+      loadsInFlight -= 1;
     });
   }
   document.getElementById('reload').addEventListener('click', load);
@@ -856,6 +870,15 @@ tr:hover td{background:rgba(34,211,238,.05)}
     });
   });
   if (secretInput.value) load();
+  // Auto-refresh (#1322): poll while the tab is visible so queue and
+  // liveness changes appear without clicking Load. Skip the tick while a
+  // load is still in flight (Pascal review): a load slower than the
+  // interval would always be superseded by the next tick's loadSeq and
+  // every response would be discarded, piling fetches onto a hung server.
+  setInterval(function () {
+    if (document.visibilityState === 'visible' && secretInput.value &&
+        loadsInFlight === 0) load();
+  }, 20000);
 })();
 </script>
 </body>
@@ -895,6 +918,13 @@ def create_server(
     if not isinstance(secret, str) or not secret.strip():
         raise ValueError("GitHub webhook secret is required")
     secret = secret.strip()
+    # #1361: normalize + validate the platform like main() does; any
+    # near-miss used to fall through to the GitHub handler silently.
+    if not isinstance(platform, str):
+        raise ValueError("platform must be 'github' or 'gitlab'")
+    platform = platform.strip().lower()
+    if platform not in ("github", "gitlab"):
+        raise ValueError("platform must be 'github' or 'gitlab'")
     # Per-peer auth-failure state shared by all handler threads.
     auth_state: dict[str, dict] = {}
     auth_lock = threading.Lock()
@@ -1068,8 +1098,12 @@ def create_server(
                 self.end_headers()
                 if not head_only:
                     self.wfile.write(raw)
-            except ConnectionError:
-                pass  # peer gone (#987): nothing to report to
+            except (ConnectionError, TimeoutError):
+                # #1383: peer gone (#987) OR a write timeout on a
+                # stalled peer. Narrow on purpose (Pascal review): other
+                # OSErrors (EBADF/EINVAL from a misused wfile, etc.)
+                # are genuine server bugs and must surface.
+                pass
 
         def _send_html(self, status: int, html: str) -> None:
             raw = html.encode("utf-8")
@@ -1085,8 +1119,8 @@ def create_server(
                 self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(raw)
-            except ConnectionError:
-                pass  # peer gone (#987)
+            except (ConnectionError, TimeoutError):
+                pass  # #1383: peer gone or write timeout; other OSErrors surface
 
         def _peer_ip(self) -> str:
             try:
