@@ -47,7 +47,12 @@ from engine.safe_repr import log_safe
 from .github import MAX_CONTENT_BYTES, _is_lfs_pointer, _read_bounded
 from .platform import PageBoundExceeded
 from .store import RESERVED_DELIVERY_PREFIXES, DeliveryConflict
-from .webhook import MAX_BODY_BYTES, allowed_installations, installation_authorized
+from .webhook import (
+    MAX_BODY_BYTES,
+    allowed_installations,
+    clean_header_value,
+    installation_authorized,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1021,6 +1026,11 @@ class GitLabClient:
 _GITLAB_ACTIONS = {"open": "opened", "reopen": "reopened", "update": "synchronize"}
 
 
+_GITLAB_SINGLETON_HEADERS = frozenset(
+    {"x-gitlab-token", "x-gitlab-event-uuid", "x-gitlab-event"}
+)
+
+
 def handle_gitlab_webhook(headers, body: bytes, secret: str, store) -> tuple[int, dict]:
     """Verify and queue one GitLab merge-request event (#23).
 
@@ -1041,7 +1051,16 @@ def handle_gitlab_webhook(headers, body: bytes, secret: str, store) -> tuple[int
         return 400, {"status": "invalid_body"}
     if len(body) > MAX_BODY_BYTES:
         return 413, {"status": "body_too_large"}
-    normalized = {str(k).lower(): str(v) for k, v in headers.items()}
+    normalized: dict[str, str] = {}
+    for key, value in headers.items():
+        name = str(key).lower()
+        cleaned = clean_header_value(value)
+        if cleaned is None:
+            if name in _GITLAB_SINGLETON_HEADERS:
+                logger.warning("gitlab webhook rejected: obs-fold in %s header", name)
+                return 400, {"status": "invalid_header"}
+            cleaned = ""
+        normalized[name] = cleaned
     provided = normalized.get("x-gitlab-token", "")
     try:
         authorized = hmac.compare_digest(
