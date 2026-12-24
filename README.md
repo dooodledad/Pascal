@@ -307,7 +307,7 @@ Pascal uses a **route chain** — each entry in `engine/config.py:ROUTES` define
     ),
 )  # fallback after OpenRouter, before local
 (
-    RouteSpec("kilo", "https://ai-gateway.kilo.ai/api/v1", "muse-ember-1.1:free", ""),
+    RouteSpec("kilo", "https://ai-gateway.kilo.ai/api/v1", "kilo-auto/free", ""),
 )  # keyless fallback after CrowLLM, before local
 # RouteSpec("nvidia", "https://integrate.api.nvidia.com/v1", "z-ai/glm-5.3-flash", "NVIDIA_API_KEY"),
 # local: LOCAL_API_KEY + REVIEW_LOCAL_BASE_URL, REVIEW_MODEL names the served model (or "auto")
@@ -333,7 +333,7 @@ Pascal uses a **route chain** — each entry in `engine/config.py:ROUTES` define
 | `REVIEW_REPO_CONTEXT` | false | Fetch surrounding source of changed files (contents API, head SHA) as prompt context |
 | `OPENROUTER_API_KEY` | — | Key for the OpenRouter route (primary in the chain) |
 | `CROWLLM_API_KEY` | — | Key for the CrowLLM route (`muse-ember-1-1:free`, fallback after OpenRouter, before local |
-| *(none)* | — | Kilo (`https://ai-gateway.kilo.ai/api/v1`, `muse-ember-1.1:free`) needs no key — keyless fallback after CrowLLM, before local |
+| *(none)* | — | Kilo (`https://ai-gateway.kilo.ai/api/v1`, `kilo-auto/free`) needs no key — keyless fallback after CrowLLM, before local |
 | `NVIDIA_API_KEY` | — | Key for the NVIDIA route (`z-ai/glm-5.3-flash`) — route commented out in `engine/config.py:ROUTES` |
 | `LOCAL_API_KEY` | — | Any non-empty string enabling the local route (see Local Model Setup) |
 | `REVIEW_LOCAL_BASE_URL` | http://localhost:8080/v1 | Local route endpoint (Ollama/vLLM/llama.cpp) |

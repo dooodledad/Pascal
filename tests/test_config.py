@@ -444,7 +444,7 @@ def test_default_chain_is_the_keyed_hermes_routes_in_order(tmp_path, monkeypatch
         # the CrowLLM fallback — after OpenRouter, before local
         ("crowllm", "muse-ember-1-1:free"),
         # the Kilo fallback — keyless, after CrowLLM, before local
-        ("kilo", "muse-ember-1.1:free"),
+        ("kilo", "kilo-auto/free"),
     ]
     assert s.routes[0].models == ("z-ai/glm-5.3:free",)
     # the commented-out nvidia route and unkeyed nous route are skipped
@@ -520,7 +520,7 @@ def test_keyless_run_refuses_instead_of_silent_empty_key(tmp_path, monkeypatch):
     # refusing with the no-key error.
     s = Settings.from_env()
     assert [(r.provider, r.model, r.api_key) for r in s.routes] == [
-        ("kilo", "muse-ember-1.1:free", "")
+        ("kilo", "kilo-auto/free", "")
     ]
     # With the keyless route removed from the table the old guard is
     # back: an all-keyed table with no key set refuses, naming the vars.
@@ -2096,7 +2096,7 @@ def test_kilo_route_is_keyless_and_after_crowllm(tmp_path, monkeypatch):
     assert providers == ["openrouter", "crowllm", "kilo", "local"]
     kilo = s.routes[providers.index("kilo")]
     assert kilo.base_url == "https://ai-gateway.kilo.ai/api/v1"
-    assert kilo.model == "muse-ember-1.1:free"
+    assert kilo.model == "kilo-auto/free"
     assert kilo.api_key == ""
 
 
@@ -2107,7 +2107,7 @@ def test_kilo_only_chain_resolves_keyless(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     s = Settings.from_env()
     assert [(r.provider, r.model) for r in s.routes] == [
-        ("kilo", "muse-ember-1.1:free")
+        ("kilo", "kilo-auto/free")
     ]
     assert s.base_url == "https://ai-gateway.kilo.ai/api/v1"
     assert s.api_key == ""
@@ -2119,7 +2119,7 @@ def test_kilo_model_pin_selects_kilo_without_a_key(tmp_path, monkeypatch):
     _clear_route_env(monkeypatch)
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     monkeypatch.chdir(tmp_path)
-    s = Settings.from_env(model="muse-ember-1.1:free")
+    s = Settings.from_env(model="kilo-auto/free")
     assert s.routes[0].provider == "kilo"
     assert s.api_key == ""
 
@@ -2755,7 +2755,7 @@ def test_settings_str_and_bool_fields_are_typed_and_stripped_1472(
         assert replace(base, **{field: True}) is not None
     # Keyless route still valid with empty api_key.
     monkeypatch.delenv("NVIDIA_API_KEY", raising=False)
-    kilo = Settings.from_env(model="muse-ember-1.1:free")
+    kilo = Settings.from_env(model="kilo-auto/free")
     assert kilo.api_key == ""
 
 
