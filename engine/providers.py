@@ -947,25 +947,31 @@ def _endpoint_latency(endpoint: dict) -> float | None:
     The live payload reports ``latency_last_30m`` percentiles; a flat
     ``latency`` number is honored as a fallback shape. Metadata absence
     is normal — not every upstream publishes it.
+
+    #498: the live p50 is the documented primary evidence, so it wins
+    when present; the flat field is only a fallback shape. A stale or
+    placeholder flat number must not outrank a measured median.
     """
-    flat = _meta_float(endpoint.get("latency"))
-    if flat is not None:
-        return flat
     stats = endpoint.get("latency_last_30m")
     if isinstance(stats, dict):
-        return _meta_float(stats.get("p50"))
-    return None
+        p50 = _meta_float(stats.get("p50"))
+        if p50 is not None:
+            return p50
+    return _meta_float(endpoint.get("latency"))
 
 
 def _endpoint_throughput(endpoint: dict) -> float | None:
-    """Median throughput (tokens/s) over the last 30m window, or None."""
-    flat = _meta_float(endpoint.get("throughput"))
-    if flat is not None:
-        return flat
+    """Median throughput (tokens/s) over the last 30m window, or None.
+
+    #498: same evidence order as ``_endpoint_latency`` — the live p50
+    wins, the flat field is only a fallback.
+    """
     stats = endpoint.get("throughput_last_30m")
     if isinstance(stats, dict):
-        return _meta_float(stats.get("p50"))
-    return None
+        p50 = _meta_float(stats.get("p50"))
+        if p50 is not None:
+            return p50
+    return _meta_float(endpoint.get("throughput"))
 
 
 def check_rate(rate: float | None, max_rate: float | None) -> None:
