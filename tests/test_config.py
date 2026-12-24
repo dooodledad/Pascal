@@ -1914,15 +1914,16 @@ def test_from_env_strips_whitespace_only_and_padded_review_base_url(
     s = Settings.from_env()
     assert s.base_url == "https://openrouter.ai/api/v1"
     assert len(s.routes) == 1
-    assert s.routes[0].provider == "explicit"
+    # #496: a known host carries its provider label even via the hatch.
+    assert s.routes[0].provider == "openrouter"
     assert s.routes[0].base_url == "https://openrouter.ai/api/v1"
 
 
 def test_explicit_hatch_labels_only_openai_endpoint_as_openai(tmp_path, monkeypatch):
-    """#2064 review follow-up: the direct-OpenAI hatch carries
-    provider="openai" so budgeted pricing/temperature/attestation accept
-    it, while a generic explicit endpoint keeps provider="explicit" (the
-    padded OpenRouter assertion above covers that path)."""
+    """#2064 review follow-up (#496 generalization): the direct-OpenAI
+    hatch carries provider="openai" so budgeted
+    pricing/temperature/attestation accept it, while a generic explicit
+    endpoint keeps provider="explicit"."""
     _clear_route_env(monkeypatch)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("REVIEW_BASE_URL", "https://api.openai.com/v1")
@@ -1989,6 +1990,89 @@ def test_explicit_hatch_normalizes_equivalent_openai_urls(
     assert providers.normalize_base_url("https://api.openai.com:/v1") == (
         "https://api.openai.com/v1"
     )
+
+
+@pytest.mark.parametrize(
+    "base_url,model,provider",
+    [
+        # Trailing-slash spelling prices like the canonical one (#2135 shape).
+        ("https://integrate.api.nvidia.com/v1/", "z-ai/glm-5.3-flash", "nvidia"),
+        ("https://integrate.api.nvidia.com/v1", "z-ai/glm-5.3-flash", "nvidia"),
+        (
+            "https://inference-api.nousresearch.com/v1",
+            "stepfun/step-5-preview:free",
+            "nous",
+        ),
+        ("https://openrouter.ai/api/v1", "z-ai/glm-5.3:free", "openrouter"),
+        ("http://localhost:8080/v1", "auto", "local"),
+        ("http://host.docker.internal:11434/v1", "llama3", "local"),
+        ("http://127.0.0.1:11434/v1", "llama3", "local"),
+    ],
+)
+def test_explicit_hatch_labels_known_hosts_with_their_provider(
+    tmp_path, monkeypatch, base_url, model, provider
+):
+    """Regression #496: an explicit REVIEW_BASE_URL to a known host must
+    carry that host's provider label. Labelling it "explicit" made the
+    budgeted direct routes UnpriceableRoute (the exact base_url+model
+    triples in direct_cost_bounds are keyed on the provider name), even
+    with the operator's own REVIEW_API_KEY for that endpoint."""
+    from engine import providers
+
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("REVIEW_BASE_URL", base_url)
+    monkeypatch.setenv("REVIEW_API_KEY", "sk-test")
+    monkeypatch.setenv("REVIEW_MODEL", model)
+    s = Settings.from_env()
+    assert len(s.routes) == 1
+    route = s.routes[0]
+    assert route.provider == provider
+    messages = [{"role": "user", "content": "hi"}]
+    if provider == "openrouter":
+        # OpenRouter prices from its catalog, not direct_cost_bounds.
+        assert providers.is_openrouter(route.base_url)
+    else:
+        bounds = providers.direct_cost_bounds(
+            route.provider, route.base_url, route.model, messages
+        )
+        assert bounds.price_policy_id
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "https://integrate.api.nvidia.com.evil/v1",
+        "https://inference-api.nousresearch.com.evil/v1",
+        "https://openrouter.ai.evil/api/v1",
+        "https://localhost:8080/v1",
+        "https://example.invalid/v1",
+    ],
+)
+def test_explicit_hatch_keeps_explicit_label_for_unknown_or_lookalike_hosts(
+    tmp_path, monkeypatch, base_url
+):
+    """Regression #496: only the exact known hosts (in their local-endpoint
+    form, for local) earn a provider label; lookalikes and unknown hosts
+    stay "explicit" and therefore unpriceable — fail-closed, never priced
+    as the real provider."""
+    from engine import providers
+
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("REVIEW_BASE_URL", base_url)
+    monkeypatch.setenv("REVIEW_API_KEY", "sk-test")
+    monkeypatch.setenv("REVIEW_MODEL", "some-model")
+    s = Settings.from_env()
+    route = s.routes[0]
+    assert route.provider == "explicit"
+    with pytest.raises(providers.UnpriceableRoute):
+        providers.direct_cost_bounds(
+            route.provider,
+            route.base_url,
+            route.model,
+            [{"role": "user", "content": "hi"}],
+        )
 
 
 def test_from_env_strips_padded_review_model_pin(tmp_path, monkeypatch):

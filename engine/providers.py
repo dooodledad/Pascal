@@ -772,11 +772,23 @@ def normalize_base_url(base_url: str) -> str:
 
 
 DIRECT_OPENAI_BASE_URL = "https://api.openai.com/v1"
+DIRECT_NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
+DIRECT_NOUS_BASE_URL = "https://inference-api.nousresearch.com/v1"
 
 
 def is_direct_openai_base_url(base_url: str) -> bool:
     """Whether ``base_url`` is the direct OpenAI API endpoint (#2064/#2135)."""
     return normalize_base_url(base_url) == DIRECT_OPENAI_BASE_URL
+
+
+def is_direct_nvidia_base_url(base_url: str) -> bool:
+    """Whether ``base_url`` is the direct NVIDIA NIM endpoint (#496)."""
+    return normalize_base_url(base_url) == DIRECT_NVIDIA_BASE_URL
+
+
+def is_direct_nous_base_url(base_url: str) -> bool:
+    """Whether ``base_url`` is the direct Nous portal endpoint (#496)."""
+    return normalize_base_url(base_url) == DIRECT_NOUS_BASE_URL
 
 
 def is_openrouter(base_url: str) -> bool:
@@ -1690,6 +1702,26 @@ def _is_local_endpoint(base_url: str) -> bool:
     return address.is_loopback or address.is_private
 
 
+def provider_for_explicit_route(base_url: str) -> str:
+    """Provider label for an operator-named REVIEW_BASE_URL route (#496).
+
+    Known hosts carry the provider name the downstream pricing,
+    temperature and attestation checks dispatch on; anything else stays
+    "explicit" (and therefore unpriceable — fail-closed).
+    """
+    if is_direct_openai_base_url(base_url):
+        return "openai"
+    if is_direct_nvidia_base_url(base_url):
+        return "nvidia"
+    if is_direct_nous_base_url(base_url):
+        return "nous"
+    if is_openrouter(base_url):
+        return "openrouter"
+    if _is_local_endpoint(base_url):
+        return "local"
+    return "explicit"
+
+
 def direct_cost_bounds(
     provider: str, base_url: str, model: str, messages: list[dict]
 ) -> ProviderCostBounds:
@@ -1700,7 +1732,7 @@ def direct_cost_bounds(
     prompt_bound = _serialized_prompt_bound(messages, f"{provider} direct-route")
     if (
         provider == "nvidia"
-        and base_url == "https://integrate.api.nvidia.com/v1"
+        and is_direct_nvidia_base_url(base_url)
         and model
         in {
             "stepfun-ai/step-5-preview",
@@ -1721,7 +1753,7 @@ def direct_cost_bounds(
         )
     if (
         provider == "nous"
-        and base_url == "https://inference-api.nousresearch.com/v1"
+        and is_direct_nous_base_url(base_url)
         and model == "stepfun/step-5-preview:free"
     ):
         scale = Decimal("1000000")
@@ -1747,7 +1779,7 @@ def direct_cost_bounds(
         )
     if (
         provider == "nvidia"
-        and base_url == "https://integrate.api.nvidia.com/v1"
+        and is_direct_nvidia_base_url(base_url)
         and model == "moonshotai/kimi-k3"
     ):
         raise UnpriceableRoute(
