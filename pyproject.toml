@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pascal-review"
+version = "0.1.0"
+description = "Precision-first AI code review: run locally, deploy anywhere"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+dynamic = ["dependencies"]
+
+[project.urls]
+Homepage = "https://pascal.alexyy.com/"
+Source = "https://github.com/dooodledad/Pascal"
+
+[project.scripts]
+pascal = "scripts.pascal:main"
+
+[tool.setuptools]
+packages = ["engine", "delivery", "scripts"]
+
+[tool.setuptools.dynamic]
+# requirements.txt stays the one place runtime pins live.
+dependencies = { file = ["requirements.txt"] }

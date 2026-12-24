@@ -2106,9 +2106,7 @@ def test_kilo_only_chain_resolves_keyless(tmp_path, monkeypatch):
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     monkeypatch.chdir(tmp_path)
     s = Settings.from_env()
-    assert [(r.provider, r.model) for r in s.routes] == [
-        ("kilo", "kilo-auto/free")
-    ]
+    assert [(r.provider, r.model) for r in s.routes] == [("kilo", "kilo-auto/free")]
     assert s.base_url == "https://ai-gateway.kilo.ai/api/v1"
     assert s.api_key == ""
 

@@ -6,6 +6,9 @@ index, or ``--base <ref>`` for ``<ref>...HEAD`` (merge-base diff, the
 same surface a PR would show). No new dependencies: git is invoked via
 subprocess.
 
+Given a public GitHub PR URL instead, reviews that PR and prints the
+result; nothing is posted.
+
 Flags:
   --staged              review only staged changes
   --base <ref>          review <ref>...HEAD (commits on this branch)
@@ -70,6 +73,7 @@ from engine.rules import (
     rules_for_files,
 )
 from engine.schema import SEVERITIES, Comment, is_finite_number
+from scripts.pr_source import fetch_public_pr, parse_pr_url
 
 # Single subprocess.run reference (pinned by test_capability_boundary):
 # every helper takes this as its injectable runner default.
@@ -1558,7 +1562,15 @@ def main(argv: list[str] | None = None) -> int:
         )
     parser = argparse.ArgumentParser(
         prog="review",
-        description="Review a git diff locally with Pascal before pushing.",
+        description="Review a public GitHub PR, or a local git diff before pushing. "
+        "Prints the review; never posts it.",
+    )
+    parser.add_argument(
+        "pr_url",
+        nargs="?",
+        metavar="PR_URL",
+        help="public PR to review, e.g. https://github.com/OWNER/REPO/pull/NUMBER "
+        "(default: local changes)",
     )
     surface = parser.add_mutually_exclusive_group()
     surface.add_argument(
@@ -1631,6 +1643,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.fix and not 1 <= args.max_fix_iterations <= HARD_MAX_FIX_ITERATIONS:
         parser.error(f"--max-fix-iterations must be 1..{HARD_MAX_FIX_ITERATIONS}")
 
+    if args.pr_url is not None:
+        if args.staged or args.base or args.fix or args.title:
+            parser.error(
+                "--staged, --base, --fix and --title cannot be used with a PR URL"
+            )
+        try:
+            target = parse_pr_url(args.pr_url)
+        except ValueError as exc:
+            parser.error(str(exc))
+        return _review_public_pr(args, *target)
+
     if args.fix:
         return _run_fix_loop(args)
 
@@ -1662,6 +1685,7 @@ def main(argv: list[str] | None = None) -> int:
         print("[]" if args.prompt_only else "No changes to review.")
         return 0
 
+    _print_route_notice(settings)
     try:
         comments = review_pr(pr, settings)
     except Exception as exc:  # noqa: BLE001 — CLI surface: report, exit nonzero
@@ -1673,6 +1697,92 @@ def main(argv: list[str] | None = None) -> int:
         output = format_findings(comments, prompt_only=args.prompt_only)
     except Exception as exc:  # noqa: BLE001 — same clean-error boundary (#1738)
         print(f"Error reviewing diff: {exc}", file=sys.stderr)
+        return 1
+    _print_findings(output)
+    return 1 if _meets_fail_threshold(comments, args.fail_on) else 0
+
+
+# C0/C1 controls except tab and newline, plus the bidi overrides.
+_TERMINAL_CONTROLS = re.compile(
+    "[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]"
+)
+
+
+def _terminal_safe(text: str) -> str:
+    """Drop characters a stranger's PR could use to drive the terminal."""
+    return _TERMINAL_CONTROLS.sub("", text)
+
+
+def _print_route_notice(settings) -> None:
+    """Name every provider that may receive the diff, before it is sent."""
+    routes = getattr(settings, "routes", ())
+    if routes:
+        chain = ", then ".join(f"{r.provider} ({r.model})" for r in routes)
+        print(f"Sending this diff to: {chain}", file=sys.stderr)
+
+
+def _format_pr_review(pr: dict, comments: list[Comment]) -> str:
+    lines = []
+    summary = pr.get("summary") or pr.get("intent")
+    if summary:
+        lines.append(f"Summary: {summary}")
+    if pr.get("merge_risk"):
+        lines.append(f"Merge risk: {pr['merge_risk']}")
+    if lines:
+        lines.append("")
+    if not comments:
+        lines.append("No findings.")
+    for c in comments:
+        lines.append(
+            f"{c.path}:{_bounded_number(c.line)} [{c.severity}/{c.category}] "
+            f"{c.title} (confidence {c.confidence:.2f})"
+        )
+        if c.body:
+            lines.append(f"    {c.body}")
+    return _terminal_safe("\n".join(lines))
+
+
+def _review_public_pr(args, owner: str, repo: str, number: int) -> int:
+    """Review one public PR on the configured route chain and print it.
+
+    The PR's own repo rules are not loaded, and the current directory is
+    never read: it may be an unrelated repository.
+    """
+    try:
+        fetched = fetch_public_pr(owner, repo, number)
+    except RuntimeError as exc:
+        print(f"Error fetching {owner}/{repo}#{number}: {exc}", file=sys.stderr)
+        return 1
+    pr = build_pr_from_diff(
+        fetched["diff"], title=fetched["title"], body=fetched["body"]
+    )
+    title = _terminal_safe(" ".join(fetched["title"].split()))
+    print(
+        f'Reviewing {owner}/{repo}#{number}: "{title}" ({len(pr["files"])} file(s))',
+        file=sys.stderr,
+    )
+    if not any(f["patch"] for f in pr["files"]):
+        print("[]" if args.prompt_only else "No changes to review.")
+        return 0
+    try:
+        settings = _cli_settings()
+        _print_route_notice(settings)
+        print("This can take a few minutes.", file=sys.stderr)
+        comments = review_pr(pr, settings)
+        _warn_if_verify_skipped(pr)
+        output = (
+            format_findings(comments, prompt_only=True)
+            if args.prompt_only
+            else _format_pr_review(pr, comments)
+        )
+    except Exception as exc:  # noqa: BLE001 — CLI surface: report, exit nonzero
+        print(f"Error reviewing PR: {_terminal_safe(str(exc))}", file=sys.stderr)
+        print(
+            "No configured model route produced a review. Try again, set "
+            "OPENROUTER_API_KEY, or use a local model with LOCAL_API_KEY and "
+            "REVIEW_LOCAL_BASE_URL.",
+            file=sys.stderr,
+        )
         return 1
     _print_findings(output)
     return 1 if _meets_fail_threshold(comments, args.fail_on) else 0
@@ -1759,6 +1869,8 @@ def _run_fix_loop(args) -> int:
             reviewed_snapshot = _snapshot_working_tree(allowed_paths, root=repo_root)
         except Exception:  # noqa: BLE001 — fail closed to no snapshot
             reviewed_snapshot = {}
+        if iteration == 0:
+            _print_route_notice(settings)
         try:
             comments = review_pr(pr, settings)
             _warn_if_verify_skipped(pr)
