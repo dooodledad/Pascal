@@ -14,6 +14,30 @@
 
 **Pascal** is an open-source AI code review agent that runs on your infrastructure — hooked to your local model (Ollama, vLLM, llama.cpp) or any BYOK provider (OpenRouter, NVIDIA NIM, Nous). It posts review comments directly to GitHub PRs via a GitHub App, with a precision-first approach that minimizes noise while catching real issues.
 
+## Try it in one command
+
+Review any public GitHub PR from your terminal. You need [uv](https://docs.astral.sh/uv/); there is no clone, API key or GitHub App, and nothing is posted to the PR.
+
+```bash
+uvx --from git+https://github.com/dooodledad/Pascal pascal review https://github.com/OWNER/REPO/pull/NUMBER
+```
+
+```
+Reviewing dooodledad/Pascal#2756: "fix: answer @pascal review when the head already has a job" (2 file(s))
+Sending this diff to: kilo (kilo-auto/free)
+This can take a few minutes.
+Summary: When an explicit @pascal review command targets a head that already has a review job, the worker now posts an in-thread reply instead of silently no-oping. Blocked or failed heads still use the existing resurrection path, and dry-run consumes the command without posting.
+Merge risk: low
+
+No findings.
+```
+
+**Where the diff goes:** the command makes one run through your configured [model routes](#model-routing) and names them before sending anything. With no keys set, that is Kilo's free gateway, which picks the model and can be slow or unavailable. If no route works, the command fails.
+
+To use your own provider, export its key first (for example `OPENROUTER_API_KEY`). To use only a local model, export `REVIEW_BASE_URL=http://localhost:8080/v1`, `REVIEW_API_KEY=local` and `REVIEW_MODEL=<served model>`.
+
+Run it without a URL inside a git repository to review your local changes. See [Local CLI](#local-cli-pre-push-review) for more options. To review every PR automatically, continue with the setup below.
+
 ## Why Pascal?
 
 | Feature | Pascal |
@@ -25,7 +49,7 @@
 | **Deploy anywhere** | Single Docker image: `docker run -e ... pascal` — webhook server + worker in one container |
 | **Open source** | MIT licensed — audit, extend, self-host |
 
-## Quick Start
+## Run it on your repos
 
 ### 1. Prerequisites
 - Python 3.12 (tested in CI; newer 3.x is not covered)
@@ -316,7 +340,7 @@ Pascal uses a **route chain** — each entry in `engine/config.py:ROUTES` define
 **Selection priority:**
 1. `REVIEW_BASE_URL` + `REVIEW_API_KEY` → explicit single route (experiment hatch); no `REVIEW_MODEL` → inherits the endpoint's ROUTES candidate (chain head off-table)
 2. `REVIEW_MODEL` → matches any model id inside a route, promotes that route; an id outside the Hermes set resolves to the local route when `LOCAL_API_KEY` is set (`REVIEW_MODEL=auto` selects it)
-3. Default → first keyed route in chain order off `ROUTES`, falling back to the keyless Kilo route — always in the chain, no key required — before the local route (the local route alone is never the default as shipped: with no keys set the chain is Kilo alone)
+3. Default → first keyed route in chain order off `ROUTES`, falling back to the keyless Kilo route — always in the chain, no key required (the budgeted webhook worker skips Kilo and CrowLLM, because neither has a verified price bound) — before the local route (the local route alone is never the default as shipped: with no keys set the chain is Kilo alone)
 
 **Cost guardrail:** `REVIEW_MAX_BLENDED_RATE` (default $0.30/Mtok) — routes whose worst (dearest) serveable row for a provider exceeds this refuse and fall through: a `provider.only` pin selects the upstream, not the row/quantization, so each provider is priced at its worst serveable row. Only enforced where a pricing catalog exists (OpenRouter).
 
@@ -482,7 +506,9 @@ pascal/
 │   ├── store.py      # SQLite queue, leases, spend ledger
 │   └── entrypoint.sh # Docker: server (bg) + worker (bg), shell-supervised
 ├── scripts/          # Operator + local CLIs
-│   ├── review.py     # Local pre-push review CLI (same engine/gate as the worker)
+│   ├── pascal.py     # The installed `pascal` command
+│   ├── pr_source.py  # Anonymous, read-only fetch of a public GitHub PR
+│   ├── review.py     # Public PR and local pre-push review CLI (same engine/gate as the worker)
 │   ├── simple_review.py # One-off local review runner against a pr.jsonl record
 │   ├── report.py     # Aggregate delivery metrics from the ledger (JSON/CSV)
 │   ├── draft_rules.py # Propose draft rule files from repeated findings (draft-rules/)

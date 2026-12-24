@@ -142,6 +142,16 @@ jobs:
         with:
           node-version: "24"
       - run: pip install -r requirements-dev.txt
+      - name: Install the wheel and run the command outside the checkout
+        # The test suite imports from the source tree, so only this step
+        # notices a module missing from the built package.
+        run: |
+          pip wheel --no-deps -w "$RUNNER_TEMP/dist" .
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install "$RUNNER_TEMP"/dist/*.whl
+          cd "$RUNNER_TEMP"
+          venv/bin/pascal --help
+          venv/bin/pascal review --help
       - name: Run tests
         # Pascal engine + delivery suite (offline: fakes/mocks only).
         # #1319: report coverage for engine + delivery (dashboard JS and
