@@ -762,6 +762,42 @@ def test_tie_break_reads_live_percentile_stats():
     assert providers.cheapest_provider_slug(eps) == "Reka"  # lower p50 latency
 
 
+def test_live_p50_outranks_flat_latency_and_throughput_498():
+    """Regression #498: the documented primary evidence is the last-30m
+    p50, so a flat latency/throughput number — even a fast-looking one —
+    must not outrank a measured median. Reordering the fallback ahead of
+    the p50 branch reintroduces the bug and this test pins it."""
+    endpoint = {
+        "latency": 1.0,
+        "latency_last_30m": {"p50": 9999},
+        "throughput": 9999.0,
+        "throughput_last_30m": {"p50": 2},
+    }
+    assert providers._endpoint_latency(endpoint) == 9999.0
+    assert providers._endpoint_throughput(endpoint) == 2.0
+
+    # The tie-break follows the same evidence order: a row advertising a
+    # flat "instant" latency but a slow measured p50 must lose to a row
+    # whose measured p50 is faster.
+    eps = [
+        _ep(
+            "StaleFlat",
+            "0.0000001",
+            "0.0000001",
+            latency=1.0,
+            latency_last_30m={"p50": 3000},
+        ),
+        _ep(
+            "MeasuredFast",
+            "0.0000001",
+            "0.0000001",
+            latency=5000.0,
+            latency_last_30m={"p50": 1200},
+        ),
+    ]
+    assert providers.cheapest_provider_slug(eps) == "MeasuredFast"
+
+
 def test_full_tie_keeps_catalog_order():
     eps = [
         _ep("First", "0.0000001", "0.0000001", latency=1.0, throughput=10.0),
