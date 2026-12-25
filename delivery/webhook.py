@@ -366,7 +366,7 @@ def handle_webhook(
     except UnicodeEncodeError:
         logger.warning(
             "webhook %s rejected: configured secret is not UTF-8 encodable",
-            delivery_id,
+            log_safe(delivery_id),
         )
         return _response(401, "invalid_signature")
     expected = "sha256=" + hmac.new(secret_bytes, body, hashlib.sha256).hexdigest()

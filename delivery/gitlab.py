@@ -1115,7 +1115,7 @@ def handle_gitlab_webhook(headers, body: bytes, secret: str, store) -> tuple[int
     if not installation_authorized(allowed, project_id):
         logger.warning(
             "gitlab webhook %s rejected: installation_not_allowed id=%r",
-            delivery_id,
+            log_safe(delivery_id),
             project_id,
         )
         return 403, {"status": "installation_not_allowed"}
