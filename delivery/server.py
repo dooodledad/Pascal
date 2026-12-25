@@ -1103,6 +1103,14 @@ def create_server(
                 # non-ASCII digits as valid limits.
                 self._send(400, {"status": "invalid_limit"})
                 return
+            # #3116: int() raises ValueError past 4300 digits, which the
+            # do_GET guard turned into 500 handler_error. The limit is a
+            # bare decimal within a sane width (so 4301+ digits is 400
+            # invalid_limit); leading zeros up to that width still parse,
+            # and the clamp below bounds the value.
+            if len(raw_limit) > 10:
+                self._send(400, {"status": "invalid_limit"})
+                return
             limit = int(raw_limit)
             limit = max(1, min(limit, 100))
             # Cap comments at parse time (#945): comments_count

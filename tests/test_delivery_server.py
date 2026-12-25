@@ -2656,6 +2656,37 @@ def test_history_limit_rejects_non_strict_integer_spellings_1278(tmp_path, raw_l
         server.server_close()
 
 
+@pytest.mark.parametrize(
+    "raw_limit",
+    [
+        "9" * 5000,
+        "-" + "9" * 5000,
+        "9" * 4301,
+        "0" * 5000 + "5",
+        "0" * 4301,
+    ],
+)
+def test_history_limit_with_oversized_digit_run_is_invalid_limit_3116(
+    tmp_path, raw_limit
+):
+    """Regression #3116: a limit whose digit run exceeds int()'s
+    4300-digit cap used to escape validation, raise ValueError inside
+    the handler and answer 500 handler_error. Oversized limits must
+    answer the same 400 invalid_limit as other bad values."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+        response, body = _get(server, f"/api/history?limit={raw_limit}", SECRET)
+        assert response.status == 400, (len(raw_limit), body)
+        assert json.loads(body) == {"status": "invalid_limit"}
+        # Unchanged neighbours: sane limits still clamp and serve.
+        for ok_limit in ("20", "0000000020", "500"):
+            response, body = _get(server, f"/api/history?limit={ok_limit}", SECRET)
+            assert response.status == 200, (ok_limit, body)
+    finally:
+        server.server_close()
+
+
 def test_main_dashboard_settings_default_to_prompt_version(tmp_path, monkeypatch):
     """Regression #2328: server runtime settings must default the
     prompt version to the code's PROMPT_VERSION, not Settings' legacy v6."""
