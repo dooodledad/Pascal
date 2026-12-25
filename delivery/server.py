@@ -1103,7 +1103,22 @@ def create_server(
                 # non-ASCII digits as valid limits.
                 self._send(400, {"status": "invalid_limit"})
                 return
-            limit = int(raw_limit)
+            # #3116: int() raises ValueError past 4300 digits, which the
+            # do_GET guard turned into 500 handler_error. Bound the
+            # *significant* digits (sign and leading zeros stripped), so
+            # 4301+ digit runs are 400 invalid_limit while padded
+            # spellings like ?limit=00000000000000000020 still parse.
+            # int() then only ever sees <= 10 digits — never the raw
+            # zero-padded string, which has its own conversion cap — and
+            # the clamp below bounds the value.
+            negative = raw_limit.startswith("-")
+            digits = raw_limit.lstrip("-").lstrip("0")
+            if len(digits) > 10:
+                self._send(400, {"status": "invalid_limit"})
+                return
+            limit = int(digits) if digits else 0
+            if negative:
+                limit = -limit
             limit = max(1, min(limit, 100))
             # Cap comments at parse time (#945): comments_count
             # is the full total from the store, the list itself
