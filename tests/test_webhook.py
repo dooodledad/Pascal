@@ -1406,3 +1406,35 @@ def test_command_parsing_skips_code_but_keeps_quoted_arguments_276():
         assert parse_pascal_command(live) is not None, live
         assert parse_pascal_command(live)[0] == "review", live
     assert parse_pascal_command("@pascal explain `a.py`") == ("explain", "`a.py`")
+
+
+def test_surrogate_secret_rejection_logs_sanitized_delivery_id_3117(tmp_path, caplog):
+    """Regression #3117: the not-UTF-8-encodable secret path is reachable
+    before signature verification and logged delivery_id raw, so a
+    sender-controlled header could inject ANSI escapes/forged lines. It
+    must pass through log_safe like every sibling log site (#486)."""
+    import logging
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    headers = {
+        "X-GitHub-Event": "pull_request",
+        "X-GitHub-Delivery": "abc\x1b[31mRED-ALERT\x1b[0m\x85FAKE\rline",
+        "X-Hub-Signature-256": "sha256=" + "0" * 64,
+    }
+    with caplog.at_level(logging.WARNING, logger="delivery.webhook"):
+        assert handle_webhook(headers, b"{}", "\udcffsecret", store) == (
+            401,
+            {"status": "invalid_signature"},
+        )
+    msgs = [
+        r.getMessage()
+        for r in caplog.records
+        if "not UTF-8 encodable" in r.getMessage()
+    ]
+    assert msgs, caplog.text
+    msg = msgs[-1]
+    for ch in ("\r", "\n", "\x1b", "\x85"):
+        assert ch not in msg
+    assert "RED-ALERT" in msg and "FAKE" in msg
+
+

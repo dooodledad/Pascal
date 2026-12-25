@@ -2513,3 +2513,35 @@ def test_gitlab_mr_normalization_guards_wrong_typed_fields_310():
     client = _client([("/issues/3", bad_issue)])
     with pytest.raises(ValueError, match="invalid issue record"):
         client.get_issue("g/p", 3, 1)
+
+
+def test_gitlab_installation_not_allowed_logs_sanitized_delivery_id_3117(
+    tmp_path, monkeypatch, caplog
+):
+    """Regression #3117: the installation_not_allowed log line (valid
+    token, disallowed project) interpolated the sender-controlled
+    delivery id raw, so it could carry ANSI escapes/forged lines. It must
+    pass through log_safe like the sibling GitLab log sites."""
+    import logging
+
+    from delivery.webhook import ALLOWED_INSTALLATIONS_ENV
+
+    store = DeliveryStore(tmp_path / "s.sqlite3")
+    headers, body = _gitlab_request(_mr_payload())
+    headers["X-Gitlab-Event-UUID"] = "abc\x1b[31mRED-ALERT\x1b[0m\x85FAKE"
+    monkeypatch.setenv(ALLOWED_INSTALLATIONS_ENV, "999")
+    with caplog.at_level(logging.WARNING, logger="delivery.gitlab"):
+        assert handle_gitlab_webhook(headers, body, "secret", store) == (
+            403,
+            {"status": "installation_not_allowed"},
+        )
+    msgs = [
+        r.getMessage()
+        for r in caplog.records
+        if "installation_not_allowed" in r.getMessage()
+    ]
+    assert msgs, caplog.text
+    msg = msgs[-1]
+    for ch in ("\r", "\n", "\x1b", "\x85"):
+        assert ch not in msg
+    assert "RED-ALERT" in msg and "FAKE" in msg
