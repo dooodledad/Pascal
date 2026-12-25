@@ -2539,6 +2539,41 @@ def _build_messages_with_system(
     prompt differs. update_diff (#634 follow-up rounds) lives here too
     so build_messages can delegate without losing it (#162).
     """
+    payload = _build_payload(
+        title,
+        body,
+        files,
+        rules=rules,
+        linked_issues=linked_issues,
+        memory=memory,
+        contracts=contracts,
+        update_diff=update_diff,
+    )
+    if update_diff and "update_diff" in payload and followup_instruction:
+        system += followup_instruction
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": _user_message(payload)},
+    ]
+
+
+def _build_payload(
+    title: str,
+    body: str | None,
+    files: list[dict],
+    rules: list | None = None,
+    linked_issues: list | None = None,
+    memory: list | None = None,
+    contracts: list | None = None,
+    update_diff: list | None = None,
+) -> dict:
+    """Shape the shared user payload (files, rules, context) once.
+
+    Split out of _build_messages_with_system (#525) so experts mode can
+    build the user message once and pair it with each specialist's
+    system prompt instead of re-running the per-file shaping and
+    json.dumps for every pass.
+    """
     if update_diff:
         # #671: files and update_diff share one joint budget for patch
         # lines/bytes and source-context lines/bytes instead of each
