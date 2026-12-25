@@ -2553,7 +2553,7 @@ def _build_messages_with_system(
         system += followup_instruction
     return [
         {"role": "system", "content": system},
-        {"role": "user", "content": _user_message(payload)},
+        {"role": "user", "content": _user_message_from_payload(payload)},
     ]
 
 
