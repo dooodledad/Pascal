@@ -2662,8 +2662,7 @@ def test_history_limit_rejects_non_strict_integer_spellings_1278(tmp_path, raw_l
         "9" * 5000,
         "-" + "9" * 5000,
         "9" * 4301,
-        "0" * 5000 + "5",
-        "0" * 4301,
+        "0" * 4301 + "9" * 4301,
     ],
 )
 def test_history_limit_with_oversized_digit_run_is_invalid_limit_3116(
@@ -2672,15 +2671,25 @@ def test_history_limit_with_oversized_digit_run_is_invalid_limit_3116(
     """Regression #3116: a limit whose digit run exceeds int()'s
     4300-digit cap used to escape validation, raise ValueError inside
     the handler and answer 500 handler_error. Oversized limits must
-    answer the same 400 invalid_limit as other bad values."""
+    answer the same 400 invalid_limit as other bad values. The guard
+    counts significant digits, so leading zeros alone never reject."""
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     server, _thread = _serve(store, SECRET)
     try:
         response, body = _get(server, f"/api/history?limit={raw_limit}", SECRET)
         assert response.status == 400, (len(raw_limit), body)
         assert json.loads(body) == {"status": "invalid_limit"}
-        # Unchanged neighbours: sane limits still clamp and serve.
-        for ok_limit in ("20", "0000000020", "500"):
+        # Unchanged neighbours: sane limits and padded spellings (sign
+        # plus arbitrarily many leading zeros included) still clamp and
+        # serve instead of being rejected as oversized.
+        for ok_limit in (
+            "20",
+            "0000000020",
+            "0" * 5000 + "20",
+            "0" * 4301,
+            "-" + "0" * 5000 + "5",
+            "500",
+        ):
             response, body = _get(server, f"/api/history?limit={ok_limit}", SECRET)
             assert response.status == 200, (ok_limit, body)
     finally:
