@@ -1416,9 +1416,12 @@ def test_surrogate_secret_rejection_logs_sanitized_delivery_id_3117(tmp_path, ca
     import logging
 
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    # #1412 rejects a CR/LF-bearing header as 400 obs-fold before this
+    # line, so the delivery id here carries the C0 ESC and C1 NEL
+    # controls that can still reach the secret check.
     headers = {
         "X-GitHub-Event": "pull_request",
-        "X-GitHub-Delivery": "abc\x1b[31mRED-ALERT\x1b[0m\x85FAKE\rline",
+        "X-GitHub-Delivery": "abc\x1b[31mRED-ALERT\x1b[0m\x85FAKE",
         "X-Hub-Signature-256": "sha256=" + "0" * 64,
     }
     with caplog.at_level(logging.WARNING, logger="delivery.webhook"):
