@@ -2536,6 +2536,76 @@ def test_per_file_verify_refutes_after_union(monkeypatch):
     assert out == []
 
 
+def test_per_file_union_cap_drops_are_recorded_3122(monkeypatch):
+    """Regression #3122: the per-file union cap (max_comments) cut
+    findings the batches had already gated in, but recorded nothing, so a
+    verify pass that refuted the one survivor returned [] with an empty
+    ``rejected_findings`` — the review looked clean/APPROVE even though a
+    gated finding was only cut here."""
+    batch_a = json.dumps(
+        [
+            {
+                "path": "a.py",
+                "line": 10,
+                "severity": "major",
+                "category": "correctness",
+                "title": "A-major",
+                "body": "b",
+                "confidence": 0.9,
+            }
+        ]
+    )
+    batch_b = json.dumps(
+        [
+            {
+                "path": "b.py",
+                "line": 10,
+                "severity": "blocker",
+                "category": "correctness",
+                "title": "B-blocker",
+                "body": "b",
+                "confidence": 0.8,
+            }
+        ]
+    )
+    calls = {"review": 0, "verify": 0}
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        if prompt_version == reviewer.VERIFY_PROMPT_VERSION:
+            calls["verify"] += 1
+            return '[{"index": 0, "verdict": "refuted", "evidence": "guard"}]'
+        calls["review"] += 1
+        # Identify the batch by its own file, not call order (#1309).
+        return batch_b if "b.py" in json.dumps(messages) else batch_a
+
+    class FakeBudget:
+        def for_batch(self, n):
+            return f"share-{n}"
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    monkeypatch.setattr(
+        reviewer, "_group_files_for_review", lambda files: [[files[0]], [files[1]]]
+    )
+    pr = _pr()
+    pr["files"] = [
+        {"path": "a.py", "patch": "@@ -9 +10 @@\n+x"},
+        {"path": "b.py", "patch": "@@ -9 +10 @@\n+y"},
+    ]
+    out = reviewer.review_pr(
+        pr,
+        _settings(verify=True, pass_mode="per_file", max_comments=1),
+        budget=FakeBudget(),
+    )
+    # Premise: two batches, the union cap kept only the blocker, and
+    # verify refuted it — so the review returns no comments.
+    assert calls == {"review": 2, "verify": 1}
+    assert out == []
+    # The cut survivor must still mark this review as not clean.
+    assert pr["rejected_findings"] == [
+        {"title": "A-major", "reason": "over_max_comments"}
+    ]
+
+
 def test_per_file_verify_splits_budget_equally_with_batches(monkeypatch):
     """Regression #1825: with verification on, the batches and the verify
     pass must split the review budget into the same batches+1 shares, so

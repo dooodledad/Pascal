@@ -1565,7 +1565,21 @@ def review_pr_per_file(pr: dict, settings: Settings, *, budget=None) -> list[Com
         ):
             raise ValueError("max_comments must be a positive integer or None")
         if len(comments) > max_comments:
-            comments = sorted(comments, key=lambda c: c.sort_key())[:max_comments]
+            capped = sorted(comments, key=lambda c: c.sort_key())[:max_comments]
+            # #3122: the union cap drops findings the batches already
+            # gated in. Record them like _gate_rejections does, so a
+            # verify pass that refutes every survivor cannot make the
+            # review look clean when a gated finding was only cut here.
+            kept_ids = {id(c) for c in capped}
+            _record_rejections(
+                pr,
+                [
+                    {"title": c.title, "reason": "over_max_comments"}
+                    for c in comments
+                    if id(c) not in kept_ids
+                ],
+            )
+            comments = capped
     if budget is not None and hasattr(budget, "for_batch"):
         verify_budget = budget.for_batch(shares)
     else:
