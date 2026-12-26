@@ -675,20 +675,32 @@ def test_entrypoint_health_timeout_reaps_term_ignoring_server(tmp_path):
     TERM_GRACE_S, then KILL, then wait)."""
     bindir = tmp_path / "bin"
     bindir.mkdir()
+    curl_log = tmp_path / "curl.log"
+    alive_marker = tmp_path / "server.alive"
     fake_curl = bindir / "curl"
-    fake_curl.write_text("#!/bin/sh\nexit 7\n")
+    # The wait keeps the now-fast health loop from reaching _reap before
+    # the fake server has installed its TERM trap.
+    fake_curl.write_text(
+        "#!/bin/sh\n"
+        f"while [ ! -e {alive_marker} ]; do /bin/sleep 0.01; done\n"
+        f"echo probe >> {curl_log}\nexit 7\n"
+    )
     fake_curl.chmod(0o755)
+    # Every `sleep N` the entrypoint asks for is recorded, not served.
+    sleep_log = tmp_path / "sleep.log"
+    fake_sleep = bindir / "sleep"
+    fake_sleep.write_text(f'#!/bin/sh\necho "$1" >> {sleep_log}\nexec /bin/sleep 0.01\n')
+    fake_sleep.chmod(0o755)
     # Server ignores TERM and loops; only the _reap KILL escalation
     # after TERM_GRACE_S can reap it. Records its PID for the orphan check.
     pidfile = tmp_path / "server.pid"
-    alive_marker = tmp_path / "server.alive"
     fake_python = bindir / "python"
     fake_python.write_text(
         "#!/bin/sh\n"
         f"echo $$ > {pidfile}\n"
         "trap '' TERM\n"
         f"touch {alive_marker}\n"
-        "while :; do sleep 1; done\n"
+        "while :; do /bin/sleep 1; done\n"
     )
     fake_python.chmod(0o755)
     env = dict(os.environ)
@@ -696,9 +708,6 @@ def test_entrypoint_health_timeout_reaps_term_ignoring_server(tmp_path):
     env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
     env["GITHUB_WEBHOOK_PORT"] = str(_free_port())
     env["TERM_GRACE_S"] = "1"
-    # #1563: shrink the health-wait bound (default 30s) instead of
-    # burning a real 30s in every run.
-    env["HEALTH_WAIT_TRIES"] = "3"
 
     proc = subprocess.Popen(
         ["sh", str(ENTRYPOINT)],
@@ -710,20 +719,17 @@ def test_entrypoint_health_timeout_reaps_term_ignoring_server(tmp_path):
         start_new_session=True,
     )
     try:
-        started = time.time()
         try:
-            rc = proc.wait(timeout=15)
+            rc = proc.wait(timeout=90)
         except subprocess.TimeoutExpired:
             raise AssertionError(
-                "entrypoint ignored HEALTH_WAIT_TRIES or hung on the "
-                "health-timeout path (no bounded reap)"
+                "entrypoint hung on the health-timeout path (no bounded reap)"
             ) from None
-        elapsed = time.time() - started
         assert rc == 1, f"expected 1, got {rc}"
-        # 3 failed curls (~2 sleeps) + the 1s grace, then exit. Without
-        # the reap the exit is immediate at ~2s and the server survives.
-        assert elapsed >= 2, f"exited in {elapsed:.1f}s, before the bound/grace"
-        assert elapsed < 15, f"took {elapsed:.1f}s (health-wait knob ignored?)"
+        # The health budget is 30 probes one second apart; the reap then
+        # waits TERM_GRACE_S (1) more second before KILL.
+        assert len(curl_log.read_text().splitlines()) == 30
+        assert sleep_log.read_text().split() == ["1"] * 30
         err = proc.stderr.read()
         assert "did not become healthy" in err
         # The TERM-ignoring server must not survive as an orphan.

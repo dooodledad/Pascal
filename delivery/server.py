@@ -71,6 +71,9 @@ def _valid_host_header(host: str) -> bool:
 
 
 _MAX_ACTIVE_REQUESTS = 32
+# Bounds every socket read, so a stalled sender gets a 400 (#453) instead of
+# holding a request slot forever.
+_READ_TIMEOUT_S = 10.0
 # Total pre-dispatch deadline (#869): the 10s socket timeout in
 # Handler.setup() is per-recv, so a client dripping bytes inside
 # an unfinished request line/headers kept resetting it and held
@@ -656,10 +659,10 @@ def create_server(
         # version_string() appends " " + sys_version; blanking it keeps
         # the interpreter version out of every Server header (#387).
         sys_version = ""
+        timeout = _READ_TIMEOUT_S  # applied by StreamRequestHandler.setup()
 
         def setup(self) -> None:
             super().setup()
-            self.connection.settimeout(10.0)
             # Total pre-dispatch deadline watchdog (#869): started
             # here, cancelled by parse_request() once the request
             # line + headers are parsed. On expiry the connection
