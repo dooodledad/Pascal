@@ -633,16 +633,16 @@ def _resolve_routes(
                 "(or the matching provider key)."
             )
         resolved_model = (model or "").strip() or _hatch_default_model(base_url)
-        # #2064: the documented direct-OpenAI hatch must carry the
-        # "openai" provider label that the budgeted pricing, request
-        # temperature, direct-OpenAI send/recovery identity and spend
-        # attestation key on. Labelling it "explicit" made every worker
-        # job on the hatch block UnpriceableRoute before any send.
+        # #2064/#496: a hatch to a known host must carry that provider's
+        # label — budgeted pricing (direct_cost_bounds), request
+        # temperature, send/recovery identity and spend attestation all
+        # dispatch on the provider name, so labelling a known host
+        # "explicit" blocked every budgeted job on the hatch with
+        # UnpriceableRoute before any send. Unknown hosts stay
+        # "explicit" (fail-closed).
         from . import providers  # local: config stays importable without it
 
-        provider = (
-            "openai" if providers.is_direct_openai_base_url(base_url) else "explicit"
-        )
+        provider = providers.provider_for_explicit_route(base_url)
         return (
             Route(
                 provider=provider,
