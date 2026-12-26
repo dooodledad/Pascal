@@ -61,7 +61,7 @@ code,pre,.mono{font-family:var(--mono)}
 
 header.top{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px 24px;padding:22px 0}
 .brand{font:700 20px var(--mono);letter-spacing:-.02em;text-decoration:none;display:flex;align-items:center;gap:10px}
-.brand svg{width:26px;height:26px}
+.brand svg{width:32px;height:auto}
 nav a{margin-left:24px;color:var(--muted);text-decoration:none;font-size:15px}
 nav a:hover{color:var(--ink)}
 
@@ -75,6 +75,10 @@ h1::after{content:"";display:block;width:120px;height:4px;margin-top:22px;border
 .btn.primary:hover{filter:brightness(1.08)}
 .btn:not(.primary):hover{border-color:var(--muted)}
 .fine{margin:18px 0 0;font-size:14px;color:var(--muted)}
+
+/* The dog from assets/pascal-hero.svg, paws over the example review */
+.review-wrap{position:relative;padding-top:104px;min-width:0}
+.mascot{position:absolute;top:0;right:24px;width:140px;height:auto;z-index:1;pointer-events:none}
 
 /* Hero image */
 .banner{margin:8px 0 0}
@@ -143,7 +147,13 @@ footer a:hover{color:var(--ink)}
 <div class="wrap">
   <header class="top">
     <a class="brand" href="#top" id="top">
-      <svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7" fill="var(--surface)" stroke="var(--line)"/><path d="M10 24V8h7a5 5 0 010 10h-7" fill="none" stroke="var(--accent)" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <svg viewBox="-132 -82 264 204" aria-hidden="true" focusable="false">
+        <path d="M-92-34Q-128-6-118 62Q-112 112-76 96Q-52 84-58 40Q-62 4-92-34ZM92-34Q128-6 118 62Q112 112 76 96Q52 84 58 40Q62 4 92-34Z" fill="#92400e"/>
+        <ellipse cy="10" rx="92" ry="84" fill="#fbbf24"/><ellipse cy="52" rx="52" ry="38" fill="#fffbeb"/>
+        <path d="M-16 30Q0 20 16 30Q16 48 0 52Q-16 48-16 30Z" fill="#1c1917"/>
+        <ellipse cx="-38" cy="-6" rx="15" ry="17" fill="#1c1917"/><ellipse cx="38" cy="-6" rx="15" ry="17" fill="#1c1917"/>
+        <circle cx="-33" cy="-12" r="5" fill="#f8fafc"/><circle cx="43" cy="-12" r="5" fill="#f8fafc"/>
+      </svg>
       Pascal
     </a>
     <nav aria-label="Primary">
@@ -155,13 +165,6 @@ footer a:hover{color:var(--ink)}
   </header>
 
   <main id="main" tabindex="-1">
-    <figure class="banner">
-      <picture>
-        <source type="image/webp" srcset="assets/pascal-hero-600.webp 600w, assets/pascal-hero-1200.webp 1200w" sizes="(max-width: 860px) calc(100vw - 48px), 1032px">
-        <img src="assets/pascal-hero.png" alt="Pascal, the project’s hero image featuring a dog" width="1200" height="600" fetchpriority="high" decoding="sync">
-      </picture>
-    </figure>
-
     <div class="hero">
       <div>
         <h1>Code review that speaks only when it’s sure.</h1>
@@ -173,6 +176,24 @@ footer a:hover{color:var(--ink)}
         <p class="fine">MIT licensed. Runs locally or in one Docker container.</p>
       </div>
 
+      <div class="review-wrap">
+        <svg class="mascot" viewBox="-134 -82 330 280" aria-hidden="true" focusable="false">
+          <path d="M118 60Q190 30 176-40Q172-78 140-74Q116-71 122-40Q128-6 96 8Z" fill="#fbbf24" stroke="#78350f" stroke-width="5" stroke-linejoin="round"/>
+          <path d="M-96 168Q-104 66-46 40L58 40Q112 70 106 168Z" fill="#fbbf24" stroke="#78350f" stroke-width="6" stroke-linejoin="round"/>
+          <path d="M-34 168Q-30 100 4 92Q38 100 42 168Z" fill="#fffbeb"/>
+          <path d="M-92-34Q-128-6-118 62Q-112 112-76 96Q-52 84-58 40Q-62 4-92-34ZM92-34Q128-6 118 62Q112 112 76 96Q52 84 58 40Q62 4 92-34Z" fill="#92400e" stroke="#451a03" stroke-width="6" stroke-linejoin="round"/>
+          <ellipse cy="10" rx="92" ry="84" fill="#fbbf24" stroke="#78350f" stroke-width="6"/>
+          <ellipse cy="52" rx="52" ry="38" fill="#fffbeb" stroke="#d97706" stroke-width="4"/>
+          <path d="M-16 30Q0 20 16 30Q16 48 0 52Q-16 48-16 30Z" fill="#1c1917"/>
+          <path d="M0 52V62M0 62Q-16 74-28 62M0 62Q16 74 28 62" fill="none" stroke="#78350f" stroke-width="4.5" stroke-linecap="round"/>
+          <ellipse cx="-38" cy="-6" rx="15" ry="17" fill="#1c1917"/><ellipse cx="38" cy="-6" rx="15" ry="17" fill="#1c1917"/>
+          <circle cx="-33" cy="-12" r="5" fill="#f8fafc"/><circle cx="43" cy="-12" r="5" fill="#f8fafc"/>
+          <path d="M-56-38Q-38-50-20-40M56-38Q38-50 20-40" fill="none" stroke="#92400e" stroke-width="5" stroke-linecap="round"/>
+          <path d="M-70 106Q0 128 70 106" fill="none" stroke="#22d3ee" stroke-width="13" stroke-linecap="round"/>
+          <circle cy="124" r="14" fill="#22d3ee" stroke="#0e7490" stroke-width="4"/>
+          <ellipse cx="-58" cy="170" rx="30" ry="20" fill="#fde68a" stroke="#78350f" stroke-width="5"/>
+          <ellipse cx="70" cy="170" rx="30" ry="20" fill="#fde68a" stroke="#78350f" stroke-width="5"/>
+        </svg>
       <figure class="review" style="margin:0" aria-label="Example of a Pascal review comment on a pull request">
         <div class="file">billing/charge.py</div>
         <pre class="diff" tabindex="0"><span> def charge(user, amount):</span><span class="del">-    if amount &gt; 0:</span><span class="add">+    if amount &gt;= 0:</span><span>         return gateway.create(user.id, amount)</span></pre>
@@ -183,6 +204,7 @@ footer a:hover{color:var(--ink)}
         </div>
         <div class="gate"><span>2 other findings below threshold 0.7</span><span>not posted</span></div>
       </figure>
+      </div>
     </div>
 
     <section id="why" tabindex="-1">
