@@ -472,10 +472,19 @@ def test_trailing_ows_headers_accepted_and_obs_fold_rejected_1412(tmp_path):
         server.server_close()
 
 
+@pytest.fixture
+def short_read_timeout(monkeypatch):
+    monkeypatch.setattr(server_module, "_READ_TIMEOUT_S", 1.0)
+
+
+def test_read_timeout_is_finite_by_default():
+    assert 0 < server_module._READ_TIMEOUT_S <= 30
+
+
 def _stalled_post(server, path, headers, declared, sent):
     """Send a partial body, then hold the socket open (no half-close).
 
-    The handler's 10s read timeout must fire and the route must
+    The handler's read timeout must fire and the route must
     still answer 400 truncated_body instead of dropping the
     connection with an empty reply (#453).
     """
@@ -484,7 +493,7 @@ def _stalled_post(server, path, headers, declared, sent):
     lines += [f"Content-Length: {declared}", "Connection: close", "", ""]
     with socket.create_connection(("127.0.0.1", server.server_port)) as sock:
         sock.sendall("\r\n".join(lines).encode() + sent)
-        sock.settimeout(15)
+        sock.settimeout(5)  # fails if the server ignores the shortened timeout
         response = b""
         while chunk := sock.recv(4096):
             response += chunk
@@ -493,7 +502,9 @@ def _stalled_post(server, path, headers, declared, sent):
     assert json.loads(body) == {"status": "truncated_body"}
 
 
-def test_webhook_stalled_truncated_body_gets_400_not_empty_reply(tmp_path):
+def test_webhook_stalled_truncated_body_gets_400_not_empty_reply(
+    tmp_path, short_read_timeout
+):
     """#453: a stalled (never half-closed) partial webhook body must
     get 400 truncated_body when the read timeout fires, not a
     silent empty close."""
@@ -505,7 +516,9 @@ def test_webhook_stalled_truncated_body_gets_400_not_empty_reply(tmp_path):
         server.server_close()
 
 
-def test_backup_model_stalled_truncated_body_gets_400_not_empty_reply(tmp_path):
+def test_backup_model_stalled_truncated_body_gets_400_not_empty_reply(
+    tmp_path, short_read_timeout
+):
     """#453: same stall path on the backup-model route; .env untouched."""
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     env_path = tmp_path / ".env"
