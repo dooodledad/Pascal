@@ -659,9 +659,10 @@ def create_server(
         # version_string() appends " " + sys_version; blanking it keeps
         # the interpreter version out of every Server header (#387).
         sys_version = ""
-        timeout = _READ_TIMEOUT_S  # applied by StreamRequestHandler.setup()
-
         def setup(self) -> None:
+            # Resolve at connection time (not class-definition time) so the
+            # read timeout follows the module constant if it is swapped.
+            self.timeout = _READ_TIMEOUT_S  # applied by StreamRequestHandler
             super().setup()
             # Total pre-dispatch deadline watchdog (#869): started
             # here, cancelled by parse_request() once the request
