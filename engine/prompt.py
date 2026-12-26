@@ -2654,11 +2654,8 @@ def _build_payload(
         ),
         "files": payload_files,
     }
-    if update_diff:
-        if filtered_update_diff:
-            payload["update_diff"] = filtered_update_diff
-            if followup_instruction:
-                system += followup_instruction
+    if filtered_update_diff:
+        payload["update_diff"] = filtered_update_diff
     review_rules = _rules_payload(rules)
     if review_rules:
         payload["review_rules"] = review_rules
