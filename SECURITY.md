@@ -105,6 +105,11 @@ the GitHub API and an LLM provider.
   HTTP POSTs by endpoint and the SDK `chat.completions.create` call
   sites by count — a new endpoint fails CI until deliberately
   allowlisted with justification.
+- **PR URL reviews are anonymous and read-only.** `pascal review <PR URL>`
+  (`scripts/pr_source.py`) makes two GETs to `api.github.com` and never
+  attaches a token, so it cannot read private PRs. It posts nothing to
+  GitHub, prints every provider in the route chain before sending the
+  diff, and strips terminal control characters from its readable output.
 - **Execution is operator-only.** The verify check runner uses an
   argv list (no shell), a scrubbed environment, and process-group
   kill on timeout; the command comes from operator env/CLI, never

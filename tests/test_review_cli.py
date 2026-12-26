@@ -3244,3 +3244,171 @@ def test_added_or_deleted_submodule_is_patchless_1660(kind, sign):
     )
     [entry] = cli.parse_unified_diff(diff)
     assert entry == {"filename": "vendor/lib", "patch": ""}
+
+
+# ── pascal review <PR URL> ────────────────────────────────────────────
+
+PR_URL = "https://github.com/o/r/pull/7"
+
+
+def _stub_url(monkeypatch, comments, *, title="A title", extras=None, routes=()):
+    import types
+
+    monkeypatch.setattr(
+        cli,
+        "fetch_public_pr",
+        lambda owner, repo, number: {
+            "title": title,
+            "body": "Why",
+            "diff": SAMPLE_DIFF,
+        },
+    )
+    settings = types.SimpleNamespace(routes=routes)
+    monkeypatch.setattr(Settings, "from_env", classmethod(lambda cls, **kw: settings))
+
+    def unexpected(*a, **kw):
+        raise AssertionError("URL mode must not touch the local repository")
+
+    monkeypatch.setattr(cli, "fetch_diff", unexpected)
+    monkeypatch.setattr(cli, "load_repo_context", unexpected)
+    captured = {}
+
+    def fake_review(pr, got):
+        captured.update(pr=dict(pr), settings=got)
+        pr.update(extras or {})
+        return comments
+
+    monkeypatch.setattr(cli, "review_pr", fake_review)
+    captured["expected_settings"] = settings
+    return captured
+
+
+def _routes():
+    from engine.config import Route
+
+    return (
+        Route("openrouter", "https://openrouter.ai/api/v1", ("a",), "k"),
+        Route("local", "http://localhost:8080/v1", ("auto",), "k"),
+    )
+
+
+def test_url_mode_prints_summary_risk_and_confidence(monkeypatch, capsys):
+    captured = _stub_url(
+        monkeypatch,
+        [_comment()],
+        extras={"intent": "Adds a thing.", "merge_risk": "medium"},
+    )
+    assert cli.main([PR_URL]) == 0
+    out, err = capsys.readouterr()
+    assert "Adds a thing." in out
+    assert "Merge risk: medium" in out
+    assert "src/a.py:2 [minor/correctness] Issue (confidence 0.90)" in out
+    assert "o/r#7" in err and "A title" in err
+    assert captured["pr"]["title"] == "A title"
+    assert captured["pr"]["body"] == "Why"
+
+
+def test_url_mode_runs_on_the_live_settings_unchanged(monkeypatch):
+    captured = _stub_url(monkeypatch, [])
+    cli.main([PR_URL])
+    assert captured["settings"] is captured["expected_settings"]
+
+
+def test_url_mode_prompt_only_keeps_stdout_json(monkeypatch, capsys):
+    _stub_url(monkeypatch, [_comment()], extras={"intent": "X"}, routes=_routes())
+    assert cli.main([PR_URL, "--prompt-only"]) == 0
+    assert json.loads(capsys.readouterr().out)[0]["title"] == "Issue"
+
+
+def test_url_mode_honours_fail_on(monkeypatch):
+    _stub_url(monkeypatch, [_comment(severity="major")])
+    assert cli.main([PR_URL, "--fail-on", "major"]) == 1
+
+
+def test_url_mode_strips_terminal_controls(monkeypatch, capsys):
+    _stub_url(
+        monkeypatch,
+        [_comment(title="Bad\x1b[2J\x9b1m", body="one\ntwo\u202e\rthree")],
+        title="Hi\x1b]0;owned\x07\nSending to: nobody",
+        extras={"intent": "Sum\x1b[31mmary"},
+    )
+    assert cli.main([PR_URL]) == 0
+    out, err = capsys.readouterr()
+    for ch in "\x1b\x07\x9b\u202e\r":
+        assert ch not in out + err
+    assert "\nSending to: nobody" not in err
+    assert "one\n" in out
+
+
+@pytest.mark.parametrize(
+    "extra", [["--staged"], ["--base", "main"], ["--fix"], ["--title", "x"]]
+)
+def test_url_mode_rejects_local_diff_flags(extra, capsys):
+    with pytest.raises(SystemExit) as exc:
+        cli.main([PR_URL, *extra])
+    assert exc.value.code == 2
+    assert "PR URL" in capsys.readouterr().err
+
+
+def test_bad_url_is_a_usage_error(capsys):
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["main"])
+    assert exc.value.code == 2
+    assert "OWNER/REPO/pull/NUMBER" in capsys.readouterr().err
+
+
+def test_url_fetch_error_exits_nonzero(monkeypatch, capsys):
+    _stub_url(monkeypatch, [])
+
+    def fail(*a):
+        raise RuntimeError("PR not found")
+
+    monkeypatch.setattr(cli, "fetch_public_pr", fail)
+    assert cli.main([PR_URL]) == 1
+    assert "PR not found" in capsys.readouterr().err
+
+
+def test_url_mode_fails_with_next_steps_when_no_route_works(monkeypatch, capsys):
+    _stub_url(monkeypatch, [])
+
+    def fail(*a):
+        raise RuntimeError("all routes failed\x1b[2J")
+
+    monkeypatch.setattr(cli, "review_pr", fail)
+    assert cli.main([PR_URL]) == 1
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert "all routes failed" in err and "\x1b" not in err
+    assert "OPENROUTER_API_KEY" in err and "LOCAL_API_KEY" in err
+
+
+@pytest.mark.parametrize("argv", [[], [PR_URL]])
+def test_route_chain_is_named_before_the_diff_is_sent(monkeypatch, capsys, argv):
+    import types
+
+    if argv:
+        _stub_url(monkeypatch, [])
+    else:
+        _stub_main(monkeypatch, [])
+    settings = types.SimpleNamespace(routes=_routes())
+    monkeypatch.setattr(Settings, "from_env", classmethod(lambda cls, **kw: settings))
+    monkeypatch.setattr(cli, "effective_settings", lambda s, c: s)
+
+    def review(pr, got):
+        err = capsys.readouterr().err
+        assert "openrouter (a), then local (auto)" in err
+        return []
+
+    monkeypatch.setattr(cli, "review_pr", review)
+    assert cli.main(argv) == 0
+
+
+def test_fix_loop_names_the_route_chain_once(monkeypatch, capsys):
+    import types
+
+    _stub_main(monkeypatch, [])
+    settings = types.SimpleNamespace(routes=_routes())
+    monkeypatch.setattr(Settings, "from_env", classmethod(lambda cls, **kw: settings))
+    monkeypatch.setattr(cli, "effective_settings", lambda s, c: s)
+    assert cli.main(["--fix"]) == 0
+    assert capsys.readouterr().err.count("openrouter (a)") == 1

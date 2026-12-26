@@ -13,3 +13,6 @@ __pycache__/
 *.sqlite3-wal
 *.sqlite3-shm
 draft-rules/
+build/
+dist/
+*.egg-info/
