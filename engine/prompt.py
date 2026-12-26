@@ -2615,6 +2615,7 @@ def _build_payload(
     system prompt instead of re-running the per-file shaping and
     json.dumps for every pass.
     """
+    filtered_update_diff: list = []
     if update_diff:
         # #671: files and update_diff share one joint budget for patch
         # lines/bytes and source-context lines/bytes instead of each
