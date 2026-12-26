@@ -1508,7 +1508,9 @@ def review_pr_per_file(pr: dict, settings: Settings, *, budget=None) -> list[Com
                 scratch, batch, settings, budget=batch_budget, rejected_out=None
             )
             return (comments, scratch), None
-        except SpendAttemptUnsettled:
+        except (SpendAttemptUnsettled, SpendBreachError):
+            # Spend-integrity failures must not be swallowed as an ordinary
+            # failed batch (#337, #668, #3120).
             raise
         except Exception as exc:  # noqa: BLE001 — one batch down ≠ review down
             paths = [file_path_key(f) for f in batch if isinstance(f, dict)]
