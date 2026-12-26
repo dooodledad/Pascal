@@ -3626,6 +3626,52 @@ def test_per_file_batch_failure_is_isolated_339(monkeypatch, caplog):
         reviewer.review_pr(pr, _settings(pass_mode="per_file"))
 
 
+@pytest.mark.parametrize("fail_on", [1, 2])
+def test_per_file_re_raises_spend_breach_3120(monkeypatch, fail_on):
+    """Regression #3120: per-file run_batch only re-raised SpendAttemptUnsettled.
+    A terminal SpendBreachError from one batch's settlement fell into the generic
+    except arm and was merely collected in failures; so a review with one breaching
+    batch plus one successful batch returned the successful findings instead of
+    propagating the breach. Mirror the experts fix (#668): both spend-integrity
+    failures propagate immediately."""
+    from engine.budget import SpendBreachError
+
+    payload = json.dumps(
+        [
+            {
+                "path": "a.py",
+                "line": 10,
+                "severity": "major",
+                "category": "correctness",
+                "title": "BugFromBatch1",
+                "body": "b",
+                "confidence": 0.9,
+            }
+        ]
+    )
+    calls = {"n": 0}
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == fail_on:
+            raise SpendBreachError("settlement committed a breach")
+        return payload
+
+    monkeypatch.setattr(
+        reviewer, "_group_files_for_review", lambda files: [[files[0]], [files[1]]]
+    )
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    pr = _pr()
+    pr["files"] = [
+        {"path": "a.py", "patch": "@@ -9 +10 @@\n+x"},
+        {"path": "b.py", "patch": "@@ -9 +10 @@\n+y"},
+    ]
+    with pytest.raises(SpendBreachError):
+        reviewer.review_pr(pr, _settings(pass_mode="per_file", verify=False))
+    # Batches run at the same time (#1309): those already sent finish.
+    assert fail_on <= calls["n"] <= 2
+
+
 @pytest.mark.parametrize(
     "suggestion",
     ["x=1\nrm -rf important", "x=1\ry=2", "x=1\r\ny=2", "a\nb\nc"],
