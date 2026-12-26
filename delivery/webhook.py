@@ -213,8 +213,23 @@ def _inline_code_spans(text: str, start: int, end: int) -> list[tuple[int, int]]
     return spans
 
 
+def _is_indented_code_line(line: str) -> bool:
+    """Whether a line starts with four columns of indentation (tabs stop at 4)."""
+    column = 0
+    for character in line:
+        if character == " ":
+            column += 1
+        elif character == "\t":
+            column += 4 - column % 4
+        else:
+            break
+        if column >= 4:
+            return True
+    return False
+
+
 def _code_spans(text: str) -> list[tuple[int, int]]:
-    """Offsets of fenced and inline code, where commands are quoted (#276)."""
+    """Offsets of fenced, indented and inline code, where commands are quoted (#276, #3118)."""
     spans: list[tuple[int, int]] = []
     fence: str | None = None
     fence_start = paragraph = position = 0
@@ -231,6 +246,9 @@ def _code_spans(text: str) -> list[tuple[int, int]]:
             paragraph = end
             if marker:
                 fence, fence_start = marker.group(1), position
+        elif paragraph == position and _is_indented_code_line(line):
+            spans.append((position, end))
+            paragraph = end
         position = end
     if fence is not None:
         spans.append((fence_start, position))
