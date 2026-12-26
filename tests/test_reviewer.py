@@ -3653,7 +3653,7 @@ def test_per_file_re_raises_spend_breach_3120(monkeypatch, fail_on):
 
     def fake_chat(messages, settings, prompt_version, **kwargs):
         calls["n"] += 1
-        if "b.py" in json.dumps(messages):
+        if calls["n"] == fail_on:
             raise SpendBreachError("settlement committed a breach")
         return payload
 
