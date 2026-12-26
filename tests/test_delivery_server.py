@@ -3367,6 +3367,45 @@ def test_http11_requests_require_one_valid_host_header_1511(tmp_path):
         server.server_close()
 
 
+def test_host_header_oversized_port_digit_run_is_400_3115(tmp_path):
+    """Regression #3115: a Host port beyond int()'s 4300-digit cap used
+    to escape validation with ValueError, drop the connection without an
+    HTTP response and log a traceback. Judge significant digits first so
+    both reg-name and IPv6-literal hosts answer 400 invalid_host."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+        port = server.server_port
+        bad_hosts = [
+            b"example.com:" + b"9" * 5000,
+            b"[::1]:" + b"9" * 5000,
+            b"example.com:" + b"0" * 5000 + b"9" * 6,
+            b"[::1]:" + b"0" * 5000 + b"9" * 6,
+        ]
+        for host in bad_hosts:
+            raw = (
+                b"GET /healthz HTTP/1.1\r\nHost: "
+                + host
+                + (b"\r\nConnection: close\r\n\r\n")
+            )
+            head, _, body = _raw_request_1511(port, raw)
+            assert b" 400 " in head, (len(host), head)
+            assert json.loads(body) == {"status": "invalid_host"}
+        for good in (
+            b"example.com:0000008080",
+            b"[::1]:0000008080",
+        ):
+            raw = (
+                b"GET /healthz HTTP/1.1\r\nHost: "
+                + good
+                + (b"\r\nConnection: close\r\n\r\n")
+            )
+            head, _, body = _raw_request_1511(port, raw)
+            assert b" 200 " in head, (good, head)
+    finally:
+        server.server_close()
+
+
 def test_dashboard_authorized_non_latin1_header_returns_false_1410(tmp_path):
     """Regression #1410: a header value whose latin-1 encode raises
     (direct handler call with a stub header mapping carrying a non-latin-1

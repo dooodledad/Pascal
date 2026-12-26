@@ -67,7 +67,13 @@ def _valid_host_header(host: str) -> bool:
             return True
     if not port_text or not port_text.isascii() or not port_text.isdigit():
         return False
-    return 1 <= int(port_text) <= 65535
+    # #3115: judge significant digits before int(), which raises
+    # ValueError past its 4300-digit string-conversion cap. Leading
+    # zeros are padding; five significant digits already cover 65535.
+    significant = port_text.lstrip("0") or "0"
+    if len(significant) > 5:
+        return False
+    return 1 <= int(significant) <= 65535
 
 
 _MAX_ACTIVE_REQUESTS = 32
