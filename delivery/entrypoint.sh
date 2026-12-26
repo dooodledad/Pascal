@@ -122,8 +122,8 @@ _shutdown() {
         return 0
     fi
     _SHUTTING_DOWN=1
-    [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null || true
-    [ -n "$WORKER_PID" ] && kill "$WORKER_PID" 2>/dev/null || true
+    [ -n "$SERVER_PID" ] && _reap "$SERVER_PID"
+    [ -n "$WORKER_PID" ] && _reap "$WORKER_PID"
     _i=0
     while [ "$_i" -lt "$TERM_GRACE_S" ]; do
         _alive=""
