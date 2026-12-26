@@ -266,6 +266,32 @@ def test_review_pr_experts_budget_is_split_once(monkeypatch):
     assert budgets == ["batch-budget"] * 3
 
 
+def test_review_pr_experts_builds_shared_payload_once_525(monkeypatch):
+    """Regression #525: review_pr_experts rebuilt and json.dumped the
+    byte-identical user payload once per specialist pass."""
+    from engine import prompt as prompt_mod
+
+    calls = {"dumps": 0}
+    orig_dumps = prompt_mod._prompt_json_dumps
+
+    def counting_dumps(*args, **kwargs):
+        calls["dumps"] += 1
+        return orig_dumps(*args, **kwargs)
+
+    monkeypatch.setattr(prompt_mod, "_prompt_json_dumps", counting_dumps)
+    seen = []
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        seen.append(messages)
+        return "[]"
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    reviewer.review_pr_experts(_expert_pr(), _settings(pass_mode="experts"))
+    assert len(seen) == 3
+    assert calls["dumps"] == 1
+    assert len({messages[1]["content"] for messages in seen}) == 1
+
+
 def test_review_pr_experts_verify_budget_split_includes_verify_share(monkeypatch):
     """Regression #1917: review_pr_experts handed the root budget to the
     verify pass while each specialist got a 1/N share, so the per-RPC

@@ -2564,20 +2564,29 @@ def _payload_reports_followup(payload: dict) -> bool:
 
 
 def _messages_from_payload(
-    system: str, payload: dict, followup_instruction: str = ""
+    system: str,
+    payload: dict,
+    followup_instruction: str = "",
+    *,
+    user_message: str | None = None,
 ) -> list[dict]:
     """Pair a system prompt with the shared payload (#525).
 
-    Experts mode builds the payload once and calls this per specialist,
-    so the per-file shaping and json.dumps run once instead of once per
-    pass, while every system prompt still gets the follow-up scoping
-    sentence when the filtered update_diff survived.
+    Experts mode shapes the payload and serializes the user message once
+    via build_expert_messages, passing the shared user_message here per
+    specialist, while every system prompt still gets the follow-up
+    scoping sentence when the filtered update_diff survived.
     """
     if followup_instruction and _payload_reports_followup(payload):
         system += followup_instruction
     return [
         {"role": "system", "content": system},
-        {"role": "user", "content": _user_message_from_payload(payload)},
+        {
+            "role": "user",
+            "content": user_message
+            if user_message is not None
+            else _user_message_from_payload(payload),
+        },
     ]
 
 
@@ -2671,6 +2680,67 @@ def _build_payload(
     return payload
 
 
+def _unknown_expert_category_label(expert_category) -> str | None:
+    """Label for the unknown-category error, or None when it is known.
+
+    Don't hash unhashable categories or repr() a huge int (#1968).
+    """
+    if not isinstance(expert_category, str):
+        return f"<{type(expert_category).__name__}>"
+    if expert_category in EXPERT_SYSTEMS:
+        return None
+    if len(expert_category) <= 80:
+        return expert_category
+    return expert_category[:77] + "..."
+
+
+def build_expert_messages(
+    title: str,
+    body: str | None,
+    files: list[dict],
+    expert_categories: list,
+    rules: list | None = None,
+    linked_issues: list | None = None,
+    memory: list | None = None,
+    contracts: list | None = None,
+    update_diff: list | None = None,
+) -> dict[str, list[dict]]:
+    """Messages for every specialist in one pass set, keyed by category.
+
+    All specialists review the same diff, so the shared user payload is
+    shaped (build_payload_files) and serialized (json.dumps) exactly once
+    for the whole set instead of once per category, then paired with each
+    specialist's system prompt (#525). Each value is byte-identical to
+    what build_messages_expert returns for that category, including the
+    follow-up scoping sentence on follow-up rounds (#1611).
+    """
+    payload = _build_payload(
+        title,
+        body,
+        files,
+        rules=rules,
+        linked_issues=linked_issues,
+        memory=memory,
+        contracts=contracts,
+        update_diff=update_diff,
+    )
+    user_message = None  # serialized lazily, once, on first pairing
+    messages: dict[str, list[dict]] = {}
+    for category in expert_categories:
+        label = _unknown_expert_category_label(category)
+        if label is not None:
+            raise ValueError(f"Unknown expert category: {label}")
+        if user_message is None:
+            user_message = _user_message_from_payload(payload)
+        messages[category] = _messages_from_payload(
+            EXPERT_SYSTEMS[category],
+            payload,
+            _FOLLOWUP_SCOPE_INSTRUCTION,
+            user_message=user_message,
+        )
+    return messages
+
+
 def build_messages_expert(
     title: str,
     body: str | None,
@@ -2686,18 +2756,10 @@ def build_messages_expert(
 
     Follow-up rounds (#1611) pass update_diff so every specialist reviews
     the incremental diff instead of silently dropping the follow-up scope.
+    Multi-specialist callers should prefer build_expert_messages (#525):
+    it builds the shared user payload once for the whole pass set.
     """
-    if not isinstance(expert_category, str):
-        # Don't hash unhashable categories or repr() a huge int (#1968).
-        label = f"<{type(expert_category).__name__}>"
-    elif expert_category not in EXPERT_SYSTEMS:
-        label = (
-            expert_category
-            if len(expert_category) <= 80
-            else expert_category[:77] + "..."
-        )
-    else:
-        label = None
+    label = _unknown_expert_category_label(expert_category)
     if label is not None:
         raise ValueError(f"Unknown expert category: {label}")
     return _build_messages_with_system(

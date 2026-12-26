@@ -26,7 +26,7 @@ from .prompt import (
     PROMPT_VERSION_CHECKLIST,
     build_messages,
     cut_paths,
-    build_messages_expert,
+    build_expert_messages,
     build_messages_v7,
     build_messages_v8,
     build_messages_v9,
@@ -1357,18 +1357,23 @@ def review_pr_experts(pr: dict, settings: Settings, *, budget=None) -> list[Comm
     union: list[Comment] = []
     failures: list[Exception] = []
 
+    # Every specialist reviews the same diff, so shape and serialize the
+    # shared user payload once for the whole pass set (#525), then pair it
+    # with each specialist's system prompt.
+    expert_messages = build_expert_messages(
+        pr.get("title", ""),
+        pr.get("body") or "",
+        files,
+        categories,
+        rules=pr.get("rules"),
+        linked_issues=pr.get("linked_issues"),
+        memory=pr.get("feedback_memory"),
+        contracts=pr.get("contracts"),
+        update_diff=pr.get("update_diff") or None,
+    )
+
     def run_expert_pass(category: str):
-        messages = build_messages_expert(
-            pr.get("title", ""),
-            pr.get("body") or "",
-            files,
-            category,
-            rules=pr.get("rules"),
-            linked_issues=pr.get("linked_issues"),
-            memory=pr.get("feedback_memory"),
-            contracts=pr.get("contracts"),
-            update_diff=pr.get("update_diff") or None,
-        )
+        messages = expert_messages[category]
         kwargs = {"budget": batch_budget} if budget is not None else {}
         # Parse inside the same try as the transport call (#654): a
         # parse-time crash (deep nesting, giant ints) from one expert
