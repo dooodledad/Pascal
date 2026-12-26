@@ -252,6 +252,38 @@ def test_dashboard_backup_model_persists_to_env(tmp_path):
         server.server_close()
 
 
+def test_backup_model_settings_none_returns_503_settings_unavailable(tmp_path):
+    """#541: main() deliberately supports a degraded mode where
+    Settings.from_env() failed (dashboard_settings=None); an
+    authenticated, well-formed backup-model POST must then answer a
+    structured 503 settings_unavailable instead of reaching
+    settings.routes and dropping the connection on an AttributeError,
+    and .env must stay untouched."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    env_path = tmp_path / ".env"
+    env_path.write_text("REVIEW_MODEL=model-a\n")
+    server, _thread = _serve(store, SECRET, env_path=env_path, settings=None)
+    try:
+        connection = http.client.HTTPConnection("127.0.0.1", server.server_port)
+        connection.request(
+            "POST",
+            "/api/backup-model",
+            json.dumps({"model": "model-b"}),
+            headers={
+                "X-Pascal-Secret": SECRET,
+                "Content-Type": "application/json",
+            },
+        )
+        response = connection.getresponse()
+        body = response.read()
+        connection.close()
+        assert response.status == 503, (response.status, body)
+        assert json.loads(body) == {"status": "settings_unavailable"}
+        assert env_path.read_text() == "REVIEW_MODEL=model-a\n"
+    finally:
+        server.server_close()
+
+
 def test_post_routes_accept_query_strings_277(tmp_path):
     """Regression #277: do_POST compared raw self.path, so any query
     string 404ed the webhook and backup-model routes."""
