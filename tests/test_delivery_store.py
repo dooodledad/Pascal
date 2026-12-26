@@ -2682,6 +2682,66 @@ def test_existing_spend_caps_migrate_to_open_status(tmp_path):
     assert store.register_spend_cap("legacy", "1.00") is False
 
 
+def test_lease_lifecycle_never_writes_lease_owner_194(tmp_path):
+    """Regression #194: the lease_owner column was written on claim and
+    cleared on finish/requeue/dead-letter, but nothing ever read it —
+    the lease token is the lease's only identity (every fenced mutation
+    matches on lease_token, never on the owner). The column stays in
+    the schema for legacy databases, but no lifecycle path may write
+    it: a populated owner is dead surface a future reader could trust
+    over the token."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+
+    def owner(job_id):
+        with sqlite3.connect(store.path) as conn:
+            return conn.execute(
+                "SELECT lease_owner FROM review_jobs WHERE job_id = ?", (job_id,)
+            ).fetchone()[0]
+
+    # Claim: the lease lives on lease_token/lease_until only.
+    job = _enqueue(store)
+    assert owner(job.job_id) is None
+    claim = store.claim_next(worker_id="worker-a", now=100.0, lease_seconds=60.0)
+    assert claim is not None and claim.lease_owner == "worker-a"
+    assert owner(claim.job_id) is None
+
+    # Expired-lease reclaim by another worker keeps the row owner-free.
+    second = store.claim_next(worker_id="worker-b", now=200.0)
+    assert second is not None and second.job_id == claim.job_id
+    assert owner(second.job_id) is None
+
+    # Terminal finish clears the lease, not an owner.
+    assert store.finish(second.job_id, second.lease_token, now=210.0) is True
+    assert owner(second.job_id) is None
+
+    # Dead-letter clears the lease, not an owner.
+    dead = _enqueue(store, delivery_id="delivery-2", digest="b" * 64, head_sha="b" * 40)
+    first = store.claim_next(
+        worker_id="w", now=300.0, lease_seconds=10.0, max_attempts=1
+    )
+    assert first is not None and first.job_id == dead.job_id
+    dead_lettered: list[DeadLetter] = []
+    assert (
+        store.claim_next(
+            worker_id="w",
+            now=320.0,
+            lease_seconds=10.0,
+            max_attempts=1,
+            dead_lettered=dead_lettered,
+        )
+        is None
+    )
+    assert [d.job_id for d in dead_lettered] == [dead.job_id]
+    assert owner(dead.job_id) is None
+
+    # Resurrection requeues the head without touching an owner.
+    revived = _enqueue(
+        store, delivery_id="delivery-3", digest="c" * 64, head_sha="b" * 40
+    )
+    assert revived.job_id == dead.job_id and revived.resurrected is True
+    assert owner(dead.job_id) is None
+
+
 def test_ledger_and_side_files_private_permissions_484(tmp_path):
     """Regression #484: the ledger SQLite (and its WAL/SHM) was created
     world-readable (0644) and its new parent directory 0755 under a
