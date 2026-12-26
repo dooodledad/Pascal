@@ -1,3 +1,4 @@
+import dataclasses
 import hashlib
 import hmac
 import json
@@ -14601,3 +14602,184 @@ def test_reconcile_pass_deadline_checked_within_paginated_listing_1782(
     # Heartbeat refreshed during the single repo's pages, not just once.
     assert len(beats) >= 3
     assert all(worker_id == "w-paged" for worker_id, _ in beats)
+
+
+# ── Finish branches that post nothing (pinned before refactoring) ─────
+
+
+def _outcome_worker(store, github, *, dry_run=False):
+    return DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=dry_run,
+    )
+
+
+def _assert_finished(store, job, outcome, expected, job_state, github):
+    assert outcome == {"job_id": job.job_id, **expected}
+    stored_job = next(
+        item for item in store.recent_jobs(limit=100) if item["job_id"] == job.job_id
+    )
+    assert stored_job["state"] == job_state
+    assert github.create_count == 0
+
+
+def _seed_result(store, *, state="ready", **result_overrides):
+    job = _job(store)
+    result = {
+        "repo": "owner/repo",
+        "number": 17,
+        "head_sha": "a" * 40,
+        "prompt_version": PROMPT_VERSION,
+        "summary": "",
+        "comments": [{"path": "src/a.py", "line": 1, "body": "**[major/x] Bug**"}],
+        "rejected_comments": [],
+        "attestation": {"valid": True},
+        "outcome": "ready",
+    }
+    result.update(result_overrides)
+    store.save_review_result(job.job_id, f"marker-{job.job_id}", result, state=state)
+    return job
+
+
+def test_live_review_with_only_rejected_findings_posts_nothing(tmp_path, monkeypatch):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    inner = _fake_review(store)
+
+    def off_diff_review(pr, settings, *, budget):
+        [comment] = inner(pr, settings, budget=budget)
+        return [dataclasses.replace(comment, line=99)]
+
+    monkeypatch.setattr("delivery.worker.review_pr", off_diff_review)
+    github = FakeGitHub()
+    outcome = _outcome_worker(store, github).run_once(worker_id="w")
+    _assert_finished(store, job, outcome, {"status": "no_comments"}, "complete", github)
+
+
+def test_resuming_a_blocked_result_stays_blocked(tmp_path):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _seed_result(store, state="blocked")
+    github = FakeGitHub()
+    outcome = _outcome_worker(store, github).run_once(worker_id="w")
+    _assert_finished(
+        store,
+        job,
+        outcome,
+        {"status": "blocked", "reason": "stored blocked result has no reason"},
+        "blocked",
+        github,
+    )
+
+
+def test_resuming_a_ready_result_in_dry_run_blocks_it(tmp_path):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _seed_result(store)
+    github = FakeGitHub()
+    outcome = _outcome_worker(store, github, dry_run=True).run_once(worker_id="w")
+    _assert_finished(
+        store,
+        job,
+        outcome,
+        {"status": "blocked", "reason": "live posting disabled on recovery"},
+        "blocked",
+        github,
+    )
+    stored = store.get_review_result(job.job_id)
+    assert (stored["state"], stored["reason"]) == (
+        "blocked",
+        "live posting disabled on recovery",
+    )
+
+
+def test_missing_attestation_blocks_delivery(tmp_path):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _seed_result(store, attestation={"valid": False})
+    github = FakeGitHub()
+    outcome = _outcome_worker(store, github).run_once(worker_id="w")
+    _assert_finished(
+        store,
+        job,
+        outcome,
+        {"status": "blocked", "reason": "attestation unavailable"},
+        "blocked",
+        github,
+    )
+    stored = store.get_review_result(job.job_id)
+    assert (stored["state"], stored["reason"]) == (
+        "blocked",
+        "required spend attestation unavailable",
+    )
+
+
+def test_result_for_another_head_is_not_posted(tmp_path):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _seed_result(store, head_sha="b" * 40)
+    github = FakeGitHub()
+    outcome = _outcome_worker(store, github).run_once(worker_id="w")
+    reason = "PR head changed before review submission"
+    _assert_finished(
+        store, job, outcome, {"status": "blocked", "reason": reason}, "blocked", github
+    )
+    assert store.get_review_result(job.job_id)["reason"] == reason
+
+
+def test_two_reviews_carrying_the_marker_block_instead_of_posting(tmp_path):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _seed_result(store)
+    github = FakeGitHub()
+    github.reviews = [
+        {
+            "id": n,
+            "body": f"x\n\nmarker-{job.job_id}",
+            "user": {"login": "pascal-review[bot]"},
+            "state": "COMMENTED",
+        }
+        for n in (1, 2)
+    ]
+    outcome = _outcome_worker(store, github).run_once(worker_id="w")
+    _assert_finished(
+        store,
+        job,
+        outcome,
+        {"status": "blocked", "reason": "review marker is ambiguous on GitHub"},
+        "blocked",
+        github,
+    )
+    assert store.get_review_result(job.job_id)["reason"] == (
+        "review marker is ambiguous on GitHub"
+    )
+
+
+@pytest.mark.parametrize(
+    "comments, dry_run, expected, job_state",
+    [
+        ([], False, {"status": "no_comments"}, "complete"),
+        (
+            [{"path": "src/a.py", "line": 1, "body": "b"}],
+            True,
+            {"status": "blocked", "reason": "live posting disabled on recovery"},
+            "blocked",
+        ),
+    ],
+)
+def test_delivery_guards_that_post_nothing(
+    tmp_path, comments, dry_run, expected, job_state
+):
+    """_deliver's own guards: no comments to post, and dry run."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    github = FakeGitHub()
+    result = {
+        "head_sha": "a" * 40,
+        "comments": comments,
+        "attestation": {"valid": True},
+    }
+    store.save_review_result(job.job_id, "marker-x", result, state="ready")
+    claim = store.claim_next(worker_id="w")
+    worker = _outcome_worker(store, github, dry_run=dry_run)
+    outcome = worker._deliver(claim, "marker-x", result, "ready", time.time())
+    _assert_finished(store, job, outcome, expected, job_state, github)
