@@ -160,6 +160,56 @@ def test_api_json_refuses_oversized_response():
         client._api_json("GET", "/projects/o%2Fr/merge_requests/7")
 
 
+def test_api_json_slow_drip_body_times_out_549():
+    """Regression #549: GitLab _api_json passed no `timeout_s` to
+    _read_bounded, so its total deadline was None while the socket
+    timeout stayed per-recv. A (self-hosted) GitLab / proxy dripping
+    1 byte every <timeout_s seconds never trips either bound and
+    _api_json — and every caller, up to 31 pages — hangs forever."""
+    import threading
+    import time as _time
+
+    class _Drip:
+        """Body dripping 1 byte / 0.05s (cf. the #547 github twin)."""
+
+        def __init__(self):
+            self._stop = threading.Event()
+            self._n = 0
+            self.headers = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self, size=-1):
+            if self._stop.wait(0.05):
+                return b""
+            self._n += 1
+            # Self-terminate so a broken deadline fails as
+            # DID NOT RAISE instead of hanging the suite (#547 review).
+            return b"" if self._n > 40 else b"x"
+
+    client = GitLabClient("tok", timeout_s=0.2)
+    drip = _Drip()
+
+    class Opener:
+        def open(self, request, timeout):
+            return drip
+
+    client._opener = Opener()
+    started = _time.monotonic()
+    try:
+        with pytest.raises(TimeoutError, match="total read deadline"):
+            client._api_json("GET", "/user")
+    finally:
+        drip._stop.set()
+    # Fails fast: no TimeoutError (pre-#549) means the body kept
+    # dripping until the self-termination bound instead.
+    assert _time.monotonic() - started < 2.0
+
+
 def test_api_json_recursion_error_becomes_value_error_821(monkeypatch):
     """Regression #821: deeply nested JSON from a (self-hosted) GitLab
     made json.loads raise RecursionError instead of ValueError.
