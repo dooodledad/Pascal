@@ -729,11 +729,11 @@ def test_entrypoint_shutdown_terms_both_children_before_sharing_grace(tmp_path):
     try:
         # The worker starts after the (instantly healthy) server.
         assert _wait_until(
-            lambda: not _pid_alive(proc.pid) or True,
-            timeout_s=0,
-        ) or True
-        # Give the entrypoint a moment to spawn the worker before signalling.
-        time.sleep(1.0)
+            lambda: (
+                worker_pidfile.exists() and worker_pidfile.read_text().strip().isdigit()
+            ),
+            timeout_s=10,
+        ), "worker did not start"
         proc.send_signal(signal.SIGTERM)
         assert _wait_until(lambda: server_termed.exists(), timeout_s=3), (
             "server was not TERMed by the shutdown trap"
@@ -756,28 +756,30 @@ def test_entrypoint_shutdown_terms_both_children_before_sharing_grace(tmp_path):
         proc.wait(timeout=5)
 
 
-def test_entrypoint_shutdown_survives_reap_failure_and_still_reaps_children(tmp_path):
-    """Review #3138: the SIGTERM trap called _reap bare under `set -e`.
-    A non-zero _reap would abort _shutdown mid-cleanup, exiting non-zero
-    and skipping the sibling/grace/KILL escalation. It must tolerate the
-    failure and still reap both children and exit 0."""
+def test_entrypoint_shutdown_survives_term_failure_and_still_reaps_children(tmp_path):
+    """Review #3138: the SIGTERM trap called `_term` guarded by `|| true`
+    under `set -e`. A non-zero `_term` must not abort `_shutdown` mid-
+    cleanup, exiting non-zero and skipping the sibling/grace/KILL
+    escalation. It must tolerate the failure and still reap both children
+    and exit 0."""
     src = ENTRYPOINT.read_text()
     patched_src = src.replace(
-        "_reap() {\n",
-        "_reap() {\n    # Simulated failure: return non-zero without signalling.\n"
+        "_term() {\n",
+        "_term() {\n    # Simulated failure: return non-zero without signalling.\n"
         "    return 1\n",
         1,
     )
     assert patched_src != src
     # Hold the script in the `set -e` window between capturing the worker
     # PID and the post-startup `set +e`; a signal there runs _shutdown with
-    # both PIDs set while errexit is still active.
-    fifo = tmp_path / "pre-supervise.fifo"
-    os.mkfifo(fifo)
+    # both PIDs set while errexit is still active. Use a loop of short
+    # foreground sleeps (not a blocking FIFO read): the shell runs the
+    # pending trap once the current short sleep returns.
     marker = tmp_path / "pre-supervise.marker"
     pause = (
         f"touch {shlex.quote(str(marker))}\n"
-        f"read _pre_supervise < {shlex.quote(str(fifo))} || true\n"
+        "_pre_n=0\n"
+        'while [ "$_pre_n" -lt 300 ]; do sleep 0.1; _pre_n=$((_pre_n + 1)); done\n'
     )
     assert patched_src.count("set +e\n") == 1
     patched_src = patched_src.replace("set +e\n", pause + "set +e\n", 1)
@@ -830,6 +832,7 @@ def test_entrypoint_shutdown_survives_reap_failure_and_still_reaps_children(tmp_
                 and server_pidfile.read_text().strip().isdigit()
                 and worker_pidfile.exists()
                 and worker_pidfile.read_text().strip().isdigit()
+                and marker.exists()
             ),
             timeout_s=10,
         ), "children did not start"
@@ -874,7 +877,9 @@ def test_entrypoint_health_timeout_reaps_term_ignoring_server(tmp_path):
     # Every `sleep N` the entrypoint asks for is recorded, not served.
     sleep_log = tmp_path / "sleep.log"
     fake_sleep = bindir / "sleep"
-    fake_sleep.write_text(f'#!/bin/sh\necho "$1" >> {sleep_log}\nexec /bin/sleep 0.01\n')
+    fake_sleep.write_text(
+        f'#!/bin/sh\necho "$1" >> {sleep_log}\nexec /bin/sleep 0.01\n'
+    )
     fake_sleep.chmod(0o755)
     # Server ignores TERM and loops; only the _reap KILL escalation
     # after TERM_GRACE_S can reap it. Records its PID for the orphan check.
