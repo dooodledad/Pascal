@@ -2379,16 +2379,15 @@ class DeliveryWorker:
                     claim, "failure", "Pascal review blocked: spend attempt unsettled"
                 )
                 try:
-                    finished = self._finish(claim, now=current, state="blocked")
+                    return self._finish_with(
+                        claim,
+                        now=current,
+                        state="blocked",
+                        status="blocked",
+                        reason="spend attempt unsettled",
+                    )
                 except (sqlite3.Error, OSError) as store_exc:
                     return self._handler_store_retry(claim, store_exc)
-                if not finished:
-                    return {"job_id": claim.job_id, "status": "lease_lost"}
-                return {
-                    "job_id": claim.job_id,
-                    "status": "blocked",
-                    "reason": "spend attempt unsettled",
-                }
             logger.warning("review job %s awaiting spend reconciliation", claim.job_id)
             # #2250: a recoverable deferral must follow the #1219 retry
             # backoff (like the generic retry_later arm), not hold the
@@ -2433,12 +2432,15 @@ class DeliveryWorker:
                 claim, "failure", f"Pascal review blocked: {reason}"
             )
             try:
-                finished = self._finish(claim, now=current, state="blocked")
+                return self._finish_with(
+                    claim,
+                    now=current,
+                    state="blocked",
+                    status="blocked",
+                    reason=reason,
+                )
             except (sqlite3.Error, OSError) as store_exc:
                 return self._handler_store_retry(claim, store_exc)
-            if not finished:
-                return {"job_id": claim.job_id, "status": "lease_lost"}
-            return {"job_id": claim.job_id, "status": "blocked", "reason": reason}
         except Exception as exc:  # noqa: BLE001 — retry after a short backoff
             logger.warning("review job %s deferred (%s)", claim.job_id, _describe(exc))
             # #2228: the renewal thread is still running here; run_once
@@ -3175,6 +3177,24 @@ class DeliveryWorker:
                 ready.add(queued.job_id)
         return ready
 
+    def _finish_with(
+        self,
+        claim: JobClaim,
+        *,
+        now: float,
+        state: str = "complete",
+        status: str,
+        **extra,
+    ) -> dict:
+        """Checked finish plus outcome dict (#1172).
+
+        A lost lease is always reported as `lease_lost`, never as the
+        outcome that would have been returned had the finish succeeded.
+        """
+        if not self._finish(claim, now=now, state=state):
+            return {"job_id": claim.job_id, "status": "lease_lost"}
+        return {"job_id": claim.job_id, "status": status, **extra}
+
     def _finish(
         self,
         claim: JobClaim,
@@ -3482,13 +3502,13 @@ class DeliveryWorker:
             claim.pass_mode if claim.pass_mode != "single" else self.settings.pass_mode
         )
         if resolved_mode not in KNOWN_PASS_MODES:
-            if not self._finish(claim, now=now, state="blocked"):
-                return {"job_id": claim.job_id, "status": "lease_lost"}
-            return {
-                "job_id": claim.job_id,
-                "status": "blocked",
-                "reason": f"unknown pass mode: {resolved_mode!r}",
-            }
+            return self._finish_with(
+                claim,
+                now=now,
+                state="blocked",
+                status="blocked",
+                reason=f"unknown pass mode: {resolved_mode!r}",
+            )
         resolved_version = self._resolved_prompt_version(claim)
         # #2463: experts mode substitutes its own version-independent
         # specialist prompts; record/compare the stable experts label so
@@ -3504,25 +3524,26 @@ class DeliveryWorker:
             executed_version not in KNOWN_PROMPT_VERSIONS
             and executed_version != EXPERTS_PROMPT_VERSION
         ):
-            if not self._finish(claim, now=now, state="blocked"):
-                return {"job_id": claim.job_id, "status": "lease_lost"}
-            return {
-                "job_id": claim.job_id,
-                "status": "blocked",
-                "reason": "unsupported prompt version",
-            }
+            return self._finish_with(
+                claim,
+                now=now,
+                state="blocked",
+                status="blocked",
+                reason="unsupported prompt version",
+            )
         try:
             pull = self._current_pr(claim)
         except _StalePullRequest as exc:
-            if not self._finish(claim, now=now, state="blocked"):
-                return {"job_id": claim.job_id, "status": "lease_lost"}
-            if exc.suppress_failure_status:
+            outcome = self._finish_with(
+                claim,
+                now=now,
+                state="blocked",
+                status="blocked",
+                reason="PR head changed or no longer open",
+            )
+            if outcome["status"] != "lease_lost" and exc.suppress_failure_status:
                 self._silent_block_leases.add(claim.lease_token)
-            return {
-                "job_id": claim.job_id,
-                "status": "blocked",
-                "reason": "PR head changed or no longer open",
-            }
+            return outcome
         except HTTPError as exc:
             # #440: a definitive 404 (PR deleted, repo gone, app
             # uninstalled) can never become reviewable; block at once
@@ -3530,13 +3551,13 @@ class DeliveryWorker:
             # HTTP statuses stay transient and propagate to retry_later.
             if exc.code != 404:
                 raise
-            if not self._finish(claim, now=now, state="blocked"):
-                return {"job_id": claim.job_id, "status": "lease_lost"}
-            return {
-                "job_id": claim.job_id,
-                "status": "blocked",
-                "reason": "PR head changed or no longer open",
-            }
+            return self._finish_with(
+                claim,
+                now=now,
+                state="blocked",
+                status="blocked",
+                reason="PR head changed or no longer open",
+            )
         self._mark_progress()
         # #1794: dedupe a clean-PR approval BEFORE the billed model call.
         # When the ledger was reset/restored behind GitHub state, a head
@@ -3603,20 +3624,16 @@ class DeliveryWorker:
                         conflict,
                     )
                     failure = f"{reason} (block conflict: {conflict})"
-                    if not self._finish(claim, now=now, state="failed"):
-                        return {"job_id": claim.job_id, "status": "lease_lost"}
-                    return {
-                        "job_id": claim.job_id,
-                        "status": _BOUND_CONFLICT_STATUS,
-                        "reason": failure,
-                    }
-                if not self._finish(claim, now=now, state="blocked"):
-                    return {"job_id": claim.job_id, "status": "lease_lost"}
-                return {
-                    "job_id": claim.job_id,
-                    "status": "blocked",
-                    "reason": reason,
-                }
+                    return self._finish_with(
+                        claim,
+                        now=now,
+                        state="failed",
+                        status=_BOUND_CONFLICT_STATUS,
+                        reason=failure,
+                    )
+                return self._finish_with(
+                    claim, now=now, state="blocked", status="blocked", reason=reason
+                )
             except Exception as exc:  # noqa: BLE001 — best-effort preflight
                 logger.debug(
                     "pre-review LGTM marker check skipped (%s)", type(exc).__name__
@@ -3667,13 +3684,13 @@ class DeliveryWorker:
                             "existing result row kept on stale head for %s",
                             claim.job_id,
                         )
-                    if not self._finish(claim, now=now, state="blocked"):
-                        return {"job_id": claim.job_id, "status": "lease_lost"}
-                    return {
-                        "job_id": claim.job_id,
-                        "status": "blocked",
-                        "reason": "PR head changed before review submission",
-                    }
+                    return self._finish_with(
+                        claim,
+                        now=now,
+                        state="blocked",
+                        status="blocked",
+                        reason="PR head changed before review submission",
+                    )
                 matches = [
                     review
                     for review in remote_reviews
@@ -3718,27 +3735,24 @@ class DeliveryWorker:
                             if self._record_shared_lgtm_posted(
                                 claim, lgtm_marker, review_id
                             ):
-                                if not self._finish(claim, now=now, state="complete"):
-                                    return {
-                                        "job_id": claim.job_id,
-                                        "status": "lease_lost",
-                                    }
-                                return {
-                                    "job_id": claim.job_id,
-                                    "status": "posted",
-                                    "review_id": review_id,
-                                }
+                                return self._finish_with(
+                                    claim,
+                                    now=now,
+                                    state="complete",
+                                    status="posted",
+                                    review_id=review_id,
+                                )
                             logger.debug(
                                 "pre-review LGTM marker belongs to another job"
                             )
                         else:
-                            if not self._finish(claim, now=now, state="complete"):
-                                return {"job_id": claim.job_id, "status": "lease_lost"}
-                            return {
-                                "job_id": claim.job_id,
-                                "status": "posted",
-                                "review_id": review_id,
-                            }
+                            return self._finish_with(
+                                claim,
+                                now=now,
+                                state="complete",
+                                status="posted",
+                                review_id=review_id,
+                            )
         # Per-repo config/rules come from the PR's base SHA: a PR author
         # must not be able to weaken their own review (or inject rules)
         # by editing .pascal/ files in the same PR. Best-effort inside.
@@ -3758,9 +3772,7 @@ class DeliveryWorker:
         } and not folded_labels & {
             label.lower() for label in repo_config.always_review_labels
         }:
-            if not self._finish(claim, now=now, state="complete"):
-                return {"job_id": claim.job_id, "status": "lease_lost"}
-            return {"job_id": claim.job_id, "status": "skipped"}
+            return self._finish_with(claim, now=now, state="complete", status="skipped")
         self._poll_reaction_feedback(claim)
         try:
             files = self.github.list_pull_files(
@@ -3826,24 +3838,22 @@ class DeliveryWorker:
                     conflict,
                 )
                 failure = f"{reason} (block conflict: {conflict})"
-                if not self._finish(claim, now=now, state="failed"):
-                    return {"job_id": claim.job_id, "status": "lease_lost"}
-                return {
-                    "job_id": claim.job_id,
-                    "status": _BOUND_CONFLICT_STATUS,
-                    "reason": failure,
-                }
-            if not self._finish(claim, now=now, state="blocked"):
-                return {"job_id": claim.job_id, "status": "lease_lost"}
-            return {"job_id": claim.job_id, "status": "blocked", "reason": reason}
+                return self._finish_with(
+                    claim,
+                    now=now,
+                    state="failed",
+                    status=_BOUND_CONFLICT_STATUS,
+                    reason=failure,
+                )
+            return self._finish_with(
+                claim, now=now, state="blocked", status="blocked", reason=reason
+            )
         if not isinstance(files, list):
             raise ValueError("invalid pull request file response")
         if repo_config.skip_paths:
             files = [f for f in files if not _path_skipped(f, repo_config.skip_paths)]
         if not files:
-            if not self._finish(claim, now=now, state="complete"):
-                return {"job_id": claim.job_id, "status": "lease_lost"}
-            return {"job_id": claim.job_id, "status": "skipped"}
+            return self._finish_with(claim, now=now, state="complete", status="skipped")
         # #1543: skipped PRs returned above, so they never pay for this
         # fetch.
         # #1228: fetch rules AFTER the changed files are known so the
@@ -3872,9 +3882,9 @@ class DeliveryWorker:
         ]
         if omitted:
             reason = f"diff too large to review: {omitted[0]}"
-            if not self._finish(claim, now=now, state="blocked"):
-                return {"job_id": claim.job_id, "status": "lease_lost"}
-            return {"job_id": claim.job_id, "status": "blocked", "reason": reason}
+            return self._finish_with(
+                claim, now=now, state="blocked", status="blocked", reason=reason
+            )
         # #185: every remaining file is legitimately patchless (binary,
         # rename or mode-only change — patch normalized to "" by the
         # adapters, not patch_omitted above). Split modes batch only
@@ -3886,9 +3896,7 @@ class DeliveryWorker:
             isinstance(f, dict) and isinstance(f.get("patch"), str) and f.get("patch")
             for f in files
         ):
-            if not self._finish(claim, now=now, state="complete"):
-                return {"job_id": claim.job_id, "status": "lease_lost"}
-            return {"job_id": claim.job_id, "status": "skipped"}
+            return self._finish_with(claim, now=now, state="complete", status="skipped")
         # #1308/#2712 review: run AFTER the #1218 withheld-diff block
         # above — a withheld patch is also empty, and must block naming
         # the file rather than being silently classified as skipped.
@@ -3902,9 +3910,7 @@ class DeliveryWorker:
             and f["patch"].strip()
             for f in files
         ):
-            if not self._finish(claim, now=now, state="complete"):
-                return {"job_id": claim.job_id, "status": "lease_lost"}
-            return {"job_id": claim.job_id, "status": "skipped"}
+            return self._finish_with(claim, now=now, state="complete", status="skipped")
         # #1815: the verifier prompt requires supplied source context
         # to CONFIRM a finding (and REFUTE when it is missing), so
         # verification needs repo context even when the review-side
@@ -3985,13 +3991,13 @@ class DeliveryWorker:
         try:
             self._current_pr(claim)
         except _StalePullRequest:
-            if not self._finish(claim, now=now, state="blocked"):
-                return {"job_id": claim.job_id, "status": "lease_lost"}
-            return {
-                "job_id": claim.job_id,
-                "status": "blocked",
-                "reason": "PR head changed before review submission",
-            }
+            return self._finish_with(
+                claim,
+                now=now,
+                state="blocked",
+                status="blocked",
+                reason="PR head changed before review submission",
+            )
         try:
             findings = review_pr(pr, run_settings, budget=budget)
         except UnparseableReviewError:
@@ -4027,10 +4033,16 @@ class DeliveryWorker:
                     self.store.block_review_result(claim.job_id, marker, reason)
                 except KeyError:
                     pass
-            if not self._finish(claim, now=now, state="blocked"):
-                return {"job_id": claim.job_id, "status": "lease_lost"}
-            self._retry_free_unparseable(claim, reason)
-            return {"job_id": claim.job_id, "status": "blocked", "reason": reason}
+            outcome = self._finish_with(
+                claim,
+                now=now,
+                state="blocked",
+                status="blocked",
+                reason=reason,
+            )
+            if outcome["status"] != "lease_lost":
+                self._retry_free_unparseable(claim, reason)
+            return outcome
         self._mark_progress()
         summary = pr.get("summary")
         summary = (
@@ -4156,29 +4168,24 @@ class DeliveryWorker:
                 ):
                     self._retry_shorten_pending = True
                     return {"job_id": claim.job_id, "status": "retry_later"}
-                if not self._finish(claim, now=now, state="complete"):
-                    return {"job_id": claim.job_id, "status": "lease_lost"}
-                return {
-                    "job_id": claim.job_id,
-                    "status": "posted",
-                    "review_id": shared_id,
-                }
+                return self._finish_with(
+                    claim,
+                    now=now,
+                    state="complete",
+                    status="posted",
+                    review_id=shared_id,
+                )
         self._mark_progress()
         if state == "blocked":
-            if not self._finish(claim, now=now, state="blocked"):
-                return {"job_id": claim.job_id, "status": "lease_lost"}
-            return {
-                "job_id": claim.job_id,
-                "status": "blocked",
-                "reason": "attestation unavailable",
-            }
+            return self._finish_with(
+                claim,
+                now=now,
+                state="blocked",
+                status="blocked",
+                reason="attestation unavailable",
+            )
         if self.dry_run:
-            if not self._finish(claim, now=now, state="complete"):
-                return {"job_id": claim.job_id, "status": "lease_lost"}
-            return {
-                "job_id": claim.job_id,
-                "status": "dry_run",
-            }
+            return self._finish_with(claim, now=now, state="complete", status="dry_run")
         if not inline and not rejected and not unread:
             # Truly clean PR: post an APPROVE review; the marker is the
             # head-stable LGTM tag so a clean PR never accumulates approvals.
@@ -4186,11 +4193,11 @@ class DeliveryWorker:
         if not inline:
             # Findings existed but were gated/rejected, or the diff was cut
             # short (#1220): never APPROVE a PR the model did not fully see.
-            if not self._finish(claim, now=now, state="complete"):
-                return {"job_id": claim.job_id, "status": "lease_lost"}
-            return {
-                "job_id": claim.job_id,
-                "status": "no_comments",
+            return self._finish_with(
+                claim,
+                now=now,
+                state="complete",
+                status="no_comments",
                 **(
                     {
                         "reason": "too large to read in full: "
@@ -4200,7 +4207,7 @@ class DeliveryWorker:
                     if unread
                     else {}
                 ),
-            }
+            )
         return self._deliver(claim, marker, result, "ready", now)
 
     def _repo_base_sha(self, pull: dict):
@@ -4883,35 +4890,29 @@ class DeliveryWorker:
     def _resume(self, claim: JobClaim, prior: dict, now: float) -> dict:
         state = prior["state"]
         if state == "posted":
-            if not self._finish(claim, now=now, state="complete"):
-                return {"job_id": claim.job_id, "status": "lease_lost"}
-            return {
-                "job_id": claim.job_id,
-                "status": "posted",
-                "review_id": prior["review_id"],
-            }
+            return self._finish_with(
+                claim,
+                now=now,
+                state="complete",
+                status="posted",
+                review_id=prior["review_id"],
+            )
         if state == "dry_run":
-            if not self._finish(claim, now=now, state="complete"):
-                return {"job_id": claim.job_id, "status": "lease_lost"}
-            return {"job_id": claim.job_id, "status": "dry_run"}
+            return self._finish_with(claim, now=now, state="complete", status="dry_run")
         if state == "blocked":
-            if not self._finish(claim, now=now, state="blocked"):
-                return {"job_id": claim.job_id, "status": "lease_lost"}
             stored_reason = prior.get("reason")
-            if isinstance(stored_reason, str) and stored_reason:
-                return {
-                    "job_id": claim.job_id,
-                    "status": "blocked",
-                    "reason": stored_reason,
-                }
-            # #2249: save_review_result(state="blocked") leaves reason
-            # NULL; resuming such a row must not hand the head on as a
-            # takeover (the block already ended the work for the head).
-            return {
-                "job_id": claim.job_id,
-                "status": "blocked",
-                "reason": "stored blocked result has no reason",
-            }
+            if not (isinstance(stored_reason, str) and stored_reason):
+                # #2249: save_review_result(state="blocked") leaves reason
+                # NULL; resuming such a row must not hand the head on as a
+                # takeover (the block already ended the work for the head).
+                stored_reason = "stored blocked result has no reason"
+            return self._finish_with(
+                claim,
+                now=now,
+                state="blocked",
+                status="blocked",
+                reason=stored_reason,
+            )
         # #714: a ready result under dry_run is NOT blocked here — it
         # routes through _deliver so the remote marker scan can reconcile
         # a review that already posted before the crash; _deliver's own
@@ -4927,13 +4928,13 @@ class DeliveryWorker:
             self.store.block_review_result(
                 claim.job_id, prior["marker"], "stored review result is not an object"
             )
-            if not self._finish(claim, now=now, state="blocked"):
-                return {"job_id": claim.job_id, "status": "lease_lost"}
-            return {
-                "job_id": claim.job_id,
-                "status": "blocked",
-                "reason": "corrupt stored review result",
-            }
+            return self._finish_with(
+                claim,
+                now=now,
+                state="blocked",
+                status="blocked",
+                reason="corrupt stored review result",
+            )
         for field in ("comments", "rejected_comments"):
             if field in result:
                 value = result[field]
@@ -4953,20 +4954,20 @@ class DeliveryWorker:
                         prior["marker"],
                         f"stored review result {field} malformed",
                     )
-                    if not self._finish(claim, now=now, state="blocked"):
-                        return {"job_id": claim.job_id, "status": "lease_lost"}
-                    return {
-                        "job_id": claim.job_id,
-                        "status": "blocked",
-                        "reason": "corrupt stored review result",
-                    }
+                    return self._finish_with(
+                        claim,
+                        now=now,
+                        state="blocked",
+                        status="blocked",
+                        reason="corrupt stored review result",
+                    )
         if not result.get("comments") and result.get("rejected_comments"):
             # Mirror the live path (#66): findings existed but were all
             # gated/rejected — post nothing, and never APPROVE a PR the
             # gate did not actually vet as clean.
-            if not self._finish(claim, now=now, state="complete"):
-                return {"job_id": claim.job_id, "status": "lease_lost"}
-            return {"job_id": claim.job_id, "status": "no_comments"}
+            return self._finish_with(
+                claim, now=now, state="complete", status="no_comments"
+            )
         event = "APPROVE" if not result.get("comments") else "COMMENT"
         return self._deliver(
             claim,
@@ -5016,17 +5017,17 @@ class DeliveryWorker:
                 self.store.block_review_result(
                     claim.job_id, marker, "stored review comments are malformed"
                 )
-            if not self._finish(claim, now=now, state="blocked"):
-                return {"job_id": claim.job_id, "status": "lease_lost"}
-            return {
-                "job_id": claim.job_id,
-                "status": "blocked",
-                "reason": "stored review comments are malformed",
-            }
+            return self._finish_with(
+                claim,
+                now=now,
+                state="blocked",
+                status="blocked",
+                reason="stored review comments are malformed",
+            )
         if not comments and event != "APPROVE":
-            if not self._finish(claim, now=now, state="complete"):
-                return {"job_id": claim.job_id, "status": "lease_lost"}
-            return {"job_id": claim.job_id, "status": "no_comments"}
+            return self._finish_with(
+                claim, now=now, state="complete", status="no_comments"
+            )
         # Shape-check the attestation (#875): the .get default only
         # helps when the key is absent; a present-but-corrupt value
         # (None/list/...) raised AttributeError to the catch-all
@@ -5037,13 +5038,13 @@ class DeliveryWorker:
                 self.store.block_review_result(
                     claim.job_id, marker, "required spend attestation unavailable"
                 )
-            if not self._finish(claim, now=now, state="blocked"):
-                return {"job_id": claim.job_id, "status": "lease_lost"}
-            return {
-                "job_id": claim.job_id,
-                "status": "blocked",
-                "reason": "attestation unavailable",
-            }
+            return self._finish_with(
+                claim,
+                now=now,
+                state="blocked",
+                status="blocked",
+                reason="attestation unavailable",
+            )
         try:
             pull = self._current_pr(claim)
         except _StalePullRequest as exc:
@@ -5056,15 +5057,16 @@ class DeliveryWorker:
             self.store.block_review_result(
                 claim.job_id, marker, "PR head changed or no longer open"
             )
-            if not self._finish(claim, now=now, state="blocked"):
-                return {"job_id": claim.job_id, "status": "lease_lost"}
-            if exc.suppress_failure_status:
+            outcome = self._finish_with(
+                claim,
+                now=now,
+                state="blocked",
+                status="blocked",
+                reason="PR head changed or no longer open",
+            )
+            if outcome["status"] != "lease_lost" and exc.suppress_failure_status:
                 self._silent_block_leases.add(claim.lease_token)
-            return {
-                "job_id": claim.job_id,
-                "status": "blocked",
-                "reason": "PR head changed or no longer open",
-            }
+            return outcome
         try:
             remote_reviews = self.github.list_reviews(
                 claim.repo, claim.number, claim.installation_id
@@ -5088,16 +5090,16 @@ class DeliveryWorker:
                     conflict,
                 )
                 failure = f"{reason} (block conflict: {conflict})"
-                if not self._finish(claim, now=now, state="failed"):
-                    return {"job_id": claim.job_id, "status": "lease_lost"}
-                return {
-                    "job_id": claim.job_id,
-                    "status": _BOUND_CONFLICT_STATUS,
-                    "reason": failure,
-                }
-            if not self._finish(claim, now=now, state="blocked"):
-                return {"job_id": claim.job_id, "status": "lease_lost"}
-            return {"job_id": claim.job_id, "status": "blocked", "reason": reason}
+                return self._finish_with(
+                    claim,
+                    now=now,
+                    state="failed",
+                    status=_BOUND_CONFLICT_STATUS,
+                    reason=failure,
+                )
+            return self._finish_with(
+                claim, now=now, state="blocked", status="blocked", reason=reason
+            )
         except Exception as exc:  # noqa: BLE001 — a read-only fetch can retry safely
             logger.warning("review post preflight deferred (%s)", _describe(exc))
             self._retry_shorten_pending = True
@@ -5121,13 +5123,13 @@ class DeliveryWorker:
             self.store.block_review_result(
                 claim.job_id, marker, "PR head changed before review submission"
             )
-            if not self._finish(claim, now=now, state="blocked"):
-                return {"job_id": claim.job_id, "status": "lease_lost"}
-            return {
-                "job_id": claim.job_id,
-                "status": "blocked",
-                "reason": "PR head changed before review submission",
-            }
+            return self._finish_with(
+                claim,
+                now=now,
+                state="blocked",
+                status="blocked",
+                reason="PR head changed before review submission",
+            )
         candidates = [
             review
             for review in remote_reviews
@@ -5172,19 +5174,19 @@ class DeliveryWorker:
                 self.store.block_review_result(
                     claim.job_id, marker, "review marker is ambiguous on GitHub"
                 )
-                if not self._finish(claim, now=now, state="blocked"):
-                    return {"job_id": claim.job_id, "status": "lease_lost"}
-                return {
-                    "job_id": claim.job_id,
-                    "status": "blocked",
-                    "reason": "review marker is ambiguous on GitHub",
-                }
+                return self._finish_with(
+                    claim,
+                    now=now,
+                    state="blocked",
+                    status="blocked",
+                    reason="review marker is ambiguous on GitHub",
+                )
             self.store.mark_review_posted(
                 claim.job_id, marker, review_id, lease_token=claim.lease_token
             )
-            if not self._finish(claim, now=now, state="complete"):
-                return {"job_id": claim.job_id, "status": "lease_lost"}
-            return {"job_id": claim.job_id, "status": "posted", "review_id": review_id}
+            return self._finish_with(
+                claim, now=now, state="complete", status="posted", review_id=review_id
+            )
         if state == "posting":
             # #490: the lease can expire while the original poster is
             # still inside create_review (a forward clock step makes it
@@ -5212,13 +5214,13 @@ class DeliveryWorker:
                 marker,
                 "previous GitHub POST outcome unresolved; not resubmitting",
             )
-            if not self._finish(claim, now=now, state="blocked"):
-                return {"job_id": claim.job_id, "status": "lease_lost"}
-            return {
-                "job_id": claim.job_id,
-                "status": "blocked",
-                "reason": "previous GitHub POST outcome unresolved; not resubmitting",
-            }
+            return self._finish_with(
+                claim,
+                now=now,
+                state="blocked",
+                status="blocked",
+                reason="previous GitHub POST outcome unresolved; not resubmitting",
+            )
         if self.dry_run:
             # Keep the stored result consistent with the blocked job,
             # mirroring _resume's ready+dry_run guard (#1973): never
@@ -5227,13 +5229,13 @@ class DeliveryWorker:
                 self.store.block_review_result(
                     claim.job_id, marker, "live posting disabled on recovery"
                 )
-            if not self._finish(claim, now=now, state="blocked"):
-                return {"job_id": claim.job_id, "status": "lease_lost"}
-            return {
-                "job_id": claim.job_id,
-                "status": "blocked",
-                "reason": "live posting disabled on recovery",
-            }
+            return self._finish_with(
+                claim,
+                now=now,
+                state="blocked",
+                status="blocked",
+                reason="live posting disabled on recovery",
+            )
         # Build the body BEFORE the one-shot claim (#876): a local
         # build failure must never strand the result in `posting`
         # with no POST attempted (reclaim would block it under a
@@ -5257,13 +5259,13 @@ class DeliveryWorker:
             self.store.block_review_result(
                 claim.job_id, marker, "PR head changed before review submission"
             )
-            if not self._finish(claim, now=now, state="blocked"):
-                return {"job_id": claim.job_id, "status": "lease_lost"}
-            return {
-                "job_id": claim.job_id,
-                "status": "blocked",
-                "reason": "PR head changed before review submission",
-            }
+            return self._finish_with(
+                claim,
+                now=now,
+                state="blocked",
+                status="blocked",
+                reason="PR head changed before review submission",
+            )
         body = self._review_body(result, event).rstrip("\n") + "\n\n" + marker
         if not self.store.begin_review_post(
             claim.job_id, marker, lease_token=claim.lease_token
@@ -5309,13 +5311,9 @@ class DeliveryWorker:
                     exc.code,
                 )
                 self.store.block_review_result(claim.job_id, marker, reason)
-                if not self._finish(claim, now=now, state="blocked"):
-                    return {"job_id": claim.job_id, "status": "lease_lost"}
-                return {
-                    "job_id": claim.job_id,
-                    "status": "blocked",
-                    "reason": reason,
-                }
+                return self._finish_with(
+                    claim, now=now, state="blocked", status="blocked", reason=reason
+                )
             if rate_limited:
                 rejected_at = time.time()
                 retry_after_s = _retry_after_seconds(exc, rejected_at)
@@ -5402,9 +5400,9 @@ class DeliveryWorker:
                 exc,
             )
             return {"job_id": claim.job_id, "status": "post_uncertain"}
-        if not self._finish(claim, now=now, state="complete"):
-            return {"job_id": claim.job_id, "status": "lease_lost"}
-        return {"job_id": claim.job_id, "status": "posted", "review_id": review_id}
+        return self._finish_with(
+            claim, now=now, state="complete", status="posted", review_id=review_id
+        )
 
 
 def _parse_retention_days_env() -> float | None:
