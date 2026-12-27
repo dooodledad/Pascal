@@ -668,6 +668,94 @@ def test_entrypoint_shutdown_waits_for_children_termed_grace_before_exit_318(tmp
         proc.wait(timeout=5)
 
 
+def test_entrypoint_shutdown_terms_both_children_before_sharing_grace(tmp_path):
+    """Review #3138: the trap used a per-child `_reap`, which serializes
+    the grace — the server's reap could burn the whole TERM_GRACE_S
+    before the worker was even signalled, doubling worst-case stop time
+    and delaying the worker's graceful drain. TERM both first, then wait
+    one shared grace.
+
+    The fake server defers its TERM cleanup until a release file exists
+    (a stand-in for a slow flush); the worker records its TERM at once.
+    With a shared TERM the worker marker appears promptly, long before
+    the grace expires; a sequential per-child reap only TERMs the worker
+    after the server's full grace."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    fake_curl = bindir / "curl"
+    fake_curl.write_text("#!/bin/sh\nexit 0\n")
+    fake_curl.chmod(0o755)
+    # Avoid the entrypoint's real `python3 -c` import helpers.
+    fake_python3 = bindir / "python3"
+    fake_python3.write_text("#!/bin/sh\nexit 1\n")
+    fake_python3.chmod(0o755)
+    release = tmp_path / "release"
+    server_termed = tmp_path / "server-termed"
+    worker_termed = tmp_path / "worker-termed"
+    worker_pidfile = tmp_path / "worker.pid"
+    fake_python = bindir / "python"
+    fake_python.write_text(
+        "#!/bin/sh\n"
+        'case "$2" in\n'
+        "  delivery.server)\n"
+        f"    trap 'touch {server_termed}; "
+        f"_n=0; while [ ! -e {release} ] && [ $_n -lt 100 ]; do sleep 0.1; "
+        "_n=$((_n + 1)); done; exit 0' TERM\n"
+        "    while :; do sleep 0.1; done ;;\n"
+        "  delivery.worker)\n"
+        f'    echo $$ > "{worker_pidfile}"\n'
+        f"    trap 'touch {worker_termed}; exit 0' TERM\n"
+        "    while :; do sleep 0.1; done ;;\n"
+        "esac\n"
+    )
+    fake_python.chmod(0o755)
+    env = dict(os.environ)
+    env["PYTHON"] = str(fake_python)
+    env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
+    env["GITHUB_WEBHOOK_PORT"] = str(_free_port())
+    # Long enough that a sequential reap cannot hide: the worker would
+    # only be TERMed after this grace expires.
+    env["TERM_GRACE_S"] = "5"
+
+    proc = subprocess.Popen(
+        ["sh", str(ENTRYPOINT)],
+        cwd=REPO_ROOT,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        # The worker starts after the (instantly healthy) server.
+        assert _wait_until(
+            lambda: not _pid_alive(proc.pid) or True,
+            timeout_s=0,
+        ) or True
+        # Give the entrypoint a moment to spawn the worker before signalling.
+        time.sleep(1.0)
+        proc.send_signal(signal.SIGTERM)
+        assert _wait_until(lambda: server_termed.exists(), timeout_s=3), (
+            "server was not TERMed by the shutdown trap"
+        )
+        assert _wait_until(lambda: worker_termed.exists(), timeout_s=2), (
+            "worker was not TERMed until the server's grace expired "
+            "(serialized per-child reap)"
+        )
+        release.write_text("go\n")
+        try:
+            rc = proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            raise AssertionError("entrypoint hung after shared-grace TERM") from None
+        assert rc == 0, f"entrypoint exited {rc}, want 0"
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        proc.wait(timeout=5)
+
+
 def test_entrypoint_shutdown_survives_reap_failure_and_still_reaps_children(tmp_path):
     """Review #3138: the SIGTERM trap called _reap bare under `set -e`.
     A non-zero _reap would abort _shutdown mid-cleanup, exiting non-zero

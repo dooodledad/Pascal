@@ -106,9 +106,8 @@ if [ "$TERM_GRACE_S" -gt 3600 ]; then
 fi
 
 # Send TERM to a child PID, ignoring an empty (not-yet-spawned) PID and a
-# kill that races the child's own exit. A helper rather than an inline
-# `[ -n ... ] && kill ...` chain so the steps _shutdown takes stay guarded
-# by `|| true` in one place each (#3138 review).
+# kill that races the child's own exit. _shutdown uses it for both children
+# so the guarded TERM of each lives in one place (#3138 review).
 _term() {
     [ -n "$1" ] || return 0
     kill "$1" 2>/dev/null || true
@@ -131,13 +130,16 @@ _shutdown() {
         return 0
     fi
     _SHUTTING_DOWN=1
-    # `|| true`: a failing reap must never abort _shutdown under errexit.
-    # The trap can fire while `set -e` is still active (startup window), and
-    # an AND-list whose last element fails is the failing command errexit
-    # acts on — that would exit mid-cleanup and skip the sibling and the
-    # grace/KILL escalation (#3138 review).
-    [ -n "$SERVER_PID" ] && _reap "$SERVER_PID" || true
-    [ -n "$WORKER_PID" ] && _reap "$WORKER_PID" || true
+    # TERM both children BEFORE waiting (#3138 review): a per-child _reap
+    # here would serialize the grace — the server's _reap could burn the
+    # whole TERM_GRACE_S before the worker was even signalled, doubling
+    # the worst-case stop time and delaying the worker's graceful drain
+    # past the orchestrator's stop grace. TERM both, then share one grace
+    # and KILL survivors below. `|| true`: a failing _term must never
+    # abort _shutdown under errexit (the trap can fire while `set -e` is
+    # still active in the startup window).
+    _term "$SERVER_PID" || true
+    _term "$WORKER_PID" || true
     _i=0
     while [ "$_i" -lt "$TERM_GRACE_S" ]; do
         _alive=""
