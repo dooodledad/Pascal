@@ -768,11 +768,21 @@ def _context_anchor_line(patch) -> int:
     added = changed_right_lines(patch)
     if added:
         return min(added)
-    for line in patch.splitlines():
+    # #3143: split on LF only, not str.splitlines(), which also breaks
+    # on U+2028/U+2029/VT/FF/NEL and minted a fake anchor from a header
+    # fragment before the real hunk header (#1584).
+    for line in _lf_lines(patch):
         if line.startswith("@@"):
             match = _CONTEXT_HUNK_RE.match(line)
             if match:
-                return max(1, int(match.group(1)))
+                # #3143: a >4300-digit start raises ValueError from
+                # Python's int-string limit; skip the unparseable
+                # header (mirrors gate._hunk_start, #1239) instead of
+                # escaping prompt building.
+                try:
+                    return max(1, int(match.group(1)))
+                except ValueError:
+                    continue
     return 1
 
 
