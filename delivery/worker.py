@@ -4962,12 +4962,16 @@ class DeliveryWorker:
                     }
         # #3108: the live path stores unread_files when the diff was cut
         # short and refuses APPROVE; recovery must not approve a PR the
-        # model did not fully see. Normalise like the live path (list of
-        # non-empty strings); rows without the key keep prior behaviour.
-        unread = result.get("unread_files")
-        if not isinstance(unread, list):
+        # model did not fully see. Rows without the key keep prior
+        # behaviour; any malformed stored value fails closed.
+        if "unread_files" not in result:
             unread = []
-        unread = [p for p in unread if isinstance(p, str) and p]
+        else:
+            unread = result["unread_files"]
+            if not isinstance(unread, list) or any(
+                not isinstance(p, str) or not p for p in unread
+            ):
+                unread = ["<malformed unread_files>"]
         if not result.get("comments") and (result.get("rejected_comments") or unread):
             # Mirror the live path (#66): findings existed but were all
             # gated/rejected — post nothing, and never APPROVE a PR the
