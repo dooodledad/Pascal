@@ -122,8 +122,13 @@ _shutdown() {
         return 0
     fi
     _SHUTTING_DOWN=1
-    [ -n "$SERVER_PID" ] && _reap "$SERVER_PID"
-    [ -n "$WORKER_PID" ] && _reap "$WORKER_PID"
+    # `|| true`: a failing reap must never abort _shutdown under errexit.
+    # The trap can fire while `set -e` is still active (startup window), and
+    # an AND-list whose last element fails is the failing command errexit
+    # acts on — that would exit mid-cleanup and skip the sibling and the
+    # grace/KILL escalation (#3138 review).
+    [ -n "$SERVER_PID" ] && _reap "$SERVER_PID" || true
+    [ -n "$WORKER_PID" ] && _reap "$WORKER_PID" || true
     _i=0
     while [ "$_i" -lt "$TERM_GRACE_S" ]; do
         _alive=""
