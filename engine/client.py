@@ -100,11 +100,13 @@ from .attestation import (  # noqa: F401 - names stay importable from here
     GENERATION_RECORD_COST_BASIS,
     RESPONSE_USAGE_COST_BASIS,
     _costs_agree,
+    _finite_cost,
     _inline_spend_details,
     _journalled_inline_spend_facts,
     _journalled_served_model_names,
     _openrouter_spend_attestation,
     _record_cost,
+    _record_token_count,
     _spend_details,
     _usage_token_count,
 )
@@ -812,38 +814,6 @@ def _call_route(
     finally:
         if client is not None:
             _safe_close(client, "legacy model client")
-
-
-def _record_token_count(value) -> int | None:
-    """A generation-record token count as an int, or None (#1465).
-
-    The record is parsed with parse_float=Decimal so cost math stays
-    exact; a float-typed count (100.0) or any other non-int is not a
-    trustworthy count and becomes None instead of poisoning the stored
-    JSON spend details.
-    """
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        return None
-    return value
-
-
-def _finite_cost(raw: object) -> Decimal | None:
-    """Coerce a reported cost to a finite, non-negative Decimal.
-
-    Anything else (bool, non-numeric, negative, NaN/inf) is not a
-    settleable amount and yields None. Shared by the record and
-    inline builders so both attest on the same cost validity
-    (#860).
-    """
-    if isinstance(raw, bool) or not isinstance(raw, (int, float, str, Decimal)):
-        return None
-    try:
-        amount = Decimal(str(raw))
-    except (InvalidOperation, TypeError, ValueError):
-        return None
-    if not amount.is_finite() or amount < 0:
-        return None
-    return amount
 
 
 def _cap_sdk_response_size(http_client, cap: int | None = None):
