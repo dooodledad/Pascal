@@ -91,25 +91,25 @@ import random
 import time
 import uuid
 from datetime import timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from email.utils import parsedate_to_datetime
 
 from . import batch, cache, providers
-from .attestation import (  # noqa: F401 - names stay importable from here
-    COST_SOURCES_DISAGREE_BASIS,
-    GENERATION_RECORD_COST_BASIS,
-    RESPONSE_USAGE_COST_BASIS,
-    _GENERATION_RECORD_COST_DECIMALS,
-    _costs_agree,
-    _finite_cost,
-    _inline_spend_details,
-    _journalled_inline_spend_facts,
-    _journalled_served_model_names,
-    _openrouter_spend_attestation,
-    _record_cost,
-    _record_token_count,
-    _spend_details,
-    _usage_token_count,
+from .attestation import (  # explicit re-exports: names stay importable from here
+    COST_SOURCES_DISAGREE_BASIS as COST_SOURCES_DISAGREE_BASIS,
+    GENERATION_RECORD_COST_BASIS as GENERATION_RECORD_COST_BASIS,
+    RESPONSE_USAGE_COST_BASIS as RESPONSE_USAGE_COST_BASIS,
+    _GENERATION_RECORD_COST_DECIMALS as _GENERATION_RECORD_COST_DECIMALS,
+    _costs_agree as _costs_agree,
+    _finite_cost as _finite_cost,
+    _inline_spend_details as _inline_spend_details,
+    _journalled_inline_spend_facts as _journalled_inline_spend_facts,
+    _journalled_served_model_names as _journalled_served_model_names,
+    _openrouter_spend_attestation as _openrouter_spend_attestation,
+    _record_cost as _record_cost,
+    _record_token_count as _record_token_count,
+    _spend_details as _spend_details,
+    _usage_token_count as _usage_token_count,
 )
 from .budget import ReviewBudget, SpendAttemptUnsettled, SpendBreachError
 from .config import Route, Settings
@@ -296,6 +296,7 @@ def _is_transient_legacy_error(exc: Exception) -> bool:
 # cannot be read, so the money is accounted for instead of stranding the
 # reservation.
 RESERVATION_MAXIMUM_COST_BASIS = "reservation_maximum_cost_basis"
+
 
 def _resolve_target(
     route: Route,
