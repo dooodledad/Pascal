@@ -7,6 +7,17 @@ import os
 import sys
 
 
+def _redirect_stdout_to_devnull() -> None:
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, 1)
+        finally:
+            os.close(devnull)
+    except OSError:
+        pass
+
+
 def quiet_broken_pipe(fn):
     """Turn BrokenPipeError (downstream closed, e.g. ``| head``) into
     a silent exit 141 (#502).
@@ -30,15 +41,20 @@ def quiet_broken_pipe(fn):
             except ValueError:
                 pass
             return result
-        except BrokenPipeError:
+        except SystemExit:
+            # argparse (--help, parser.error) exits via SystemExit, which
+            # would otherwise skip the flush above and hit the same exit
+            # 120 at interpreter shutdown (#3145).
             try:
-                devnull = os.open(os.devnull, os.O_WRONLY)
-                try:
-                    os.dup2(devnull, 1)
-                finally:
-                    os.close(devnull)
-            except OSError:
+                sys.stdout.flush()
+            except BrokenPipeError:
+                _redirect_stdout_to_devnull()
+                return 141
+            except ValueError:
                 pass
+            raise
+        except BrokenPipeError:
+            _redirect_stdout_to_devnull()
             return 141
 
     return wrapper
