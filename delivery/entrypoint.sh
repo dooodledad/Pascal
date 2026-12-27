@@ -105,6 +105,15 @@ if [ "$TERM_GRACE_S" -gt 3600 ]; then
     TERM_GRACE_S=10
 fi
 
+# Send TERM to a child PID, ignoring an empty (not-yet-spawned) PID and a
+# kill that races the child's own exit. A helper rather than an inline
+# `[ -n ... ] && kill ...` chain so the steps _shutdown takes stay guarded
+# by `|| true` in one place each (#3138 review).
+_term() {
+    [ -n "$1" ] || return 0
+    kill "$1" 2>/dev/null || true
+}
+
 # Reap any spawned children and exit 0 on a shutdown signal. Guard every kill
 # so an empty (not-yet-spawned) PID is harmless. After TERM, wait a bounded
 # shared grace for children to exit (escalating to SIGKILL for survivors)
