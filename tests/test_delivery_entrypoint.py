@@ -668,6 +668,103 @@ def test_entrypoint_shutdown_waits_for_children_termed_grace_before_exit_318(tmp
         proc.wait(timeout=5)
 
 
+def test_entrypoint_shutdown_survives_reap_failure_and_still_reaps_children(tmp_path):
+    """Review #3138: the SIGTERM trap called _reap bare under `set -e`.
+    A non-zero _reap would abort _shutdown mid-cleanup, exiting non-zero
+    and skipping the sibling/grace/KILL escalation. It must tolerate the
+    failure and still reap both children and exit 0."""
+    src = ENTRYPOINT.read_text()
+    patched_src = src.replace(
+        "_reap() {\n",
+        "_reap() {\n    # Simulated failure: return non-zero without signalling.\n"
+        "    return 1\n",
+        1,
+    )
+    assert patched_src != src
+    # Hold the script in the `set -e` window between capturing the worker
+    # PID and the post-startup `set +e`; a signal there runs _shutdown with
+    # both PIDs set while errexit is still active.
+    fifo = tmp_path / "pre-supervise.fifo"
+    os.mkfifo(fifo)
+    marker = tmp_path / "pre-supervise.marker"
+    pause = (
+        f"touch {shlex.quote(str(marker))}\n"
+        f"read _pre_supervise < {shlex.quote(str(fifo))} || true\n"
+    )
+    assert patched_src.count("set +e\n") == 1
+    patched_src = patched_src.replace("set +e\n", pause + "set +e\n", 1)
+    copy = tmp_path / "delivery" / "entrypoint.sh"
+    copy.parent.mkdir()
+    copy.write_text(patched_src)
+
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    fake_curl = bindir / "curl"
+    fake_curl.write_text("#!/bin/sh\nexit 0\n")
+    fake_curl.chmod(0o755)
+    # Avoid the entrypoint's real `python3 -c` import helpers (slow under
+    # load); a failure just keeps the safe defaults.
+    fake_python3 = bindir / "python3"
+    fake_python3.write_text("#!/bin/sh\nexit 1\n")
+    fake_python3.chmod(0o755)
+    server_pidfile = tmp_path / "server.pid"
+    worker_pidfile = tmp_path / "worker.pid"
+    fake_python = bindir / "python"
+    fake_python.write_text(
+        "#!/bin/sh\n"
+        'case "$2" in\n'
+        f"  delivery.server) echo $$ > {server_pidfile}; "
+        "trap '' TERM; while :; do sleep 1; done ;;\n"
+        f"  delivery.worker) echo $$ > {worker_pidfile}; "
+        "trap '' TERM; while :; do sleep 1; done ;;\n"
+        "esac\n"
+    )
+    fake_python.chmod(0o755)
+    env = dict(os.environ)
+    env["PYTHON"] = str(fake_python)
+    env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
+    env["GITHUB_WEBHOOK_PORT"] = str(_free_port())
+    env["TERM_GRACE_S"] = "1"
+
+    proc = subprocess.Popen(
+        ["sh", str(copy)],
+        cwd=tmp_path,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        assert _wait_until(
+            lambda: (
+                server_pidfile.exists()
+                and server_pidfile.read_text().strip().isdigit()
+                and worker_pidfile.exists()
+                and worker_pidfile.read_text().strip().isdigit()
+            ),
+            timeout_s=10,
+        ), "children did not start"
+        server_pid = int(server_pidfile.read_text().strip())
+        worker_pid = int(worker_pidfile.read_text().strip())
+        proc.send_signal(signal.SIGTERM)
+        try:
+            rc = proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            raise AssertionError("entrypoint hung on reap failure") from None
+        assert rc == 0, f"entrypoint exited {rc}, want 0"
+        assert _wait_until(
+            lambda: not _pid_alive(server_pid) and not _pid_alive(worker_pid),
+            timeout_s=3,
+        ), "a child survived entrypoint shutdown after _reap failure"
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        proc.wait(timeout=5)
+
+
 def test_entrypoint_health_timeout_reaps_term_ignoring_server(tmp_path):
     """Regression #1000: the health-wait timeout path TERM-killed the
     server and exited immediately — no wait, no grace/KILL escalation —
