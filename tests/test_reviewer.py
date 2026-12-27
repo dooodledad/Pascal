@@ -1949,8 +1949,6 @@ def test_parse_findings_ignores_bracketed_prose_around_payload_220():
     """Regression #220: first-bracket-to-last-bracket slicing broke on
     any bracketed prose outside the JSON payload (citations before,
     markers after), turning a real review into a false-clean []."""
-    payload = '[{"path": "a.py", "line": 1, "confidence": 0.9}]'
-    # A genuinely empty review still parses cleanly after prose.
     pr = {"files": [{"path": "a.py", "patch": "@@ -1 +1 @@\n+x"}]}
     finding = {
         "path": "a.py",

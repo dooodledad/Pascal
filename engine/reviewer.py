@@ -522,14 +522,6 @@ def _dedupe_comments(comments: list[Comment]) -> list[Comment]:
     return dedupe(comments)
 
 
-def parse_findings(text: str) -> list[dict]:
-    """Tolerantly extract the JSON array from model output."""
-    data = _extract_json_container(text, "[", list)
-    if data is None:
-        return []
-    return [d for d in data if isinstance(d, dict)]
-
-
 def parse_findings_v7(text: str, pr: dict) -> list[dict]:
     """Parse v7 findings with mandatory evidence_quote validation.
 
