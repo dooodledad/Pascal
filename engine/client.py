@@ -99,6 +99,7 @@ from .attestation import (  # noqa: F401 - names stay importable from here
     COST_SOURCES_DISAGREE_BASIS,
     GENERATION_RECORD_COST_BASIS,
     RESPONSE_USAGE_COST_BASIS,
+    _GENERATION_RECORD_COST_DECIMALS,
     _costs_agree,
     _finite_cost,
     _inline_spend_details,
