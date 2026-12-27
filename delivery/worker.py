@@ -4954,6 +4954,7 @@ class DeliveryWorker:
                         prior["marker"],
                         f"stored review result {field} malformed",
                     )
+<<<<<<< HEAD
                     return self._finish_with(
                         claim,
                         now=now,
@@ -4968,6 +4969,46 @@ class DeliveryWorker:
             return self._finish_with(
                 claim, now=now, state="complete", status="no_comments"
             )
+=======
+                    if not self._finish(claim, now=now, state="blocked"):
+                        return {"job_id": claim.job_id, "status": "lease_lost"}
+                    return {
+                        "job_id": claim.job_id,
+                        "status": "blocked",
+                        "reason": "corrupt stored review result",
+                    }
+        # #3108: the live path stores unread_files when the diff was cut
+        # short and refuses APPROVE; recovery must not approve a PR the
+        # model did not fully see. Rows without the key keep prior
+        # behaviour; any malformed stored value fails closed.
+        if "unread_files" not in result:
+            unread = []
+        else:
+            unread = result["unread_files"]
+            if not isinstance(unread, list) or any(
+                not isinstance(p, str) or not p for p in unread
+            ):
+                unread = ["<malformed unread_files>"]
+        if not result.get("comments") and (result.get("rejected_comments") or unread):
+            # Mirror the live path (#66): findings existed but were all
+            # gated/rejected — post nothing, and never APPROVE a PR the
+            # gate did not actually vet as clean.
+            if not self._finish(claim, now=now, state="complete"):
+                return {"job_id": claim.job_id, "status": "lease_lost"}
+            return {
+                "job_id": claim.job_id,
+                "status": "no_comments",
+                **(
+                    {
+                        "reason": "too large to read in full: "
+                        + ", ".join(unread[:3])
+                        + (f" and {len(unread) - 3} more" if unread[3:] else "")
+                    }
+                    if unread
+                    else {}
+                ),
+            }
+>>>>>>> origin/main
         event = "APPROVE" if not result.get("comments") else "COMMENT"
         return self._deliver(
             claim,
