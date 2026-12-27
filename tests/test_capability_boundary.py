@@ -803,6 +803,28 @@ def _prompt_builders() -> dict[str, object]:
     }
 
 
+# The guards below iterate these derived lists, never a hand-kept copy,
+# so a new prompt version cannot drift out of the banner guard (#848).
+_SYSTEM_PROMPT_ATTRS = _system_prompt_attrs()
+_BUILDER_NAMES = tuple(sorted(_prompt_builders()))
+
+# Version families the prompt module is expected to expose today. v10 is
+# built by `build_messages_checklist` (the module's own docstring names
+# it "v10"), so the check maps version -> symbol name explicitly.
+_VERSION_SYSTEM_ATTRS = ("V7", "V8", "V9", "V10", "V11", "V12", "V14", "V15", "V16")
+_VERSION_BUILDERS = {
+    "V7": "build_messages_v7",
+    "V8": "build_messages_v8",
+    "V9": "build_messages_v9",
+    "V10": "build_messages_checklist",
+    "V11": "build_messages_v11",
+    "V12": "build_messages_v12",
+    "V14": "build_messages_v14",
+    "V15": "build_messages_v15",
+    "V16": "build_messages_v16",
+}
+
+
 def test_banner_guards_cover_every_prompt_version():
     """Regression #848: the capability suite's banner lists stopped at
     SYSTEM_V15 / build_messages_v15, so the production prompt version
@@ -818,9 +840,11 @@ def test_banner_guards_cover_every_prompt_version():
     # The derived sets must stay a superset of the version families we
     # know about today, so a rename in engine.prompt can't quietly
     # shrink the guard either.
-    for version in ("V7", "V8", "V9", "V10", "V11", "V12", "V14", "V15", "V16"):
+    for version in _VERSION_SYSTEM_ATTRS:
         assert f"SYSTEM_{version}" in attrs
-        assert f"build_messages_{version.lower()}" in builders
+    for version, builder_name in _VERSION_BUILDERS.items():
+        assert version in _VERSION_SYSTEM_ATTRS
+        assert builder_name in builders, (version, builder_name)
     # And the guards' own lists are the derived ones, not a stale copy.
     assert set(_SYSTEM_PROMPT_ATTRS) == set(attrs)
     assert set(_BUILDER_NAMES) == set(builders)
@@ -923,24 +947,20 @@ def test_every_builder_emits_banner_in_messages():
         return any(BANNER in str(m.get("content", "")).lower() for m in messages)
 
     builders = {
-        "build_messages": lambda: prompt_mod.build_messages("t", "b", files),
-        "build_messages_v7": lambda: prompt_mod.build_messages_v7("t", "b", files),
-        "build_messages_v8": lambda: prompt_mod.build_messages_v8("t", "b", files),
-        "build_messages_v9": lambda: prompt_mod.build_messages_v9("t", "b", files),
-        "build_messages_checklist": lambda: prompt_mod.build_messages_checklist(
-            "t", "b", files
-        ),
-        "build_messages_v11": lambda: prompt_mod.build_messages_v11("t", "b", files),
-        "build_messages_v12": lambda: prompt_mod.build_messages_v12("t", "b", files),
-        "build_messages_v14": lambda: prompt_mod.build_messages_v14("t", "b", files),
-        "build_messages_v15": lambda: prompt_mod.build_messages_v15("t", "b", files),
-        "build_messages_expert": lambda: prompt_mod.build_messages_expert(
-            "t", "b", files, "correctness"
-        ),
         "build_verify_messages": lambda: build_verify_messages(
             {"title": "t", "files": files}, []
         ),
     }
+    # Derive the prompt-module builders from the module (#848) instead of
+    # hardcoding them, so a new version (v16 was the one that drifted)
+    # is guarded the moment it exists. Only the call shapes differ:
+    # build_messages_expert needs a category.
+    for name in _BUILDER_NAMES:
+        fn = getattr(prompt_mod, name)
+        if name == "build_messages_expert":
+            builders[name] = lambda fn=fn: fn("t", "b", files, "correctness")
+        else:
+            builders[name] = lambda fn=fn: fn("t", "b", files)
     missing = [name for name, build in builders.items() if not _has_banner(build())]
     # Every expert category, not just one representative:
     for category in prompt_mod.EXPERT_SYSTEMS:
