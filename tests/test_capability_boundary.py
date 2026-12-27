@@ -835,8 +835,18 @@ def test_banner_guards_cover_every_prompt_version():
 
     attrs = _system_prompt_attrs()
     builders = _prompt_builders()
-    assert "SYSTEM_V16" in attrs, attrs
-    assert "build_messages_v16" in builders, sorted(builders)
+    # The oracle is the version actually shipped, never a pinned "v16":
+    # a deliberate bump must not leave this guard checking a stale version.
+    production = prompt_mod.PROMPT_VERSION.upper()
+    assert f"SYSTEM_{production}" in attrs, (production, attrs)
+    production_builder = _VERSION_BUILDERS.get(
+        production, f"build_messages_{production.lower()}"
+    )
+    assert production_builder in builders, (
+        production,
+        production_builder,
+        sorted(builders),
+    )
     # The derived sets must stay a superset of the version families we
     # know about today, so a rename in engine.prompt can't quietly
     # shrink the guard either.
@@ -848,7 +858,6 @@ def test_banner_guards_cover_every_prompt_version():
     # And the guards' own lists are the derived ones, not a stale copy.
     assert set(_SYSTEM_PROMPT_ATTRS) == set(attrs)
     assert set(_BUILDER_NAMES) == set(builders)
-    assert prompt_mod.PROMPT_VERSION == "v16"
 
 
 def test_ci_caches_pip_dependencies_1326():
