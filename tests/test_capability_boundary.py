@@ -774,17 +774,57 @@ def test_model_capability_fields_do_not_vary_output():
 
 # ── 5. Every system prompt carries the untrusted-data banner ────────
 
-_SYSTEM_PROMPT_ATTRS = (
-    "SYSTEM",
-    "SYSTEM_V7",
-    "SYSTEM_V8",
-    "SYSTEM_V9",
-    "SYSTEM_V10",
-    "SYSTEM_V11",
-    "SYSTEM_V12",
-    "SYSTEM_V14",
-    "SYSTEM_V15",
-)
+def _system_prompt_attrs() -> tuple[str, ...]:
+    """Every `SYSTEM*` string attribute defined by engine.prompt —
+    derived from the module so a new prompt version (#848: v16 was
+    silently skipped) cannot escape the banner guard."""
+    from engine import prompt as prompt_mod
+
+    return tuple(
+        sorted(
+            name
+            for name, value in vars(prompt_mod).items()
+            if name.startswith("SYSTEM") and isinstance(value, str)
+        )
+    )
+
+
+def _prompt_builders() -> dict[str, object]:
+    """Every `build_messages*` callable in engine.prompt, keyed by name,
+    for the same reason (#848): the builders dict was hardcoded and
+    `build_messages_v16` was missing, so a v16 builder swapped to a
+    banner-less system prompt kept the suite green."""
+    from engine import prompt as prompt_mod
+
+    return {
+        name: fn
+        for name, fn in sorted(vars(prompt_mod).items())
+        if name.startswith("build_messages") and callable(fn)
+    }
+
+
+def test_banner_guards_cover_every_prompt_version():
+    """Regression #848: the capability suite's banner lists stopped at
+    SYSTEM_V15 / build_messages_v15, so the production prompt version
+    (v16) could lose its untrusted-data banner unnoticed. The guards
+    are now derived, and this test pins that they really cover v16 and
+    any future version."""
+    from engine import prompt as prompt_mod
+
+    attrs = _system_prompt_attrs()
+    builders = _prompt_builders()
+    assert "SYSTEM_V16" in attrs, attrs
+    assert "build_messages_v16" in builders, sorted(builders)
+    # The derived sets must stay a superset of the version families we
+    # know about today, so a rename in engine.prompt can't quietly
+    # shrink the guard either.
+    for version in ("V7", "V8", "V9", "V10", "V11", "V12", "V14", "V15", "V16"):
+        assert f"SYSTEM_{version}" in attrs
+        assert f"build_messages_{version.lower()}" in builders
+    # And the guards' own lists are the derived ones, not a stale copy.
+    assert set(_SYSTEM_PROMPT_ATTRS) == set(attrs)
+    assert set(_BUILDER_NAMES) == set(builders)
+    assert prompt_mod.PROMPT_VERSION == "v16"
 
 
 def test_ci_caches_pip_dependencies_1326():
