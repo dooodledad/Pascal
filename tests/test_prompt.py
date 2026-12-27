@@ -2691,6 +2691,35 @@ def test_deletion_only_combined_diff_anchors_on_new_side_1550():
     assert _context_anchor_line("@@ -5 +7 @@\n-gone") == 7
 
 
+def test_deletion_only_hunk_over_long_start_degrades_3143():
+    """Regression #3143: a >4300-digit new-side start raised ValueError
+    from Python's int-string limit, escaping prompt building instead of
+    degrading to the default anchor (the gate twins harden the same way,
+    #1239/#301)."""
+    from engine.prompt import _context_anchor_line
+
+    patch = "@@ -1,0 +" + "9" * 5000 + ",0 @@\n-gone\n"
+    assert _context_anchor_line(patch) == 1
+    # ...and the build path with enough context to window must not raise.
+    context = "\n".join(f"line {i}" for i in range(700))
+    out = build_payload_files(
+        [{"path": "big.py", "patch": patch, "context": context}]
+    )
+    assert len(out[0]["source_context"].split("\n")) <= MAX_CONTEXT_LINES
+    # A valid header after the junk one still anchors the window.
+    patch = "@@ -1,0 +" + "9" * 5000 + ",0 @@\n-gone\n@@ -5,0 +7,1 @@\n-x\n"
+    assert _context_anchor_line(patch) == 7
+
+
+def test_deletion_only_hunk_ignores_unicode_line_breaks_3143():
+    """Regression #3143: splitlines() breaks on U+2028, so a header
+    fragment before the real hunk header minted a fake anchor (#1584)."""
+    from engine.prompt import _context_anchor_line
+
+    patch = "diff --git a/x.py b/x.py\u2028@@ -1 +999 @@\n@@ -5 +7 @@\n-gone"
+    assert _context_anchor_line(patch) == 7
+
+
 def test_contracts_payload_bounds_sources_and_entry_count_507():
     """Regression #507: _contracts_payload charged only text, so 500-char
     sources and thousands of tiny entries bypassed the total cap in the
