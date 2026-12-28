@@ -443,6 +443,16 @@ def _review_files_batch(
     # #1393: if the payload builder drops every file (e.g. non-string
     # patches), skip the billed call instead of sending an empty payload.
     if not build_payload_files(files):
+        # #3110: the batch still has patched files the model never saw
+        # (path cap, failed normalize), so record them here too. Pass modes
+        # record before they dispatch, but a direct caller of this batch
+        # helper must not turn an empty payload into a false-clean [].
+        unread = pr.get("unread_files")
+        unread = list(unread) if isinstance(unread, list) else []
+        for path in cut_paths(files):
+            if path not in unread:
+                unread.append(path)
+        pr["unread_files"] = unread
         return []
     extra = {}
     if prompt_version in ("v15", "v16") and isinstance(pr.get("update_diff"), list):
@@ -1234,6 +1244,13 @@ def _gate_rejections(
 def review_pr(pr: dict, settings: Settings, *, budget=None) -> list[Comment]:
     """pr: one record from data/prs.jsonl (title, body, files)."""
     pass_mode = getattr(settings, "pass_mode", "single")
+
+    # #3110: record the path cap's cuts before dispatching to any pass mode,
+    # so no mode's own early return (no files, no batches, an empty payload)
+    # can leave the list unset and let delivery post a false APPROVE
+    # (#1220/#3108). Each mode still recomputes this against the files it
+    # actually sends, so a mode that scopes the file list stays accurate.
+    pr["unread_files"] = cut_paths(pr.get("files") or [])
 
     if pass_mode == "per_file":
         return review_pr_per_file(pr, settings, budget=budget)

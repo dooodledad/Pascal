@@ -2064,8 +2064,10 @@ def test_review_modes_record_over_cap_paths_as_unread_3110(monkeypatch):
     must record it in pr["unread_files"]. Delivery posts APPROVE only
     when that list is empty (#1220/#2758/#3108), so a clean reply on a
     batch whose payload is empty must still refuse the false APPROVE.
-    Per-file mode's empty-payload early return (#1393) is downstream of
-    the cut_paths call, not a bypass of it."""
+    review_pr records the cuts before it dispatches, and the per-file
+    helper records them again at its own empty-payload early return
+    (#1393), so neither the dispatch nor that return can bypass the
+    record."""
     from engine.prompt import MAX_PAYLOAD_PATH_CHARS, build_payload_files
 
     over_cap = "src/" + "a" * MAX_PAYLOAD_PATH_CHARS + ".py"
@@ -2090,6 +2092,18 @@ def test_review_modes_record_over_cap_paths_as_unread_3110(monkeypatch):
         # experts modes still pay for one, but none of them may look clean.
         assert len(calls) == chats
         assert pr["unread_files"] == [over_cap]
+
+    # The batch helper's own empty-payload early return records the cuts
+    # for a direct caller too, without duplicating an existing entry.
+    calls.clear()
+    direct = {"files": [{"path": over_cap, "patch": "@@ -1 +1 @@\n+x"}]}
+    assert reviewer._review_files_batch(direct, direct["files"], _settings()) == []
+    assert calls == []
+    assert direct["unread_files"] == [over_cap]
+    assert (
+        reviewer._review_files_batch(direct, direct["files"], _settings()) == []
+    )
+    assert direct["unread_files"] == [over_cap]
 
 
 def test_parse_review_v15_keeps_walkthrough_when_findings_missing_or_nonlist():
