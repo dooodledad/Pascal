@@ -43,7 +43,11 @@ def _header_prose(text: str) -> str:
     was written. Assertions here must see the sentence, not the comment
     layout."""
     lines = text.splitlines()
-    end = next((i for i, line in enumerate(lines) if line == "on:"), len(lines))
+    # No default: a missing or reformatted `on:` must fail the test
+    # loudly instead of silently widening the header to the whole file,
+    # where the negative assertions would then match the run script and
+    # job comments for reasons unrelated to the header.
+    end = next(i for i, line in enumerate(lines) if line == "on:")
     words: list[str] = []
     for line in lines[:end]:
         stripped = line.strip()
@@ -56,6 +60,13 @@ def _header_prose(text: str) -> str:
 
 def _header() -> str:
     return _header_prose(WORKFLOW.read_text(encoding="utf-8"))
+
+
+def test_header_prose_fails_loudly_without_an_on_key() -> None:
+    """A workflow whose `on:` key is missing or reformatted must raise
+    rather than silently widen the header to the whole file."""
+    with pytest.raises(StopIteration):
+        _header_prose("name: x\njobs:\n  a:\n    steps: []\n")
 
 
 def test_header_does_not_claim_the_gate_is_enforced() -> None:
