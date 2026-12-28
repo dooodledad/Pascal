@@ -8648,6 +8648,26 @@ def test_nothing_is_called_addressed_without_the_update_diff(tmp_path, monkeypat
     )
 
 
+def test_far_update_with_unicode_line_boundaries_does_not_mark_addressed_3144(
+    tmp_path, monkeypatch
+):
+    """Regression #3144: moved_anchor's splitlines() let a far edit carrying
+    embedded U+2028 advance both counters into the touched radius, so a prior
+    finding whose code was never edited drifted to a new line and got listed
+    as 'Addressed in <head>' by _addressed_findings. A far edit (old side
+    40..42) is well outside radius 2 of line 50, so nothing is addressed."""
+    patch = f"@@ -40,3 +42,3 @@\n ctx{'\u2028' * 7}\n+added\n tail\n"
+    assert (
+        _addressed_after_update(
+            tmp_path,
+            monkeypatch,
+            [_stored("src/a.py", 50, "Old bug")],
+            [{"filename": "src/a.py", "patch": patch}],
+        )
+        == []
+    )
+
+
 def test_worker_experts_result_records_experts_label_2463(tmp_path, monkeypatch):
     """Regression #2463: an experts-mode review stores the stable
     experts prompt_version label instead of the single-pass version."""

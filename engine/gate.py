@@ -256,7 +256,12 @@ def moved_anchor(patch: str | None, line: int, radius: int = 2) -> int | None:
         return None
     old = new = position = None
     offset, touched = 0, False
-    for text in patch.splitlines():
+    # _lf_lines (not patch.splitlines(), #3144): splitlines() also breaks on
+    # Unicode line boundaries (U+2028/U+2029, VT, FF, NEL, FS/GS/RS) that can
+    # sit inside a diff line, so each stray fragment is counted as a context
+    # line, advancing both counters and drifting the anchor (and the `touched`
+    # test) per embedded separator.
+    for text in _lf_lines(patch):
         if text.startswith("@@"):
             match = _OLD_HUNK.match(text)
             if match:
