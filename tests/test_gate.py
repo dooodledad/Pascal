@@ -459,6 +459,29 @@ def test_moved_anchor_reports_only_edits_near_the_line():
         assert moved_anchor(patch, line) == moved, (patch, line)
 
 
+def test_moved_anchor_does_not_split_unicode_line_boundaries_3144():
+    """Regression #3144: moved_anchor iterated patch.splitlines(), which
+    also breaks on U+2028/U+2029/VT/FF/NEL/FS/GS/RS that sit *inside* a
+    diff line. Each stray fragment was counted as a context line, advancing
+    both counters, so a far edit drifted into the touched radius and the
+    anchor moved (letting _addressed_findings mark an untouched finding as
+    addressed). _lf_lines (#1584) is the LF-only fix its sibling
+    changed_right_lines already got."""
+    from engine.gate import moved_anchor
+
+    for sep in ("\u2028", "\u2029", "\x0b", "\x0c", "\x85", "\x1c", "\x1d", "\x1e"):
+        # Far edit: the +/- lines sit at old 40..42, outside radius 2 of
+        # line 50, so nothing near 50 was touched -> None. splitlines()
+        # advanced the old counter 7 extra (one per embedded separator) and
+        # returned a non-None anchor instead.
+        far = f"@@ -40,3 +42,3 @@\n ctx{sep * 7}\n+added\n tail\n"
+        assert moved_anchor(far, 50) is None, repr(sep)
+        # Near edit: a removed line exactly at 49 anchors at new 51,
+        # unchanged by embedded separators (the fix must not over-correct).
+        near = f"@@ -49,3 +51,3 @@\n ctx{sep * 7}\n-old\n+new\n tail\n"
+        assert moved_anchor(near, 49) == 51, repr(sep)
+
+
 def test_expert_agreement_rejects_unvalidated_min_experts():
     """#1724: str/None crashed raw TypeError; float/NaN/inf/bool
     silently mis-gated (dropping every attributed finding or acting
