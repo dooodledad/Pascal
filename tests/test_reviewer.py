@@ -2066,9 +2066,10 @@ def test_review_modes_record_over_cap_paths_as_unread_3110(monkeypatch):
     batch whose payload is empty must still refuse the false APPROVE.
     Per-file mode's empty-payload early return (#1393) is downstream of
     the cut_paths call, not a bypass of it."""
-    from engine.prompt import MAX_PAYLOAD_PATH_CHARS
+    from engine.prompt import MAX_PAYLOAD_PATH_CHARS, build_payload_files
 
     over_cap = "src/" + "a" * MAX_PAYLOAD_PATH_CHARS + ".py"
+    assert len(over_cap.encode("utf-8")) > MAX_PAYLOAD_PATH_CHARS
     calls = []
     monkeypatch.setattr(reviewer, "chat", lambda *a, **k: calls.append(a) or "[]")
     expected_calls = {None: 1, "per_file": 0, "experts": 3}
@@ -2080,6 +2081,9 @@ def test_review_modes_record_over_cap_paths_as_unread_3110(monkeypatch):
             "body": "",
             "files": [{"path": over_cap, "patch": "@@ -1 +1 @@\n+x"}],
         }
+        # Precondition: the single patched file is dropped from the shaped
+        # payload, i.e. every mode below faces the all-over-cap batch.
+        assert build_payload_files(pr["files"]) == []
         settings = _settings(**({} if mode is None else {"pass_mode": mode}))
         assert reviewer.review_pr(pr, settings) == []
         # Per-file mode skips the billed empty-payload call; single and
