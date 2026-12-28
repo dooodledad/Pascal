@@ -1943,14 +1943,29 @@ def cut_paths(files: list[dict]) -> list[str]:
     (per-line char cap, per-file line cap, total line budget, or
     total char budget) is reported, using the same canonical path
     the prompt shows the model.
+
+    Candidates come from the raw dicts rather than `_payload_entry`
+    (#3110): that helper also drops paths over MAX_PAYLOAD_PATH_CHARS,
+    so an over-cap patched file was silently absent from both the
+    payload and this list and its diff was never reviewed. Any dropped
+    patched file must compare unequal here and be reported unread.
     """
-    entries = [_payload_entry(f) for f in files or []]
-    with_patch = [e for e in entries if e is not None and e["patch"]]
+    from .gate import file_path_key
+
+    with_patch: list[tuple[str, str]] = []
+    for file in files if isinstance(files, (list, tuple)) else []:
+        patch = file.get("patch") if isinstance(file, dict) else None
+        if not isinstance(patch, str) or not patch:
+            continue
+        path = file_path_key(file)
+        if path is None:
+            continue
+        with_patch.append((path, patch))
     if not with_patch:
         return []
     # Match by path: files over a budget are missing from the payload.
     shaped = {out["path"]: out["patch"] for out in build_payload_files(files)}
-    return [e["path"] for e in with_patch if shaped.get(e["path"]) != e["patch"]]
+    return [path for path, patch in with_patch if shaped.get(path) != patch]
 
 
 def build_messages(

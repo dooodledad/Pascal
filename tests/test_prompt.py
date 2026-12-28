@@ -2510,6 +2510,31 @@ def test_cut_paths_reports_files_dropped_from_the_payload_1220(monkeypatch):
     assert prompt.cut_paths(files) == ["a-very-long-path.py"]
 
 
+def test_cut_paths_reports_paths_dropped_by_the_per_path_cap_3110():
+    """Regression #3110: a patched file dropped for exceeding the
+    500-byte path cap never reached the payload, so the model saw no
+    diff for it; cut_paths must still name it unread like any other
+    budget drop, or a clean reply posts APPROVE on unseen changes."""
+    from engine.prompt import (
+        MAX_PAYLOAD_PATH_CHARS,
+        build_payload_files,
+        cut_paths,
+    )
+
+    over_cap = "src/" + "a" * MAX_PAYLOAD_PATH_CHARS + ".py"
+    assert len(over_cap.encode()) > MAX_PAYLOAD_PATH_CHARS
+    files = [{"path": over_cap, "patch": "@@ -1 +1 @@\n+x"}]
+    assert build_payload_files(files) == []
+    assert cut_paths(files) == [over_cap]
+    # A filename-first canonical key over the cap is reported the same way.
+    keyed = [{"filename": over_cap, "path": "short.py", "patch": "@@ -1 +1 @@\n+y"}]
+    assert build_payload_files(keyed) == []
+    assert cut_paths(keyed) == [over_cap]
+    # The cap still shapes the payload normally for files under it.
+    under_cap = "src/" + "a" * (MAX_PAYLOAD_PATH_CHARS - 100) + ".py"
+    assert cut_paths([{"path": under_cap, "patch": "@@ -1 +1 @@\n+z"}]) == []
+
+
 def test_prompt_category_vocabularies_are_one_canonical_set_405():
     """Regression #405: prompt category vocabularies disagreed — V11/V12
     examples emitted 'testing' while their enums offered 'test', V10
