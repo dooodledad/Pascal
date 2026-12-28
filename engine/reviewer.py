@@ -1333,6 +1333,10 @@ def review_pr_experts(pr: dict, settings: Settings, *, budget=None) -> list[Comm
     silently returning a false-clean empty review.
     """
     files = _normalized_patch_files(pr)
+    # #3110: record the cuts before ANY early return below, so a batch
+    # whose payload the path cap empties can never skip the unread record
+    # that stops delivery posting a false APPROVE (#1220/#3108).
+    pr["unread_files"] = cut_paths(files)
     if not files:
         return []
     categories = _expert_categories(settings)
