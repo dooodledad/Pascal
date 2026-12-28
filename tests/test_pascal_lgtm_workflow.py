@@ -33,10 +33,29 @@ PR_NUMBER = "17"
 REPO = "dooodledad/Pascal"
 
 
+def _header_prose(text: str) -> str:
+    """The leading comment block, before the workflow's `on:` key, as
+    prose: comment markers dropped and wrapped lines rejoined.
+
+    A raw comment block keeps a `# ` prefix on every wrapped line, so a
+    negative regex like ``requires the\\s+`pascal-lgtm` context`` could
+    never match a claim split across lines — exactly how the old header
+    was written. Assertions here must see the sentence, not the comment
+    layout."""
+    lines = text.splitlines()
+    end = next((i for i, line in enumerate(lines) if line == "on:"), len(lines))
+    words: list[str] = []
+    for line in lines[:end]:
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            stripped = stripped[1:].strip()
+        if stripped:
+            words.append(stripped)
+    return " ".join(words)
+
+
 def _header() -> str:
-    """The leading comment block, before the workflow's `on:` key."""
-    lines = WORKFLOW.read_text(encoding="utf-8").splitlines()
-    return "\n".join(lines[: next(i for i, line in enumerate(lines) if line == "on:")])
+    return _header_prose(WORKFLOW.read_text(encoding="utf-8"))
 
 
 def test_header_does_not_claim_the_gate_is_enforced() -> None:
