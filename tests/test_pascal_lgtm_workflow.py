@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -30,6 +31,33 @@ WORKFLOW = ROOT / ".github" / "workflows" / "pascal-lgtm.yml"
 HEAD_SHA = "a" * 40
 PR_NUMBER = "17"
 REPO = "dooodledad/Pascal"
+
+
+def _header() -> str:
+    """The leading comment block, before the workflow's `on:` key."""
+    lines = WORKFLOW.read_text(encoding="utf-8").splitlines()
+    return "\n".join(lines[: next(i for i, line in enumerate(lines) if line == "on:")])
+
+
+def test_header_does_not_claim_the_gate_is_enforced() -> None:
+    """Regression #1856: main's live ruleset requires only `test` (and
+    classic protection only `test` + one approval); `pascal-lgtm` and
+    `lint` are NOT required. The header claimed otherwise, so the next
+    auditor built on a requirement that is not there. Until the settings
+    are changed by a human, the header must say the gate is advisory and
+    name the checks that actually are required."""
+    header = _header()
+    assert re.search(r"requires the\s+`pascal-lgtm` context", header) is None
+    assert "no PR can merge to `main` without a" not in header
+    assert "advisory" in header
+    assert "required status checks on `main` live in the GitHub repo settings" in header
+    # Unlike the required context, it is not a check-run of the gate's
+    # own name on same-repo heads (the job stays green when `gh` exits
+    # 10 after posting the failure status).
+    assert "The posted StatusContext is the required context" not in header
+    # The live-verified required context, so the header cannot drift to
+    # a different set without editing this test.
+    assert "`test`" in header
 
 
 def _extract_run_block() -> str:
