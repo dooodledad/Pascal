@@ -46,7 +46,13 @@ def log_safe(value: object) -> str:
     escapes. Replace every control character except TAB with ``?``
     (#486). Non-strings are stringified like %s would do.
     """
-    text = value if isinstance(value, str) else str(value)
+    try:
+        text = value if isinstance(value, str) else str(value)
+    except Exception:  # noqa: BLE001 — log rendering must never raise
+        # #3154: e.g. a huge int (or an exception whose args contain one)
+        # exceeds int_max_str_digits and str() raises ValueError. Fall back
+        # to bounded_repr's never-raise type-name placeholder.
+        text = bounded_repr(value)
     return "".join(
         "?"
         if (ord(ch) < 0x20 and ch != "\t") or ord(ch) == 0x7F or 0x80 <= ord(ch) <= 0x9F

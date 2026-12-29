@@ -42,3 +42,23 @@ def test_log_safe_replaces_control_characters_486():
     assert log_safe("a\r\nb\x1b[31mRED\x1b[0m\x00\x7f\x9b") == "a??b?[31mRED?[0m???"
     assert log_safe(42) == "42"
     assert log_safe(None) == "None"
+
+
+def test_log_safe_never_raises_for_huge_ints_and_exceptions_3154():
+    """Regression #3154: a huge int (or an exception carrying one) makes
+    str() raise ValueError; log_safe must fall back instead of escaping
+    a log-and-continue handler."""
+    from engine.safe_repr import log_safe
+
+    huge = 10**5000
+    assert log_safe(huge) == "<int>"
+    assert log_safe(ValueError(huge)) == "<ValueError>"
+
+    class _BadStr:
+        def __str__(self):
+            raise RuntimeError("boom")
+
+        def __repr__(self):
+            raise RuntimeError("boom")
+
+    assert log_safe(_BadStr()) == "<_BadStr>"
