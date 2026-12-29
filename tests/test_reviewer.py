@@ -3280,6 +3280,28 @@ def test_per_file_one_batch_failure_keeps_earlier_findings_1311(monkeypatch, cap
     assert "RuntimeError" in caplog.text
 
 
+def test_per_file_failed_batch_files_are_unread_3109(monkeypatch):
+    """A failed batch was never reviewed and must block a clean approval.
+
+    Batches run on a bounded pool (#1309), so pick the failing batch by
+    its content rather than by call order: whichever thread runs first,
+    the batch holding c.py/d.py is the one that fails."""
+    calls = {"n": 0}
+
+    def fake_chat(messages, *a, **k):
+        calls["n"] += 1
+        text = "\n".join(str(m.get("content", "")) for m in messages)
+        if "c.py" in text or "d.py" in text:
+            raise RuntimeError("provider down")
+        return "[]"
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    pr = _four_file_pr()
+    assert reviewer.review_pr(pr, _settings(pass_mode="per_file")) == []
+    assert calls["n"] == 2
+    assert pr["unread_files"] == ["c.py", "d.py"]
+
+
 def test_per_file_all_batches_failed_propagates_first_failure_1311(monkeypatch):
     """All batches failing must propagate the first failure — never a
     false-clean empty review."""
