@@ -1542,9 +1542,19 @@ def review_pr_per_file(pr: dict, settings: Settings, *, budget=None) -> list[Com
 
     # Batches are independent calls (#1309): run them on a bounded pool
     # and collect in batch order so the union stays deterministic.
-    for outcome, exc in _map_parallel(run_batch, batches):
+    for batch, (outcome, exc) in zip(batches, _map_parallel(run_batch, batches)):
         if exc is not None:
             failures.append(exc)
+            # #3109: a failed batch's files were never sent to any model, yet
+            # the #1311 isolation keeps surviving batches' results — when
+            # those are clean the worker takes the "truly clean" APPROVE
+            # branch. Mark the failed batch's files unread so APPROVE is
+            # suppressed; the worker still posts surviving findings.
+            pr["unread_files"].extend(
+                p
+                for p in (file_path_key(f) for f in batch if isinstance(f, dict))
+                if p and p not in pr["unread_files"]
+            )
             continue
         batch_comments, scratch = outcome
         all_comments.extend(batch_comments)
