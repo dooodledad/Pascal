@@ -2025,6 +2025,47 @@ def test_read_regular_text_closes_check_then_open_race_1590(tmp_path):
     assert thread is not None
 
 
+def test_read_cached_owner_survives_non_utf8_sidecar_3156(tmp_path, monkeypatch):
+    """Regression #3156: a corrupt (non-UTF-8) owner sidecar must read as
+    "no recorded owner" instead of raising UnicodeDecodeError out of the
+    sweep and wedging chat() for that key."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(batch, "LEDGER_DIR", tmp_path / "data" / "batch")
+    owner_path = batch._owner_path(KEY)
+    owner_path.parent.mkdir(parents=True, exist_ok=True)
+    owner_path.write_bytes(b"https://x/\xff\xfe|slug")
+
+    assert batch._read_cached_owner(KEY) is None
+    # Callers already treat None as "no recorded owner": unpinned-only.
+    assert batch.cached_owner_allows(KEY, OR, None) is True
+    assert batch.cached_owner_allows(KEY, OR, ["OpenAI"]) is False
+
+
+def test_read_cached_owner_skips_fifo_3156(tmp_path, monkeypatch):
+    """Regression #3156: read_text() on a FIFO at owners/<key>.owner blocks
+    forever, wedging the chat-entry member sweep. The owner reader must
+    skip non-regular entries like the claim readers do (#1590)."""
+    import os
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(batch, "LEDGER_DIR", tmp_path / "data" / "batch")
+    owner_path = batch._owner_path(KEY)
+    owner_path.parent.mkdir(parents=True, exist_ok=True)
+    os.mkfifo(owner_path)
+
+    alive, box, thread = _call_in_thread(lambda: batch._read_cached_owner(KEY))
+    if alive:
+        # Unblock the base implementation so the test process can exit.
+        try:
+            fd = os.open(owner_path, os.O_WRONLY | os.O_NONBLOCK)
+            os.close(fd)
+        except OSError:
+            pass
+        thread.join(1.0)
+    assert not alive, "FIFO at the owner sidecar blocked _read_cached_owner forever"
+    assert box.get("value") is None
+
+
 def _completed_body(body):
     return {
         "results": [
