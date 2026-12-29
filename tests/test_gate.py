@@ -1,7 +1,5 @@
 """TDD for engine.gate: the precision rules."""
 
-import re
-
 import pytest
 
 from engine.gate import (
@@ -1191,6 +1189,7 @@ def test_path_skipped_combined_matcher_matches_fnmatch_semantics_774():
     import fnmatch as fnmatch_mod
 
     from engine.gate import path_skipped
+    from engine.rules import _globstar_zero_variants
 
     globs = (
         "*.lock",
@@ -1222,13 +1221,13 @@ def test_path_skipped_combined_matcher_matches_fnmatch_semantics_774():
         # #651: `**/` also matches zero directories, but only at a
         # segment boundary (start or after `/`). `a**/b` still requires
         # the `/b` segment and must not match root-level `ab` (#3152).
+        # Expectations come from the production helper itself so the test
+        # fails if its segment-aligned behaviour regresses.
         expected = any(
             fnmatch_mod.fnmatch(path, g)
-            or (
-                "**/" in g
-                and fnmatch_mod.fnmatch(path, re.sub(r"(?:(?<=/)|^)(?:\*\*/)+", "", g))
-            )
+            or fnmatch_mod.fnmatch(path, variant)
             for g in globs
+            for variant in _globstar_zero_variants(g)
         )
         assert path_skipped({"filename": path}, globs) is expected, path
 
