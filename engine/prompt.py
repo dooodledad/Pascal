@@ -1942,7 +1942,8 @@ def cut_paths(files: list[dict]) -> list[str]:
     Compares the shaped payload with the original patch so any cut
     (per-line char cap, per-file line cap, total line budget, or
     total char budget) is reported, using the same canonical path
-    the prompt shows the model.
+    the prompt shows the model. Duplicate canonical paths match their
+    shaped patches as a multiset (#3111).
 
     Candidates come from the raw dicts rather than `_payload_entry`
     (#3110): that helper also drops paths over MAX_PAYLOAD_PATH_CHARS,
@@ -1964,8 +1965,21 @@ def cut_paths(files: list[dict]) -> list[str]:
     if not with_patch:
         return []
     # Match by path: files over a budget are missing from the payload.
-    shaped = {out["path"]: out["patch"] for out in build_payload_files(files)}
-    return [path for path, patch in with_patch if shaped.get(path) != patch]
+    # #3111: duplicate canonical paths keep one shaped patch per entry,
+    # so match per path as a multiset — consume one shaped patch per
+    # original entry — instead of comparing every entry against the last
+    # patch stored for the path (which misflagged earlier duplicates).
+    shaped: dict[str, list[str]] = {}
+    for out in build_payload_files(files):
+        shaped.setdefault(out["path"], []).append(out["patch"])
+    cut: list[str] = []
+    for path, patch in with_patch:
+        remaining = shaped.get(path, [])
+        if patch in remaining:
+            remaining.remove(patch)
+        else:
+            cut.append(path)
+    return cut
 
 
 def build_messages(
