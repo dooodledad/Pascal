@@ -2535,6 +2535,27 @@ def test_cut_paths_reports_paths_dropped_by_the_per_path_cap_3110():
     assert cut_paths([{"path": under_cap, "patch": "@@ -1 +1 @@\n+z"}]) == []
 
 
+def test_cut_paths_duplicate_paths_match_patches_as_a_multiset_3111():
+    """Regression #3111: duplicate canonical paths keep one shaped patch
+    per entry in the payload; cut_paths must compare entries against the
+    shaped patches for that path as a multiset (consuming one identical
+    patch per entry) instead of every entry against the last one, or a
+    clean reply ends no_comments/partial until the diff changes."""
+    from engine.prompt import build_payload_files, cut_paths
+
+    one = "@@ -1 +1 @@\n+one"
+    two = "@@ -1 +1 @@\n+two"
+    files = [{"path": "a.py", "patch": one}, {"path": "a.py", "patch": two}]
+    # Nothing was cut: the payload holds both patches verbatim.
+    assert [out["patch"] for out in build_payload_files(files)] == [one, two]
+    assert cut_paths(files) == []
+    # Cutting one of the duplicates still names the path once per entry.
+    big = "@@ -0,0 +1,1000 @@\n" + "\n".join(f"+line_{i} = {i}" for i in range(1000))
+    assert cut_paths(
+        [{"path": "a.py", "patch": one}, {"path": "a.py", "patch": big}]
+    ) == ["a.py"]
+
+
 def test_prompt_category_vocabularies_are_one_canonical_set_405():
     """Regression #405: prompt category vocabularies disagreed — V11/V12
     examples emitted 'testing' while their enums offered 'test', V10
