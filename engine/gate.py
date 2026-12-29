@@ -26,6 +26,7 @@ from dataclasses import replace
 from functools import lru_cache
 from pathlib import PurePosixPath
 
+from .rules import _globstar_zero_variants
 from .schema import Comment, is_finite_number
 
 # #1365: prompt v12/v14 emit `formatting` for the same style/formatting
@@ -63,10 +64,13 @@ def _combined_skip_matcher(globs: tuple[str, ...]) -> re.Pattern[str]:
     normcased at compile time and the path at match time so fnmatch's
     OS-case folding is preserved (same approach as Rule._matcher, #749).
     """
-    # Zero-directory variant for globstar (#651): `**/*.py` means "any depth
-    # including the repo root", but fnmatch requires the `/`, so also match
-    # the pattern with `**/` collapsed.
-    expanded = list(globs) + [g.replace("**/", "") for g in globs if "**/" in g]
+    # Zero-directory variants for globstar (#651): `**/*.py` means "any depth
+    # including the repo root", but fnmatch requires the `/`. Reuse the
+    # rules twin so only whole-segment `**/` (start or after `/`) collapses;
+    # non-segment occurrences such as `a**/b` stay intact (#3152).
+    expanded: list[str] = []
+    for glob in globs:
+        expanded.extend(_globstar_zero_variants(glob))
     normcased = [os.path.normcase(g) for g in expanded]
     combined = (
         "(?:"

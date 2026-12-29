@@ -1,5 +1,7 @@
 """TDD for engine.gate: the precision rules."""
 
+import re
+
 import pytest
 
 from engine.gate import (
@@ -1197,6 +1199,7 @@ def test_path_skipped_combined_matcher_matches_fnmatch_semantics_774():
         "[ab].txt",
         "docs/*.md",
         "?",
+        "a**/b",
     )
     paths = [
         "x.lock",
@@ -1212,12 +1215,19 @@ def test_path_skipped_combined_matcher_matches_fnmatch_semantics_774():
         "docs/sub/a.md",
         "q",
         "README.md",
+        "ab",
+        "ax/b",
     ]
     for path in paths:
-        # #651: `**/` also matches zero directories.
+        # #651: `**/` also matches zero directories, but only at a
+        # segment boundary (start or after `/`). `a**/b` still requires
+        # the `/b` segment and must not match root-level `ab` (#3152).
         expected = any(
             fnmatch_mod.fnmatch(path, g)
-            or ("**/" in g and fnmatch_mod.fnmatch(path, g.replace("**/", "")))
+            or (
+                "**/" in g
+                and fnmatch_mod.fnmatch(path, re.sub(r"(?:(?<=/)|^)(?:\*\*/)+", "", g))
+            )
             for g in globs
         )
         assert path_skipped({"filename": path}, globs) is expected, path
@@ -1248,6 +1258,18 @@ def test_path_skipped_globstar_matches_root_level_files():
     assert path_skipped({"filename": "root.test.py"}, ("**/*.test.py",)) is True
     assert path_skipped({"filename": "generated/x.py"}, ("**/generated/**",)) is True
     assert path_skipped({"filename": "docs/readme.md"}, ("*.md",)) is True
+
+
+def test_path_skipped_non_segment_globstar_is_not_collapsed_3152():
+    """Regression #3152: zero-directory collapse applies only to whole
+    `**/` segments. `a**/b` requires the `/b` segment, so root-level `ab`
+    must not be skipped while `ax/b` still matches."""
+    from engine.gate import path_skipped
+
+    assert path_skipped({"filename": "ab"}, ("a**/b",)) is False
+    assert path_skipped({"filename": "ax/b"}, ("a**/b",)) is True
+    assert path_skipped({"filename": "a/b"}, ("a**/b",)) is True
+    assert path_skipped({"filename": "ab"}, ("a**/b", "**/c")) is False
 
 
 def test_path_skipped_rejects_non_iterable_dict_and_non_str_elements():
