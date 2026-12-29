@@ -281,10 +281,12 @@ def _record_cached_owner(key: str, owner: str) -> None:
 
 
 def _read_cached_owner(key: str) -> str | None:
-    try:
-        return _owner_path(key).read_text(encoding="utf-8")
-    except OSError:
-        return None
+    # #3156: a plain read_text leaks UnicodeDecodeError (a ValueError, not an
+    # OSError) and blocks forever on a FIFO planted at the sidecar path.
+    # read_regular_text opens O_NONBLOCK, fstat-checks S_ISREG and returns
+    # None for missing, non-regular or non-UTF-8 entries; callers already
+    # treat None as "no recorded owner" and fail closed.
+    return cache.read_regular_text(_owner_path(key))
 
 
 def cached_owner_allows(key: str, base_url: str, provider_only) -> bool:
