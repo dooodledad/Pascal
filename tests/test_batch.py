@@ -2000,6 +2000,56 @@ def test_reconcile_and_read_claim_skip_fifo_entries_1590(tmp_path, monkeypatch):
     assert not alive, "FIFO entry blocked _read_claim/reconcile forever"
 
 
+def test_clear_skips_fifo_claim_without_blocking_3169(tmp_path, monkeypatch):
+    """Regression #3169: _clear re-reads the claim with read_text(), so a
+    FIFO at the claim path blocks forever. It must skip non-regular files
+    (cannot prove the claim is ours) without blocking."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(batch, "LEDGER_DIR", tmp_path / "data" / "batch")
+    path = batch._claim_path(KEY)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    os.mkfifo(path)
+
+    alive, box, thread = _call_in_thread(lambda: batch._clear(KEY, "b-1"))
+    if alive:
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+            os.close(fd)
+        except OSError:
+            pass
+        thread.join(1.0)
+    assert not alive, "FIFO at the claim path blocked _clear forever"
+    assert "error" not in box
+    assert path.exists()
+
+
+def test_clear_ignores_deeply_nested_claim_3169(tmp_path, monkeypatch):
+    """Regression #3169: _clear caught only (OSError, ValueError) around
+    json.loads, so a deeply nested claim raised RecursionError out of it."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(batch, "LEDGER_DIR", tmp_path / "data" / "batch")
+    path = batch._claim_path(KEY)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("[" * 5000 + "]" * 5000)
+
+    batch._clear(KEY, "b-1")
+    assert path.exists(), "unprovable claim must not be deleted"
+
+
+def test_clear_skips_non_utf8_claim_3169(tmp_path, monkeypatch):
+    """Regression #3169: non-UTF-8 bytes made read_text() raise
+    UnicodeDecodeError (a ValueError, but the point is _clear reads via
+    read_regular_text like the sibling readers)."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(batch, "LEDGER_DIR", tmp_path / "data" / "batch")
+    path = batch._claim_path(KEY)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"\xff\xfe")
+
+    batch._clear(KEY, "b-1")
+    assert path.exists()
+
+
 def test_read_regular_text_closes_check_then_open_race_1590(tmp_path):
     """Regression #1590 (Pascal review): the non-blocking read opens
     O_NONBLOCK and checks S_ISREG on the opened fd, so it never blocks
