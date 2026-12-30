@@ -545,12 +545,17 @@ def _clear(key: str, expect_batch_id: str | None = None) -> None:
     fallthrough.
     """
     path = _claim_path(key)
-    try:
-        claim = json.loads(path.read_text())
-    except FileNotFoundError:
+    # #3169: same non-blocking reader as the sibling readers (#1590): a
+    # FIFO swapped in since the claim was read would block read_text()
+    # forever. None is "cannot prove it is ours", so keep the file.
+    text = cache.read_regular_text(path)
+    if text is None:
         return
-    except (OSError, ValueError):
-        # Unreadable/corrupt claim: we cannot prove it is ours, and
+    try:
+        claim = json.loads(text)
+    except (ValueError, RecursionError):
+        # Unreadable/corrupt claim (deeply nested JSON raises
+        # RecursionError, #3169): we cannot prove it is ours, and
         # deleting blind is the very race this guards (reconcile skips
         # corrupt files too).
         return
