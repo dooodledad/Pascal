@@ -890,6 +890,39 @@ def test_reconcile_tombstones_410_claim_so_next_pass_skips_it_179(
     assert len(fake.calls) == 1
 
 
+@pytest.mark.parametrize(
+    "exc",
+    [
+        batch._BodyTooLarge("body exceeds the size cap"),
+        batch.providers.ContentEncodingError("undecodable encoding"),
+    ],
+    ids=["body-too-large-1497", "content-encoding-1495"],
+)
+def test_reconcile_tombstones_claim_on_deterministic_body_failure_3170(
+    tmp_path, monkeypatch, exc
+):
+    """Regression #3170: reconcile folded _BodyTooLarge (and
+    ContentEncodingError) into the generic "poll failed — next pass
+    retries" arm, so an oversize completed body — one that can never
+    shrink — was re-downloaded (up to 32 MiB) on every later pass.
+    Tombstone the claim instead: the file stays (never-resubmit) but
+    later passes skip the poll, like the 410 arm."""
+    monkeypatch.chdir(tmp_path)
+    key = "f" * 40
+    _claim_file(tmp_path, key, "b-big")
+    fake = _install(monkeypatch, [exc])
+    assert batch.reconcile(OR, "k") == []
+    assert len(fake.calls) == 1
+    p = tmp_path / "data" / "batch" / f"{key}.json"
+    assert p.exists()  # never-resubmit invariant: the file is kept
+    tomb = json.loads(p.read_text())
+    assert tomb["dead"] is True and tomb["batch_id"] == "b-big"
+
+    # No script left: any extra poll raises AssertionError inside the fake.
+    assert batch.reconcile(OR, "k") == []
+    assert len(fake.calls) == 1
+
+
 @pytest.mark.parametrize("status", [200, 201])
 def test_submit_accepts_usable_id_on_http_200_201_1537(tmp_path, monkeypatch, status):
     """Regression #1537: OR-compatible endpoints answering 200/201 with
