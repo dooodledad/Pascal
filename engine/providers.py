@@ -1670,12 +1670,16 @@ def openai_cost_bounds(
 
 
 def _is_local_endpoint(base_url: str) -> bool:
-    """True for plain HTTP to this machine, a private address, or a
-    dot-less service name (#1230).
+    """True for HTTP or HTTPS to a loopback address or hostname
+    (localhost, 127.0.0.1, ::1, host.docker.internal).
 
     Parses the URL instead of comparing string prefixes: a crafted
     ``http://localhost:8080@evil.example/v1`` has host ``evil.example``
     and is rejected (the old prefix check let it through, #178).
+
+    Private IPs (10.x, 172.16-31.x, 192.168.x) are NOT treated as local:
+    they may be paid corporate gateways and must not silently receive the
+    $0 bound (#496 follow-up).
     """
     if not isinstance(base_url, str):
         return False
@@ -1684,22 +1688,24 @@ def _is_local_endpoint(base_url: str) -> bool:
         host = parts.hostname or ""
     except ValueError:
         return False
-    if (
-        parts.scheme != "http"
-        or parts.username is not None
-        or parts.password is not None
-        or not host
-    ):
+    # Accept both http and https for loopback hostnames
+    if parts.scheme not in ("http", "https"):
+        return False
+    if parts.username is not None or parts.password is not None or not host:
         return False
     try:
         address = ipaddress.ip_address(host)
     except ValueError:
-        # "localhost" and Docker service names have no dot.
-        return host == "host.docker.internal" or "." not in host
+        # Hostnames: accept localhost and host.docker.internal only.
+        # Other dot-less service names (e.g. "ollama") are NOT accepted
+        # because they may resolve to private IPs on the operator's
+        # network; only literal loopback hostnames are genuinely free.
+        return host in ("localhost", "host.docker.internal")
     if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
         # ::ffff:8.8.8.8 reaches 8.8.8.8, so judge the IPv4 address.
         address = address.ipv4_mapped
-    return address.is_loopback or address.is_private
+    # Only loopback addresses are local. Private IPs are NOT local.
+    return address.is_loopback
 
 
 def provider_for_explicit_route(base_url: str) -> str:
