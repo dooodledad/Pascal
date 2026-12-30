@@ -1099,6 +1099,19 @@ def reconcile(base_url: str, api_key: str) -> list[str]:
             continue
         try:
             status, body = _http("GET", base_url, api_key, _batch_path(batch_id))
+        except (_BodyTooLarge, providers.ContentEncodingError) as e:
+            # #3170: like call()'s poll, these are deterministic — the
+            # same oversize/undecodable body cannot shrink or change, so
+            # re-downloading it every pass is pure waste. Tombstone the
+            # claim (the batch billed; the file stays so it is never
+            # resubmitted) and stop polling it, like the 410 arm below.
+            logger.warning(
+                "batch %s response unusable (%s) — claim tombstoned",
+                batch_id,
+                log_safe(e),
+            )
+            _tombstone(key, claim)
+            continue
         except Exception as e:  # noqa: BLE001 — next pass retries
             logger.warning(
                 "batch reconcile poll failed for %s (%s)", batch_id, log_safe(e)
