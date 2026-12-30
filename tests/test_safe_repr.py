@@ -44,6 +44,18 @@ def test_log_safe_replaces_control_characters_486():
     assert log_safe(None) == "None"
 
 
+def test_log_safe_replaces_lone_surrogates_3163():
+    """Regression #3163: log_safe left U+D800-U+DFFF lone surrogates
+    intact, so a model title/provider error containing JSON "\\ud800"
+    reached the strict-UTF-8 RotatingFileHandler and emit raised
+    UnicodeEncodeError, dropping the log line and spamming stderr."""
+    from engine.safe_repr import log_safe
+
+    assert log_safe("title \ud800 crash") == "title ? crash"
+    assert log_safe("\udfffend\ud800") == "?end?"
+    assert log_safe("\ufffdok") == "\ufffdok"  # U+FFFD itself is fine
+
+
 def test_log_safe_never_raises_for_huge_ints_and_exceptions_3154():
     """Regression #3154: a huge int (or an exception carrying one) makes
     str() raise ValueError; log_safe must fall back instead of escaping
