@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 import sqlite3
 import time
 from collections.abc import Callable
 from contextlib import closing
+from decimal import Decimal, InvalidOperation
 
 # Same logger name as before the move, so log output is unchanged.
 logger = logging.getLogger("delivery.store")
+
+# SQLite INTEGER is signed 64-bit; larger ints raise OverflowError
+# at bind time instead of the documented ValueError (#855).
+_SQLITE_INT64_MAX = 2**63 - 1
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS review_jobs (
@@ -311,6 +317,15 @@ class StoreOpenError(ValueError):
     """The delivery ledger could not be opened or initialised (#1514)."""
 
 
+class StoreCorruptionError(sqlite3.DatabaseError):
+    """The ledger file failed SQLite's integrity check at startup (#1515).
+
+    A DatabaseError subclass so callers that already handle SQLite
+    failures still catch it; writable construction fails fast with this
+    named error instead of letting corruption surface mid-operation.
+    """
+
+
 def _set_wal_mode(conn: sqlite3.Connection, *, timeout_s: float = 10.0) -> None:
     deadline = time.monotonic() + timeout_s
     while True:
@@ -341,6 +356,40 @@ def _verify_store_integrity(conn: sqlite3.Connection) -> None:
     if rows != ["ok"]:
         detail = rows[0] if rows else "no result"
         raise StoreCorruptionError(f"delivery store failed integrity check: {detail}")
+
+
+class SpendError(ValueError):
+    """A review spend reservation or settlement cannot proceed safely."""
+
+
+# Same magnitude bound the worker applies to env budgets (#977):
+# Decimal('1e999') is finite, so finiteness alone would let a corrupt
+# stored limit reclaim as an effectively infinite budget (#1740), and
+# a write-side acceptance of >=1e308 would permanently poison the row
+# the read guard then refuses (#1764).
+_MAX_SANE_STORED_USD = Decimal("1e308")
+
+
+def _finite_money_text(text) -> Decimal:
+    """Parse stored money TEXT for spend sums/comparisons (#1713) and limit reads (#1726).
+
+    Canonical amounts are _money_text output (finite, non-negative).
+    Decimal() parses 'Infinity'/'NaN'/'-Infinity' cleanly, so a
+    legacy/hand-edited/corrupt row in those spellings must not poison
+    the sums: a -Infinity settled charge made reserve_attempt's
+    budget gate pass forever, Infinity/NaN charged text broke
+    spend_state, and NaN raised a raw InvalidOperation. Mirror the
+    review_metrics guard (#992) and refuse with SpendError instead.
+    """
+    if not isinstance(text, str) or text != text.strip() or "_" in text:
+        raise SpendError("stored spend amount is not canonical money text")
+    try:
+        amount = Decimal(text)
+    except InvalidOperation as exc:
+        raise SpendError("stored spend amount is not canonical money text") from exc
+    if not amount.is_finite() or amount < 0 or amount >= _MAX_SANE_STORED_USD:
+        raise SpendError("stored spend amount is not finite and non-negative")
+    return amount
 
 
 def _rescue_indexed_columns(conn: sqlite3.Connection) -> None:

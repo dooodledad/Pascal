@@ -21,9 +21,18 @@ from urllib.parse import unquote
 
 from engine.config import KNOWN_PASS_MODES
 
-from .store_schema import _SCHEMA, initialize_schema  # noqa: F401 - _SCHEMA: tests
 from engine.safe_repr import bounded_repr
+
 from .finding_text import parse_finding_header
+from .store_schema import (
+    _MAX_SANE_STORED_USD,
+    _SQLITE_INT64_MAX,
+    _SCHEMA,
+    _finite_money_text,
+    initialize_schema,
+    SpendError,
+    StoreCorruptionError,
+)  # noqa: F401 - _SCHEMA: tests
 
 logger = logging.getLogger(__name__)
 
@@ -39,15 +48,6 @@ _MAX_REVIEW_MARKER_CHARS = 2048
 # (1e308) wedged a job forever; a sub-ulp lease was born-expired by float
 # rounding. Validated in claim_next/renew_lease and the worker ctor.
 MAX_LEASE_SECONDS = 86400.0
-
-
-class StoreCorruptionError(sqlite3.DatabaseError):
-    """The ledger file failed SQLite's integrity check at startup (#1515).
-
-    A DatabaseError subclass so callers that already handle SQLite
-    failures still catch it; writable construction fails fast with this
-    named error instead of letting corruption surface mid-operation.
-    """
 
 
 # Terminal review-job states: once here a job is never claimed again,
