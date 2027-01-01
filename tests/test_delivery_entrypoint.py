@@ -668,6 +668,194 @@ def test_entrypoint_shutdown_waits_for_children_termed_grace_before_exit_318(tmp
         proc.wait(timeout=5)
 
 
+def test_entrypoint_shutdown_terms_both_children_before_sharing_grace(tmp_path):
+    """Review #3138: the trap used a per-child `_reap`, which serializes
+    the grace — the server's reap could burn the whole TERM_GRACE_S
+    before the worker was even signalled, doubling worst-case stop time
+    and delaying the worker's graceful drain. TERM both first, then wait
+    one shared grace.
+
+    The fake server defers its TERM cleanup until a release file exists
+    (a stand-in for a slow flush); the worker records its TERM at once.
+    With a shared TERM the worker marker appears promptly, long before
+    the grace expires; a sequential per-child reap only TERMs the worker
+    after the server's full grace."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    fake_curl = bindir / "curl"
+    fake_curl.write_text("#!/bin/sh\nexit 0\n")
+    fake_curl.chmod(0o755)
+    # Avoid the entrypoint's real `python3 -c` import helpers.
+    fake_python3 = bindir / "python3"
+    fake_python3.write_text("#!/bin/sh\nexit 1\n")
+    fake_python3.chmod(0o755)
+    release = tmp_path / "release"
+    server_termed = tmp_path / "server-termed"
+    worker_termed = tmp_path / "worker-termed"
+    worker_pidfile = tmp_path / "worker.pid"
+    fake_python = bindir / "python"
+    fake_python.write_text(
+        "#!/bin/sh\n"
+        'case "$2" in\n'
+        "  delivery.server)\n"
+        f"    trap 'touch {server_termed}; "
+        f"_n=0; while [ ! -e {release} ] && [ $_n -lt 100 ]; do sleep 0.1; "
+        "_n=$((_n + 1)); done; exit 0' TERM\n"
+        "    while :; do sleep 0.1; done ;;\n"
+        "  delivery.worker)\n"
+        f'    echo $$ > "{worker_pidfile}"\n'
+        f"    trap 'touch {worker_termed}; exit 0' TERM\n"
+        "    while :; do sleep 0.1; done ;;\n"
+        "esac\n"
+    )
+    fake_python.chmod(0o755)
+    env = dict(os.environ)
+    env["PYTHON"] = str(fake_python)
+    env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
+    env["GITHUB_WEBHOOK_PORT"] = str(_free_port())
+    # Long enough that a sequential reap cannot hide: the worker would
+    # only be TERMed after this grace expires.
+    env["TERM_GRACE_S"] = "5"
+
+    proc = subprocess.Popen(
+        ["sh", str(ENTRYPOINT)],
+        cwd=REPO_ROOT,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        # The worker starts after the (instantly healthy) server.
+        assert _wait_until(
+            lambda: (
+                worker_pidfile.exists() and worker_pidfile.read_text().strip().isdigit()
+            ),
+            timeout_s=10,
+        ), "worker did not start"
+        proc.send_signal(signal.SIGTERM)
+        assert _wait_until(lambda: server_termed.exists(), timeout_s=3), (
+            "server was not TERMed by the shutdown trap"
+        )
+        assert _wait_until(lambda: worker_termed.exists(), timeout_s=2), (
+            "worker was not TERMed until the server's grace expired "
+            "(serialized per-child reap)"
+        )
+        release.write_text("go\n")
+        try:
+            rc = proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            raise AssertionError("entrypoint hung after shared-grace TERM") from None
+        assert rc == 0, f"entrypoint exited {rc}, want 0"
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        proc.wait(timeout=5)
+
+
+def test_entrypoint_shutdown_survives_term_failure_and_still_reaps_children(tmp_path):
+    """Review #3138: the SIGTERM trap called `_term` guarded by `|| true`
+    under `set -e`. A non-zero `_term` must not abort `_shutdown` mid-
+    cleanup, exiting non-zero and skipping the sibling/grace/KILL
+    escalation. It must tolerate the failure and still reap both children
+    and exit 0."""
+    src = ENTRYPOINT.read_text()
+    patched_src = src.replace(
+        "_term() {\n",
+        "_term() {\n    # Simulated failure: return non-zero without signalling.\n"
+        "    return 1\n",
+        1,
+    )
+    assert patched_src != src
+    # Hold the script in the `set -e` window between capturing the worker
+    # PID and the post-startup `set +e`; a signal there runs _shutdown with
+    # both PIDs set while errexit is still active. Use a loop of short
+    # foreground sleeps (not a blocking FIFO read): the shell runs the
+    # pending trap once the current short sleep returns.
+    marker = tmp_path / "pre-supervise.marker"
+    pause = (
+        f"touch {shlex.quote(str(marker))}\n"
+        "_pre_n=0\n"
+        'while [ "$_pre_n" -lt 300 ]; do sleep 0.1; _pre_n=$((_pre_n + 1)); done\n'
+    )
+    assert patched_src.count("set +e\n") == 1
+    patched_src = patched_src.replace("set +e\n", pause + "set +e\n", 1)
+    copy = tmp_path / "delivery" / "entrypoint.sh"
+    copy.parent.mkdir()
+    copy.write_text(patched_src)
+
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    fake_curl = bindir / "curl"
+    fake_curl.write_text("#!/bin/sh\nexit 0\n")
+    fake_curl.chmod(0o755)
+    # Avoid the entrypoint's real `python3 -c` import helpers (slow under
+    # load); a failure just keeps the safe defaults.
+    fake_python3 = bindir / "python3"
+    fake_python3.write_text("#!/bin/sh\nexit 1\n")
+    fake_python3.chmod(0o755)
+    server_pidfile = tmp_path / "server.pid"
+    worker_pidfile = tmp_path / "worker.pid"
+    fake_python = bindir / "python"
+    fake_python.write_text(
+        "#!/bin/sh\n"
+        'case "$2" in\n'
+        f"  delivery.server) echo $$ > {server_pidfile}; "
+        "trap '' TERM; while :; do sleep 1; done ;;\n"
+        f"  delivery.worker) echo $$ > {worker_pidfile}; "
+        "trap '' TERM; while :; do sleep 1; done ;;\n"
+        "esac\n"
+    )
+    fake_python.chmod(0o755)
+    env = dict(os.environ)
+    env["PYTHON"] = str(fake_python)
+    env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
+    env["GITHUB_WEBHOOK_PORT"] = str(_free_port())
+    env["TERM_GRACE_S"] = "1"
+
+    proc = subprocess.Popen(
+        ["sh", str(copy)],
+        cwd=tmp_path,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        assert _wait_until(
+            lambda: (
+                server_pidfile.exists()
+                and server_pidfile.read_text().strip().isdigit()
+                and worker_pidfile.exists()
+                and worker_pidfile.read_text().strip().isdigit()
+                and marker.exists()
+            ),
+            timeout_s=10,
+        ), "children did not start"
+        server_pid = int(server_pidfile.read_text().strip())
+        worker_pid = int(worker_pidfile.read_text().strip())
+        proc.send_signal(signal.SIGTERM)
+        try:
+            rc = proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            raise AssertionError("entrypoint hung on reap failure") from None
+        assert rc == 0, f"entrypoint exited {rc}, want 0"
+        assert _wait_until(
+            lambda: not _pid_alive(server_pid) and not _pid_alive(worker_pid),
+            timeout_s=3,
+        ), "a child survived entrypoint shutdown after _reap failure"
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        proc.wait(timeout=5)
+
+
 def test_entrypoint_health_timeout_reaps_term_ignoring_server(tmp_path):
     """Regression #1000: the health-wait timeout path TERM-killed the
     server and exited immediately — no wait, no grace/KILL escalation —
@@ -689,7 +877,9 @@ def test_entrypoint_health_timeout_reaps_term_ignoring_server(tmp_path):
     # Every `sleep N` the entrypoint asks for is recorded, not served.
     sleep_log = tmp_path / "sleep.log"
     fake_sleep = bindir / "sleep"
-    fake_sleep.write_text(f'#!/bin/sh\necho "$1" >> {sleep_log}\nexec /bin/sleep 0.01\n')
+    fake_sleep.write_text(
+        f'#!/bin/sh\necho "$1" >> {sleep_log}\nexec /bin/sleep 0.01\n'
+    )
     fake_sleep.chmod(0o755)
     # Server ignores TERM and loops; only the _reap KILL escalation
     # after TERM_GRACE_S can reap it. Records its PID for the orphan check.

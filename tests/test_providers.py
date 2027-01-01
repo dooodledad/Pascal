@@ -2952,6 +2952,59 @@ def test_provider_pin_refuses_disallowed_only_catalog_1399(monkeypatch):
     )
 
 
+def test_provider_pin_generator_allowlist_does_not_fail_open_3167(monkeypatch):
+    """Regression #3167: a generator allowlist was consumed by the first
+    reader, so the #1399 rebuild saw it empty and provider_pin returned
+    None (send unpinned to a disallowed provider). Materializing once at
+    entry makes the generator form match the tuple form."""
+    eps = [_ep("Bad", "0.0000001", "0.0000001")]
+    monkeypatch.setattr(providers, "fetch_endpoints", lambda *a: eps)
+    providers._catalog_cache.clear()
+    with pytest.raises(providers.UnpriceableRoute, match="allowlist"):
+        providers.provider_pin(
+            "https://openrouter.ai/api/v1",
+            "m/x",
+            "k",
+            allowed_providers=(p for p in ("Good",)),
+            max_rate=0.3,
+        )
+    # Control: the generator form pins an allowed provider too.
+    providers._catalog_cache.clear()
+    assert providers.provider_pin(
+        "https://openrouter.ai/api/v1",
+        "m/x",
+        "k",
+        allowed_providers=iter(["Bad"]),
+        max_rate=0.3,
+    ) == {"provider": {"only": ["Bad"], "allow_fallbacks": False}}
+
+
+def test_provider_pin_generator_allowlist_filters_unpriced_3167(monkeypatch):
+    """Regression #3167: the unpriceable probe re-read the exhausted
+    generator with an empty filter, so a disallowed provider's unpriced
+    row made provider_pin refuse with the 'no valid pricing' error
+    instead of the allowlist refusal the tuple form produces."""
+    eps = [_ep("Other", None, None)]
+    monkeypatch.setattr(providers, "fetch_endpoints", lambda *a: eps)
+    providers._catalog_cache.clear()
+    with pytest.raises(providers.UnpriceableRoute, match="route allowlist"):
+        providers.provider_pin(
+            "https://openrouter.ai/api/v1",
+            "m/x",
+            "k",
+            allowed_providers=(p for p in ("Good",)),
+        )
+    # Control: the tuple form takes the same allowlist refusal.
+    providers._catalog_cache.clear()
+    with pytest.raises(providers.UnpriceableRoute, match="route allowlist"):
+        providers.provider_pin(
+            "https://openrouter.ai/api/v1",
+            "m/x",
+            "k",
+            allowed_providers=("Good",),
+        )
+
+
 def test_endpoint_candidates_rejects_string_allowed_providers():
     """Regression #865: allowed_providers="StreamLake" iterated
     char-by-char into the approved set {'s','t','r',...} — no

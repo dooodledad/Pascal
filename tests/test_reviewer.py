@@ -2058,6 +2058,54 @@ def test_grouping_and_per_file_mode_tolerate_non_string_patch_1393(monkeypatch):
     assert chats == []
 
 
+def test_review_modes_record_over_cap_paths_as_unread_3110(monkeypatch):
+    """Regression #3110 (review follow-up): cut_paths now names a patched
+    file dropped by the 500-byte payload path cap, and EVERY pass mode
+    must record it in pr["unread_files"]. Delivery posts APPROVE only
+    when that list is empty (#1220/#2758/#3108), so a clean reply on a
+    batch whose payload is empty must still refuse the false APPROVE.
+    review_pr records the cuts before it dispatches, and the per-file
+    helper records them again at its own empty-payload early return
+    (#1393), so neither the dispatch nor that return can bypass the
+    record."""
+    from engine.prompt import MAX_PAYLOAD_PATH_CHARS, build_payload_files
+
+    over_cap = "src/" + "a" * MAX_PAYLOAD_PATH_CHARS + ".py"
+    assert len(over_cap.encode("utf-8")) > MAX_PAYLOAD_PATH_CHARS
+    calls = []
+    monkeypatch.setattr(reviewer, "chat", lambda *a, **k: calls.append(a) or "[]")
+    expected_calls = {None: 1, "per_file": 0, "experts": 3}
+    for mode, chats in expected_calls.items():
+        calls.clear()
+        pr = {
+            "number": 1,
+            "title": "t",
+            "body": "",
+            "files": [{"path": over_cap, "patch": "@@ -1 +1 @@\n+x"}],
+        }
+        # Precondition: the single patched file is dropped from the shaped
+        # payload, i.e. every mode below faces the all-over-cap batch.
+        assert build_payload_files(pr["files"]) == []
+        settings = _settings(**({} if mode is None else {"pass_mode": mode}))
+        assert reviewer.review_pr(pr, settings) == []
+        # Per-file mode skips the billed empty-payload call; single and
+        # experts modes still pay for one, but none of them may look clean.
+        assert len(calls) == chats
+        assert pr["unread_files"] == [over_cap]
+
+    # The batch helper's own empty-payload early return records the cuts
+    # for a direct caller too, without duplicating an existing entry.
+    calls.clear()
+    direct = {"files": [{"path": over_cap, "patch": "@@ -1 +1 @@\n+x"}]}
+    assert reviewer._review_files_batch(direct, direct["files"], _settings()) == []
+    assert calls == []
+    assert direct["unread_files"] == [over_cap]
+    assert (
+        reviewer._review_files_batch(direct, direct["files"], _settings()) == []
+    )
+    assert direct["unread_files"] == [over_cap]
+
+
 def test_parse_review_v15_keeps_walkthrough_when_findings_missing_or_nonlist():
     """Regression #1671: a valid-JSON envelope whose findings is
     absent/non-list must keep its parsed summary/effort/merge_risk/
@@ -3230,6 +3278,28 @@ def test_per_file_one_batch_failure_keeps_earlier_findings_1311(monkeypatch, cap
     assert [c.title for c in out] == ["B-found"]
     assert "per-file batch failed" in caplog.text
     assert "RuntimeError" in caplog.text
+
+
+def test_per_file_failed_batch_files_are_unread_3109(monkeypatch):
+    """A failed batch was never reviewed and must block a clean approval.
+
+    Batches run on a bounded pool (#1309), so pick the failing batch by
+    its content rather than by call order: whichever thread runs first,
+    the batch holding c.py/d.py is the one that fails."""
+    calls = {"n": 0}
+
+    def fake_chat(messages, *a, **k):
+        calls["n"] += 1
+        text = "\n".join(str(m.get("content", "")) for m in messages)
+        if "c.py" in text or "d.py" in text:
+            raise RuntimeError("provider down")
+        return "[]"
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    pr = _four_file_pr()
+    assert reviewer.review_pr(pr, _settings(pass_mode="per_file")) == []
+    assert calls["n"] == 2
+    assert pr["unread_files"] == ["c.py", "d.py"]
 
 
 def test_per_file_all_batches_failed_propagates_first_failure_1311(monkeypatch):

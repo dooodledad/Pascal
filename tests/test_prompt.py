@@ -2510,6 +2510,52 @@ def test_cut_paths_reports_files_dropped_from_the_payload_1220(monkeypatch):
     assert prompt.cut_paths(files) == ["a-very-long-path.py"]
 
 
+def test_cut_paths_reports_paths_dropped_by_the_per_path_cap_3110():
+    """Regression #3110: a patched file dropped for exceeding the
+    500-byte path cap never reached the payload, so the model saw no
+    diff for it; cut_paths must still name it unread like any other
+    budget drop, or a clean reply posts APPROVE on unseen changes."""
+    from engine.prompt import (
+        MAX_PAYLOAD_PATH_CHARS,
+        build_payload_files,
+        cut_paths,
+    )
+
+    over_cap = "src/" + "a" * MAX_PAYLOAD_PATH_CHARS + ".py"
+    assert len(over_cap.encode()) > MAX_PAYLOAD_PATH_CHARS
+    files = [{"path": over_cap, "patch": "@@ -1 +1 @@\n+x"}]
+    assert build_payload_files(files) == []
+    assert cut_paths(files) == [over_cap]
+    # A filename-first canonical key over the cap is reported the same way.
+    keyed = [{"filename": over_cap, "path": "short.py", "patch": "@@ -1 +1 @@\n+y"}]
+    assert build_payload_files(keyed) == []
+    assert cut_paths(keyed) == [over_cap]
+    # The cap still shapes the payload normally for files under it.
+    under_cap = "src/" + "a" * (MAX_PAYLOAD_PATH_CHARS - 100) + ".py"
+    assert cut_paths([{"path": under_cap, "patch": "@@ -1 +1 @@\n+z"}]) == []
+
+
+def test_cut_paths_duplicate_paths_match_patches_as_a_multiset_3111():
+    """Regression #3111: duplicate canonical paths keep one shaped patch
+    per entry in the payload; cut_paths must compare entries against the
+    shaped patches for that path as a multiset (consuming one identical
+    patch per entry) instead of every entry against the last one, or a
+    clean reply ends no_comments/partial until the diff changes."""
+    from engine.prompt import build_payload_files, cut_paths
+
+    one = "@@ -1 +1 @@\n+one"
+    two = "@@ -1 +1 @@\n+two"
+    files = [{"path": "a.py", "patch": one}, {"path": "a.py", "patch": two}]
+    # Nothing was cut: the payload holds both patches verbatim.
+    assert [out["patch"] for out in build_payload_files(files)] == [one, two]
+    assert cut_paths(files) == []
+    # Cutting one of the duplicates still names the path once per entry.
+    big = "@@ -0,0 +1,1000 @@\n" + "\n".join(f"+line_{i} = {i}" for i in range(1000))
+    assert cut_paths(
+        [{"path": "a.py", "patch": one}, {"path": "a.py", "patch": big}]
+    ) == ["a.py"]
+
+
 def test_prompt_category_vocabularies_are_one_canonical_set_405():
     """Regression #405: prompt category vocabularies disagreed — V11/V12
     examples emitted 'testing' while their enums offered 'test', V10
@@ -2689,6 +2735,35 @@ def test_deletion_only_combined_diff_anchors_on_new_side_1550():
 
     assert _context_anchor_line("@@@ -10,2 -20,2 +30,1 @@@ f(1+2)\n--gone") == 30
     assert _context_anchor_line("@@ -5 +7 @@\n-gone") == 7
+
+
+def test_deletion_only_hunk_over_long_start_degrades_3143():
+    """Regression #3143: a >4300-digit new-side start raised ValueError
+    from Python's int-string limit, escaping prompt building instead of
+    degrading to the default anchor (the gate twins harden the same way,
+    #1239/#301)."""
+    from engine.prompt import _context_anchor_line
+
+    patch = "@@ -1,0 +" + "9" * 5000 + ",0 @@\n-gone\n"
+    assert _context_anchor_line(patch) == 1
+    # ...and the build path with enough context to window must not raise.
+    context = "\n".join(f"line {i}" for i in range(700))
+    out = build_payload_files(
+        [{"path": "big.py", "patch": patch, "context": context}]
+    )
+    assert len(out[0]["source_context"].split("\n")) <= MAX_CONTEXT_LINES
+    # A valid header after the junk one still anchors the window.
+    patch = "@@ -1,0 +" + "9" * 5000 + ",0 @@\n-gone\n@@ -5,0 +7,1 @@\n-x\n"
+    assert _context_anchor_line(patch) == 7
+
+
+def test_deletion_only_hunk_ignores_unicode_line_breaks_3143():
+    """Regression #3143: splitlines() breaks on U+2028, so a header
+    fragment before the real hunk header minted a fake anchor (#1584)."""
+    from engine.prompt import _context_anchor_line
+
+    patch = "diff --git a/x.py b/x.py\u2028@@ -1 +999 @@\n@@ -5 +7 @@\n-gone"
+    assert _context_anchor_line(patch) == 7
 
 
 def test_contracts_payload_bounds_sources_and_entry_count_507():

@@ -42,3 +42,35 @@ def test_log_safe_replaces_control_characters_486():
     assert log_safe("a\r\nb\x1b[31mRED\x1b[0m\x00\x7f\x9b") == "a??b?[31mRED?[0m???"
     assert log_safe(42) == "42"
     assert log_safe(None) == "None"
+
+
+def test_log_safe_replaces_lone_surrogates_3163():
+    """Regression #3163: log_safe left U+D800-U+DFFF lone surrogates
+    intact, so a model title/provider error containing JSON "\\ud800"
+    reached the strict-UTF-8 RotatingFileHandler and emit raised
+    UnicodeEncodeError, dropping the log line and spamming stderr."""
+    from engine.safe_repr import log_safe
+
+    assert log_safe("title \ud800 crash") == "title ? crash"
+    assert log_safe("\udfffend\ud800") == "?end?"
+    assert log_safe("\ufffdok") == "\ufffdok"  # U+FFFD itself is fine
+
+
+def test_log_safe_never_raises_for_huge_ints_and_exceptions_3154():
+    """Regression #3154: a huge int (or an exception carrying one) makes
+    str() raise ValueError; log_safe must fall back instead of escaping
+    a log-and-continue handler."""
+    from engine.safe_repr import log_safe
+
+    huge = 10**5000
+    assert log_safe(huge) == "<int>"
+    assert log_safe(ValueError(huge)) == "<ValueError>"
+
+    class _BadStr:
+        def __str__(self):
+            raise RuntimeError("boom")
+
+        def __repr__(self):
+            raise RuntimeError("boom")
+
+    assert log_safe(_BadStr()) == "<_BadStr>"

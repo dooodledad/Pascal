@@ -6398,6 +6398,78 @@ def test_worker_resume_approves_only_truly_clean_result(tmp_path, monkeypatch):
     assert events == ["APPROVE"]
 
 
+def test_worker_resume_never_approves_stored_truncated_clean_result_3108(
+    tmp_path, monkeypatch
+):
+    """Regression #3108: a clean result cut short by the prompt caps stores
+    unread_files and the live path refuses APPROVE. Crash recovery must
+    apply the same guard instead of approving what the model never saw."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    result = {
+        "repo": "owner/repo",
+        "number": 17,
+        "head_sha": "a" * 40,
+        "prompt_version": PROMPT_VERSION,
+        "summary": "",
+        "comments": [],
+        "rejected_comments": [],
+        "attestation": {"valid": True},
+        "outcome": "ready",
+        "unread_files": ["src/big.py"],
+    }
+    store.save_review_result(job.job_id, f"marker-{job.job_id}", result, state="ready")
+    github = ConversationalGitHub()
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+    )
+    outcome = worker.run_once(worker_id="test", now=time.time())
+    assert outcome is not None and outcome["status"] == "no_comments"
+    assert outcome["reason"] == "too large to read in full: src/big.py"
+    assert github.create_count == 0  # nothing posted, certainly no APPROVE
+
+
+@pytest.mark.parametrize("unread", ["src/big.py", [123], [""]])
+def test_worker_resume_malformed_unread_files_never_approves_3108(
+    tmp_path, monkeypatch, unread
+):
+    """Regression #3108: a malformed stored unread_files value must fail
+    closed like a non-empty list, not normalise to [] and approve."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    result = {
+        "repo": "owner/repo",
+        "number": 17,
+        "head_sha": "a" * 40,
+        "prompt_version": PROMPT_VERSION,
+        "summary": "",
+        "comments": [],
+        "rejected_comments": [],
+        "attestation": {"valid": True},
+        "outcome": "ready",
+        "unread_files": unread,
+    }
+    store.save_review_result(job.job_id, f"marker-{job.job_id}", result, state="ready")
+    github = ConversationalGitHub()
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+    )
+    outcome = worker.run_once(worker_id="test", now=time.time())
+    assert outcome is not None and outcome["status"] == "no_comments"
+    assert outcome["reason"] == "too large to read in full: <malformed unread_files>"
+    assert github.create_count == 0  # nothing posted, certainly no APPROVE
+
+
 @pytest.mark.parametrize("lines, event", [(10, "APPROVE"), (1000, None)])
 def test_cut_diff_is_never_approved_1220(tmp_path, monkeypatch, lines, event):
     """Regression #1220: a diff cut by the prompt line caps must not be
@@ -8571,6 +8643,26 @@ def test_nothing_is_called_addressed_without_the_update_diff(tmp_path, monkeypat
             [_stored("src/a.py", 50, "Old bug")],
             [],
             compare_error=OSError("compare failed"),
+        )
+        == []
+    )
+
+
+def test_far_update_with_unicode_line_boundaries_does_not_mark_addressed_3144(
+    tmp_path, monkeypatch
+):
+    """Regression #3144: moved_anchor's splitlines() let a far edit carrying
+    embedded U+2028 advance both counters into the touched radius, so a prior
+    finding whose code was never edited drifted to a new line and got listed
+    as 'Addressed in <head>' by _addressed_findings. A far edit (old side
+    40..42) is well outside radius 2 of line 50, so nothing is addressed."""
+    patch = f"@@ -40,3 +42,3 @@\n ctx{'\u2028' * 7}\n+added\n tail\n"
+    assert (
+        _addressed_after_update(
+            tmp_path,
+            monkeypatch,
+            [_stored("src/a.py", 50, "Old bug")],
+            [{"filename": "src/a.py", "patch": patch}],
         )
         == []
     )

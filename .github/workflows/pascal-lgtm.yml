@@ -1,9 +1,13 @@
 name: pascal-lgtm
 
-# Merge gate: this check passes only when Pascal approved the exact
-# current PR head. The branch ruleset on `main` requires the
-# `pascal-lgtm` context, so no PR can merge to `main` without a
-# Pascal LGTM on its current head + green `test` + up-to-date branch.
+# Merge gate (currently advisory): this check passes only when Pascal
+# approved the exact current PR head. `pascal-lgtm` and `lint` are NOT
+# required in the live branch settings (#1856). The
+# required status checks on `main` live in the GitHub repo settings
+# and currently require only `test` (classic protection also requires
+# one approving review). Until a maintainer adds the gate to those
+# settings, a PR can merge with green `test` and any approving review
+# without Pascal having approved its current head.
 #
 # `pull_request_target` runs the workflow file from the base branch
 # (trusted), not from the PR head — a fork author cannot weaken this
@@ -21,11 +25,11 @@ name: pascal-lgtm
 #
 # The job itself must NOT mirror the verdict with exit 1: the job
 # name is also `pascal-lgtm`, so a failed job leaves a *failing
-# CheckRun of the required name* on the head forever. GitHub counts
-# every check-run of a required context, so one red run (posted
-# before Pascal approved) blocks merge even after a later run posts
-# a success status — that is why approved PRs stayed BLOCKED (#1458,
-# #1819). The posted StatusContext is the required context; the job
+# CheckRun of that name* on the head forever. If the context is made
+# required, GitHub counts every check-run of it, so one red run
+# (posted before Pascal approved) blocks merge even after a later run
+# posts a success status — that is why approved PRs stayed BLOCKED
+# (#1458, #1819). The posted StatusContext is the verdict; the job
 # stays a neutral reporter and exits 0 after a successful POST.
 # Fetch/parse failures fail the job WITHOUT posting any verdict
 # (#1839): set -eu -o pipefail makes a failed gh-api fetch or a
@@ -112,10 +116,10 @@ jobs:
             fi
             exit 1
           fi
-          # Same-repo head: post the verdict as the required
-          # StatusContext. A failed POST means the required status
-          # never landed, so fail loudly rather than
-          # green-with-no-status (#1812).
+          # Same-repo head: post the verdict as the pascal-lgtm
+          # StatusContext. A failed POST means the status never
+          # landed, so fail loudly rather than green-with-no-status
+          # (#1812).
           if gh api -X POST "${API}/statuses/${HEAD_SHA}" \
             -f state="${STATE}" \
             -f context="pascal-lgtm" \

@@ -443,6 +443,16 @@ def _review_files_batch(
     # #1393: if the payload builder drops every file (e.g. non-string
     # patches), skip the billed call instead of sending an empty payload.
     if not build_payload_files(files):
+        # #3110: the batch still has patched files the model never saw
+        # (path cap, failed normalize), so record them here too. Pass modes
+        # record before they dispatch, but a direct caller of this batch
+        # helper must not turn an empty payload into a false-clean [].
+        unread = pr.get("unread_files")
+        unread = list(unread) if isinstance(unread, list) else []
+        for path in cut_paths(files):
+            if path not in unread:
+                unread.append(path)
+        pr["unread_files"] = unread
         return []
     extra = {}
     if prompt_version in ("v15", "v16") and isinstance(pr.get("update_diff"), list):
@@ -1235,6 +1245,13 @@ def review_pr(pr: dict, settings: Settings, *, budget=None) -> list[Comment]:
     """pr: one record from data/prs.jsonl (title, body, files)."""
     pass_mode = getattr(settings, "pass_mode", "single")
 
+    # #3110: record the path cap's cuts before dispatching to any pass mode,
+    # so no mode's own early return (no files, no batches, an empty payload)
+    # can leave the list unset and let delivery post a false APPROVE
+    # (#1220/#3108). Each mode still recomputes this against the files it
+    # actually sends, so a mode that scopes the file list stays accurate.
+    pr["unread_files"] = cut_paths(pr.get("files") or [])
+
     if pass_mode == "per_file":
         return review_pr_per_file(pr, settings, budget=budget)
 
@@ -1333,6 +1350,10 @@ def review_pr_experts(pr: dict, settings: Settings, *, budget=None) -> list[Comm
     silently returning a false-clean empty review.
     """
     files = _normalized_patch_files(pr)
+    # #3110: record the cuts before ANY early return below, so a batch
+    # whose payload the path cap empties can never skip the unread record
+    # that stops delivery posting a false APPROVE (#1220/#3108).
+    pr["unread_files"] = cut_paths(files)
     if not files:
         return []
     categories = _expert_categories(settings)
@@ -1521,9 +1542,19 @@ def review_pr_per_file(pr: dict, settings: Settings, *, budget=None) -> list[Com
 
     # Batches are independent calls (#1309): run them on a bounded pool
     # and collect in batch order so the union stays deterministic.
-    for outcome, exc in _map_parallel(run_batch, batches):
+    for batch, (outcome, exc) in zip(batches, _map_parallel(run_batch, batches)):
         if exc is not None:
             failures.append(exc)
+            # #3109: a failed batch's files were never sent to any model, yet
+            # the #1311 isolation keeps surviving batches' results — when
+            # those are clean the worker takes the "truly clean" APPROVE
+            # branch. Mark the failed batch's files unread so APPROVE is
+            # suppressed; the worker still posts surviving findings.
+            pr["unread_files"].extend(
+                p
+                for p in (file_path_key(f) for f in batch if isinstance(f, dict))
+                if p and p not in pr["unread_files"]
+            )
             continue
         batch_comments, scratch = outcome
         all_comments.extend(batch_comments)

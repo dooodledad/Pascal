@@ -26,6 +26,7 @@ from dataclasses import replace
 from functools import lru_cache
 from pathlib import PurePosixPath
 
+from .rules import _globstar_zero_variants
 from .schema import Comment, is_finite_number
 
 # #1365: prompt v12/v14 emit `formatting` for the same style/formatting
@@ -63,10 +64,19 @@ def _combined_skip_matcher(globs: tuple[str, ...]) -> re.Pattern[str]:
     normcased at compile time and the path at match time so fnmatch's
     OS-case folding is preserved (same approach as Rule._matcher, #749).
     """
-    # Zero-directory variant for globstar (#651): `**/*.py` means "any depth
-    # including the repo root", but fnmatch requires the `/`, so also match
-    # the pattern with `**/` collapsed.
-    expanded = list(globs) + [g.replace("**/", "") for g in globs if "**/" in g]
+    # Zero-directory variants for whole-segment globstars (#651, #3181):
+    # `**/` means "zero or more directories" (fnmatch requires the `/`),
+    # so each eligible `**/` may collapse independently — the original
+    # glob plus every zero-directory combination, the same expansion
+    # Rule._matcher uses (#341). The old g.replace("**/", "") only ever
+    # produced the all-collapsed variant, so `src/**/foo/**/bar` missed
+    # `src/x/foo/bar` (zero dirs at the second `**/`). Non-segment `**/`
+    # (e.g. `a**/b`) is intentionally left to fnmatch alone: only whole
+    # segments mean "zero or more directories", so `a**/b` no longer
+    # matches `ab` (pinned in tests/test_gate.py, #3181 review).
+    expanded: list[str] = []
+    for g in globs:
+        expanded.extend(_globstar_zero_variants(g))
     normcased = [os.path.normcase(g) for g in expanded]
     combined = (
         "(?:"
@@ -256,7 +266,12 @@ def moved_anchor(patch: str | None, line: int, radius: int = 2) -> int | None:
         return None
     old = new = position = None
     offset, touched = 0, False
-    for text in patch.splitlines():
+    # _lf_lines (not patch.splitlines(), #3144): splitlines() also breaks on
+    # Unicode line boundaries (U+2028/U+2029, VT, FF, NEL, FS/GS/RS) that can
+    # sit inside a diff line, so each stray fragment is counted as a context
+    # line, advancing both counters and drifting the anchor (and the `touched`
+    # test) per embedded separator.
+    for text in _lf_lines(patch):
         if text.startswith("@@"):
             match = _OLD_HUNK.match(text)
             if match:
