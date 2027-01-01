@@ -116,6 +116,8 @@ h2{font:700 28px/1.2 var(--mono);letter-spacing:-.03em;margin:0 0 12px}
 .term .c{color:var(--muted)}
 .copy{position:absolute;top:10px;right:10px;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:5px 12px;font:500 13px var(--sans);cursor:pointer}
 .copy:hover{border-color:var(--muted)}
+.term .pick{user-select:all;-webkit-user-select:all}
+.start-h{margin:44px 0 4px;font-size:18px;font-weight:600}
 .next{margin-top:20px;color:var(--muted);font-size:16px}
 .next a{color:var(--accent)}
 
@@ -135,6 +137,7 @@ footer a:hover{color:var(--ink)}
   /* #1667: the absolutely-positioned Copy button overlaps line 1 of the
      quick-start terminal at narrow widths; pad the pre below it. */
   .term pre{padding-top:48px}
+  .term pre.try{padding-top:20px}
 }
 </style>
 </head>
@@ -216,6 +219,12 @@ footer a:hover{color:var(--ink)}
 
     <section id="start" tabindex="-1">
       <h2>Quick start</h2>
+      <p class="sub">Review any public GitHub PR from your terminal. You need <a href="https://docs.astral.sh/uv/">uv</a>, but no API key or GitHub App. Nothing is posted to the PR.</p>
+      <div class="term">
+<pre class="try" tabindex="0"><code class="pick">uvx --from git+https://github.com/dooodledad/Pascal pascal review https://github.com/OWNER/REPO/pull/NUMBER</code></pre>
+      </div>
+      <p class="next">With no keys set, the diff goes to Kilo’s free gateway, which can be slow or unavailable. Set your own key or a local model to change that.</p>
+      <h3 class="start-h">Run it on your repos</h3>
       <p class="sub">You need Python 3.12 (tested; newer 3.x is not covered by CI) and a GitHub App with Pull requests: Read &amp; Write, Contents: Read, Commit statuses: Read &amp; Write, Issues: Read &amp; Write, and Webhooks: Active.</p>
       <div class="term">
         <button class="copy" type="button" data-copy>Copy</button>

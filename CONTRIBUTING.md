@@ -5,7 +5,7 @@ process and standards for contributions.
 
 ## Quick Start
 
-See the [README](README.md#quick-start) for local setup and running the
+See the [README](README.md#run-it-on-your-repos) for local setup and running the
 webhook server + worker.
 
 ## Development Workflow
