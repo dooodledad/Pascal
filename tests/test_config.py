@@ -2742,6 +2742,36 @@ def test_load_dotenv_multiline_closing_quote_scan_3185_review(
     assert os.environ["M3185_AFTER2"] == "still-loaded"
 
 
+def test_load_dotenv_multiline_indented_closing_quote_3185_review(
+    tmp_path, monkeypatch, caplog
+):
+    """#3185 Pascal review: the closing-line slice keeps the leading
+    indentation even when the closing quote is NOT the line's first
+    non-space character. `close` indexes the stripped line, whose
+    characters sit at +`lead` in the raw line — `next_raw[:lead] +
+    next_stripped[:close]` — so an indented closing line like
+    `    it's fine' # note` yields `    it's fine`, not `it's fine`."""
+    import logging
+
+    monkeypatch.chdir(tmp_path)
+    names = ["M3185_INDENT_APOS", "M3185_INDENT_DQ", "M3185_AFTER3"]
+    for name in names:
+        monkeypatch.delenv(name, raising=False)
+    (tmp_path / ".env").write_text(
+        "M3185_INDENT_APOS='first\n"
+        "    it's fine' # apostrophe then indented close\n"
+        'M3185_INDENT_DQ="start\n'
+        '    a"b" # indented close\n'
+        "M3185_AFTER3=still-loaded\n"
+    )
+    with caplog.at_level(logging.WARNING, logger="engine.config"):
+        load_dotenv()
+    assert not [r for r in caplog.records if "unterminated" in r.getMessage()]
+    assert os.environ["M3185_INDENT_APOS"] == "first\n    it's fine"
+    assert os.environ["M3185_INDENT_DQ"] == 'start\n    a"b'
+    assert os.environ["M3185_AFTER3"] == "still-loaded"
+
+
 def test_load_dotenv_multiline_review_findings_1533(tmp_path, monkeypatch):
     """Regression #1533 (Pascal review): multiline closing-line
     indentation is preserved, an unterminated quote skips only its own
