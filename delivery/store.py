@@ -24,20 +24,31 @@ from engine.safe_repr import bounded_repr
 
 from .finding_text import parse_finding_header
 from .store_schema import _SCHEMA  # noqa: F401 - re-exported for tests
-from .store_schema import (
+from .store_schema import (  # noqa: F401 - re-exported moved names (_SCHEMA: tests)
+    _CLAIM_COLS,
+    _CLAIM_RAMP_FILTER,
+    _INIT_LOCK_TIMEOUT_S,
     _MAX_SANE_STORED_USD,
     _SQLITE_INT64_MAX,
+    _WRITE_LOCK_BACKOFF_S,
+    _WRITE_LOCK_RETRY_TOTAL_S,
     _begin_write,
     _claim_expired_sql,
     _claim_queued_sql,
+    _dedupe_pascal_command_sources,
+    _dedupe_review_result_markers,
+    _execute_schema,
     _finite_money_text,
     _marker_text,
     _older_claim_row,
+    _rescue_indexed_columns,
+    _set_wal_mode,
+    _verify_store_integrity,
     initialize_schema,
     SpendError,
     StoreCorruptionError,
     StoreOpenError,
-)  # noqa: F401 - re-exported moved names (_SCHEMA: tests)
+)
 
 logger = logging.getLogger(__name__)
 

@@ -7766,7 +7766,7 @@ def test_spend_repair_does_not_swallow_unexpected_errors(tmp_path, monkeypatch):
     """Regression #1976 review: the corrupt-money guard must stay
     narrow — an unexpected exception from the money parser is a defect,
     not corrupt input to silently coerce to 'settled'."""
-    from delivery import store as store_module
+    from delivery import store_schema as schema_module
 
     path = tmp_path / "delivery.sqlite3"
     store = DeliveryStore(path)
@@ -7784,7 +7784,7 @@ def test_spend_repair_does_not_swallow_unexpected_errors(tmp_path, monkeypatch):
     def boom(_text):
         raise TypeError("unexpected parser bug")
 
-    monkeypatch.setattr(store_module, "_finite_money_text", boom)
+    monkeypatch.setattr(schema_module, "_finite_money_text", boom)
     with pytest.raises(TypeError, match="unexpected parser bug"):
         DeliveryStore(path)
 
@@ -8531,7 +8531,8 @@ def test_construction_retries_when_peer_holds_begin_immediate_1482(
     monkeypatch.setattr(DeliveryStore, "_connect", fast_connect)
     # Isolate the schema transaction: PRAGMA journal_mode=WAL already
     # waits/retries on its own and would mask a missing schema retry.
-    monkeypatch.setattr("delivery.store._set_wal_mode", lambda conn: None)
+    # Patch where initialize_schema now reads it (#3149 move).
+    monkeypatch.setattr("delivery.store_schema._set_wal_mode", lambda conn: None)
 
     retried = []
 
@@ -8565,7 +8566,9 @@ def test_writer_lock_retry_gives_up_after_budget_1483(tmp_path, monkeypatch):
     holder = sqlite3.connect(path, timeout=0.05, check_same_thread=False)
     holder.execute("BEGIN IMMEDIATE")
     _fast_busy_connect(monkeypatch)
-    monkeypatch.setattr(_store_module, "_WRITE_LOCK_RETRY_TOTAL_S", 0.25)
+    # _begin_write (moved to store_schema, #3149) reads its budget from
+    # the store_schema module global.
+    monkeypatch.setattr("delivery.store_schema._WRITE_LOCK_RETRY_TOTAL_S", 0.25)
     started = time.monotonic()
     try:
         with pytest.raises(sqlite3.OperationalError, match="locked"):
