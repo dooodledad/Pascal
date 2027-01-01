@@ -608,9 +608,7 @@ def initialize_schema(connect: Callable[[], sqlite3.Connection]) -> None:
         conn.execute("PRAGMA foreign_keys=OFF")
         try:
             _begin_write(conn, total_s=_INIT_LOCK_TIMEOUT_S)
-            fk_before = {
-                tuple(row) for row in conn.execute("PRAGMA foreign_key_check")
-            }
+            fk_before = {tuple(row) for row in conn.execute("PRAGMA foreign_key_check")}
             rr_row = conn.execute(
                 "SELECT sql FROM sqlite_master "
                 "WHERE type = 'table' AND name = 'review_results'"
@@ -634,8 +632,7 @@ def initialize_schema(connect: Callable[[], sqlite3.Connection]) -> None:
                     "AND sql IS NOT NULL"
                 ):
                     _cols = [
-                        r[2]
-                        for r in conn.execute(f"PRAGMA index_info({_row[0]!r})")
+                        r[2] for r in conn.execute(f"PRAGMA index_info({_row[0]!r})")
                     ]
                     if any(c not in new_columns for c in _cols):
                         continue
@@ -668,9 +665,7 @@ def initialize_schema(connect: Callable[[], sqlite3.Connection]) -> None:
                     f"SELECT {column_list} FROM review_results"
                 )
                 conn.execute("DROP TABLE review_results")
-                conn.execute(
-                    "ALTER TABLE review_results_new RENAME TO review_results"
-                )
+                conn.execute("ALTER TABLE review_results_new RENAME TO review_results")
                 for index_sql in indexes:
                     if "uq_review_results_marker" in index_sql:
                         continue
@@ -678,8 +673,7 @@ def initialize_schema(connect: Callable[[], sqlite3.Connection]) -> None:
                         conn.execute(index_sql)
                     except sqlite3.OperationalError as exc:
                         logger.warning(
-                            "skipping legacy review_results index during "
-                            "rebuild: %s",
+                            "skipping legacy review_results index during rebuild: %s",
                             exc,
                         )
                 # Restore the marker uniqueness invariant right here
@@ -714,8 +708,7 @@ def initialize_schema(connect: Callable[[], sqlite3.Connection]) -> None:
                     "AND sql IS NOT NULL"
                 ):
                     _cols = [
-                        r[2]
-                        for r in conn.execute(f"PRAGMA index_info({_row[0]!r})")
+                        r[2] for r in conn.execute(f"PRAGMA index_info({_row[0]!r})")
                     ]
                     if any(c not in new_columns for c in _cols):
                         continue
@@ -754,21 +747,16 @@ def initialize_schema(connect: Callable[[], sqlite3.Connection]) -> None:
                     f"SELECT {select_list} FROM spend_attempts"
                 )
                 conn.execute("DROP TABLE spend_attempts")
-                conn.execute(
-                    "ALTER TABLE spend_attempts_new RENAME TO spend_attempts"
-                )
+                conn.execute("ALTER TABLE spend_attempts_new RENAME TO spend_attempts")
                 for index_sql in indexes:
                     try:
                         conn.execute(index_sql)
                     except sqlite3.OperationalError as exc:
                         logger.warning(
-                            "skipping legacy spend_attempts index during "
-                            "rebuild: %s",
+                            "skipping legacy spend_attempts index during rebuild: %s",
                             exc,
                         )
-            fk_after = {
-                tuple(row) for row in conn.execute("PRAGMA foreign_key_check")
-            }
+            fk_after = {tuple(row) for row in conn.execute("PRAGMA foreign_key_check")}
             introduced = fk_after - fk_before
             if introduced:
                 raise RuntimeError(
@@ -794,9 +782,7 @@ def initialize_schema(connect: Callable[[], sqlite3.Connection]) -> None:
             _rescue_indexed_columns(conn)
             _dedupe_pascal_command_sources(conn)
             _execute_schema(conn, _SCHEMA)
-            columns = {
-                row[1] for row in conn.execute("PRAGMA table_info(spend_caps)")
-            }
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(spend_caps)")}
             if "status" not in columns:
                 conn.execute(
                     "ALTER TABLE spend_caps ADD COLUMN status TEXT NOT NULL DEFAULT 'open'"
@@ -805,9 +791,7 @@ def initialize_schema(connect: Callable[[], sqlite3.Connection]) -> None:
             # rows (predate the column); backfill them to 'open' (the
             # ALTER default's intent) instead of leaving the cap
             # permanently wedged as closed/invalid.
-            conn.execute(
-                "UPDATE spend_caps SET status = 'open' WHERE status IS NULL"
-            )
+            conn.execute("UPDATE spend_caps SET status = 'open' WHERE status IS NULL")
             # #1747: jobs queued from an explicit @pascal review on
             # a draft PR carry allow_draft=1 so _current_pr admits
             # exactly those (webhook ingestion stays draft-blind).
@@ -830,9 +814,7 @@ def initialize_schema(connect: Callable[[], sqlite3.Connection]) -> None:
                 # — every query uses explicit column lists — so the
                 # two paths intentionally never converge. Do not add
                 # positional (SELECT *) reads against this table.
-                conn.execute(
-                    "ALTER TABLE pascal_commands ADD COLUMN source_kind TEXT"
-                )
+                conn.execute("ALTER TABLE pascal_commands ADD COLUMN source_kind TEXT")
             # #346: the old (repo, source_comment_id) unique index
             # conflated GitHub's separate issue-comment and
             # review-comment id sequences. Backfill pre-existing
@@ -871,9 +853,7 @@ def initialize_schema(connect: Callable[[], sqlite3.Connection]) -> None:
                 # (seq, name, unique, origin, partial)
                 if not _idx[2]:
                     continue
-                _cols = [
-                    r[2] for r in conn.execute(f"PRAGMA index_info({_idx[1]!r})")
-                ]
+                _cols = [r[2] for r in conn.execute(f"PRAGMA index_info({_idx[1]!r})")]
                 if _idx[1] == "idx_pascal_commands_source_kind" and _cols == [
                     "repo",
                     "source_kind",
@@ -892,16 +872,11 @@ def initialize_schema(connect: Callable[[], sqlite3.Connection]) -> None:
                     "AND source_kind IS NOT NULL"
                 )
             if "claimed_at" not in command_columns:
-                conn.execute(
-                    "ALTER TABLE pascal_commands ADD COLUMN claimed_at REAL"
-                )
+                conn.execute("ALTER TABLE pascal_commands ADD COLUMN claimed_at REAL")
             if "claim_token" not in command_columns:
-                conn.execute(
-                    "ALTER TABLE pascal_commands ADD COLUMN claim_token TEXT"
-                )
+                conn.execute("ALTER TABLE pascal_commands ADD COLUMN claim_token TEXT")
             feedback_columns = {
-                row[1]
-                for row in conn.execute("PRAGMA table_info(comment_feedback)")
+                row[1] for row in conn.execute("PRAGMA table_info(comment_feedback)")
             }
             for column, ddl in (
                 ("finding_key", "TEXT NOT NULL DEFAULT ''"),
@@ -934,9 +909,7 @@ def initialize_schema(connect: Callable[[], sqlite3.Connection]) -> None:
                 # (seq, name, unique, origin, partial)
                 if not _idx[2]:
                     continue
-                _cols = [
-                    r[2] for r in conn.execute(f"PRAGMA index_info({_idx[1]!r})")
-                ]
+                _cols = [r[2] for r in conn.execute(f"PRAGMA index_info({_idx[1]!r})")]
                 if _cols == ["repo", "number", "comment_id", "sentiment"]:
                     feedback_key_unique = True
                     break
@@ -959,8 +932,7 @@ def initialize_schema(connect: Callable[[], sqlite3.Connection]) -> None:
             }
             if "benchmark_experiment_id" not in budget_columns:
                 conn.execute(
-                    "ALTER TABLE review_budgets "
-                    "ADD COLUMN benchmark_experiment_id TEXT"
+                    "ALTER TABLE review_budgets ADD COLUMN benchmark_experiment_id TEXT"
                 )
             # #1641: a legacy worker_heartbeats(worker_id)-only table
             # opened fine, but heartbeat writes and worker_liveness
@@ -968,8 +940,7 @@ def initialize_schema(connect: Callable[[], sqlite3.Connection]) -> None:
             # liveness. Existing rows read as ancient (alive: false)
             # until the worker next ticks.
             worker_columns = {
-                row[1]
-                for row in conn.execute("PRAGMA table_info(worker_heartbeats)")
+                row[1] for row in conn.execute("PRAGMA table_info(worker_heartbeats)")
             }
             if worker_columns and "last_seen" not in worker_columns:
                 conn.execute(
@@ -991,9 +962,7 @@ def initialize_schema(connect: Callable[[], sqlite3.Connection]) -> None:
                 # (seq, name, unique, origin, partial)
                 if not _idx[2]:
                     continue
-                _cols = [
-                    r[2] for r in conn.execute(f"PRAGMA index_info({_idx[1]!r})")
-                ]
+                _cols = [r[2] for r in conn.execute(f"PRAGMA index_info({_idx[1]!r})")]
                 if _cols == ["marker"]:
                     marker_unique = True
                     break
@@ -1043,9 +1012,7 @@ def initialize_schema(connect: Callable[[], sqlite3.Connection]) -> None:
                 # (seq, name, unique, origin, partial)
                 if not _idx[2]:
                     continue
-                _cols = [
-                    r[2] for r in conn.execute(f"PRAGMA index_info({_idx[1]!r})")
-                ]
+                _cols = [r[2] for r in conn.execute(f"PRAGMA index_info({_idx[1]!r})")]
                 # index_info row: (seqno, cid, name); expression
                 # indexes yield name=None and never match _four.
                 if _cols == _four:
@@ -1088,9 +1055,7 @@ def initialize_schema(connect: Callable[[], sqlite3.Connection]) -> None:
                 row[1] == "idx_review_jobs_head" and _index_cols(row[1]) == _five
                 for row in conn.execute("PRAGMA index_list(review_jobs)")
             )
-            needs_converge = _has_uq_dup and (
-                _has_table_unique or _has_partial_head
-            )
+            needs_converge = _has_uq_dup and (_has_table_unique or _has_partial_head)
             # #970: a pass_mode-present table with NO 5-col
             # uniqueness at all satisfied none of the gates above,
             # so init was a silent no-op and the DB-level dedup
@@ -1099,9 +1064,7 @@ def initialize_schema(connect: Callable[[], sqlite3.Connection]) -> None:
             # regexes miss too much, cf. #971) and restore via the
             # else-branch unique index below. A missing pass_mode
             # column is handled by the ALTER path, not here.
-            _has_five_col_unique = (
-                _has_table_unique or _has_uq_dup or _has_partial_head
-            )
+            _has_five_col_unique = _has_table_unique or _has_uq_dup or _has_partial_head
             needs_unique_restore = (
                 "pass_mode" in job_columns and not _has_five_col_unique
             )
@@ -1229,8 +1192,7 @@ def initialize_schema(connect: Callable[[], sqlite3.Connection]) -> None:
                         # 5.0 -> 5), so it must not be renumbered
                         # (#2126 review).
                         repair_predicates.append(
-                            "typeof(number) NOT IN ('integer', 'real') "
-                            "OR number <= 0"
+                            "typeof(number) NOT IN ('integer', 'real') OR number <= 0"
                         )
                     number_repaired_jobs = []
                     if "number" in columns:
@@ -1282,9 +1244,7 @@ def initialize_schema(connect: Callable[[], sqlite3.Connection]) -> None:
                         # UPDATE below makes the repair predicate
                         # false, so the logging query after it would
                         # never see these rows (#2126 review).
-                        number_repaired_jobs = [
-                            job_id for _, job_id in bad_number_rows
-                        ]
+                        number_repaired_jobs = [job_id for _, job_id in bad_number_rows]
                         used_numbers = {
                             row[0]
                             for row in conn.execute(
@@ -1413,9 +1373,7 @@ def initialize_schema(connect: Callable[[], sqlite3.Connection]) -> None:
                         f"SELECT {', '.join(select_exprs)} FROM review_jobs"
                     )
                     conn.execute("DROP TABLE review_jobs")
-                    conn.execute(
-                        "ALTER TABLE review_jobs_new RENAME TO review_jobs"
-                    )
+                    conn.execute("ALTER TABLE review_jobs_new RENAME TO review_jobs")
                     for index_sql in indexes:
                         # #969: review_jobs_new already carries
                         # the 5-col table UNIQUE; replaying a
@@ -1481,9 +1439,7 @@ def initialize_schema(connect: Callable[[], sqlite3.Connection]) -> None:
             # runs ALTER TABLE on the rebuilt table, raising
             # "duplicate column name: received_at".
             _begin_write(conn, total_s=_INIT_LOCK_TIMEOUT_S)
-            columns = [
-                row[1] for row in conn.execute("PRAGMA table_info(review_jobs)")
-            ]
+            columns = [row[1] for row in conn.execute("PRAGMA table_info(review_jobs)")]
             # #2221: do not trust the index name alone — a same-named
             # index over other columns (or a non-partial one) must not
             # skip the #2101 rebuild, or received_at is never added and
@@ -1540,9 +1496,7 @@ def initialize_schema(connect: Callable[[], sqlite3.Connection]) -> None:
                     ).fetchall()
                 ]
                 if "received_at" not in columns:
-                    conn.execute(
-                        "ALTER TABLE review_jobs ADD COLUMN received_at REAL"
-                    )
+                    conn.execute("ALTER TABLE review_jobs ADD COLUMN received_at REAL")
                 spawn_columns = [
                     "job_id",
                     "repo",
@@ -1612,9 +1566,7 @@ def initialize_schema(connect: Callable[[], sqlite3.Connection]) -> None:
                         candidate = base
                         for (rowid,) in bad_numbers:
                             candidate += 1
-                            while (
-                                candidate > _SQLITE_INT64_MAX or candidate in used
-                            ):
+                            while candidate > _SQLITE_INT64_MAX or candidate in used:
                                 candidate = (
                                     1
                                     if candidate > _SQLITE_INT64_MAX

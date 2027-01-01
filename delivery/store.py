@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import logging
 import math
 import json
@@ -24,15 +23,21 @@ from engine.config import KNOWN_PASS_MODES
 from engine.safe_repr import bounded_repr
 
 from .finding_text import parse_finding_header
+from .store_schema import _SCHEMA  # noqa: F401 - re-exported for tests
 from .store_schema import (
     _MAX_SANE_STORED_USD,
     _SQLITE_INT64_MAX,
-    _SCHEMA,
+    _begin_write,
+    _claim_expired_sql,
+    _claim_queued_sql,
     _finite_money_text,
+    _marker_text,
+    _older_claim_row,
     initialize_schema,
     SpendError,
     StoreCorruptionError,
-)  # noqa: F401 - _SCHEMA: tests
+    StoreOpenError,
+)  # noqa: F401 - re-exported moved names (_SCHEMA: tests)
 
 logger = logging.getLogger(__name__)
 
@@ -654,11 +659,6 @@ def _normalize_detail_keys(details: dict) -> dict:
         raise ValueError("value is not JSON serializable") from exc
 
 
-# SQLite INTEGER is signed 64-bit; larger ints raise OverflowError
-# at bind time instead of the documented ValueError (#855).
-_SQLITE_INT64_MAX = 2**63 - 1
-
-
 # The shared-cap attempt rollup query (reserve_attempt and
 # spend_cap_state). Hoisted to a module constant so the covering-index
 # regression test (#739) runs EXPLAIN QUERY PLAN on the exact production
@@ -803,10 +803,6 @@ class DeliveryConflict(ValueError):
     """A GitHub delivery id was reused for a different signed payload."""
 
 
-class SpendError(ValueError):
-    """A review spend reservation or settlement cannot proceed safely."""
-
-
 class BudgetExceeded(SpendError):
     """The requested reservation or reported actual cost exceeds the cap."""
 
@@ -817,14 +813,6 @@ class UnresolvedSpendAttempt(SpendError):
 
 class SpendSettlementConflict(SpendError):
     """An attempt was replayed with different settlement data."""
-
-
-# Same magnitude bound the worker applies to env budgets (#977):
-# Decimal('1e999') is finite, so finiteness alone would let a corrupt
-# stored limit reclaim as an effectively infinite budget (#1740), and
-# a write-side acceptance of >=1e308 would permanently poison the row
-# the read guard then refuses (#1764).
-_MAX_SANE_STORED_USD = Decimal("1e308")
 
 
 def _money(value, *, allow_zero: bool = False) -> Decimal:
@@ -846,28 +834,6 @@ def _money(value, *, allow_zero: bool = False) -> Decimal:
 
 def _money_text(value: Decimal) -> str:
     return format(value, "f")
-
-
-def _finite_money_text(text) -> Decimal:
-    """Parse stored money TEXT for spend sums/comparisons (#1713) and limit reads (#1726).
-
-    Canonical amounts are _money_text output (finite, non-negative).
-    Decimal() parses 'Infinity'/'NaN'/'-Infinity' cleanly, so a
-    legacy/hand-edited/corrupt row in those spellings must not poison
-    the sums: a -Infinity settled charge made reserve_attempt's
-    budget gate pass forever, Infinity/NaN charged text broke
-    spend_state, and NaN raised a raw InvalidOperation. Mirror the
-    review_metrics guard (#992) and refuse with SpendError instead.
-    """
-    if not isinstance(text, str) or text != text.strip() or "_" in text:
-        raise SpendError("stored spend amount is not canonical money text")
-    try:
-        amount = Decimal(text)
-    except InvalidOperation as exc:
-        raise SpendError("stored spend amount is not canonical money text") from exc
-    if not amount.is_finite() or amount < 0 or amount >= _MAX_SANE_STORED_USD:
-        raise SpendError("stored spend amount is not finite and non-negative")
-    return amount
 
 
 def _validate_request_fingerprint(value: str) -> str:
