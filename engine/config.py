@@ -397,6 +397,13 @@ def _validate_base_url(value: str, env_name: str) -> str:
         raise ValueError(
             f"{env_name} must be an http(s) URL with a host, got {value!r}"
         )
+    # #3187 / #1360: a query or fragment would swallow every appended
+    # API path (e.g. .../v1?api=1chat/completions). GitLab twin rejects both.
+    if parts.query or parts.fragment:
+        raise ValueError(
+            f"{env_name} must be an http(s) URL without query or fragment, "
+            f"got {value!r}"
+        )
     # #1502: plain http to a non-loopback host sends the API key and the
     # prompt in cleartext on the legacy SDK path. The budgeted path already
     # refuses such routes; refuse them here too, allowing loopback and the
