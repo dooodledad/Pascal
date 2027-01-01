@@ -1250,6 +1250,25 @@ def test_path_skipped_globstar_matches_root_level_files():
     assert path_skipped({"filename": "docs/readme.md"}, ("*.md",)) is True
 
 
+def test_path_skipped_globstar_multi_segment_zero_variants_3181():
+    """Regression #3181: a skip glob with several whole-segment `**/`
+    parts means "zero or more directories" at EACH of them, so it must
+    match when ANY subset collapses — not only all (the naive
+    g.replace("**/", "")) or none (the original fnmatch). Rules already
+    do this via _globstar_zero_variants (#341); skip_paths must too."""
+    from engine.gate import path_skipped
+
+    assert path_skipped({"filename": "src/x/foo/bar"}, ("src/**/foo/**/bar",)) is True
+    assert path_skipped({"filename": "src/foo/x/bar"}, ("src/**/foo/**/bar",)) is True
+    assert path_skipped({"filename": "src/foo/bar"}, ("src/**/foo/**/bar",)) is True
+    assert (
+        path_skipped({"filename": "src/x/y/foo/z/w/bar"}, ("src/**/foo/**/bar",))
+        is True
+    )
+    assert path_skipped({"filename": "src/other/bar"}, ("src/**/foo/**/bar",)) is False
+    assert path_skipped({"filename": "src/foo/other"}, ("src/**/foo/**/bar",)) is False
+
+
 def test_path_skipped_rejects_non_iterable_dict_and_non_str_elements():
     """Regression #2503: non-iterable, mapping, or non-str globs elements
     must raise a named TypeError rather than raw iteration/fnmatch errors."""
