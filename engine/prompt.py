@@ -1958,9 +1958,7 @@ def cut_paths(files: list[dict]) -> list[str]:
         patch = file.get("patch") if isinstance(file, dict) else None
         if not isinstance(patch, str) or not patch:
             continue
-        path = file_path_key(file)
-        if path is None:
-            continue
+        path = file_path_key(file) or "<unknown path>"
         with_patch.append((path, patch))
     if not with_patch:
         return []

@@ -2081,9 +2081,12 @@ def test_review_modes_record_over_cap_paths_as_unread_3110(monkeypatch):
             "number": 1,
             "title": "t",
             "body": "",
-            "files": [{"path": over_cap, "patch": "@@ -1 +1 @@\n+x"}],
+            "files": [
+                {"filename": "", "patch": "@@ -1 +1 @@\n+unnamed"},
+                {"path": over_cap, "patch": "@@ -1 +1 @@\n+x"},
+            ],
         }
-        # Precondition: the single patched file is dropped from the shaped
+        # Precondition: both patched files are dropped from the shaped
         # payload, i.e. every mode below faces the all-over-cap batch.
         assert build_payload_files(pr["files"]) == []
         settings = _settings(**({} if mode is None else {"pass_mode": mode}))
@@ -2091,7 +2094,7 @@ def test_review_modes_record_over_cap_paths_as_unread_3110(monkeypatch):
         # Per-file mode skips the billed empty-payload call; single and
         # experts modes still pay for one, but none of them may look clean.
         assert len(calls) == chats
-        assert pr["unread_files"] == [over_cap]
+        assert pr["unread_files"] == ["<unknown path>", over_cap]
 
     # The batch helper's own empty-payload early return records the cuts
     # for a direct caller too, without duplicating an existing entry.
