@@ -2144,6 +2144,9 @@ def test_kilo_model_pin_selects_kilo_without_a_key(tmp_path, monkeypatch):
         "http://host:99999/v1",
         "http://host:abc/v1",
         "http://[::1]:99999/v1",
+        # #3187: query or fragment would swallow appended API paths.
+        "https://example.com/v1?api=1",
+        "https://example.com/v1#frag",
     ],
 )
 def test_review_base_url_garbage_is_refused_at_startup(tmp_path, monkeypatch, bad_url):
@@ -2160,7 +2163,15 @@ def test_review_base_url_garbage_is_refused_at_startup(tmp_path, monkeypatch, ba
 
 @pytest.mark.parametrize(
     "bad_url",
-    ["not-a-url", "ftp://x/v1", "http://", "example.com:8080/v1"],
+    [
+        "not-a-url",
+        "ftp://x/v1",
+        "http://",
+        "example.com:8080/v1",
+        # #3187: query or fragment would swallow appended API paths.
+        "https://example.com/v1?api=1",
+        "https://example.com/v1#frag",
+    ],
 )
 def test_review_local_base_url_garbage_is_refused_at_startup(
     tmp_path, monkeypatch, bad_url
