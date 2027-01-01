@@ -1189,7 +1189,22 @@ def test_path_skipped_combined_matcher_matches_fnmatch_semantics_774():
     import fnmatch as fnmatch_mod
 
     from engine.gate import path_skipped
-    from engine.rules import _globstar_zero_variants
+
+    def segment_aligned_zero_variants(glob):
+        """Independent oracle for zero-directory ``**/`` expansions."""
+        variants = {glob}
+        frontier = [glob]
+        while frontier:
+            current = frontier.pop()
+            for pos in range(len(current) - 2):
+                if current.startswith("**/", pos) and (
+                    pos == 0 or current[pos - 1] == "/"
+                ):
+                    collapsed = current[:pos] + current[pos + 3 :]
+                    if collapsed not in variants:
+                        variants.add(collapsed)
+                        frontier.append(collapsed)
+        return variants
 
     globs = (
         "*.lock",
@@ -1221,12 +1236,12 @@ def test_path_skipped_combined_matcher_matches_fnmatch_semantics_774():
         # #651: `**/` also matches zero directories, but only at a
         # segment boundary (start or after `/`). `a**/b` still requires
         # the `/b` segment and must not match root-level `ab` (#3152).
-        # Expectations come from the production helper itself so the test
-        # fails if its segment-aligned behaviour regresses.
+        # Keep this oracle independent from gate/rules expansion logic so a
+        # regression in segment-aligned handling cannot make both sides agree.
         expected = any(
-            fnmatch_mod.fnmatch(path, g) or fnmatch_mod.fnmatch(path, variant)
+            fnmatch_mod.fnmatch(path, variant)
             for g in globs
-            for variant in _globstar_zero_variants(g)
+            for variant in segment_aligned_zero_variants(g)
         )
         assert path_skipped({"filename": path}, globs) is expected, path
 
