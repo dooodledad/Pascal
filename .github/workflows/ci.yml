@@ -152,6 +152,10 @@ jobs:
           cd "$RUNNER_TEMP"
           venv/bin/pascal --help
           venv/bin/pascal review --help
+          # delivery/server.py reads dashboard.html from its package
+          # directory at import: exercise the data file, which the
+          # source-tree test suite never notices missing.
+          venv/bin/python -c "import delivery.server"
       - name: Run tests
         # Pascal engine + delivery suite (offline: fakes/mocks only).
         # #1319: report coverage for engine + delivery (dashboard JS and

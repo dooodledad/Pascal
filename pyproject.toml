@@ -22,6 +22,12 @@ pascal = "scripts.pascal:main"
 [tool.setuptools]
 packages = ["engine", "delivery", "scripts"]
 
+# delivery/server.py reads dashboard.html from its own directory at
+# import time: without this, a wheel install could not start the
+# webhook server even though the source-tree suite passes.
+[tool.setuptools.package-data]
+delivery = ["dashboard.html"]
+
 [tool.setuptools.dynamic]
 # requirements.txt stays the one place runtime pins live.
 dependencies = { file = ["requirements.txt"] }
