@@ -2526,6 +2526,10 @@ def test_cut_paths_reports_paths_dropped_by_the_per_path_cap_3110():
     files = [{"path": over_cap, "patch": "@@ -1 +1 @@\n+x"}]
     assert build_payload_files(files) == []
     assert cut_paths(files) == [over_cap]
+    # A patch with no usable path is also unseen and gets a stable marker.
+    unnamed = [{"filename": "", "patch": "@@ -1 +1 @@\n+x"}]
+    assert build_payload_files(unnamed) == []
+    assert cut_paths(unnamed) == ["<unknown path>"]
     # A filename-first canonical key over the cap is reported the same way.
     keyed = [{"filename": over_cap, "path": "short.py", "patch": "@@ -1 +1 @@\n+y"}]
     assert build_payload_files(keyed) == []
