@@ -2712,6 +2712,36 @@ def test_load_dotenv_multiline_closing_line_trailing_comment_3185(
     assert os.environ["M3185_AFTER"] == "still-loaded"
 
 
+def test_load_dotenv_multiline_closing_quote_scan_3185_review(
+    tmp_path, monkeypatch, caplog
+):
+    """#3185 Pascal review: the closing quote is the first workable
+    candidate scanned left-to-right, not one committed `find`/`rfind`
+    result. A single-quoted closing line with an internal apostrophe
+    (`it's fine'`) must close, and a double-quoted closing line whose
+    comment contains a quote must close at the value's quote, keeping
+    the comment out of the value."""
+    import logging
+
+    monkeypatch.chdir(tmp_path)
+    names = ["M3185_APOS", "M3185_CQUOTE", "M3185_AFTER2"]
+    for name in names:
+        monkeypatch.delenv(name, raising=False)
+    (tmp_path / ".env").write_text(
+        "M3185_APOS='line1\n"
+        "it's fine' # apostrophe inside the value\n"
+        'M3185_CQUOTE="line1\n'
+        'end" # he said "hi"\n'
+        "M3185_AFTER2=still-loaded\n"
+    )
+    with caplog.at_level(logging.WARNING, logger="engine.config"):
+        load_dotenv()
+    assert not [r for r in caplog.records if "unterminated" in r.getMessage()]
+    assert os.environ["M3185_APOS"] == "line1\nit's fine"
+    assert os.environ["M3185_CQUOTE"] == "line1\nend"
+    assert os.environ["M3185_AFTER2"] == "still-loaded"
+
+
 def test_load_dotenv_multiline_review_findings_1533(tmp_path, monkeypatch):
     """Regression #1533 (Pascal review): multiline closing-line
     indentation is preserved, an unterminated quote skips only its own

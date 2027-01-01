@@ -798,33 +798,37 @@ def _dotenv_unescape_double_quoted(value: str) -> str:
 
 
 def _dotenv_closing_quote_index(text: str, quote: str) -> int | None:
-    """Index of an unescaped closing `quote` in a stripped line, or None.
+    """Index of the closing `quote` in a stripped line, or None.
 
     The closing line of a multiline quoted value may carry a trailing
     `# comment` (mirroring the single-line path at #181), so locate the
-    quote instead of requiring it to be the last character. For double
-    quotes the immediately preceding backslash run must have even length
-    (parity rule of the old `_dotenv_ends_with_quote`); single quotes
-    use their first occurrence, as before. Content after the quote must
-    be whitespace or start with `#`.
+    quote instead of requiring it to be the last character. Candidates
+    are scanned left-to-right and the first workable one wins (Pascal
+    review of #3185): committing to a single `find`/`rfind` result made
+    `it's fine'` close on the apostrophe's tail (never closing) and
+    made `end" # he said "hi"` swallow the whole comment into the
+    value. A double-quote candidate only counts when the backslash run
+    immediately before it has even length (parity rule of the old
+    `_dotenv_ends_with_quote`); the text after it must be empty,
+    whitespace or a `#` comment.
     """
-    if quote == '"':
-        close = text.rfind('"')
-    else:
-        close = text.find("'")
-    if close == -1:
-        return None
-    if quote == '"':
-        i = close - 1
-        backslashes = 0
-        while i >= 0 and text[i] == "\\":
-            backslashes += 1
-            i -= 1
-        if backslashes % 2:
+    start = 0
+    while True:
+        close = text.find(quote, start)
+        if close == -1:
             return None
-    if close + 1 < len(text) and not text[close + 1 :].lstrip().startswith("#"):
-        return None
-    return close
+        start = close + 1
+        if quote == '"':
+            i = close - 1
+            backslashes = 0
+            while i >= 0 and text[i] == "\\":
+                backslashes += 1
+                i -= 1
+            if backslashes % 2:
+                continue
+        if close + 1 < len(text) and not text[close + 1 :].lstrip().startswith("#"):
+            continue
+        return close
 
 
 def load_dotenv(path: str | Path = ".env", *, install_dir: bool = False) -> None:
