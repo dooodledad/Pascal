@@ -64,16 +64,17 @@ def _combined_skip_matcher(globs: tuple[str, ...]) -> re.Pattern[str]:
     normcased at compile time and the path at match time so fnmatch's
     OS-case folding is preserved (same approach as Rule._matcher, #749).
     """
-    # Zero-directory variants for whole-segment globstars (#651, #3181):
-    # `**/` means "zero or more directories" (fnmatch requires the `/`),
-    # so each eligible `**/` may collapse independently — the original
-    # glob plus every zero-directory combination, the same expansion
-    # Rule._matcher uses (#341). The old g.replace("**/", "") only ever
-    # produced the all-collapsed variant, so `src/**/foo/**/bar` missed
-    # `src/x/foo/bar` (zero dirs at the second `**/`). Non-segment `**/`
-    # (e.g. `a**/b`) is intentionally left to fnmatch alone: only whole
-    # segments mean "zero or more directories", so `a**/b` no longer
-    # matches `ab` (pinned in tests/test_gate.py, #3181 review).
+    # Zero-directory variants for whole-segment globstars (#651, #3152,
+    # #3181): `**/` means "zero or more directories" (fnmatch requires
+    # the `/`), so each eligible `**/` may collapse independently — the
+    # original glob plus every zero-directory combination, the same
+    # expansion Rule._matcher uses (#341). The old g.replace("**/", "")
+    # only ever produced the all-collapsed variant, so
+    # `src/**/foo/**/bar` missed `src/x/foo/bar` (zero dirs at the
+    # second `**/`), and it also collapsed non-segment occurrences such
+    # as `a**/b`, wrongly skipping `ab`. Non-segment `**/` is
+    # intentionally left to fnmatch alone: only whole segments mean
+    # "zero or more directories" (pinned in tests/test_gate.py).
     expanded: list[str] = []
     for g in globs:
         expanded.extend(_globstar_zero_variants(g))
