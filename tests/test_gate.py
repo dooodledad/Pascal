@@ -1269,6 +1269,19 @@ def test_path_skipped_globstar_multi_segment_zero_variants_3181():
     assert path_skipped({"filename": "src/foo/other"}, ("src/**/foo/**/bar",)) is False
 
 
+def test_path_skipped_globstar_non_segment_not_collapsed_3181():
+    """#3181 review: only whole-segment `**/` means "zero or more
+    directories" (same as _globstar_zero_variants / Rule._matcher).
+    A non-segment `**/` like `a**/b` stays literal for fnmatch, so the
+    old gate-wide g.replace("**/", "") must no longer collapse it into
+    `ab`. Intentional behaviour change, pinned here."""
+    from engine.gate import path_skipped
+
+    assert path_skipped({"filename": "ab"}, ("a**/b",)) is False
+    # `**` still spans directories under fnmatch's own semantics.
+    assert path_skipped({"filename": "a/x/b"}, ("a**/b",)) is True
+
+
 def test_path_skipped_rejects_non_iterable_dict_and_non_str_elements():
     """Regression #2503: non-iterable, mapping, or non-str globs elements
     must raise a named TypeError rather than raw iteration/fnmatch errors."""

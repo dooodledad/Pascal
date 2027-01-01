@@ -70,7 +70,10 @@ def _combined_skip_matcher(globs: tuple[str, ...]) -> re.Pattern[str]:
     # glob plus every zero-directory combination, the same expansion
     # Rule._matcher uses (#341). The old g.replace("**/", "") only ever
     # produced the all-collapsed variant, so `src/**/foo/**/bar` missed
-    # `src/x/foo/bar` (zero dirs at the second `**/`).
+    # `src/x/foo/bar` (zero dirs at the second `**/`). Non-segment `**/`
+    # (e.g. `a**/b`) is intentionally left to fnmatch alone: only whole
+    # segments mean "zero or more directories", so `a**/b` no longer
+    # matches `ab` (pinned in tests/test_gate.py, #3181 review).
     expanded: list[str] = []
     for g in globs:
         expanded.extend(_globstar_zero_variants(g))
