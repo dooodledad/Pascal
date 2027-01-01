@@ -2674,6 +2674,44 @@ def test_category_thresholds_env_parsing_reaches_settings_432(tmp_path, monkeypa
     assert Settings.from_env().category_thresholds == {"correctness": 0.99}
 
 
+def test_load_dotenv_multiline_closing_line_trailing_comment_3185(
+    tmp_path, monkeypatch
+):
+    """Regression #3185: a trailing `# comment` on the closing line of a
+    multiline quoted value must close the value (the same contract the
+    single-line path already honours) instead of logging "unterminated
+    quoted .env value" and silently dropping the key."""
+    monkeypatch.chdir(tmp_path)
+    names = [
+        "M3185_DOUBLE",
+        "M3185_DOUBLE_INDENT",
+        "M3185_SINGLE",
+        "M3185_ESCAPED",
+        "M3185_AFTER",
+    ]
+    for name in names:
+        monkeypatch.delenv(name, raising=False)
+    (tmp_path / ".env").write_text(
+        'M3185_DOUBLE="{\n'
+        '  "correctness": 0.9\n'
+        '}" # stricter gate\n'
+        "M3185_DOUBLE_INDENT='first\n"
+        "    indented\n"
+        "    ' # note\n"
+        "M3185_SINGLE='line1\n"
+        "line2' # single\n"
+        'M3185_ESCAPED="a\\"b\n'
+        'end" # ok\n'
+        "M3185_AFTER=still-loaded\n"
+    )
+    load_dotenv()
+    assert os.environ["M3185_DOUBLE"] == '{\n  "correctness": 0.9\n}'
+    assert os.environ["M3185_DOUBLE_INDENT"] == "first\n    indented\n    "
+    assert os.environ["M3185_SINGLE"] == "line1\nline2"
+    assert os.environ["M3185_ESCAPED"] == 'a"b\nend'
+    assert os.environ["M3185_AFTER"] == "still-loaded"
+
+
 def test_load_dotenv_multiline_review_findings_1533(tmp_path, monkeypatch):
     """Regression #1533 (Pascal review): multiline closing-line
     indentation is preserved, an unterminated quote skips only its own

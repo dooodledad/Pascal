@@ -797,18 +797,34 @@ def _dotenv_unescape_double_quoted(value: str) -> str:
     return "".join(out)
 
 
-def _dotenv_ends_with_quote(text: str, quote: str) -> bool:
-    """True when `text` ends with an unescaped closing `quote`."""
-    if not text.endswith(quote):
-        return False
-    if quote != '"':
-        return True
-    backslashes = 0
-    i = len(text) - 2
-    while i >= 0 and text[i] == "\\":
-        backslashes += 1
-        i -= 1
-    return backslashes % 2 == 0
+def _dotenv_closing_quote_index(text: str, quote: str) -> int | None:
+    """Index of an unescaped closing `quote` in a stripped line, or None.
+
+    The closing line of a multiline quoted value may carry a trailing
+    `# comment` (mirroring the single-line path at #181), so locate the
+    quote instead of requiring it to be the last character. For double
+    quotes the immediately preceding backslash run must have even length
+    (parity rule of the old `_dotenv_ends_with_quote`); single quotes
+    use their first occurrence, as before. Content after the quote must
+    be whitespace or start with `#`.
+    """
+    if quote == '"':
+        close = text.rfind('"')
+    else:
+        close = text.find("'")
+    if close == -1:
+        return None
+    if quote == '"':
+        i = close - 1
+        backslashes = 0
+        while i >= 0 and text[i] == "\\":
+            backslashes += 1
+            i -= 1
+        if backslashes % 2:
+            return None
+    if close + 1 < len(text) and not text[close + 1 :].lstrip().startswith("#"):
+        return None
+    return close
 
 
 def load_dotenv(path: str | Path = ".env", *, install_dir: bool = False) -> None:
@@ -945,10 +961,13 @@ def load_dotenv(path: str | Path = ".env", *, install_dir: bool = False) -> None
                 if next_raw is None:
                     continue
                 next_stripped = next_raw.strip()
-                if _dotenv_ends_with_quote(next_stripped, quote):
-                    # Keep leading indentation on the closing line;
-                    # only trailing whitespace and the quote go.
-                    extra.append(next_raw.rstrip()[:-1])
+                close = _dotenv_closing_quote_index(next_stripped, quote)
+                if close is not None:
+                    # Keep leading indentation on the closing line; only
+                    # the closing quote, trailing whitespace and a `#
+                    # comment` after it go.
+                    lead = len(next_raw) - len(next_raw.lstrip())
+                    extra.append(next_raw[: lead + close])
                     closed = True
                     break
                 extra.append(next_raw)
