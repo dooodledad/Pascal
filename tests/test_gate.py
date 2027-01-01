@@ -1224,8 +1224,7 @@ def test_path_skipped_combined_matcher_matches_fnmatch_semantics_774():
         # Expectations come from the production helper itself so the test
         # fails if its segment-aligned behaviour regresses.
         expected = any(
-            fnmatch_mod.fnmatch(path, g)
-            or fnmatch_mod.fnmatch(path, variant)
+            fnmatch_mod.fnmatch(path, g) or fnmatch_mod.fnmatch(path, variant)
             for g in globs
             for variant in _globstar_zero_variants(g)
         )
@@ -1269,6 +1268,38 @@ def test_path_skipped_non_segment_globstar_is_not_collapsed_3152():
     assert path_skipped({"filename": "ax/b"}, ("a**/b",)) is True
     assert path_skipped({"filename": "a/b"}, ("a**/b",)) is True
     assert path_skipped({"filename": "ab"}, ("a**/b", "**/c")) is False
+
+
+def test_path_skipped_globstar_multi_segment_zero_variants_3181():
+    """Regression #3181: a skip glob with several whole-segment `**/`
+    parts means "zero or more directories" at EACH of them, so it must
+    match when ANY subset collapses — not only all (the naive
+    g.replace("**/", "")) or none (the original fnmatch). Rules already
+    do this via _globstar_zero_variants (#341); skip_paths must too."""
+    from engine.gate import path_skipped
+
+    assert path_skipped({"filename": "src/x/foo/bar"}, ("src/**/foo/**/bar",)) is True
+    assert path_skipped({"filename": "src/foo/x/bar"}, ("src/**/foo/**/bar",)) is True
+    assert path_skipped({"filename": "src/foo/bar"}, ("src/**/foo/**/bar",)) is True
+    assert (
+        path_skipped({"filename": "src/x/y/foo/z/w/bar"}, ("src/**/foo/**/bar",))
+        is True
+    )
+    assert path_skipped({"filename": "src/other/bar"}, ("src/**/foo/**/bar",)) is False
+    assert path_skipped({"filename": "src/foo/other"}, ("src/**/foo/**/bar",)) is False
+
+
+def test_path_skipped_globstar_non_segment_not_collapsed_3181():
+    """#3181 review: only whole-segment `**/` means "zero or more
+    directories" (same as _globstar_zero_variants / Rule._matcher).
+    A non-segment `**/` like `a**/b` stays literal for fnmatch, so the
+    old gate-wide g.replace("**/", "") must no longer collapse it into
+    `ab`. Intentional behaviour change, pinned here."""
+    from engine.gate import path_skipped
+
+    assert path_skipped({"filename": "ab"}, ("a**/b",)) is False
+    # `**` still spans directories under fnmatch's own semantics.
+    assert path_skipped({"filename": "a/x/b"}, ("a**/b",)) is True
 
 
 def test_path_skipped_rejects_non_iterable_dict_and_non_str_elements():

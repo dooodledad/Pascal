@@ -890,6 +890,39 @@ def test_reconcile_tombstones_410_claim_so_next_pass_skips_it_179(
     assert len(fake.calls) == 1
 
 
+@pytest.mark.parametrize(
+    "exc",
+    [
+        batch._BodyTooLarge("body exceeds the size cap"),
+        batch.providers.ContentEncodingError("undecodable encoding"),
+    ],
+    ids=["body-too-large-1497", "content-encoding-1495"],
+)
+def test_reconcile_tombstones_claim_on_deterministic_body_failure_3170(
+    tmp_path, monkeypatch, exc
+):
+    """Regression #3170: reconcile folded _BodyTooLarge (and
+    ContentEncodingError) into the generic "poll failed — next pass
+    retries" arm, so an oversize completed body — one that can never
+    shrink — was re-downloaded (up to 32 MiB) on every later pass.
+    Tombstone the claim instead: the file stays (never-resubmit) but
+    later passes skip the poll, like the 410 arm."""
+    monkeypatch.chdir(tmp_path)
+    key = "f" * 40
+    _claim_file(tmp_path, key, "b-big")
+    fake = _install(monkeypatch, [exc])
+    assert batch.reconcile(OR, "k") == []
+    assert len(fake.calls) == 1
+    p = tmp_path / "data" / "batch" / f"{key}.json"
+    assert p.exists()  # never-resubmit invariant: the file is kept
+    tomb = json.loads(p.read_text())
+    assert tomb["dead"] is True and tomb["batch_id"] == "b-big"
+
+    # No script left: any extra poll raises AssertionError inside the fake.
+    assert batch.reconcile(OR, "k") == []
+    assert len(fake.calls) == 1
+
+
 @pytest.mark.parametrize("status", [200, 201])
 def test_submit_accepts_usable_id_on_http_200_201_1537(tmp_path, monkeypatch, status):
     """Regression #1537: OR-compatible endpoints answering 200/201 with
@@ -2000,6 +2033,56 @@ def test_reconcile_and_read_claim_skip_fifo_entries_1590(tmp_path, monkeypatch):
     assert not alive, "FIFO entry blocked _read_claim/reconcile forever"
 
 
+def test_clear_skips_fifo_claim_without_blocking_3169(tmp_path, monkeypatch):
+    """Regression #3169: _clear re-reads the claim with read_text(), so a
+    FIFO at the claim path blocks forever. It must skip non-regular files
+    (cannot prove the claim is ours) without blocking."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(batch, "LEDGER_DIR", tmp_path / "data" / "batch")
+    path = batch._claim_path(KEY)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    os.mkfifo(path)
+
+    alive, box, thread = _call_in_thread(lambda: batch._clear(KEY, "b-1"))
+    if alive:
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+            os.close(fd)
+        except OSError:
+            pass
+        thread.join(1.0)
+    assert not alive, "FIFO at the claim path blocked _clear forever"
+    assert "error" not in box
+    assert path.exists()
+
+
+def test_clear_ignores_deeply_nested_claim_3169(tmp_path, monkeypatch):
+    """Regression #3169: _clear caught only (OSError, ValueError) around
+    json.loads, so a deeply nested claim raised RecursionError out of it."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(batch, "LEDGER_DIR", tmp_path / "data" / "batch")
+    path = batch._claim_path(KEY)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("[" * 5000 + "]" * 5000)
+
+    batch._clear(KEY, "b-1")
+    assert path.exists(), "unprovable claim must not be deleted"
+
+
+def test_clear_skips_non_utf8_claim_3169(tmp_path, monkeypatch):
+    """Regression #3169: non-UTF-8 bytes made read_text() raise
+    UnicodeDecodeError (a ValueError, but the point is _clear reads via
+    read_regular_text like the sibling readers)."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(batch, "LEDGER_DIR", tmp_path / "data" / "batch")
+    path = batch._claim_path(KEY)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"\xff\xfe")
+
+    batch._clear(KEY, "b-1")
+    assert path.exists()
+
+
 def test_read_regular_text_closes_check_then_open_race_1590(tmp_path):
     """Regression #1590 (Pascal review): the non-blocking read opens
     O_NONBLOCK and checks S_ISREG on the opened fd, so it never blocks
@@ -2023,6 +2106,47 @@ def test_read_regular_text_closes_check_then_open_race_1590(tmp_path):
         thread.join(1.0)
     assert not alive, "read_regular_text blocked on a FIFO"
     assert thread is not None
+
+
+def test_read_cached_owner_survives_non_utf8_sidecar_3156(tmp_path, monkeypatch):
+    """Regression #3156: a corrupt (non-UTF-8) owner sidecar must read as
+    "no recorded owner" instead of raising UnicodeDecodeError out of the
+    sweep and wedging chat() for that key."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(batch, "LEDGER_DIR", tmp_path / "data" / "batch")
+    owner_path = batch._owner_path(KEY)
+    owner_path.parent.mkdir(parents=True, exist_ok=True)
+    owner_path.write_bytes(b"https://x/\xff\xfe|slug")
+
+    assert batch._read_cached_owner(KEY) is None
+    # Callers already treat None as "no recorded owner": unpinned-only.
+    assert batch.cached_owner_allows(KEY, OR, None) is True
+    assert batch.cached_owner_allows(KEY, OR, ["OpenAI"]) is False
+
+
+def test_read_cached_owner_skips_fifo_3156(tmp_path, monkeypatch):
+    """Regression #3156: read_text() on a FIFO at owners/<key>.owner blocks
+    forever, wedging the chat-entry member sweep. The owner reader must
+    skip non-regular entries like the claim readers do (#1590)."""
+    import os
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(batch, "LEDGER_DIR", tmp_path / "data" / "batch")
+    owner_path = batch._owner_path(KEY)
+    owner_path.parent.mkdir(parents=True, exist_ok=True)
+    os.mkfifo(owner_path)
+
+    alive, box, thread = _call_in_thread(lambda: batch._read_cached_owner(KEY))
+    if alive:
+        # Unblock the base implementation so the test process can exit.
+        try:
+            fd = os.open(owner_path, os.O_WRONLY | os.O_NONBLOCK)
+            os.close(fd)
+        except OSError:
+            pass
+        thread.join(1.0)
+    assert not alive, "FIFO at the owner sidecar blocked _read_cached_owner forever"
+    assert box.get("value") is None
 
 
 def _completed_body(body):

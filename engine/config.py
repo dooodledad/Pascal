@@ -263,7 +263,7 @@ ROUTES: list[RouteSpec] = [
     RouteSpec(
         "kilo",
         "https://ai-gateway.kilo.ai/api/v1",
-        "muse-ember-1.1:free",
+        "kilo-auto/free",
         "",  # keyless endpoint — always in the chain, no key required
     ),
     # RouteSpec(

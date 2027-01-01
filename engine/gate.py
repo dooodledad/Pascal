@@ -64,13 +64,20 @@ def _combined_skip_matcher(globs: tuple[str, ...]) -> re.Pattern[str]:
     normcased at compile time and the path at match time so fnmatch's
     OS-case folding is preserved (same approach as Rule._matcher, #749).
     """
-    # Zero-directory variants for globstar (#651): `**/*.py` means "any depth
-    # including the repo root", but fnmatch requires the `/`. Reuse the
-    # rules twin so only whole-segment `**/` (start or after `/`) collapses;
-    # non-segment occurrences such as `a**/b` stay intact (#3152).
+    # Zero-directory variants for whole-segment globstars (#651, #3152,
+    # #3181): `**/` means "zero or more directories" (fnmatch requires
+    # the `/`), so each eligible `**/` may collapse independently — the
+    # original glob plus every zero-directory combination, the same
+    # expansion Rule._matcher uses (#341). The old g.replace("**/", "")
+    # only ever produced the all-collapsed variant, so
+    # `src/**/foo/**/bar` missed `src/x/foo/bar` (zero dirs at the
+    # second `**/`), and it also collapsed non-segment occurrences such
+    # as `a**/b`, wrongly skipping `ab`. Non-segment `**/` is
+    # intentionally left to fnmatch alone: only whole segments mean
+    # "zero or more directories" (pinned in tests/test_gate.py).
     expanded: list[str] = []
-    for glob in globs:
-        expanded.extend(_globstar_zero_variants(glob))
+    for g in globs:
+        expanded.extend(_globstar_zero_variants(g))
     normcased = [os.path.normcase(g) for g in expanded]
     combined = (
         "(?:"
