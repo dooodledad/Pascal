@@ -2460,8 +2460,13 @@ def test_local_route_cost_bounds_cover_docker_hostnames():
     [
         "http://localhost:8080@evil.example/v1",
         "http://host.docker.internal@evil.example/v1",
-        "https://localhost:8080/v1",
         "http://evil.example/v1",
+        # Private IPs are NOT local (may be paid corporate gateways)
+        "http://192.168.1.20:8000/v1",
+        "http://10.0.0.5:8080/v1",
+        "http://[::ffff:10.0.0.5]:8080/v1",
+        # Dot-less service names are NOT local (may resolve to private IPs)
+        "http://ollama:11434/v1",
     ],
 )
 def test_local_free_bound_rejects_nonlocal_url_authorities(base_url):
@@ -2474,20 +2479,22 @@ def test_local_free_bound_rejects_nonlocal_url_authorities(base_url):
 @pytest.mark.parametrize(
     "url",
     [
+        # Loopback IP addresses
         "http://127.0.0.1:11434/v1",
         "http://[::1]:8080/v1",
-        "http://[::ffff:10.0.0.5]:8080/v1",
-        "http://ollama:11434/v1",
-        "http://192.168.1.20:8000/v1",
-        "http://10.0.0.5:8080/v1",
+        "https://127.0.0.1:8443/v1",
+        "https://[::1]:8443/v1",
+        # Loopback hostnames (http and https)
         "http://localhost:8080/v1",
+        "https://localhost:8080/v1",
         "http://host.docker.internal:8080/v1",
+        "https://host.docker.internal:8080/v1",
     ],
 )
 def test_local_route_on_this_machine_or_network_is_free_1230(url):
     """Regression #1230: local routes are decided by parsed host
-    (loopback/private IP or dot-less service name), not by two string
-    prefixes."""
+    (loopback address or loopback hostname), not by two string
+    prefixes. Private IPs and dot-less service names are NOT local."""
     bounds = providers.direct_cost_bounds(
         "local", url, "m", [{"role": "user", "content": "hi"}]
     )
@@ -2502,7 +2509,7 @@ def test_local_route_on_this_machine_or_network_is_free_1230(url):
         "http://localhost:8080@evil.example/v1",
         "http://8.8.8.8/v1",
         "http://[::ffff:8.8.8.8]/v1",
-        "https://127.0.0.1:8443/v1",
+        # https://127.0.0.1:8443/v1 is now local (loopback)
         "http://user:pass@127.0.0.1:8080/v1",
         "not a url",
     ],

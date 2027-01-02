@@ -470,6 +470,8 @@ Set `LOCAL_API_KEY` in `.env` (any non-empty string) and `REVIEW_MODEL=auto`. In
 
 Pinning `REVIEW_MODEL=auto` makes the local route primary, but the keyless Kilo route (and any other configured cloud routes) remain fallbacks and receive the diff if the local model errors. Unpinned (`LOCAL_API_KEY` without `REVIEW_MODEL`), the chain puts keyed routes and keyless Kilo before local, so code can leave the machine on the first attempt. For strict no-egress, use `REVIEW_BASE_URL` to pin a single route to your local server (e.g. `REVIEW_BASE_URL=http://localhost:8080/v1`, `REVIEW_API_KEY=local`, `REVIEW_MODEL=<served model>`): the hatch disables the fallback chain entirely.
 
+> **Breaking change:** the $0 local bound — which applies to every `local`-provider route in budgeted mode, both the regular `LOCAL_API_KEY` route (`REVIEW_LOCAL_BASE_URL`) and the `REVIEW_BASE_URL` hatch — is now limited to `localhost`, loopback IPs (`127.0.0.1` / `::1`), and `host.docker.internal` over HTTP or HTTPS. Private/LAN IPs (`10.x`, `192.168.x`, `172.16`–`31.x`) and dot-less service names (such as a Docker Compose `ollama` hostname) are no longer assumed free: a local route pointed at one is refused as unpriceable in budgeted mode rather than charged at $0, because such addresses may reach paid gateways. Operators who pointed `REVIEW_LOCAL_BASE_URL` or a `REVIEW_BASE_URL` hatch at a LAN inference server or a Compose service name should change it to a recognized loopback address where reachable (e.g. `http://host.docker.internal:8080/v1` for a host-side model), or choose a supported priced provider route.
+
 ## Development
 
 ```bash
