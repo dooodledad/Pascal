@@ -11193,6 +11193,115 @@ def test_head_scheduled_redo_skips_blocked_rows_without_a_result_or_reason(tmp_p
     assert store.head_scheduled_redo("owner/repo", 33, no_result_sha) is None
 
 
+def test_head_scheduled_redo_respects_takeover_generation_cap_after_retention(
+    tmp_path,
+):
+    """#2254: a poison head that exhausted its three automatic takeover
+    generations must not be re-armed by the scheduled redo sweep, even
+    after retention prunes the terminal delivery rows."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    base = time.time()
+    sha = "9" * 40
+    original = _enqueue(
+        store,
+        delivery_id="webhook-poison",
+        digest="9" * 64,
+        number=50,
+        head_sha=sha,
+        prompt_version=PROMPT_VERSION,
+    )
+    claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=base)
+    assert claim is not None and claim.job_id == original.job_id
+    store.finish(original.job_id, claim.lease_token, state="failed", now=base + 1.0)
+    for index in range(3):
+        delivery_id = f"takeover:dead_letter:owner/repo#50:{sha}:job{index}"
+        takeover = store.enqueue_review(
+            delivery_id=delivery_id,
+            payload_sha256=hashlib.sha256(delivery_id.encode("utf-8")).hexdigest(),
+            repo="owner/repo",
+            number=50,
+            head_sha=sha,
+            installation_id=3,
+            prompt_version=PROMPT_VERSION,
+            pass_mode="single",
+            spawn=True,
+        )
+        claim = store.claim_next(
+            worker_id="seed", lease_seconds=3600, now=base + 10.0 + index
+        )
+        assert claim is not None and claim.job_id == takeover.job_id
+        store.finish(
+            takeover.job_id,
+            claim.lease_token,
+            state="failed",
+            now=base + 11.0 + index,
+        )
+    assert store.takeover_generations("owner/repo", 50, sha, pass_mode="single") == 3
+    assert store.head_scheduled_redo("owner/repo", 50, sha) is None
+    pruned = store.prune_retention(max_age_seconds=1, now=base + 1000.0)
+    assert pruned["webhook_deliveries"] == 4
+    assert store.takeover_generations("owner/repo", 50, sha, pass_mode="single") == 3
+    assert store.head_scheduled_redo("owner/repo", 50, sha) is None
+
+
+def test_head_scheduled_redo_shares_generation_cap_with_takeovers(tmp_path):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    sha = "a" * 40
+    original = _enqueue(
+        store,
+        delivery_id="webhook-shared-cap",
+        digest="a" * 64,
+        number=51,
+        head_sha=sha,
+        prompt_version=PROMPT_VERSION,
+    )
+    claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=1000.0)
+    assert claim is not None and claim.job_id == original.job_id
+    store.finish(original.job_id, claim.lease_token, state="failed", now=1001.0)
+    for index in range(2):
+        delivery_id = f"takeover:dead_letter:owner/repo#51:{sha}:job{index}"
+        takeover = store.enqueue_review(
+            delivery_id=delivery_id,
+            payload_sha256=hashlib.sha256(delivery_id.encode("utf-8")).hexdigest(),
+            repo="owner/repo",
+            number=51,
+            head_sha=sha,
+            installation_id=3,
+            prompt_version=PROMPT_VERSION,
+            pass_mode="single",
+            spawn=True,
+        )
+        claim = store.claim_next(
+            worker_id="seed", lease_seconds=3600, now=1010.0 + index
+        )
+        assert claim is not None and claim.job_id == takeover.job_id
+        store.finish(
+            takeover.job_id,
+            claim.lease_token,
+            state="failed",
+            now=1011.0 + index,
+        )
+    assert store.takeover_generations("owner/repo", 51, sha, pass_mode="single") == 2
+    assert store.head_scheduled_redo("owner/repo", 51, sha) == 1
+    redo_id = f"redo:owner/repo#51:{sha}:1"
+    redo = store.enqueue_review(
+        delivery_id=redo_id,
+        payload_sha256=hashlib.sha256(redo_id.encode("utf-8")).hexdigest(),
+        repo="owner/repo",
+        number=51,
+        head_sha=sha,
+        installation_id=3,
+        prompt_version=PROMPT_VERSION,
+        pass_mode="single",
+        spawn=True,
+    )
+    claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=1020.0)
+    assert claim is not None and claim.job_id == redo.job_id
+    store.finish(redo.job_id, claim.lease_token, state="failed", now=1021.0)
+    assert store.takeover_generations("owner/repo", 51, sha, pass_mode="single") == 3
+    assert store.head_scheduled_redo("owner/repo", 51, sha) is None
+
+
 def test_head_scheduled_redo_caps_failed_retries_at_three(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     base = time.time()

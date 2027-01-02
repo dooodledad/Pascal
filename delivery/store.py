@@ -37,6 +37,11 @@ _MAX_REVIEW_MARKER_CHARS = 2048
 # (1e308) wedged a job forever; a sub-ulp lease was born-expired by float
 # rounding. Validated in claim_next/renew_lease and the worker ctor.
 MAX_LEASE_SECONDS = 86400.0
+# #2254/#3191: per-head cap on worker-spawned automatic review
+# incarnations (dead-letter/leash takeovers and scheduled redos). Each
+# fresh incarnation resets attempt_count and gets a fresh budget, so
+# without one shared cap a poison head retries forever.
+MAX_AUTOMATIC_GENERATIONS = 3
 
 
 class StoreCorruptionError(sqlite3.DatabaseError):
@@ -157,6 +162,62 @@ def reason_ended(reason) -> bool:
     if text.startswith("GitHub rejected review POST"):
         return True
     return text.split(":", 1)[0].strip() in _NOT_HANDED_ON_REASONS
+
+
+def stored_block_reason_ended(reason) -> bool:
+    """True when a persisted blocked result's reason is explicit-retry-only.
+
+    Mirrors the worker's #2249 resume rule: a blocked result with a NULL or
+    blank reason resumes as ``"stored blocked result has no reason"``, which
+    classifies as ended.
+    """
+    effective = reason
+    if not (isinstance(effective, str) and effective.strip()):
+        effective = "stored blocked result has no reason"
+    return reason_ended(effective)
+
+
+def _count_generation_deliveries(
+    conn: sqlite3.Connection,
+    repo: str,
+    number: int,
+    head_sha: str,
+    pass_mode: str,
+    prefixes: tuple[str, ...],
+) -> int:
+    """Count automatic spawned deliveries for one head/pass mode.
+
+    Durable ``automatic_generation_attempts`` rows survive retention
+    pruning; legacy ``webhook_deliveries`` rows not yet mirrored are
+    counted too so upgrading cannot reset the per-head cap.
+    """
+    durable_like = " OR ".join("a.delivery_id LIKE ?" for _ in prefixes)
+    webhook_like = " OR ".join("d.delivery_id LIKE ?" for _ in prefixes)
+    row = conn.execute(
+        "SELECT "
+        "(SELECT COUNT(*) FROM automatic_generation_attempts a "
+        " WHERE a.repo = ? AND a.number = ? AND a.head_sha = ? "
+        f" AND a.pass_mode = ? AND ({durable_like})) "
+        "+ (SELECT COUNT(*) FROM webhook_deliveries d "
+        " JOIN review_jobs j ON j.job_id = d.job_id "
+        f" WHERE ({webhook_like}) AND j.repo = ? "
+        " AND j.number = ? AND j.head_sha = ? AND j.pass_mode = ? "
+        " AND NOT EXISTS (SELECT 1 FROM automatic_generation_attempts a "
+        "     WHERE a.delivery_id = d.delivery_id))",
+        (
+            repo,
+            number,
+            head_sha,
+            pass_mode,
+            *prefixes,
+            *prefixes,
+            repo,
+            number,
+            head_sha,
+            pass_mode,
+        ),
+    ).fetchone()
+    return int(row[0]) if row is not None else 0
 
 
 # #1793: known_repos() aggregation query, kept as a module constant so
@@ -791,20 +852,22 @@ CREATE TABLE IF NOT EXISTS webhook_deliveries (
 -- migrates existing DBs at init like the other indexes.
 CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_received
     ON webhook_deliveries(received_at);
--- #3191: durable log of automatic scheduled-redo attempts. The
--- webhook_deliveries dedupe row is pruned once its terminal job ages out,
--- so the per-head redo cap must live in a table retention never deletes
--- (review_jobs is the audit trail and is also retained).
-CREATE TABLE IF NOT EXISTS scheduled_redo_attempts (
+-- #3191: durable log of worker-spawned automatic review incarnations
+-- (takeover and scheduled-redo deliveries). webhook_deliveries dedupe
+-- rows are pruned once their terminal job ages out, so both the #2254
+-- per-head generation cap and the scheduled-redo cap must live in a
+-- table retention never deletes (review_jobs is retained as audit too).
+CREATE TABLE IF NOT EXISTS automatic_generation_attempts (
     delivery_id TEXT PRIMARY KEY,
     repo        TEXT NOT NULL,
     number      INTEGER NOT NULL CHECK (number > 0),
     head_sha    TEXT NOT NULL,
+    pass_mode   TEXT NOT NULL,
     job_id      TEXT NOT NULL REFERENCES review_jobs(job_id),
     created_at  REAL NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_scheduled_redo_attempts_head
-    ON scheduled_redo_attempts(repo, number, head_sha);
+CREATE INDEX IF NOT EXISTS idx_automatic_generation_attempts_head
+    ON automatic_generation_attempts(repo, number, head_sha, pass_mode);
 -- #1609: durable outbox for terminal commit statuses. The worker queues
 -- an intent before finishing a terminal job, so a crash or transient
 -- GitHub 500 after the ledger row is terminal cannot leave the PR stuck
@@ -3390,21 +3453,22 @@ class DeliveryStore:
                     "UPDATE webhook_deliveries SET job_id = ? WHERE delivery_id = ?",
                     (job_id, delivery_id),
                 )
-            if delivery_id.startswith("redo:"):
-                # #3191: durable redo-attempt record; like the delivery row,
-                # track the live incarnation if this exact redo id is
-                # replayed/resurrected, but never leave the table to be
+            if delivery_id.startswith(("redo:", "takeover:")):
+                # #3191: durable automatic-generation record; like the
+                # delivery row, track the live incarnation if this exact id
+                # is replayed/resurrected, but never leave the table to be
                 # pruned out from under the per-head cap.
                 conn.execute(
-                    "INSERT OR IGNORE INTO scheduled_redo_attempts "
-                    "(delivery_id, repo, number, head_sha, job_id, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?)",
-                    (delivery_id, repo, number, head_sha, job_id, now),
+                    "INSERT OR IGNORE INTO automatic_generation_attempts "
+                    "(delivery_id, repo, number, head_sha, pass_mode, job_id, "
+                    "created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (delivery_id, repo, number, head_sha, pass_mode, job_id, now),
                 )
                 conn.execute(
-                    "UPDATE scheduled_redo_attempts SET job_id = ? "
+                    "UPDATE automatic_generation_attempts SET repo = ?, "
+                    "number = ?, head_sha = ?, pass_mode = ?, job_id = ? "
                     "WHERE delivery_id = ?",
-                    (job_id, delivery_id),
+                    (repo, number, head_sha, pass_mode, job_id, delivery_id),
                 )
             conn.commit()
             return EnqueueResult(
@@ -3536,27 +3600,27 @@ class DeliveryStore:
         pass_mode: str = "single",
         origin: str | None = None,
     ) -> int:
-        """Count worker-spawned takeover incarnations for one head (#2254).
+        """Count worker-spawned automatic incarnations for one head (#2254).
 
-        Takeover deliveries carry the ``takeover:<origin>:`` prefix
-        (readable or digested, both start with it), so joining
-        webhook_deliveries to review_jobs scopes the count to this
-        (repo, number, head_sha, pass_mode) without counting webhook
-        deliveries or explicit command spawns. ``origin`` scopes the
-        count to one spawning path (leash, attempt_hold, dead_letter) so
-        a legitimate leash hand-on cannot consume the dead-letter
-        chain's budget (#2254 Pascal review); None counts all origins.
+        Takeover deliveries carry ``takeover:<origin>:`` (readable or
+        digested, both start with it) and scheduled redos carry ``redo:``;
+        both are fresh spawned incarnations with fresh attempt budgets, so
+        ``origin=None`` counts both against the shared per-head cap.
+        ``origin`` scopes the count to one takeover path (leash,
+        attempt_hold, dead_letter) so a legitimate leash hand-on cannot
+        consume the dead-letter chain's budget (#2254 Pascal review). The
+        count includes durable automatic_generation_attempts rows plus any
+        unmirrored legacy delivery rows, so retention pruning a terminal
+        delivery cannot reset the cap.
         """
-        prefix = "takeover:%" if origin is None else f"takeover:{origin}:%"
+        if origin is None:
+            prefixes = ("takeover:%", "redo:%")
+        else:
+            prefixes = (f"takeover:{origin}:%",)
         with closing(self._connect()) as conn:
-            row = conn.execute(
-                "SELECT COUNT(*) FROM webhook_deliveries d "
-                "JOIN review_jobs j ON j.job_id = d.job_id "
-                "WHERE d.delivery_id LIKE ? AND j.repo = ? "
-                "AND j.number = ? AND j.head_sha = ? AND j.pass_mode = ?",
-                (prefix, repo, number, head_sha, pass_mode),
-            ).fetchone()
-        return int(row[0]) if row is not None else 0
+            return _count_generation_deliveries(
+                conn, repo, number, head_sha, pass_mode, prefixes
+            )
 
     def head_leftover(
         self, repo: str, number: int, head_sha: str, *, pass_mode: str = "single"
@@ -5849,13 +5913,13 @@ class DeliveryStore:
           both, and heartbeat rows must not grow forever.
 
         ``review_jobs``, ``review_results``, ``spend_attempts``,
-        ``comment_feedback`` and ``scheduled_redo_attempts`` are
+        ``comment_feedback`` and ``automatic_generation_attempts`` are
         deliberately untouched: jobs are the audit trail
         (``review_metrics``), ``posted`` results feed
         explain/feedback/previous-review tracking, spend rows back the
-        shared caps, and redo attempts are the durable per-head bound that
-        pruning delivery rows must not reset. One exception inside
-        retained spend rows
+        shared caps, and automatic-generation attempts are the durable
+        per-head bound that pruning delivery rows must not reset. One
+        exception inside retained spend rows
         (#481): ``details_json.response_content`` holds the raw model
         response, needed only for same-job crash recovery/reuse, so for
         settled/breach attempts of terminal jobs older than the window
@@ -6199,10 +6263,13 @@ class DeliveryStore:
         reason as explicit-retry-only (#2101) — deterministic refusals,
         ambiguous/unresolved POSTs, and blocked rows with no stored
         reason — as is a blocked job with no stored result. Automatic
-        redos are bounded per head: a completed-but-unposted result gets
-        one more run, while failed jobs get up to three so a transient
-        provider or post failure can recover. The count is stored durably
-        in ``scheduled_redo_attempts`` so retention pruning the delivery
+        redos share the #2254 per-head automatic-generation cap (three
+        spawned incarnations across takeover and redo deliveries) with
+        the dead-letter takeover path, so a poison head left dead-lettered
+        at the cap is not re-armed; a completed-but-unposted result still
+        gets at most one redo, while failed jobs can use any remaining
+        automatic generations. The counts are stored durably in
+        ``automatic_generation_attempts`` so retention pruning the delivery
         row cannot reset the cap. Every automatic retry uses a
         deterministic ``redo:`` delivery id so concurrent sweeps dedupe
         onto one job.
@@ -6243,34 +6310,25 @@ class DeliveryStore:
             latest_state, result_state, result_reason = latest
             if result_state in {"dry_run", "posting"}:
                 return None
-            if result_state == "blocked":
-                # Match the worker's explicit-retry-only classification,
-                # including the #2249 resume reason for a blocked result
-                # with a NULL reason (a fresh spawned redo has a fresh
-                # budget and must not bypass #2101's deterministic-refusal
-                # gate).
-                effective_reason = result_reason
-                if not (isinstance(effective_reason, str) and effective_reason.strip()):
-                    effective_reason = "stored blocked result has no reason"
-                if reason_ended(effective_reason):
-                    return None
+            if result_state == "blocked" and stored_block_reason_ended(result_reason):
+                return None
             elif latest_state == "blocked" and result_state is None:
                 # A blocked job with no stored result is a deterministic
                 # pre-save refusal or an unsafe spend state.
                 return None
-            redos = conn.execute(
-                "SELECT "
-                "(SELECT COUNT(*) FROM scheduled_redo_attempts "
-                " WHERE repo = ? AND number = ? AND head_sha = ?) "
-                "+ (SELECT COUNT(*) FROM webhook_deliveries d "
-                "   JOIN review_jobs j ON j.job_id = d.job_id "
-                "   WHERE d.delivery_id LIKE 'redo:%' "
-                "   AND LOWER(j.repo) = ? AND j.number = ? "
-                "   AND LOWER(j.head_sha) = ? "
-                "   AND NOT EXISTS (SELECT 1 FROM scheduled_redo_attempts a "
-                "       WHERE a.delivery_id = d.delivery_id))",
-                (repo, number, head_sha, repo, number, head_sha),
-            ).fetchone()[0]
+            generations = _count_generation_deliveries(
+                conn,
+                repo,
+                number,
+                head_sha,
+                "single",
+                ("takeover:%", "redo:%"),
+            )
+            redos = _count_generation_deliveries(
+                conn, repo, number, head_sha, "single", ("redo:%",)
+            )
+        if generations >= MAX_AUTOMATIC_GENERATIONS:
+            return None
         max_redos = 1 if latest_state == "complete" else 3
         if redos >= max_redos:
             return None

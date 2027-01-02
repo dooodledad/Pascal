@@ -14607,6 +14607,163 @@ def test_reconcile_pass_deadline_checked_within_paginated_listing_1782(
     assert all(worker_id == "w-paged" for worker_id, _ in beats)
 
 
+def test_requeue_dead_letters_skips_unresolved_posting_and_ended_blocks(tmp_path):
+    """An exhausted posting result is converted to blocked with the
+    unresolved-POST reason; the dead-letter takeover path must consult the
+    stored result and not automatically spawn another review."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    sha = "6" * 40
+    job = store.enqueue_review(
+        delivery_id="exhausted-posting",
+        payload_sha256="6" * 64,
+        repo="owner/repo",
+        number=31,
+        head_sha=sha,
+        installation_id=3,
+        prompt_version=PROMPT_VERSION,
+        pass_mode="single",
+    )
+    claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=1000.0)
+    assert claim is not None and claim.job_id == job.job_id
+    store.save_review_result(
+        job.job_id,
+        "marker-exhausted",
+        {"comments": [], "outcome": "ready"},
+        state="ready",
+        lease_token=claim.lease_token,
+        now=1000.5,
+    )
+    assert store.begin_review_post(
+        job.job_id,
+        "marker-exhausted",
+        lease_token=claim.lease_token,
+        now=1000.6,
+    )
+    with sqlite3.connect(store.path) as conn:
+        conn.execute(
+            "UPDATE review_jobs SET attempt_count = 5 WHERE job_id = ?",
+            (job.job_id,),
+        )
+        conn.commit()
+    dead_letters = []
+    assert (
+        store.claim_next(
+            worker_id="reaper",
+            now=5000.0,
+            max_attempts=5,
+            dead_lettered=dead_letters,
+        )
+        is None
+    )
+    assert len(dead_letters) == 1
+    assert (
+        store.get_review_result(job.job_id)["reason"]
+        == "attempts exhausted, POST outcome unresolved"
+    )
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, StatusGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+    )
+    assert worker._requeue_dead_letters(dead_letters) == set()
+    with sqlite3.connect(store.path) as conn:
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM webhook_deliveries "
+                "WHERE delivery_id LIKE 'takeover:%'"
+            ).fetchone()[0]
+            == 0
+        )
+
+
+def test_requeue_dead_letters_skips_ended_blocked_results_but_keeps_transient(
+    tmp_path,
+):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, StatusGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+    )
+    cases = [
+        ("unparseable model output", True),
+        ("GitHub rejected review POST (HTTP 422)", True),
+        (None, True),
+        ("route refused every send before it was dispatched", False),
+    ]
+    for index, (reason, should_skip) in enumerate(cases):
+        number = 60 + index
+        sha = f"{number:040x}"
+        job = store.enqueue_review(
+            delivery_id=f"dead-block-{number}",
+            payload_sha256=f"{number:064x}",
+            repo="owner/repo",
+            number=number,
+            head_sha=sha,
+            installation_id=3,
+            prompt_version=PROMPT_VERSION,
+            pass_mode="single",
+        )
+        claim = store.claim_next(
+            worker_id="seed", lease_seconds=3600, now=1000.0 + index
+        )
+        assert claim is not None and claim.job_id == job.job_id
+        if reason is None:
+            store.save_review_result(
+                job.job_id,
+                f"marker-{number}",
+                {"comments": [], "outcome": "blocked"},
+                state="blocked",
+                lease_token=claim.lease_token,
+                now=1000.5 + index,
+            )
+        else:
+            store.save_review_result(
+                job.job_id,
+                f"marker-{number}",
+                {"comments": [], "outcome": "blocked"},
+                state="blocked",
+                reason=reason,
+                lease_token=claim.lease_token,
+                now=1000.5 + index,
+            )
+        with sqlite3.connect(store.path) as conn:
+            conn.execute(
+                "UPDATE review_jobs SET state = 'processing', attempt_count = 5, "
+                "lease_until = 10 WHERE job_id = ?",
+                (job.job_id,),
+            )
+            conn.commit()
+        dead_letters = []
+        assert (
+            store.claim_next(
+                worker_id="reaper",
+                now=5000.0 + index,
+                max_attempts=5,
+                dead_lettered=dead_letters,
+            )
+            is None
+        )
+        assert [d.job_id for d in dead_letters] == [job.job_id]
+        ready = worker._requeue_dead_letters(dead_letters)
+        assert (ready == set()) is should_skip, reason
+        with sqlite3.connect(store.path) as conn:
+            count = conn.execute(
+                "SELECT COUNT(*) FROM webhook_deliveries "
+                "WHERE delivery_id LIKE 'takeover:%' "
+                "AND job_id IN (SELECT job_id FROM review_jobs "
+                "WHERE number = ? AND head_sha = ?)",
+                (number, sha),
+            ).fetchone()[0]
+        assert (count == 0) is should_skip, reason
+
+
 def test_reconcile_redo_enqueues_fresh_review_for_completed_unposted_head(tmp_path):
     """The configured scheduled redo pass (30m default) must re-run an open
     head whose review completed without posting a review (gated/rejected
@@ -14699,6 +14856,151 @@ def test_reconcile_redo_enqueues_fresh_review_for_completed_unposted_head(tmp_pa
     finally:
         conn.close()
     assert count == 2
+
+
+def test_reconcile_redo_does_not_rearm_head_at_generation_cap(tmp_path):
+    """#2254: a head whose three automatic takeover generations failed
+    must stay dead-lettered; the scheduled redo pass must not enqueue a
+    fourth automatic incarnation."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    sha = "c" * 40
+    delivery_id = f"reconcile:owner/repo#19:{sha}:{PROMPT_VERSION}"
+    old = store.enqueue_review(
+        delivery_id=delivery_id,
+        payload_sha256=hashlib.sha256(delivery_id.encode("utf-8")).hexdigest(),
+        repo="owner/repo",
+        number=19,
+        head_sha=sha,
+        installation_id=3,
+        prompt_version=PROMPT_VERSION,
+        pass_mode="single",
+    )
+    claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=1000.0)
+    assert claim is not None and claim.job_id == old.job_id
+    store.save_review_result(
+        old.job_id,
+        "marker-old",
+        {"comments": [], "outcome": "ready"},
+        state="ready",
+        lease_token=claim.lease_token,
+        now=1000.5,
+    )
+    store.finish(old.job_id, claim.lease_token, state="complete", now=1001.0)
+    for index in range(3):
+        takeover_id = f"takeover:dead_letter:owner/repo#19:{sha}:job{index}"
+        takeover = store.enqueue_review(
+            delivery_id=takeover_id,
+            payload_sha256=hashlib.sha256(takeover_id.encode("utf-8")).hexdigest(),
+            repo="owner/repo",
+            number=19,
+            head_sha=sha,
+            installation_id=3,
+            prompt_version=PROMPT_VERSION,
+            pass_mode="single",
+            spawn=True,
+        )
+        takeover_claim = store.claim_next(
+            worker_id="seed", lease_seconds=3600, now=1010.0 + index
+        )
+        assert takeover_claim is not None and takeover_claim.job_id == takeover.job_id
+        store.save_review_result(
+            takeover.job_id,
+            f"marker-takeover-{index}",
+            {"comments": [], "outcome": "ready"},
+            state="ready",
+            lease_token=takeover_claim.lease_token,
+            now=1010.5 + index,
+        )
+        store.finish(
+            takeover.job_id,
+            takeover_claim.lease_token,
+            state="failed",
+            now=1011.0 + index,
+        )
+    github = ReconcilingGitHub([_open_pull(19, sha)], head_sha=sha)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        redo_interval_s=600.0,
+    )
+    worker._maybe_reconcile(time.time())
+    conn = sqlite3.connect(store.path)
+    try:
+        rows = conn.execute(
+            "SELECT state FROM review_jobs "
+            "WHERE repo = 'owner/repo' AND number = 19 AND head_sha = ? "
+            "ORDER BY rowid",
+            (sha,),
+        ).fetchall()
+        redo_ids = conn.execute(
+            "SELECT delivery_id FROM webhook_deliveries WHERE delivery_id LIKE 'redo:%'"
+        ).fetchall()
+    finally:
+        conn.close()
+    assert [r[0] for r in rows] == ["complete", "failed", "failed", "failed"]
+    assert redo_ids == []
+
+
+def test_reconcile_redo_ramps_when_head_has_unresolved_reservation(tmp_path):
+    """A scheduled redo must not be claimable immediately while the previous
+    incarnation may still have a billable reservation in flight."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    sha = "d" * 40
+    delivery_id = f"reconcile:owner/repo#20:{sha}:{PROMPT_VERSION}"
+    old = store.enqueue_review(
+        delivery_id=delivery_id,
+        payload_sha256=hashlib.sha256(delivery_id.encode("utf-8")).hexdigest(),
+        repo="owner/repo",
+        number=20,
+        head_sha=sha,
+        installation_id=3,
+        prompt_version=PROMPT_VERSION,
+        pass_mode="single",
+    )
+    claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=1000.0)
+    assert claim is not None and claim.job_id == old.job_id
+    store.set_review_budget(old.job_id, "0.50")
+    assert store.reserve_attempt(
+        old.job_id,
+        "att-ramp",
+        "0.01",
+        lease_token=claim.lease_token,
+        now=1000.2,
+    )
+    store.save_review_result(
+        old.job_id,
+        "marker-ramp",
+        {"comments": [], "outcome": "ready"},
+        state="ready",
+        lease_token=claim.lease_token,
+        now=1000.5,
+    )
+    store.finish(old.job_id, claim.lease_token, state="failed", now=1001.0)
+    github = ReconcilingGitHub([_open_pull(20, sha)], head_sha=sha)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        redo_interval_s=600.0,
+    )
+    worker._maybe_reconcile(time.time())
+    conn = sqlite3.connect(store.path)
+    try:
+        row = conn.execute(
+            "SELECT received_at, state FROM review_jobs "
+            "WHERE repo = 'owner/repo' AND number = 20 AND head_sha = ? "
+            "ORDER BY rowid DESC LIMIT 1",
+            (sha,),
+        ).fetchone()
+    finally:
+        conn.close()
+    assert row is not None and row[1] == "queued"
+    assert row[0] is not None and row[0] > 0
 
 
 def test_reconcile_redo_retries_failed_review_with_stored_result(tmp_path):

@@ -60,6 +60,7 @@ from engine.providers import OverBudgetError, UnpriceableRoute
 from .review_payload import build_inline_comments
 from .store import (
     _SHA_RE,
+    MAX_AUTOMATIC_GENERATIONS,
     MAX_LEASE_SECONDS,
     RESURRECTION_ORPHAN_MIN_AGE_S,
     BudgetExceeded,
@@ -72,6 +73,7 @@ from .store import (
     UNPARSEABLE_OUTPUT_REASON,
     WALHeaderInvalidError,
     reason_ended,
+    stored_block_reason_ended,
 )
 
 logger = logging.getLogger(__name__)
@@ -177,13 +179,13 @@ def _redo_delivery_id(repo: str, number: int, head_sha: str, attempt: int) -> st
     return f"redo:{hashlib.sha256(seed.encode('utf-8')).hexdigest()}"
 
 
-# #2254: per-head cap on spawned takeover incarnations. A poison head
-# that keeps failing dead-letters, and each takeover resets attempt_count
-# to 0; without a cap the dead-letter -> takeover -> dead-letter chain is
-# unbounded and defeats max_attempts. Three generations (matching the
-# default max_attempts per incarnation) leaves the head dead-lettered
-# until a new push or explicit @pascal review.
-_MAX_TAKEOVER_GENERATIONS = 3
+# #2254/#3191: per-head cap on spawned automatic incarnations (takeover
+# and scheduled redo). A poison head that keeps failing dead-letters, and
+# each fresh incarnation resets attempt_count to 0; without one shared cap
+# the chain is unbounded and defeats max_attempts. Three generations
+# (matching the default max_attempts per incarnation) leaves the head
+# dead-lettered until a new push or explicit @pascal review.
+_MAX_TAKEOVER_GENERATIONS = MAX_AUTOMATIC_GENERATIONS
 
 
 # #1609: how many times a terminal status intent may fail to post before
@@ -2138,6 +2140,27 @@ class DeliveryWorker:
             return False
         if attempt is None:
             return False
+        try:
+            leftover = self.store.head_leftover(
+                repo, number, head_sha, pass_mode="single"
+            )
+        except Exception as exc:  # noqa: BLE001 — one head must not block the sweep
+            logger.warning(
+                "scheduled retry leftover check failed for %s#%s (%s); skipping",
+                repo,
+                number,
+                exc,
+            )
+            return False
+        # Mirror takeover ramp semantics (#2224): if a prior incarnation
+        # may still have a billable reservation in flight, hold the redo
+        # until the reservation bound rather than billing the head again
+        # immediately. No unresolved reservation -> claimable at once.
+        ramp_origin = (
+            time.time()
+            if leftover is not None and leftover["has_reserved"]
+            else _NO_TAKEOVER_RAMP
+        )
         delivery_id = _redo_delivery_id(repo, number, head_sha, attempt)
         try:
             result = self.store.enqueue_review(
@@ -2150,6 +2173,7 @@ class DeliveryWorker:
                 prompt_version=PROMPT_VERSION,
                 pass_mode="single",
                 spawn=True,
+                received_at=ramp_origin,
             )
         except Exception as exc:  # noqa: BLE001 — one bad head must not wedge the sweep
             logger.warning(
@@ -3161,6 +3185,32 @@ class DeliveryWorker:
                 self.store.dead_letter_settlement(dead, reap=True)
             except Exception as exc:  # noqa: BLE001 — the sweep retries later
                 logger.warning("settling dead-letter %s failed (%s)", dead.job_id, exc)
+            # #3191 review: the stored result may already record an
+            # explicit-retry-only block (including the exhausted
+            # unresolved-POST conversion in claim_next). Offering such a
+            # head a fresh takeover would bypass both the #2101 reason gate
+            # and the scheduled-redo skip, re-billing and possibly posting a
+            # duplicate review.
+            try:
+                stored = self.store.get_review_result(dead.job_id)
+            except KeyError:
+                stored = None
+            except Exception as exc:  # noqa: BLE001 — skip rather than duplicate
+                logger.warning(
+                    "stored result check for dead-letter %s failed (%s); "
+                    "skipping takeover",
+                    dead.job_id,
+                    exc,
+                )
+                continue
+            if stored is not None:
+                stored_state = stored.get("state")
+                if stored_state in ("posted", "dry_run", "posting"):
+                    continue
+                if stored_state == "blocked" and stored_block_reason_ended(
+                    stored.get("reason")
+                ):
+                    continue
             # A dead letter always takes a ramp origin: its last
             # attempt may still be billable for one interval.
             follow = _follow_from(dead, first_seen=time.time(), origin="dead_letter")
