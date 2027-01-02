@@ -1408,6 +1408,13 @@ def provider_pin(
     """
     if model.endswith(":free"):
         return None
+    # #3167: materialize the allowlist once (mirrors select_target, #2492).
+    # A generator/iterator is exhausted by the first consumer
+    # (cheapest_provider_slug), so the later allowlist rebuild and the
+    # unpriceable probe saw an empty iterable and silently fail-open to
+    # unpinned selection of a disallowed provider.
+    _check_provider_sequence(allowed_providers, "allowed_providers")
+    allowed_providers = tuple(allowed_providers) if allowed_providers else ()
     endpoints = _fetch_endpoints_cached(base_url, model, api_key)
     slug = cheapest_provider_slug(
         endpoints, est_prompt_tokens, allowed_providers, max_rate

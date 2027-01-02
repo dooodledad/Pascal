@@ -1406,3 +1406,75 @@ def test_command_parsing_skips_code_but_keeps_quoted_arguments_276():
         assert parse_pascal_command(live) is not None, live
         assert parse_pascal_command(live)[0] == "review", live
     assert parse_pascal_command("@pascal explain `a.py`") == ("explain", "`a.py`")
+
+
+def test_command_parsing_skips_indented_code_blocks_3118():
+    """Regression #3118: 4-space/tab indented code blocks are quoted too."""
+    from delivery.webhook import parse_pascal_command
+
+    for quoted in (
+        "    @pascal review",
+        "\t@pascal review",
+        "  \t@pascal review",
+        "\n    @pascal review",
+        "quoted:\n\n    @pascal review",
+        "    @pascal review\n    @pascal explain 2",
+        "    quoted:\n\n    @pascal review",
+        "~~~\n    @pascal review",
+        "```\n    @pascal review\n```",
+    ):
+        assert parse_pascal_command(quoted) is None, quoted
+    for live in (
+        "   @pascal review",  # 3 spaces is not an indented code block
+        "text\n    @pascal review",  # cannot interrupt a paragraph
+        "    quoted\n@pascal review",  # unindented line ends the block
+        "    quoted:\n\n@pascal review",
+        "    quoted: `x`\n\n@pascal review",
+    ):
+        assert parse_pascal_command(live) == ("review", None), live
+
+
+def test_indented_code_block_command_not_queued_3118(tmp_path):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    headers, raw = _request(
+        _comment_payload(body="Example:\n\n    @pascal review"),
+        delivery="indented-quote",
+        event="issue_comment",
+    )
+    assert handle_webhook(headers, raw, SECRET, store) == (202, {"status": "ignored"})
+    assert store.pending_commands() == []
+
+
+def test_surrogate_secret_rejection_logs_sanitized_delivery_id_3117(tmp_path, caplog):
+    """Regression #3117: the not-UTF-8-encodable secret path is reachable
+    before signature verification and logged delivery_id raw, so a
+    sender-controlled header could inject ANSI escapes/forged lines. It
+    must pass through log_safe like every sibling log site (#486)."""
+    import logging
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    # #1412 rejects a CR/LF-bearing header as 400 obs-fold before this
+    # line, so the delivery id here carries the C0 ESC and C1 NEL
+    # controls that can still reach the secret check.
+    headers = {
+        "X-GitHub-Event": "pull_request",
+        "X-GitHub-Delivery": "abc\x1b[31mRED-ALERT\x1b[0m\x85FAKE",
+        "X-Hub-Signature-256": "sha256=" + "0" * 64,
+    }
+    with caplog.at_level(logging.WARNING, logger="delivery.webhook"):
+        assert handle_webhook(headers, b"{}", "\udcffsecret", store) == (
+            401,
+            {"status": "invalid_signature"},
+        )
+    msgs = [
+        r.getMessage()
+        for r in caplog.records
+        if "not UTF-8 encodable" in r.getMessage()
+    ]
+    assert msgs, caplog.text
+    msg = msgs[-1]
+    for ch in ("\r", "\n", "\x1b", "\x85"):
+        assert ch not in msg
+    assert "RED-ALERT" in msg and "FAKE" in msg
+
+

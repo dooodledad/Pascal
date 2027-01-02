@@ -160,6 +160,56 @@ def test_api_json_refuses_oversized_response():
         client._api_json("GET", "/projects/o%2Fr/merge_requests/7")
 
 
+def test_api_json_slow_drip_body_times_out_549():
+    """Regression #549: GitLab _api_json passed no `timeout_s` to
+    _read_bounded, so its total deadline was None while the socket
+    timeout stayed per-recv. A (self-hosted) GitLab / proxy dripping
+    1 byte every <timeout_s seconds never trips either bound and
+    _api_json — and every caller, up to 31 pages — hangs forever."""
+    import threading
+    import time as _time
+
+    class _Drip:
+        """Body dripping 1 byte / 0.05s (cf. the #547 github twin)."""
+
+        def __init__(self):
+            self._stop = threading.Event()
+            self._n = 0
+            self.headers = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self, size=-1):
+            if self._stop.wait(0.05):
+                return b""
+            self._n += 1
+            # Self-terminate so a broken deadline fails as
+            # DID NOT RAISE instead of hanging the suite (#547 review).
+            return b"" if self._n > 40 else b"x"
+
+    client = GitLabClient("tok", timeout_s=0.2)
+    drip = _Drip()
+
+    class Opener:
+        def open(self, request, timeout):
+            return drip
+
+    client._opener = Opener()
+    started = _time.monotonic()
+    try:
+        with pytest.raises(TimeoutError, match="total read deadline"):
+            client._api_json("GET", "/user")
+    finally:
+        drip._stop.set()
+    # Fails fast: no TimeoutError (pre-#549) means the body kept
+    # dripping until the self-termination bound instead.
+    assert _time.monotonic() - started < 2.0
+
+
 def test_api_json_recursion_error_becomes_value_error_821(monkeypatch):
     """Regression #821: deeply nested JSON from a (self-hosted) GitLab
     made json.loads raise RecursionError instead of ValueError.
@@ -2513,3 +2563,35 @@ def test_gitlab_mr_normalization_guards_wrong_typed_fields_310():
     client = _client([("/issues/3", bad_issue)])
     with pytest.raises(ValueError, match="invalid issue record"):
         client.get_issue("g/p", 3, 1)
+
+
+def test_gitlab_installation_not_allowed_logs_sanitized_delivery_id_3117(
+    tmp_path, monkeypatch, caplog
+):
+    """Regression #3117: the installation_not_allowed log line (valid
+    token, disallowed project) interpolated the sender-controlled
+    delivery id raw, so it could carry ANSI escapes/forged lines. It must
+    pass through log_safe like the sibling GitLab log sites."""
+    import logging
+
+    from delivery.webhook import ALLOWED_INSTALLATIONS_ENV
+
+    store = DeliveryStore(tmp_path / "s.sqlite3")
+    headers, body = _gitlab_request(_mr_payload())
+    headers["X-Gitlab-Event-UUID"] = "abc\x1b[31mRED-ALERT\x1b[0m\x85FAKE"
+    monkeypatch.setenv(ALLOWED_INSTALLATIONS_ENV, "999")
+    with caplog.at_level(logging.WARNING, logger="delivery.gitlab"):
+        assert handle_gitlab_webhook(headers, body, "secret", store) == (
+            403,
+            {"status": "installation_not_allowed"},
+        )
+    msgs = [
+        r.getMessage()
+        for r in caplog.records
+        if "installation_not_allowed" in r.getMessage()
+    ]
+    assert msgs, caplog.text
+    msg = msgs[-1]
+    for ch in ("\r", "\n", "\x1b", "\x85"):
+        assert ch not in msg
+    assert "RED-ALERT" in msg and "FAKE" in msg

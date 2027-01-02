@@ -281,10 +281,12 @@ def _record_cached_owner(key: str, owner: str) -> None:
 
 
 def _read_cached_owner(key: str) -> str | None:
-    try:
-        return _owner_path(key).read_text(encoding="utf-8")
-    except OSError:
-        return None
+    # #3156: a plain read_text leaks UnicodeDecodeError (a ValueError, not an
+    # OSError) and blocks forever on a FIFO planted at the sidecar path.
+    # read_regular_text opens O_NONBLOCK, fstat-checks S_ISREG and returns
+    # None for missing, non-regular or non-UTF-8 entries; callers already
+    # treat None as "no recorded owner" and fail closed.
+    return cache.read_regular_text(_owner_path(key))
 
 
 def cached_owner_allows(key: str, base_url: str, provider_only) -> bool:
@@ -543,12 +545,17 @@ def _clear(key: str, expect_batch_id: str | None = None) -> None:
     fallthrough.
     """
     path = _claim_path(key)
-    try:
-        claim = json.loads(path.read_text())
-    except FileNotFoundError:
+    # #3169: same non-blocking reader as the sibling readers (#1590): a
+    # FIFO swapped in since the claim was read would block read_text()
+    # forever. None is "cannot prove it is ours", so keep the file.
+    text = cache.read_regular_text(path)
+    if text is None:
         return
-    except (OSError, ValueError):
-        # Unreadable/corrupt claim: we cannot prove it is ours, and
+    try:
+        claim = json.loads(text)
+    except (ValueError, RecursionError):
+        # Unreadable/corrupt claim (deeply nested JSON raises
+        # RecursionError, #3169): we cannot prove it is ours, and
         # deleting blind is the very race this guards (reconcile skips
         # corrupt files too).
         return
@@ -1097,6 +1104,19 @@ def reconcile(base_url: str, api_key: str) -> list[str]:
             continue
         try:
             status, body = _http("GET", base_url, api_key, _batch_path(batch_id))
+        except (_BodyTooLarge, providers.ContentEncodingError) as e:
+            # #3170: like call()'s poll, these are deterministic — the
+            # same oversize/undecodable body cannot shrink or change, so
+            # re-downloading it every pass is pure waste. Tombstone the
+            # claim (the batch billed; the file stays so it is never
+            # resubmitted) and stop polling it, like the 410 arm below.
+            logger.warning(
+                "batch %s response unusable (%s) — claim tombstoned",
+                batch_id,
+                log_safe(e),
+            )
+            _tombstone(key, claim)
+            continue
         except Exception as e:  # noqa: BLE001 — next pass retries
             logger.warning(
                 "batch reconcile poll failed for %s (%s)", batch_id, log_safe(e)

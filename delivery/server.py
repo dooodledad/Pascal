@@ -67,10 +67,19 @@ def _valid_host_header(host: str) -> bool:
             return True
     if not port_text or not port_text.isascii() or not port_text.isdigit():
         return False
-    return 1 <= int(port_text) <= 65535
+    # #3115: judge significant digits before int(), which raises
+    # ValueError past its 4300-digit string-conversion cap. Leading
+    # zeros are padding; five significant digits already cover 65535.
+    significant = port_text.lstrip("0") or "0"
+    if len(significant) > 5:
+        return False
+    return 1 <= int(significant) <= 65535
 
 
 _MAX_ACTIVE_REQUESTS = 32
+# Bounds every socket read, so a stalled sender gets a 400 (#453) instead of
+# holding a request slot forever.
+_READ_TIMEOUT_S = 10.0
 # Total pre-dispatch deadline (#869): the 10s socket timeout in
 # Handler.setup() is per-recv, so a client dripping bytes inside
 # an unfinished request line/headers kept resetting it and held
@@ -656,10 +665,11 @@ def create_server(
         # version_string() appends " " + sys_version; blanking it keeps
         # the interpreter version out of every Server header (#387).
         sys_version = ""
-
         def setup(self) -> None:
+            # Resolve at connection time (not class-definition time) so the
+            # read timeout follows the module constant if it is swapped.
+            self.timeout = _READ_TIMEOUT_S  # applied by StreamRequestHandler
             super().setup()
-            self.connection.settimeout(10.0)
             # Total pre-dispatch deadline watchdog (#869): started
             # here, cancelled by parse_request() once the request
             # line + headers are parsed. On expiry the connection

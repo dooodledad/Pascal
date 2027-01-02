@@ -185,7 +185,13 @@ class GitLabClient:
         )
         try:
             with self._opener.open(request, timeout=self._timeout_s) as response:
-                raw = _read_bounded(response)  # capped transport read (#144)
+                # #549: total read deadline, mirroring the github twin —
+                # the socket timeout above is per-recv only, so a slow-drip
+                # body would otherwise hold this call (up to 31 pages in
+                # _paged_dicts) indefinitely.
+                raw = _read_bounded(
+                    response, timeout_s=self._timeout_s
+                )  # capped transport read (#144)
         except urllib.error.HTTPError as exc:
             exc.close()  # #789
             raise
@@ -1115,7 +1121,7 @@ def handle_gitlab_webhook(headers, body: bytes, secret: str, store) -> tuple[int
     if not installation_authorized(allowed, project_id):
         logger.warning(
             "gitlab webhook %s rejected: installation_not_allowed id=%r",
-            delivery_id,
+            log_safe(delivery_id),
             project_id,
         )
         return 403, {"status": "installation_not_allowed"}

@@ -3,7 +3,7 @@
 # (the 3.15-slim tag now resolves elsewhere, and tags move) (#385, #2208).
 # Bump deliberately by updating the digest (and tag) together. Keep
 # SECURITY.md's CI / Supply Chain section in sync with this pin (#2208).
-FROM python:3.15-slim@sha256:b70a7fb3e60ceaf202ec9643be7d05cfddd334840ec58c54cda64242d743e41d
+FROM python:3.15-slim@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a
 
 WORKDIR /app
 

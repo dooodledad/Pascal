@@ -694,6 +694,7 @@ def _call_route(
         kwargs = {"model": model, "messages": messages}
         if temperature is not None:
             kwargs["temperature"] = temperature
+        kwargs.update(_keyless_request_options(route))
         extra_body: dict = {}
         if settings.reasoning:
             if is_direct_openai:
@@ -1145,6 +1146,20 @@ def _inline_spend_details(
     return actual_cost, details
 
 
+def _keyless_request_options(route: Route) -> dict:
+    """Per-request SDK options that drop Authorization on a keyless route.
+
+    The SDK refuses to construct without a key, so both send paths hand it
+    a placeholder. A keyless endpoint (Kilo) answers that placeholder with
+    401 instead of serving the request, so it must never reach the wire.
+    """
+    if route.api_key:
+        return {}
+    from openai import Omit
+
+    return {"extra_headers": {"Authorization": Omit()}}
+
+
 def _cap_sdk_response_size(http_client, cap: int | None = None):
     """Cap decoded response bytes on an httpx-style sync client (#1493).
 
@@ -1415,7 +1430,9 @@ def _call_budgeted_route(
         kwargs["reasoning_effort"] = settings.reasoning
 
     try:
-        response = client.chat.completions.create(**kwargs, timeout=settings.timeout_s)
+        response = client.chat.completions.create(
+            **kwargs, **_keyless_request_options(route), timeout=settings.timeout_s
+        )
         try:
             choice = response.choices[0]
             raw_content = choice.message.content

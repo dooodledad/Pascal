@@ -266,6 +266,54 @@ def test_review_pr_experts_budget_is_split_once(monkeypatch):
     assert budgets == ["batch-budget"] * 3
 
 
+def test_review_pr_experts_builds_shared_payload_once_525(monkeypatch):
+    """Regression #525: review_pr_experts rebuilt and json.dumped the
+    byte-identical user payload once per specialist pass."""
+    from engine import prompt as prompt_mod
+
+    calls = {"dumps": 0}
+    orig_dumps = prompt_mod._prompt_json_dumps
+
+    def counting_dumps(*args, **kwargs):
+        calls["dumps"] += 1
+        return orig_dumps(*args, **kwargs)
+
+    monkeypatch.setattr(prompt_mod, "_prompt_json_dumps", counting_dumps)
+    seen = []
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        seen.append(messages)
+        return "[]"
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    reviewer.review_pr_experts(_expert_pr(), _settings(pass_mode="experts"))
+    assert len(seen) == 3
+    assert calls["dumps"] == 1
+    assert len({messages[1]["content"] for messages in seen}) == 1
+
+
+@pytest.mark.parametrize("update_diff", [None, [{"path": "a.py", "patch": "+y"}]])
+def test_build_expert_messages_matches_build_messages_expert_bytes_525(update_diff):
+    """#525 regression: the shared-payload shortcut must stay byte-identical
+    to the per-category builder for every specialist, with and without the
+    follow-up update_diff (prompt bytes are part of the cache key)."""
+    from engine import prompt as prompt_mod
+
+    pr = _expert_pr()
+    categories = ["correctness", "security", "performance"]
+    shared = prompt_mod.build_expert_messages(
+        pr["title"], pr["body"], pr["files"], categories, update_diff=update_diff
+    )
+    assert list(shared) == categories
+    for category in categories:
+        assert shared[category] == prompt_mod.build_messages_expert(
+            pr["title"], pr["body"], pr["files"], category, update_diff=update_diff
+        )
+    # Follow-up rounds must scope every system prompt, not just omit the diff.
+    scoped = shared["correctness"][0]["content"]
+    assert ("update_diff" in scoped) is bool(update_diff)
+
+
 def test_review_pr_experts_verify_budget_split_includes_verify_share(monkeypatch):
     """Regression #1917: review_pr_experts handed the root budget to the
     verify pass while each specialist got a 1/N share, so the per-RPC
@@ -2010,6 +2058,57 @@ def test_grouping_and_per_file_mode_tolerate_non_string_patch_1393(monkeypatch):
     assert chats == []
 
 
+def test_review_modes_record_over_cap_paths_as_unread_3110(monkeypatch):
+    """Regression #3110 (review follow-up): cut_paths now names a patched
+    file dropped by the 500-byte payload path cap, and EVERY pass mode
+    must record it in pr["unread_files"]. Delivery posts APPROVE only
+    when that list is empty (#1220/#2758/#3108), so a clean reply on a
+    batch whose payload is empty must still refuse the false APPROVE.
+    review_pr records the cuts before it dispatches, and the per-file
+    helper records them again at its own empty-payload early return
+    (#1393), so neither the dispatch nor that return can bypass the
+    record."""
+    from engine.prompt import MAX_PAYLOAD_PATH_CHARS, build_payload_files
+
+    over_cap = "src/" + "a" * MAX_PAYLOAD_PATH_CHARS + ".py"
+    assert len(over_cap.encode("utf-8")) > MAX_PAYLOAD_PATH_CHARS
+    calls = []
+    monkeypatch.setattr(reviewer, "chat", lambda *a, **k: calls.append(a) or "[]")
+    expected_calls = {None: 1, "per_file": 0, "experts": 3}
+    for mode, chats in expected_calls.items():
+        calls.clear()
+        pr = {
+            "number": 1,
+            "title": "t",
+            "body": "",
+            "files": [
+                {"filename": "", "patch": "@@ -1 +1 @@\n+unnamed"},
+                {"path": over_cap, "patch": "@@ -1 +1 @@\n+x"},
+            ],
+        }
+        # Precondition: both patched files are dropped from the shaped
+        # payload, i.e. every mode below faces the all-over-cap batch.
+        assert build_payload_files(pr["files"]) == []
+        settings = _settings(**({} if mode is None else {"pass_mode": mode}))
+        assert reviewer.review_pr(pr, settings) == []
+        # Per-file mode skips the billed empty-payload call; single and
+        # experts modes still pay for one, but none of them may look clean.
+        assert len(calls) == chats
+        assert pr["unread_files"] == ["<unknown path>", over_cap]
+
+    # The batch helper's own empty-payload early return records the cuts
+    # for a direct caller too, without duplicating an existing entry.
+    calls.clear()
+    direct = {"files": [{"path": over_cap, "patch": "@@ -1 +1 @@\n+x"}]}
+    assert reviewer._review_files_batch(direct, direct["files"], _settings()) == []
+    assert calls == []
+    assert direct["unread_files"] == [over_cap]
+    assert (
+        reviewer._review_files_batch(direct, direct["files"], _settings()) == []
+    )
+    assert direct["unread_files"] == [over_cap]
+
+
 def test_parse_review_v15_keeps_walkthrough_when_findings_missing_or_nonlist():
     """Regression #1671: a valid-JSON envelope whose findings is
     absent/non-list must keep its parsed summary/effort/merge_risk/
@@ -2534,6 +2633,76 @@ def test_per_file_verify_refutes_after_union(monkeypatch):
     assert seen_budgets[-1] == "share-2"
     assert calls["n"] == 2  # review + verify
     assert out == []
+
+
+def test_per_file_union_cap_drops_are_recorded_3122(monkeypatch):
+    """Regression #3122: the per-file union cap (max_comments) cut
+    findings the batches had already gated in, but recorded nothing, so a
+    verify pass that refuted the one survivor returned [] with an empty
+    ``rejected_findings`` — the review looked clean/APPROVE even though a
+    gated finding was only cut here."""
+    batch_a = json.dumps(
+        [
+            {
+                "path": "a.py",
+                "line": 10,
+                "severity": "major",
+                "category": "correctness",
+                "title": "A-major",
+                "body": "b",
+                "confidence": 0.9,
+            }
+        ]
+    )
+    batch_b = json.dumps(
+        [
+            {
+                "path": "b.py",
+                "line": 10,
+                "severity": "blocker",
+                "category": "correctness",
+                "title": "B-blocker",
+                "body": "b",
+                "confidence": 0.8,
+            }
+        ]
+    )
+    calls = {"review": 0, "verify": 0}
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        if prompt_version == reviewer.VERIFY_PROMPT_VERSION:
+            calls["verify"] += 1
+            return '[{"index": 0, "verdict": "refuted", "evidence": "guard"}]'
+        calls["review"] += 1
+        # Identify the batch by its own file, not call order (#1309).
+        return batch_b if "b.py" in json.dumps(messages) else batch_a
+
+    class FakeBudget:
+        def for_batch(self, n):
+            return f"share-{n}"
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    monkeypatch.setattr(
+        reviewer, "_group_files_for_review", lambda files: [[files[0]], [files[1]]]
+    )
+    pr = _pr()
+    pr["files"] = [
+        {"path": "a.py", "patch": "@@ -9 +10 @@\n+x"},
+        {"path": "b.py", "patch": "@@ -9 +10 @@\n+y"},
+    ]
+    out = reviewer.review_pr(
+        pr,
+        _settings(verify=True, pass_mode="per_file", max_comments=1),
+        budget=FakeBudget(),
+    )
+    # Premise: two batches, the union cap kept only the blocker, and
+    # verify refuted it — so the review returns no comments.
+    assert calls == {"review": 2, "verify": 1}
+    assert out == []
+    # The cut survivor must still mark this review as not clean.
+    assert pr["rejected_findings"] == [
+        {"title": "A-major", "reason": "over_max_comments"}
+    ]
 
 
 def test_per_file_verify_splits_budget_equally_with_batches(monkeypatch):
@@ -3114,6 +3283,28 @@ def test_per_file_one_batch_failure_keeps_earlier_findings_1311(monkeypatch, cap
     assert "RuntimeError" in caplog.text
 
 
+def test_per_file_failed_batch_files_are_unread_3109(monkeypatch):
+    """A failed batch was never reviewed and must block a clean approval.
+
+    Batches run on a bounded pool (#1309), so pick the failing batch by
+    its content rather than by call order: whichever thread runs first,
+    the batch holding c.py/d.py is the one that fails."""
+    calls = {"n": 0}
+
+    def fake_chat(messages, *a, **k):
+        calls["n"] += 1
+        text = "\n".join(str(m.get("content", "")) for m in messages)
+        if "c.py" in text or "d.py" in text:
+            raise RuntimeError("provider down")
+        return "[]"
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    pr = _four_file_pr()
+    assert reviewer.review_pr(pr, _settings(pass_mode="per_file")) == []
+    assert calls["n"] == 2
+    assert pr["unread_files"] == ["c.py", "d.py"]
+
+
 def test_per_file_all_batches_failed_propagates_first_failure_1311(monkeypatch):
     """All batches failing must propagate the first failure — never a
     false-clean empty review."""
@@ -3506,6 +3697,52 @@ def test_per_file_batch_failure_is_isolated_339(monkeypatch, caplog):
     monkeypatch.setattr(reviewer, "chat", unsettled_second)
     with pytest.raises(SpendAttemptUnsettled, match="may have been accepted"):
         reviewer.review_pr(pr, _settings(pass_mode="per_file"))
+
+
+@pytest.mark.parametrize("fail_on", [1, 2])
+def test_per_file_re_raises_spend_breach_3120(monkeypatch, fail_on):
+    """Regression #3120: per-file run_batch only re-raised SpendAttemptUnsettled.
+    A terminal SpendBreachError from one batch's settlement fell into the generic
+    except arm and was merely collected in failures; so a review with one breaching
+    batch plus one successful batch returned the successful findings instead of
+    propagating the breach. Mirror the experts fix (#668): both spend-integrity
+    failures propagate immediately."""
+    from engine.budget import SpendBreachError
+
+    payload = json.dumps(
+        [
+            {
+                "path": "a.py",
+                "line": 10,
+                "severity": "major",
+                "category": "correctness",
+                "title": "BugFromBatch1",
+                "body": "b",
+                "confidence": 0.9,
+            }
+        ]
+    )
+    calls = {"n": 0}
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == fail_on:
+            raise SpendBreachError("settlement committed a breach")
+        return payload
+
+    monkeypatch.setattr(
+        reviewer, "_group_files_for_review", lambda files: [[files[0]], [files[1]]]
+    )
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    pr = _pr()
+    pr["files"] = [
+        {"path": "a.py", "patch": "@@ -9 +10 @@\n+x"},
+        {"path": "b.py", "patch": "@@ -9 +10 @@\n+y"},
+    ]
+    with pytest.raises(SpendBreachError):
+        reviewer.review_pr(pr, _settings(pass_mode="per_file", verify=False))
+    # Batches run at the same time (#1309): those already sent finish.
+    assert fail_on <= calls["n"] <= 2
 
 
 @pytest.mark.parametrize(

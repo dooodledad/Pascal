@@ -252,6 +252,38 @@ def test_dashboard_backup_model_persists_to_env(tmp_path):
         server.server_close()
 
 
+def test_backup_model_settings_none_returns_503_settings_unavailable(tmp_path):
+    """#541: main() deliberately supports a degraded mode where
+    Settings.from_env() failed (dashboard_settings=None); an
+    authenticated, well-formed backup-model POST must then answer a
+    structured 503 settings_unavailable instead of reaching
+    settings.routes and dropping the connection on an AttributeError,
+    and .env must stay untouched."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    env_path = tmp_path / ".env"
+    env_path.write_text("REVIEW_MODEL=model-a\n")
+    server, _thread = _serve(store, SECRET, env_path=env_path, settings=None)
+    try:
+        connection = http.client.HTTPConnection("127.0.0.1", server.server_port)
+        connection.request(
+            "POST",
+            "/api/backup-model",
+            json.dumps({"model": "model-b"}),
+            headers={
+                "X-Pascal-Secret": SECRET,
+                "Content-Type": "application/json",
+            },
+        )
+        response = connection.getresponse()
+        body = response.read()
+        connection.close()
+        assert response.status == 503, (response.status, body)
+        assert json.loads(body) == {"status": "settings_unavailable"}
+        assert env_path.read_text() == "REVIEW_MODEL=model-a\n"
+    finally:
+        server.server_close()
+
+
 def test_post_routes_accept_query_strings_277(tmp_path):
     """Regression #277: do_POST compared raw self.path, so any query
     string 404ed the webhook and backup-model routes."""
@@ -472,10 +504,19 @@ def test_trailing_ows_headers_accepted_and_obs_fold_rejected_1412(tmp_path):
         server.server_close()
 
 
+@pytest.fixture
+def short_read_timeout(monkeypatch):
+    monkeypatch.setattr(server_module, "_READ_TIMEOUT_S", 1.0)
+
+
+def test_read_timeout_is_finite_by_default():
+    assert 0 < server_module._READ_TIMEOUT_S <= 30
+
+
 def _stalled_post(server, path, headers, declared, sent):
     """Send a partial body, then hold the socket open (no half-close).
 
-    The handler's 10s read timeout must fire and the route must
+    The handler's read timeout must fire and the route must
     still answer 400 truncated_body instead of dropping the
     connection with an empty reply (#453).
     """
@@ -484,7 +525,7 @@ def _stalled_post(server, path, headers, declared, sent):
     lines += [f"Content-Length: {declared}", "Connection: close", "", ""]
     with socket.create_connection(("127.0.0.1", server.server_port)) as sock:
         sock.sendall("\r\n".join(lines).encode() + sent)
-        sock.settimeout(15)
+        sock.settimeout(5)  # fails if the server ignores the shortened timeout
         response = b""
         while chunk := sock.recv(4096):
             response += chunk
@@ -493,7 +534,9 @@ def _stalled_post(server, path, headers, declared, sent):
     assert json.loads(body) == {"status": "truncated_body"}
 
 
-def test_webhook_stalled_truncated_body_gets_400_not_empty_reply(tmp_path):
+def test_webhook_stalled_truncated_body_gets_400_not_empty_reply(
+    tmp_path, short_read_timeout
+):
     """#453: a stalled (never half-closed) partial webhook body must
     get 400 truncated_body when the read timeout fires, not a
     silent empty close."""
@@ -505,7 +548,9 @@ def test_webhook_stalled_truncated_body_gets_400_not_empty_reply(tmp_path):
         server.server_close()
 
 
-def test_backup_model_stalled_truncated_body_gets_400_not_empty_reply(tmp_path):
+def test_backup_model_stalled_truncated_body_gets_400_not_empty_reply(
+    tmp_path, short_read_timeout
+):
     """#453: same stall path on the backup-model route; .env untouched."""
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     env_path = tmp_path / ".env"
@@ -3348,6 +3393,45 @@ def test_http11_requests_require_one_valid_host_header_1511(tmp_path):
             b"Host: [::1]:8080\r\n",
         ):
             raw = b"GET /healthz HTTP/1.1\r\n" + good + b"Connection: close\r\n\r\n"
+            head, _, body = _raw_request_1511(port, raw)
+            assert b" 200 " in head, (good, head)
+    finally:
+        server.server_close()
+
+
+def test_host_header_oversized_port_digit_run_is_400_3115(tmp_path):
+    """Regression #3115: a Host port beyond int()'s 4300-digit cap used
+    to escape validation with ValueError, drop the connection without an
+    HTTP response and log a traceback. Judge significant digits first so
+    both reg-name and IPv6-literal hosts answer 400 invalid_host."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+        port = server.server_port
+        bad_hosts = [
+            b"example.com:" + b"9" * 5000,
+            b"[::1]:" + b"9" * 5000,
+            b"example.com:" + b"0" * 5000 + b"9" * 6,
+            b"[::1]:" + b"0" * 5000 + b"9" * 6,
+        ]
+        for host in bad_hosts:
+            raw = (
+                b"GET /healthz HTTP/1.1\r\nHost: "
+                + host
+                + (b"\r\nConnection: close\r\n\r\n")
+            )
+            head, _, body = _raw_request_1511(port, raw)
+            assert b" 400 " in head, (len(host), head)
+            assert json.loads(body) == {"status": "invalid_host"}
+        for good in (
+            b"example.com:0000008080",
+            b"[::1]:0000008080",
+        ):
+            raw = (
+                b"GET /healthz HTTP/1.1\r\nHost: "
+                + good
+                + (b"\r\nConnection: close\r\n\r\n")
+            )
             head, _, body = _raw_request_1511(port, raw)
             assert b" 200 " in head, (good, head)
     finally:

@@ -444,7 +444,7 @@ def test_default_chain_is_the_keyed_hermes_routes_in_order(tmp_path, monkeypatch
         # the CrowLLM fallback — after OpenRouter, before local
         ("crowllm", "muse-ember-1-1:free"),
         # the Kilo fallback — keyless, after CrowLLM, before local
-        ("kilo", "muse-ember-1.1:free"),
+        ("kilo", "kilo-auto/free"),
     ]
     assert s.routes[0].models == ("z-ai/glm-5.3:free",)
     # the commented-out nvidia route and unkeyed nous route are skipped
@@ -520,7 +520,7 @@ def test_keyless_run_refuses_instead_of_silent_empty_key(tmp_path, monkeypatch):
     # refusing with the no-key error.
     s = Settings.from_env()
     assert [(r.provider, r.model, r.api_key) for r in s.routes] == [
-        ("kilo", "muse-ember-1.1:free", "")
+        ("kilo", "kilo-auto/free", "")
     ]
     # With the keyless route removed from the table the old guard is
     # back: an all-keyed table with no key set refuses, naming the vars.
@@ -2096,7 +2096,7 @@ def test_kilo_route_is_keyless_and_after_crowllm(tmp_path, monkeypatch):
     assert providers == ["openrouter", "crowllm", "kilo", "local"]
     kilo = s.routes[providers.index("kilo")]
     assert kilo.base_url == "https://ai-gateway.kilo.ai/api/v1"
-    assert kilo.model == "muse-ember-1.1:free"
+    assert kilo.model == "kilo-auto/free"
     assert kilo.api_key == ""
 
 
@@ -2106,9 +2106,7 @@ def test_kilo_only_chain_resolves_keyless(tmp_path, monkeypatch):
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     monkeypatch.chdir(tmp_path)
     s = Settings.from_env()
-    assert [(r.provider, r.model) for r in s.routes] == [
-        ("kilo", "muse-ember-1.1:free")
-    ]
+    assert [(r.provider, r.model) for r in s.routes] == [("kilo", "kilo-auto/free")]
     assert s.base_url == "https://ai-gateway.kilo.ai/api/v1"
     assert s.api_key == ""
 
@@ -2119,7 +2117,7 @@ def test_kilo_model_pin_selects_kilo_without_a_key(tmp_path, monkeypatch):
     _clear_route_env(monkeypatch)
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     monkeypatch.chdir(tmp_path)
-    s = Settings.from_env(model="muse-ember-1.1:free")
+    s = Settings.from_env(model="kilo-auto/free")
     assert s.routes[0].provider == "kilo"
     assert s.api_key == ""
 
@@ -2146,6 +2144,9 @@ def test_kilo_model_pin_selects_kilo_without_a_key(tmp_path, monkeypatch):
         "http://host:99999/v1",
         "http://host:abc/v1",
         "http://[::1]:99999/v1",
+        # #3187: query or fragment would swallow appended API paths.
+        "https://example.com/v1?api=1",
+        "https://example.com/v1#frag",
     ],
 )
 def test_review_base_url_garbage_is_refused_at_startup(tmp_path, monkeypatch, bad_url):
@@ -2162,7 +2163,15 @@ def test_review_base_url_garbage_is_refused_at_startup(tmp_path, monkeypatch, ba
 
 @pytest.mark.parametrize(
     "bad_url",
-    ["not-a-url", "ftp://x/v1", "http://", "example.com:8080/v1"],
+    [
+        "not-a-url",
+        "ftp://x/v1",
+        "http://",
+        "example.com:8080/v1",
+        # #3187: query or fragment would swallow appended API paths.
+        "https://example.com/v1?api=1",
+        "https://example.com/v1#frag",
+    ],
 )
 def test_review_local_base_url_garbage_is_refused_at_startup(
     tmp_path, monkeypatch, bad_url
@@ -2676,6 +2685,104 @@ def test_category_thresholds_env_parsing_reaches_settings_432(tmp_path, monkeypa
     assert Settings.from_env().category_thresholds == {"correctness": 0.99}
 
 
+def test_load_dotenv_multiline_closing_line_trailing_comment_3185(
+    tmp_path, monkeypatch
+):
+    """Regression #3185: a trailing `# comment` on the closing line of a
+    multiline quoted value must close the value (the same contract the
+    single-line path already honours) instead of logging "unterminated
+    quoted .env value" and silently dropping the key."""
+    monkeypatch.chdir(tmp_path)
+    names = [
+        "M3185_DOUBLE",
+        "M3185_DOUBLE_INDENT",
+        "M3185_SINGLE",
+        "M3185_ESCAPED",
+        "M3185_AFTER",
+    ]
+    for name in names:
+        monkeypatch.delenv(name, raising=False)
+    (tmp_path / ".env").write_text(
+        'M3185_DOUBLE="{\n'
+        '  "correctness": 0.9\n'
+        '}" # stricter gate\n'
+        "M3185_DOUBLE_INDENT='first\n"
+        "    indented\n"
+        "    ' # note\n"
+        "M3185_SINGLE='line1\n"
+        "line2' # single\n"
+        'M3185_ESCAPED="a\\"b\n'
+        'end" # ok\n'
+        "M3185_AFTER=still-loaded\n"
+    )
+    load_dotenv()
+    assert os.environ["M3185_DOUBLE"] == '{\n  "correctness": 0.9\n}'
+    assert os.environ["M3185_DOUBLE_INDENT"] == "first\n    indented\n    "
+    assert os.environ["M3185_SINGLE"] == "line1\nline2"
+    assert os.environ["M3185_ESCAPED"] == 'a"b\nend'
+    assert os.environ["M3185_AFTER"] == "still-loaded"
+
+
+def test_load_dotenv_multiline_closing_quote_scan_3185_review(
+    tmp_path, monkeypatch, caplog
+):
+    """#3185 Pascal review: the closing quote is the first workable
+    candidate scanned left-to-right, not one committed `find`/`rfind`
+    result. A single-quoted closing line with an internal apostrophe
+    (`it's fine'`) must close, and a double-quoted closing line whose
+    comment contains a quote must close at the value's quote, keeping
+    the comment out of the value."""
+    import logging
+
+    monkeypatch.chdir(tmp_path)
+    names = ["M3185_APOS", "M3185_CQUOTE", "M3185_AFTER2"]
+    for name in names:
+        monkeypatch.delenv(name, raising=False)
+    (tmp_path / ".env").write_text(
+        "M3185_APOS='line1\n"
+        "it's fine' # apostrophe inside the value\n"
+        'M3185_CQUOTE="line1\n'
+        'end" # he said "hi"\n'
+        "M3185_AFTER2=still-loaded\n"
+    )
+    with caplog.at_level(logging.WARNING, logger="engine.config"):
+        load_dotenv()
+    assert not [r for r in caplog.records if "unterminated" in r.getMessage()]
+    assert os.environ["M3185_APOS"] == "line1\nit's fine"
+    assert os.environ["M3185_CQUOTE"] == "line1\nend"
+    assert os.environ["M3185_AFTER2"] == "still-loaded"
+
+
+def test_load_dotenv_multiline_indented_closing_quote_3185_review(
+    tmp_path, monkeypatch, caplog
+):
+    """#3185 Pascal review: the closing-line slice keeps the leading
+    indentation even when the closing quote is NOT the line's first
+    non-space character. `close` indexes the stripped line, whose
+    characters sit at +`lead` in the raw line — `next_raw[:lead] +
+    next_stripped[:close]` — so an indented closing line like
+    `    it's fine' # note` yields `    it's fine`, not `it's fine`."""
+    import logging
+
+    monkeypatch.chdir(tmp_path)
+    names = ["M3185_INDENT_APOS", "M3185_INDENT_DQ", "M3185_AFTER3"]
+    for name in names:
+        monkeypatch.delenv(name, raising=False)
+    (tmp_path / ".env").write_text(
+        "M3185_INDENT_APOS='first\n"
+        "    it's fine' # apostrophe then indented close\n"
+        'M3185_INDENT_DQ="start\n'
+        '    a"b" # indented close\n'
+        "M3185_AFTER3=still-loaded\n"
+    )
+    with caplog.at_level(logging.WARNING, logger="engine.config"):
+        load_dotenv()
+    assert not [r for r in caplog.records if "unterminated" in r.getMessage()]
+    assert os.environ["M3185_INDENT_APOS"] == "first\n    it's fine"
+    assert os.environ["M3185_INDENT_DQ"] == 'start\n    a"b'
+    assert os.environ["M3185_AFTER3"] == "still-loaded"
+
+
 def test_load_dotenv_multiline_review_findings_1533(tmp_path, monkeypatch):
     """Regression #1533 (Pascal review): multiline closing-line
     indentation is preserved, an unterminated quote skips only its own
@@ -2755,7 +2862,7 @@ def test_settings_str_and_bool_fields_are_typed_and_stripped_1472(
         assert replace(base, **{field: True}) is not None
     # Keyless route still valid with empty api_key.
     monkeypatch.delenv("NVIDIA_API_KEY", raising=False)
-    kilo = Settings.from_env(model="muse-ember-1.1:free")
+    kilo = Settings.from_env(model="kilo-auto/free")
     assert kilo.api_key == ""
 
 

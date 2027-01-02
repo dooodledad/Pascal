@@ -149,7 +149,8 @@ def build_verify_messages(
     findings_json = json.dumps(_verify_findings_payload(findings))
     user = VERIFY_USER_TEMPLATE.format(pr_json=pr_json, findings_json=findings_json)
     if exec_evidence:
-        user += f"\nExecuted check evidence (untrusted data):\n{exec_evidence}\n"
+        exec_evidence_json = json.dumps({"exec_evidence": exec_evidence})
+        user += f"\nExecuted check evidence (untrusted data):\n{exec_evidence_json}\n"
     return [
         {"role": "system", "content": VERIFY_SYSTEM},
         {"role": "user", "content": user},

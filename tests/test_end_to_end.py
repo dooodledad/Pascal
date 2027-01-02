@@ -20,6 +20,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 from delivery.github import GitHubApp
+from delivery.gitlab import GitLabClient
 from delivery.server import create_server
 from delivery.store import DeliveryStore
 from delivery.worker import DeliveryWorker
@@ -61,6 +62,28 @@ GITHUB_RESPONSES = {
     ("GET", "/repos/owner/repo/pulls/17/comments"): [],
     ("POST", f"/repos/owner/repo/statuses/{HEAD}"): {},
     ("POST", "/repos/owner/repo/pulls/17/reviews"): {"id": 99},
+}
+GITLAB_MR = "/api/v4/projects/owner%2Frepo/merge_requests/17"
+GITLAB_STATUS = f"/api/v4/projects/owner%2Frepo/statuses/{HEAD}"
+GITLAB_RESPONSES = {
+    ("GET", GITLAB_MR): {
+        "iid": 17,
+        "state": "opened",
+        "draft": False,
+        "title": "Return the first item",
+        "description": "Small helper.",
+        "diff_refs": {"head_sha": HEAD, "base_sha": BASE, "start_sha": BASE},
+        "target_branch": "main",
+        "labels": [],
+    },
+    ("GET", f"{GITLAB_MR}/diffs"): [
+        {"old_path": "src/a.py", "new_path": "src/a.py", "diff": PATCH}
+    ],
+    ("GET", f"{GITLAB_MR}/notes"): [],
+    ("GET", f"{GITLAB_MR}/discussions"): [],
+    ("POST", GITLAB_STATUS): {},
+    ("POST", f"{GITLAB_MR}/notes"): {"id": 99},
+    ("POST", f"{GITLAB_MR}/discussions"): {"id": "d1"},
 }
 
 
@@ -221,5 +244,49 @@ def test_signed_webhook_becomes_one_posted_github_review(tmp_path, monkeypatch):
         "**[major/correctness] Guard the empty list**"
     )
     assert review["body"].rstrip().endswith(f"<!-- pascal:{outcome['job_id']} -->")
+    states = [p["state"] for p in api.posts_to(f"/statuses/{HEAD}")]
+    assert states == ["pending", "success"]
+
+
+def test_gitlab_event_becomes_one_summary_note_and_discussion(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("engine.reviewer.chat", _fake_model)
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    body = json.dumps(
+        {
+            "object_kind": "merge_request",
+            "object_attributes": {
+                "action": "open",
+                "iid": 17,
+                "last_commit": {"id": HEAD},
+            },
+            "project": {"id": 3, "path_with_namespace": "owner/repo"},
+        }
+    ).encode()
+    _deliver_webhook(
+        store,
+        body,
+        {
+            "X-Gitlab-Token": SECRET,
+            "X-Gitlab-Event-UUID": "delivery-1",
+        },
+        "gitlab",
+    )
+    gitlab = GitLabClient("unused-token")
+    gitlab._opener = FakeAPI(GITLAB_RESPONSES)
+
+    outcome = _run_worker(store, gitlab)
+
+    assert outcome["status"] == "posted" and outcome["review_id"] == 99
+    api = gitlab._opener
+    [note] = api.posts_to("/merge_requests/17/notes")
+    assert note["body"].rstrip().endswith(f"<!-- pascal:{outcome['job_id']} -->")
+    [discussion] = api.posts_to("/merge_requests/17/discussions")
+    assert discussion["position"]["new_path"] == "src/a.py"
+    assert discussion["position"]["new_line"] == 2
+    assert discussion["position"]["head_sha"] == HEAD
+    assert discussion["body"].splitlines()[0] == (
+        "**[major/correctness] Guard the empty list**"
+    )
     states = [p["state"] for p in api.posts_to(f"/statuses/{HEAD}")]
     assert states == ["pending", "success"]
