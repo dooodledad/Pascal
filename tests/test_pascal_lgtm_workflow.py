@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -30,6 +31,63 @@ WORKFLOW = ROOT / ".github" / "workflows" / "pascal-lgtm.yml"
 HEAD_SHA = "a" * 40
 PR_NUMBER = "17"
 REPO = "dooodledad/Pascal"
+
+
+def _header_prose(text: str) -> str:
+    """The leading comment block, before the workflow's `on:` key, as
+    prose: comment markers dropped and wrapped lines rejoined.
+
+    A raw comment block keeps a `# ` prefix on every wrapped line, so a
+    negative regex like ``requires the\\s+`pascal-lgtm` context`` could
+    never match a claim split across lines — exactly how the old header
+    was written. Assertions here must see the sentence, not the comment
+    layout."""
+    lines = text.splitlines()
+    # No default: a missing or reformatted `on:` must fail the test
+    # loudly instead of silently widening the header to the whole file,
+    # where the negative assertions would then match the run script and
+    # job comments for reasons unrelated to the header.
+    end = next(i for i, line in enumerate(lines) if line == "on:")
+    words: list[str] = []
+    for line in lines[:end]:
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            stripped = stripped[1:].strip()
+        if stripped:
+            words.append(stripped)
+    return " ".join(words)
+
+
+def _header() -> str:
+    return _header_prose(WORKFLOW.read_text(encoding="utf-8"))
+
+
+def test_header_prose_fails_loudly_without_an_on_key() -> None:
+    """A workflow whose `on:` key is missing or reformatted must raise
+    rather than silently widen the header to the whole file."""
+    with pytest.raises(StopIteration):
+        _header_prose("name: x\njobs:\n  a:\n    steps: []\n")
+
+
+def test_header_does_not_claim_the_gate_is_enforced() -> None:
+    """Regression #1856: main's live ruleset requires only `test` (and
+    classic protection only `test` + one approval); `pascal-lgtm` and
+    `lint` are NOT required. The header claimed otherwise, so the next
+    auditor built on a requirement that is not there. Until the settings
+    are changed by a human, the header must say the gate is advisory and
+    name the checks that actually are required."""
+    header = _header()
+    assert re.search(r"requires the\s+`pascal-lgtm` context", header) is None
+    assert "no PR can merge to `main` without a" not in header
+    assert "advisory" in header
+    assert "required status checks on `main` live in the GitHub repo settings" in header
+    # Unlike the required context, it is not a check-run of the gate's
+    # own name on same-repo heads (the job stays green when `gh` exits
+    # 10 after posting the failure status).
+    assert "The posted StatusContext is the required context" not in header
+    # The live-verified required context, so the header cannot drift to
+    # a different set without editing this test.
+    assert "`test`" in header
 
 
 def _extract_run_block() -> str:

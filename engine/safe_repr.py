@@ -44,12 +44,25 @@ def log_safe(value: object) -> str:
     CR/LF, ESC/ANSI, NUL or C1 control characters; interpolating them
     with %s lets a remote caller forge log lines or inject terminal
     escapes. Replace every control character except TAB with ``?``
-    (#486). Non-strings are stringified like %s would do.
+    (#486). JSON model output and provider errors can also decode to
+    unpaired UTF-16 surrogates (e.g. ``\\ud800``), which cannot be
+    encoded as UTF-8: a strict handler raises UnicodeEncodeError and
+    drops the line (#3163), so replace those with ``?`` too.
+    Non-strings are stringified like %s would do.
     """
-    text = value if isinstance(value, str) else str(value)
+    try:
+        text = value if isinstance(value, str) else str(value)
+    except Exception:  # noqa: BLE001 — log rendering must never raise
+        # #3154: e.g. a huge int (or an exception whose args contain one)
+        # exceeds int_max_str_digits and str() raises ValueError. Fall back
+        # to bounded_repr's never-raise type-name placeholder.
+        text = bounded_repr(value)
     return "".join(
         "?"
-        if (ord(ch) < 0x20 and ch != "\t") or ord(ch) == 0x7F or 0x80 <= ord(ch) <= 0x9F
+        if (ord(ch) < 0x20 and ch != "\t")
+        or ord(ch) == 0x7F
+        or 0x80 <= ord(ch) <= 0x9F
+        or 0xD800 <= ord(ch) <= 0xDFFF
         else ch
         for ch in text
     )

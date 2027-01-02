@@ -1,5 +1,6 @@
 """TDD for engine.client: caching, lazy SDK import, and route fallthrough."""
 
+import dataclasses
 import json
 import sys
 import types
@@ -2328,3 +2329,56 @@ def test_capped_response_is_decoded_exactly_once_1493(encoding, stream):
         assert response.read() == plain
         assert "content-encoding" not in response.headers
         response.close()
+
+
+@pytest.mark.parametrize("api_key", ["", "real-key"])
+def test_keyless_route_sends_no_authorization_header(api_key, tmp_path, monkeypatch):
+    """A keyless endpoint rejects a made-up bearer token with 401, so a
+    route without a key must send no Authorization header at all. Uses
+    the real SDK: a stub client cannot show what reaches the wire."""
+    import httpx2
+    import openai
+
+    monkeypatch.chdir(tmp_path)
+    seen = []
+
+    def handler(request):
+        seen.append(request.headers.get("authorization"))
+        return httpx2.Response(
+            200,
+            json={
+                "id": "x",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "m",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": "[]"},
+                    }
+                ],
+            },
+        )
+
+    real_client = openai.DefaultHttpxClient
+    monkeypatch.setattr(
+        openai,
+        "DefaultHttpxClient",
+        lambda **kw: real_client(transport=httpx2.MockTransport(handler), **kw),
+    )
+    route = Route(
+        provider="kilo",
+        base_url="https://keyless.test/v1",
+        models=("m",),
+        api_key=api_key,
+    )
+    settings = dataclasses.replace(
+        _settings(),
+        base_url=route.base_url,
+        api_key=api_key,
+        model="m",
+        routes=(route,),
+    )
+    assert client_mod.chat([{"role": "user", "content": "hi"}], settings, "v1") == "[]"
+    assert seen == [f"Bearer {api_key}" if api_key else None]

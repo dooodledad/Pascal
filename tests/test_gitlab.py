@@ -1547,10 +1547,10 @@ def test_list_reviews_normalizes_nonstring_bodies():
 
 def test_gitlab_webhook_rejects_reserved_delivery_prefixes_2234(tmp_path):
     """Regression #2234: X-Gitlab-Event-UUID is caller-controlled; it
-    must not impersonate internal reconcile:/command:/takeover: ids."""
+    must not impersonate internal reconcile:/command:/takeover:/redo: ids."""
     store = DeliveryStore(tmp_path / "s.sqlite3")
     body = json.dumps(_mr_payload()).encode()
-    for prefix in ("reconcile:", "command:", "takeover:"):
+    for prefix in ("reconcile:", "command:", "takeover:", "redo:"):
         headers = {
             "X-Gitlab-Token": "secret",
             "X-Gitlab-Event-UUID": prefix + "spoofed",

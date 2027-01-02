@@ -768,11 +768,21 @@ def _context_anchor_line(patch) -> int:
     added = changed_right_lines(patch)
     if added:
         return min(added)
-    for line in patch.splitlines():
+    # #3143: split on LF only, not str.splitlines(), which also breaks
+    # on U+2028/U+2029/VT/FF/NEL and minted a fake anchor from a header
+    # fragment before the real hunk header (#1584).
+    for line in _lf_lines(patch):
         if line.startswith("@@"):
             match = _CONTEXT_HUNK_RE.match(line)
             if match:
-                return max(1, int(match.group(1)))
+                # #3143: a >4300-digit start raises ValueError from
+                # Python's int-string limit; skip the unparseable
+                # header (mirrors gate._hunk_start, #1239) instead of
+                # escaping prompt building.
+                try:
+                    return max(1, int(match.group(1)))
+                except ValueError:
+                    continue
     return 1
 
 
@@ -1932,15 +1942,42 @@ def cut_paths(files: list[dict]) -> list[str]:
     Compares the shaped payload with the original patch so any cut
     (per-line char cap, per-file line cap, total line budget, or
     total char budget) is reported, using the same canonical path
-    the prompt shows the model.
+    the prompt shows the model. Duplicate canonical paths match their
+    shaped patches as a multiset (#3111).
+
+    Candidates come from the raw dicts rather than `_payload_entry`
+    (#3110): that helper also drops paths over MAX_PAYLOAD_PATH_CHARS,
+    so an over-cap patched file was silently absent from both the
+    payload and this list and its diff was never reviewed. Any dropped
+    patched file must compare unequal here and be reported unread.
     """
-    entries = [_payload_entry(f) for f in files or []]
-    with_patch = [e for e in entries if e is not None and e["patch"]]
+    from .gate import file_path_key
+
+    with_patch: list[tuple[str, str]] = []
+    for file in files if isinstance(files, (list, tuple)) else []:
+        patch = file.get("patch") if isinstance(file, dict) else None
+        if not isinstance(patch, str) or not patch:
+            continue
+        path = file_path_key(file) or "<unknown path>"
+        with_patch.append((path, patch))
     if not with_patch:
         return []
     # Match by path: files over a budget are missing from the payload.
-    shaped = {out["path"]: out["patch"] for out in build_payload_files(files)}
-    return [e["path"] for e in with_patch if shaped.get(e["path"]) != e["patch"]]
+    # #3111: duplicate canonical paths keep one shaped patch per entry,
+    # so match per path as a multiset — consume one shaped patch per
+    # original entry — instead of comparing every entry against the last
+    # patch stored for the path (which misflagged earlier duplicates).
+    shaped: dict[str, list[str]] = {}
+    for out in build_payload_files(files):
+        shaped.setdefault(out["path"], []).append(out["patch"])
+    cut: list[str] = []
+    for path, patch in with_patch:
+        remaining = shaped.get(path, [])
+        if patch in remaining:
+            remaining.remove(patch)
+        else:
+            cut.append(path)
+    return cut
 
 
 def build_messages(
