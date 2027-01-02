@@ -15575,3 +15575,11 @@ def test_delivery_guards_that_post_nothing(
     worker = _outcome_worker(store, github, dry_run=dry_run)
     outcome = worker._deliver(claim, "marker-x", result, "ready", time.time())
     _assert_finished(store, job, outcome, expected, job_state, github)
+
+
+def test_a_lost_lease_is_reported_instead_of_the_outcome(tmp_path, monkeypatch):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _seed_result(store, state="blocked")
+    monkeypatch.setattr(store, "finish", lambda *args, **kwargs: False)
+    outcome = _outcome_worker(store, FakeGitHub()).run_once(worker_id="w")
+    assert outcome == {"job_id": job.job_id, "status": "lease_lost"}
