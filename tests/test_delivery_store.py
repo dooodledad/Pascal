@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
+import hashlib
 import json
 import sqlite3
 import sys
@@ -2148,6 +2149,9 @@ def test_delivery_after_takeover_adopts_spawned_row(tmp_path):
 
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     first = _enqueue(store)
+    claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=1.0)
+    assert claim is not None and claim.job_id == first.job_id
+    store.finish(first.job_id, claim.lease_token, state="failed", now=1.1)
     takeover_delivery = "takeover:nonce-1"
     takeover = store.enqueue_review(
         delivery_id=takeover_delivery,
@@ -10884,3 +10888,957 @@ def test_shorten_lease_moves_live_deadline_but_not_an_expired_one_493(tmp_path):
     # Expired at 115: the owner may no longer push the deadline out.
     assert shorten(115.0) is False
     assert store.claim_next(worker_id="worker-b", now=115.0) is not None
+
+
+def test_head_scheduled_redo_bounds_and_shapes(tmp_path):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    sha = "c" * 40
+    job = _enqueue(
+        store,
+        delivery_id=f"reconcile:owner/repo#17:{sha}:{PROMPT_VERSION}",
+        digest="c" * 64,
+        head_sha=sha,
+        prompt_version=PROMPT_VERSION,
+    )
+    # No job for the head: missing-webhook reconcile owns it, not redo.
+    assert store.head_scheduled_redo("owner/repo", 99, sha) is None
+    # Active queued job: leave it to the normal queue.
+    assert store.head_scheduled_redo("owner/repo", 17, sha) is None
+    claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=1000.0)
+    assert claim is not None and claim.job_id == job.job_id
+    marker = f"<!-- pascal:lgtm:owner/repo#17:{sha} -->"
+    store.save_review_result(
+        job.job_id,
+        marker,
+        {"comments": [], "outcome": "ready"},
+        state="ready",
+        lease_token=claim.lease_token,
+        now=1000.5,
+    )
+    store.finish(job.job_id, claim.lease_token, state="complete", now=2000.0)
+    assert store.head_scheduled_redo("owner/repo", 17, sha) == 1
+    # One automatic redo inserted via a redo delivery id: the completed
+    # head is at its cap.
+    redo_delivery = f"redo:owner/repo#17:{sha}:1"
+    redo = store.enqueue_review(
+        delivery_id=redo_delivery,
+        payload_sha256="d" * 64,
+        repo="owner/repo",
+        number=17,
+        head_sha=sha,
+        installation_id=3,
+        prompt_version=PROMPT_VERSION,
+        pass_mode="single",
+        spawn=True,
+    )
+    assert redo.created
+    assert store.head_scheduled_redo("owner/repo", 17, sha) is None
+    # A posted result ends redo eligibility entirely.
+    claim = store.claim_next(worker_id="redo", lease_seconds=3600, now=2001.0)
+    assert claim is not None and claim.job_id == redo.job_id
+    store.save_review_result(
+        claim.job_id,
+        "marker-redo",
+        {"comments": [], "outcome": "ready"},
+        state="ready",
+        lease_token=claim.lease_token,
+        now=2001.5,
+    )
+    store.mark_review_posted(
+        claim.job_id,
+        "marker-redo",
+        77,
+        lease_token=claim.lease_token,
+        now=2001.5,
+    )
+    store.finish(claim.job_id, claim.lease_token, state="complete", now=2002.0)
+    assert store.head_scheduled_redo("owner/repo", 17, sha) is None
+    with pytest.raises(ValueError):
+        store.head_scheduled_redo("bad", 17, sha)
+    with pytest.raises(ValueError):
+        store.head_scheduled_redo("owner/repo", True, sha)
+    with pytest.raises(ValueError):
+        store.head_scheduled_redo("owner/repo", 17, "not-a-sha")
+
+
+def test_terminal_ready_marker_is_superseded_by_fresh_clean_save(tmp_path):
+    """A completed no-post review kept the head-stable LGTM marker in a
+    terminal ready row; a scheduled redo's clean save must be able to take
+    it instead of conflicting forever, while a live ready owner still
+    conflicts."""
+    marker = "<!-- pascal:lgtm:owner/repo#17:" + "a" * 40 + " -->"
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    old = _enqueue(store, delivery_id="old", digest="a" * 64)
+    fresh = _enqueue(store, delivery_id="fresh", digest="b" * 64, head_sha="b" * 40)
+    claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=1000.0)
+    assert claim is not None and claim.job_id == old.job_id
+    store.save_review_result(
+        old.job_id,
+        marker,
+        {"comments": [], "outcome": "ready"},
+        state="ready",
+        lease_token=claim.lease_token,
+        now=1000.5,
+    )
+    store.finish(old.job_id, claim.lease_token, state="complete", now=2000.0)
+    assert store.save_review_result(
+        fresh.job_id, marker, {"comments": [], "outcome": "ready"}
+    )
+    assert store.get_review_result(fresh.job_id)["marker"] == marker
+    assert store.get_review_result(old.job_id)["marker"] != marker
+
+    # A second live ready owner (job still queued, not terminal) conflicts.
+    live = _enqueue(store, delivery_id="live", digest="e" * 64, head_sha="e" * 40)
+    assert store.save_review_result(
+        live.job_id,
+        "marker-live",
+        {"comments": [], "outcome": "ready"},
+        state="ready",
+    )
+    other = _enqueue(store, delivery_id="other", digest="f" * 64, head_sha="f" * 40)
+    with pytest.raises(SpendSettlementConflict):
+        store.save_review_result(
+            other.job_id, "marker-live", {"comments": [], "outcome": "ready"}
+        )
+
+
+def test_head_scheduled_redo_skips_dry_run_posting_and_ambiguous_blocks(tmp_path):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    # A dry-run result is an intentional no-post outcome, not a failure.
+    dry_sha = "1" * 40
+    dry_job = _enqueue(
+        store,
+        delivery_id="dry",
+        digest="1" * 64,
+        number=21,
+        head_sha=dry_sha,
+        prompt_version=PROMPT_VERSION,
+    )
+    claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=1000.0)
+    assert claim is not None and claim.job_id == dry_job.job_id
+    store.save_review_result(
+        dry_job.job_id,
+        "marker-dry",
+        {"comments": [], "outcome": "dry_run"},
+        state="dry_run",
+        lease_token=claim.lease_token,
+        now=1000.5,
+    )
+    store.finish(dry_job.job_id, claim.lease_token, state="complete", now=1001.0)
+    assert store.head_scheduled_redo("owner/repo", 21, dry_sha) is None
+
+    # An unresolved POST may already have reached the git host.
+    posting_sha = "2" * 40
+    posting_job = _enqueue(
+        store,
+        delivery_id="posting",
+        digest="2" * 64,
+        number=22,
+        head_sha=posting_sha,
+        prompt_version=PROMPT_VERSION,
+    )
+    claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=1010.0)
+    assert claim is not None and claim.job_id == posting_job.job_id
+    store.save_review_result(
+        posting_job.job_id,
+        "marker-posting",
+        {"comments": [], "outcome": "ready"},
+        state="ready",
+        lease_token=claim.lease_token,
+        now=1010.5,
+    )
+    assert store.begin_review_post(
+        posting_job.job_id,
+        "marker-posting",
+        lease_token=claim.lease_token,
+        now=1010.6,
+    )
+    store.finish(posting_job.job_id, claim.lease_token, state="failed", now=1011.0)
+    assert store.head_scheduled_redo("owner/repo", 22, posting_sha) is None
+
+    # An ambiguous remote marker or unresolved POST block is also safe to skip.
+    blocked_sha = "3" * 40
+    blocked_job = _enqueue(
+        store,
+        delivery_id="ambiguous",
+        digest="3" * 64,
+        number=23,
+        head_sha=blocked_sha,
+        prompt_version=PROMPT_VERSION,
+    )
+    claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=1020.0)
+    assert claim is not None and claim.job_id == blocked_job.job_id
+    store.save_review_result(
+        blocked_job.job_id,
+        "marker-ambiguous",
+        {"comments": [], "outcome": "ready"},
+        state="ready",
+        lease_token=claim.lease_token,
+        now=1020.5,
+    )
+    store.block_review_result(
+        blocked_job.job_id,
+        "marker-ambiguous",
+        "previous GitHub POST outcome unresolved; not resubmitting",
+    )
+    store.finish(blocked_job.job_id, claim.lease_token, state="blocked", now=1021.0)
+    assert store.head_scheduled_redo("owner/repo", 23, blocked_sha) is None
+
+    # A transient pre-post blocked result remains eligible for a bounded redo.
+    pre_sha = "4" * 40
+    pre_job = _enqueue(
+        store,
+        delivery_id="prepost",
+        digest="4" * 64,
+        number=24,
+        head_sha=pre_sha,
+        prompt_version=PROMPT_VERSION,
+    )
+    claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=1030.0)
+    assert claim is not None and claim.job_id == pre_job.job_id
+    store.save_review_result(
+        pre_job.job_id,
+        "marker-prepost",
+        {"comments": [], "outcome": "blocked"},
+        state="blocked",
+        reason="route refused every send before it was dispatched",
+        lease_token=claim.lease_token,
+        now=1030.5,
+    )
+    store.finish(pre_job.job_id, claim.lease_token, state="blocked", now=1031.0)
+    assert store.head_scheduled_redo("owner/repo", 24, pre_sha) == 1
+
+
+def test_head_scheduled_redo_skips_exhausted_unresolved_post(tmp_path):
+    """An exhausted posting result is converted to a blocked row with the
+    unresolved-POST reason; a redo could duplicate a review already on the
+    git host."""
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    sha = "6" * 40
+    job = _enqueue(
+        store,
+        delivery_id="exhausted-posting",
+        digest="6" * 64,
+        number=31,
+        head_sha=sha,
+        prompt_version=PROMPT_VERSION,
+    )
+    claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=1000.0)
+    assert claim is not None and claim.job_id == job.job_id
+    store.save_review_result(
+        job.job_id,
+        "marker-exhausted",
+        {"comments": [], "outcome": "ready"},
+        state="ready",
+        lease_token=claim.lease_token,
+        now=1000.5,
+    )
+    assert store.begin_review_post(
+        job.job_id,
+        "marker-exhausted",
+        lease_token=claim.lease_token,
+        now=1000.6,
+    )
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "UPDATE review_jobs SET attempt_count = 5 WHERE job_id = ?",
+            (job.job_id,),
+        )
+        conn.commit()
+    dead_lettered: list[DeadLetter] = []
+    assert (
+        store.claim_next(
+            worker_id="reaper",
+            now=5000.0,
+            max_attempts=5,
+            dead_lettered=dead_lettered,
+        )
+        is None
+    )
+    assert [d.job_id for d in dead_lettered] == [job.job_id]
+    result = store.get_review_result(job.job_id)
+    assert result["state"] == "blocked"
+    assert result["reason"] == "attempts exhausted, POST outcome unresolved"
+    assert store.head_scheduled_redo("owner/repo", 31, sha) is None
+
+
+def test_head_scheduled_redo_skips_deterministic_blocked_results(tmp_path):
+    """Blocked results whose reason is explicit-retry-only (#2101) must
+    not be auto-redone with a fresh budget."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    reasons = [
+        "GitHub rejected review POST (HTTP 422)",
+        "unparseable model output",
+        "diff too large to review: package-lock.json",
+        "diff exceeds supported size bound: too many files",
+        "review history exceeds supported size bound: 30",
+        "review marker is ambiguous on GitHub",
+        "previous GitHub POST outcome unresolved; not resubmitting",
+        "attempts exhausted, POST outcome unresolved",
+        "required spend attestation unavailable",
+        "spend breach",
+        "budget exceeded",
+        "unpriceable route",
+        "stored review result comments malformed",
+        "stored review comments are malformed",
+        "live posting disabled on recovery",
+        "PR head changed or no longer open",
+        "PR head changed before review submission",
+    ]
+    for index, reason in enumerate(reasons, start=41):
+        sha = f"{index:040x}"
+        job = _enqueue(
+            store,
+            delivery_id=f"deterministic-{index}",
+            digest=f"{index:064x}",
+            number=index,
+            head_sha=sha,
+            prompt_version=PROMPT_VERSION,
+        )
+        claim = store.claim_next(
+            worker_id="seed", lease_seconds=3600, now=1000.0 + index
+        )
+        assert claim is not None and claim.job_id == job.job_id
+        store.save_review_result(
+            job.job_id,
+            f"marker-deterministic-{index}",
+            {"comments": [], "outcome": "blocked"},
+            state="blocked",
+            reason=reason,
+            lease_token=claim.lease_token,
+            now=1000.5 + index,
+        )
+        store.finish(job.job_id, claim.lease_token, state="blocked", now=1001.0 + index)
+        assert store.head_scheduled_redo("owner/repo", index, sha) is None, reason
+
+
+def test_head_scheduled_redo_skips_blocked_rows_without_a_result_or_reason(tmp_path):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    # A blocked result with no stored reason resumes as an explicit-retry-only
+    # block in the worker, so automatic redo must not bill it again.
+    no_reason_sha = "7" * 40
+    no_reason = _enqueue(
+        store,
+        delivery_id="blocked-no-reason",
+        digest="7" * 64,
+        number=32,
+        head_sha=no_reason_sha,
+        prompt_version=PROMPT_VERSION,
+    )
+    claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=1000.0)
+    assert claim is not None and claim.job_id == no_reason.job_id
+    store.save_review_result(
+        no_reason.job_id,
+        "marker-no-reason",
+        {"comments": [], "outcome": "blocked"},
+        state="blocked",
+        lease_token=claim.lease_token,
+        now=1000.5,
+    )
+    store.finish(no_reason.job_id, claim.lease_token, state="blocked", now=1001.0)
+    assert store.head_scheduled_redo("owner/repo", 32, no_reason_sha) is None
+
+    # A blocked job with no result is a deterministic pre-save refusal or an
+    # unsafe spend state, never an automatic redo candidate.
+    no_result_sha = "8" * 40
+    no_result = _enqueue(
+        store,
+        delivery_id="blocked-no-result",
+        digest="8" * 64,
+        number=33,
+        head_sha=no_result_sha,
+        prompt_version=PROMPT_VERSION,
+    )
+    claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=1010.0)
+    assert claim is not None and claim.job_id == no_result.job_id
+    store.finish(no_result.job_id, claim.lease_token, state="blocked", now=1011.0)
+    assert store.head_scheduled_redo("owner/repo", 33, no_result_sha) is None
+
+
+def test_head_scheduled_redo_respects_takeover_generation_cap_after_retention(
+    tmp_path,
+):
+    """#2254: a poison head that exhausted its three automatic takeover
+    generations must not be re-armed by the scheduled redo sweep, even
+    after retention prunes the terminal delivery rows."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    base = time.time()
+    sha = "9" * 40
+    original = _enqueue(
+        store,
+        delivery_id="webhook-poison",
+        digest="9" * 64,
+        number=50,
+        head_sha=sha,
+        prompt_version=PROMPT_VERSION,
+    )
+    claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=base)
+    assert claim is not None and claim.job_id == original.job_id
+    store.finish(original.job_id, claim.lease_token, state="failed", now=base + 1.0)
+    for index in range(3):
+        delivery_id = f"takeover:dead_letter:owner/repo#50:{sha}:job{index}"
+        takeover = store.enqueue_review(
+            delivery_id=delivery_id,
+            payload_sha256=hashlib.sha256(delivery_id.encode("utf-8")).hexdigest(),
+            repo="owner/repo",
+            number=50,
+            head_sha=sha,
+            installation_id=3,
+            prompt_version=PROMPT_VERSION,
+            pass_mode="single",
+            spawn=True,
+        )
+        claim = store.claim_next(
+            worker_id="seed", lease_seconds=3600, now=base + 10.0 + index
+        )
+        assert claim is not None and claim.job_id == takeover.job_id
+        store.finish(
+            takeover.job_id,
+            claim.lease_token,
+            state="failed",
+            now=base + 11.0 + index,
+        )
+    assert store.takeover_generations("owner/repo", 50, sha, pass_mode="single") == 3
+    assert store.head_scheduled_redo("owner/repo", 50, sha) is None
+    pruned = store.prune_retention(max_age_seconds=1, now=base + 1000.0)
+    assert pruned["webhook_deliveries"] == 4
+    assert store.takeover_generations("owner/repo", 50, sha, pass_mode="single") == 3
+    assert store.head_scheduled_redo("owner/repo", 50, sha) is None
+
+
+def test_head_scheduled_redo_shares_generation_cap_with_takeovers(tmp_path):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    sha = "a" * 40
+    original = _enqueue(
+        store,
+        delivery_id="webhook-shared-cap",
+        digest="a" * 64,
+        number=51,
+        head_sha=sha,
+        prompt_version=PROMPT_VERSION,
+    )
+    claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=1000.0)
+    assert claim is not None and claim.job_id == original.job_id
+    store.finish(original.job_id, claim.lease_token, state="failed", now=1001.0)
+    for index in range(2):
+        delivery_id = f"takeover:dead_letter:owner/repo#51:{sha}:job{index}"
+        takeover = store.enqueue_review(
+            delivery_id=delivery_id,
+            payload_sha256=hashlib.sha256(delivery_id.encode("utf-8")).hexdigest(),
+            repo="owner/repo",
+            number=51,
+            head_sha=sha,
+            installation_id=3,
+            prompt_version=PROMPT_VERSION,
+            pass_mode="single",
+            spawn=True,
+        )
+        claim = store.claim_next(
+            worker_id="seed", lease_seconds=3600, now=1010.0 + index
+        )
+        assert claim is not None and claim.job_id == takeover.job_id
+        store.finish(
+            takeover.job_id,
+            claim.lease_token,
+            state="failed",
+            now=1011.0 + index,
+        )
+    assert store.takeover_generations("owner/repo", 51, sha, pass_mode="single") == 2
+    assert store.head_scheduled_redo("owner/repo", 51, sha) == 1
+    redo_id = f"redo:owner/repo#51:{sha}:1"
+    redo = store.enqueue_review(
+        delivery_id=redo_id,
+        payload_sha256=hashlib.sha256(redo_id.encode("utf-8")).hexdigest(),
+        repo="owner/repo",
+        number=51,
+        head_sha=sha,
+        installation_id=3,
+        prompt_version=PROMPT_VERSION,
+        pass_mode="single",
+        spawn=True,
+    )
+    claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=1020.0)
+    assert claim is not None and claim.job_id == redo.job_id
+    store.finish(redo.job_id, claim.lease_token, state="failed", now=1021.0)
+    assert store.takeover_generations("owner/repo", 51, sha, pass_mode="single") == 3
+    assert store.head_scheduled_redo("owner/repo", 51, sha) is None
+
+
+def test_scheduled_redo_ignores_historical_posted_result(tmp_path):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    sha = "d" * 40
+    first = _enqueue(
+        store,
+        delivery_id="webhook-hist-redo",
+        digest="d" * 64,
+        number=54,
+        head_sha=sha,
+    )
+    _complete_posted(
+        store,
+        first,
+        {"comments": [{"path": "a.py", "body": "finding"}]},
+        marker="marker-hist-redo",
+    )
+    assert store.head_scheduled_redo("owner/repo", 54, sha) is None
+    fresh = store.enqueue_review(
+        delivery_id="command:rereview-hist-redo",
+        payload_sha256=hashlib.sha256(b"rereview-hist-redo").hexdigest(),
+        repo="owner/repo",
+        number=54,
+        head_sha=sha,
+        installation_id=3,
+        prompt_version="v5",
+        explicit_retry=True,
+    )
+    assert fresh.created is True
+    claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=2000.0)
+    assert claim is not None and claim.job_id == fresh.job_id
+    assert store.save_review_result(
+        fresh.job_id,
+        f"<!-- pascal:{fresh.job_id} -->",
+        {"comments": [], "outcome": "ready"},
+        state="blocked",
+        reason="upstream unavailable",
+        lease_token=claim.lease_token,
+        now=2000.5,
+    )
+    store.finish(fresh.job_id, claim.lease_token, state="blocked", now=2001.0)
+    assert store.head_scheduled_redo("owner/repo", 54, sha) == 1
+
+
+def test_automatic_spawn_ignores_historical_posted_result(tmp_path):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    sha = "d" * 40
+    first = _enqueue(
+        store,
+        delivery_id="webhook-hist-takeover",
+        digest="d" * 64,
+        number=55,
+        head_sha=sha,
+    )
+    _complete_posted(
+        store,
+        first,
+        {"comments": [{"path": "a.py", "body": "finding"}]},
+        marker="marker-hist-takeover",
+    )
+    fresh = store.enqueue_review(
+        delivery_id="command:rereview-hist-takeover",
+        payload_sha256=hashlib.sha256(b"rereview-hist-takeover").hexdigest(),
+        repo="owner/repo",
+        number=55,
+        head_sha=sha,
+        installation_id=3,
+        prompt_version="v5",
+        explicit_retry=True,
+    )
+    assert fresh.created is True
+    claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=2000.0)
+    assert claim is not None and claim.job_id == fresh.job_id
+    assert store.save_review_result(
+        fresh.job_id,
+        f"<!-- pascal:{fresh.job_id} -->",
+        {"comments": [], "outcome": "ready"},
+        state="blocked",
+        reason="upstream unavailable",
+        lease_token=claim.lease_token,
+        now=2000.5,
+    )
+    takeover_id = f"takeover:leash:owner/repo#55:{sha}:{fresh.job_id}"
+    takeover = store.enqueue_review(
+        delivery_id=takeover_id,
+        payload_sha256=hashlib.sha256(takeover_id.encode("utf-8")).hexdigest(),
+        repo="owner/repo",
+        number=55,
+        head_sha=sha,
+        installation_id=3,
+        prompt_version="v5",
+        pass_mode="single",
+        spawn=True,
+        received_at=0.0,
+        supersedes_job_id=fresh.job_id,
+    )
+    assert takeover.created is True
+
+
+def test_automatic_spawn_rejects_active_non_automatic_job(tmp_path):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    sha = "7" * 40
+    job = _enqueue(
+        store,
+        delivery_id="webhook-active-normal",
+        digest="7" * 64,
+        number=56,
+        head_sha=sha,
+    )
+    claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=1000.0)
+    assert claim is not None and claim.job_id == job.job_id
+    store.finish(job.job_id, claim.lease_token, state="failed", now=1001.0)
+    assert store.head_scheduled_redo("owner/repo", 56, sha) == 1
+    racing = _enqueue(
+        store,
+        delivery_id="webhook-racing-normal",
+        digest="7" * 64,
+        number=56,
+        head_sha=sha,
+    )
+    assert racing.job_id == job.job_id
+    with sqlite3.connect(store.path) as conn:
+        state = conn.execute(
+            "SELECT state FROM review_jobs WHERE job_id = ?", (job.job_id,)
+        ).fetchone()[0]
+    assert state == "queued"
+    redo_id = f"redo:owner/repo#56:{sha}:1"
+    redo = store.enqueue_review(
+        delivery_id=redo_id,
+        payload_sha256=hashlib.sha256(redo_id.encode("utf-8")).hexdigest(),
+        repo="owner/repo",
+        number=56,
+        head_sha=sha,
+        installation_id=3,
+        prompt_version="v5",
+        pass_mode="single",
+        spawn=True,
+        received_at=0.0,
+    )
+    assert redo.created is False
+    with sqlite3.connect(store.path) as conn:
+        queued = conn.execute(
+            "SELECT COUNT(*) FROM review_jobs WHERE number = 56 AND state = 'queued'"
+        ).fetchone()[0]
+        redo_count = conn.execute(
+            "SELECT COUNT(*) FROM webhook_deliveries WHERE delivery_id LIKE 'redo:%'"
+        ).fetchone()[0]
+        jobs = conn.execute(
+            "SELECT COUNT(*) FROM review_jobs WHERE number = 56"
+        ).fetchone()[0]
+    assert queued == 1
+    assert redo_count == 0
+    assert jobs == 1
+
+
+def test_upgrade_backfills_durable_generations_before_retention(tmp_path):
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    base = time.time()
+    sha = "8" * 40
+    original = _enqueue(
+        store,
+        delivery_id="webhook-upgrade-cap",
+        digest="8" * 64,
+        number=57,
+        head_sha=sha,
+    )
+    claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=base)
+    assert claim is not None and claim.job_id == original.job_id
+    store.finish(original.job_id, claim.lease_token, state="failed", now=base + 1.0)
+    for index in range(3):
+        delivery_id = f"takeover:dead_letter:owner/repo#57:{sha}:job{index}"
+        takeover = store.enqueue_review(
+            delivery_id=delivery_id,
+            payload_sha256=hashlib.sha256(delivery_id.encode("utf-8")).hexdigest(),
+            repo="owner/repo",
+            number=57,
+            head_sha=sha,
+            installation_id=3,
+            prompt_version="v5",
+            pass_mode="single",
+            spawn=True,
+        )
+        claim = store.claim_next(
+            worker_id="seed", lease_seconds=3600, now=base + 10.0 + index
+        )
+        assert claim is not None and claim.job_id == takeover.job_id
+        store.finish(
+            takeover.job_id,
+            claim.lease_token,
+            state="failed",
+            now=base + 11.0 + index,
+        )
+    with sqlite3.connect(path) as conn:
+        conn.execute("DELETE FROM automatic_generation_attempts")
+        conn.commit()
+    assert store.takeover_generations("owner/repo", 57, sha, pass_mode="single") == 3
+    upgraded = DeliveryStore(path)
+    assert upgraded.takeover_generations("owner/repo", 57, sha, pass_mode="single") == 3
+    assert upgraded.head_scheduled_redo("owner/repo", 57, sha) is None
+    pruned = upgraded.prune_retention(max_age_seconds=1, now=base + 1000.0)
+    assert pruned["webhook_deliveries"] == 4
+    assert upgraded.takeover_generations("owner/repo", 57, sha, pass_mode="single") == 3
+    assert upgraded.head_scheduled_redo("owner/repo", 57, sha) is None
+
+
+def test_automatic_spawn_rejects_twin_for_same_head_atomically(tmp_path):
+    """A redo and a takeover racing for one head must not both enqueue
+    claimable jobs with fresh budgets."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    sha = "b" * 40
+    job = _enqueue(
+        store,
+        delivery_id="webhook-twin",
+        digest="b" * 64,
+        number=52,
+        head_sha=sha,
+        prompt_version=PROMPT_VERSION,
+    )
+    claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=1000.0)
+    assert claim is not None and claim.job_id == job.job_id
+    store.finish(job.job_id, claim.lease_token, state="failed", now=1001.0)
+    redo_id = f"redo:owner/repo#52:{sha}:1"
+    redo = store.enqueue_review(
+        delivery_id=redo_id,
+        payload_sha256=hashlib.sha256(redo_id.encode("utf-8")).hexdigest(),
+        repo="owner/repo",
+        number=52,
+        head_sha=sha,
+        installation_id=3,
+        prompt_version=PROMPT_VERSION,
+        pass_mode="single",
+        spawn=True,
+        received_at=0.0,
+    )
+    assert redo.created
+    takeover_id = f"takeover:dead_letter:owner/repo#52:{sha}:job0"
+    takeover = store.enqueue_review(
+        delivery_id=takeover_id,
+        payload_sha256=hashlib.sha256(takeover_id.encode("utf-8")).hexdigest(),
+        repo="owner/repo",
+        number=52,
+        head_sha=sha,
+        installation_id=3,
+        prompt_version=PROMPT_VERSION,
+        pass_mode="single",
+        spawn=True,
+        received_at=0.0,
+    )
+    assert takeover.created is False
+    bypass_id = f"takeover:dead_letter:owner/repo#52:{sha}:job-bypass"
+    bypass = store.enqueue_review(
+        delivery_id=bypass_id,
+        payload_sha256=hashlib.sha256(bypass_id.encode("utf-8")).hexdigest(),
+        repo="owner/repo",
+        number=52,
+        head_sha=sha,
+        installation_id=3,
+        prompt_version=PROMPT_VERSION,
+        pass_mode="single",
+        spawn=True,
+        received_at=0.0,
+        supersedes_job_id=redo.job_id,
+    )
+    assert bypass.created is False
+    with sqlite3.connect(store.path) as conn:
+        queued = conn.execute(
+            "SELECT COUNT(*) FROM review_jobs "
+            "WHERE repo = 'owner/repo' AND number = 52 AND state = 'queued'"
+        ).fetchone()[0]
+        auto_ids = conn.execute(
+            "SELECT delivery_id FROM webhook_deliveries "
+            "WHERE delivery_id LIKE 'redo:%' OR delivery_id LIKE 'takeover:%'"
+        ).fetchall()
+    assert queued == 1
+    assert [row[0] for row in auto_ids] == [redo_id]
+    first_claim = store.claim_next(worker_id="w1", lease_seconds=3600, now=1010.0)
+    assert first_claim is not None and first_claim.job_id == redo.job_id
+    assert store.claim_next(worker_id="w2", lease_seconds=3600, now=1011.0) is None
+
+
+def test_automatic_spawn_enforces_generation_cap_in_store(tmp_path):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    sha = "c" * 40
+    job = _enqueue(
+        store,
+        delivery_id="webhook-cap",
+        digest="c" * 64,
+        number=53,
+        head_sha=sha,
+        prompt_version=PROMPT_VERSION,
+    )
+    claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=1000.0)
+    assert claim is not None and claim.job_id == job.job_id
+    store.finish(job.job_id, claim.lease_token, state="failed", now=1001.0)
+    for index in range(2):
+        takeover_id = f"takeover:dead_letter:owner/repo#53:{sha}:job{index}"
+        takeover = store.enqueue_review(
+            delivery_id=takeover_id,
+            payload_sha256=hashlib.sha256(takeover_id.encode("utf-8")).hexdigest(),
+            repo="owner/repo",
+            number=53,
+            head_sha=sha,
+            installation_id=3,
+            prompt_version=PROMPT_VERSION,
+            pass_mode="single",
+            spawn=True,
+            received_at=0.0,
+        )
+        assert takeover.created
+        takeover_claim = store.claim_next(
+            worker_id="seed", lease_seconds=3600, now=1010.0 + index
+        )
+        assert takeover_claim is not None and takeover_claim.job_id == takeover.job_id
+        store.finish(
+            takeover.job_id,
+            takeover_claim.lease_token,
+            state="failed",
+            now=1011.0 + index,
+        )
+    assert store.takeover_generations("owner/repo", 53, sha, pass_mode="single") == 2
+    redo_id = f"redo:owner/repo#53:{sha}:1"
+    redo = store.enqueue_review(
+        delivery_id=redo_id,
+        payload_sha256=hashlib.sha256(redo_id.encode("utf-8")).hexdigest(),
+        repo="owner/repo",
+        number=53,
+        head_sha=sha,
+        installation_id=3,
+        prompt_version=PROMPT_VERSION,
+        pass_mode="single",
+        spawn=True,
+        received_at=0.0,
+    )
+    assert redo.created
+    redo_claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=1020.0)
+    assert redo_claim is not None and redo_claim.job_id == redo.job_id
+    store.finish(redo.job_id, redo_claim.lease_token, state="failed", now=1021.0)
+    assert store.takeover_generations("owner/repo", 53, sha, pass_mode="single") == 3
+    extra_id = f"takeover:dead_letter:owner/repo#53:{sha}:job-extra"
+    extra = store.enqueue_review(
+        delivery_id=extra_id,
+        payload_sha256=hashlib.sha256(extra_id.encode("utf-8")).hexdigest(),
+        repo="owner/repo",
+        number=53,
+        head_sha=sha,
+        installation_id=3,
+        prompt_version=PROMPT_VERSION,
+        pass_mode="single",
+        spawn=True,
+        received_at=0.0,
+    )
+    assert extra.created is False
+    with sqlite3.connect(store.path) as conn:
+        queued = conn.execute(
+            "SELECT COUNT(*) FROM review_jobs "
+            "WHERE repo = 'owner/repo' AND number = 53 AND state = 'queued'"
+        ).fetchone()[0]
+        auto_count = conn.execute(
+            "SELECT COUNT(*) FROM webhook_deliveries "
+            "WHERE delivery_id LIKE 'redo:%' OR delivery_id LIKE 'takeover:%'"
+        ).fetchone()[0]
+    assert queued == 0
+    assert auto_count == 3
+
+
+def test_generation_and_leftover_queries_normalize_legacy_case(tmp_path):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    sha = "e" * 40
+    job = _enqueue(
+        store,
+        delivery_id="webhook-case",
+        digest="e" * 64,
+        number=21,
+        head_sha=sha,
+        prompt_version=PROMPT_VERSION,
+    )
+    claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=1000.0)
+    assert claim is not None and claim.job_id == job.job_id
+    store.set_review_budget(job.job_id, "0.50")
+    assert store.reserve_attempt(
+        job.job_id,
+        "att-case",
+        "0.01",
+        lease_token=claim.lease_token,
+        now=1000.2,
+    )
+    store.finish(job.job_id, claim.lease_token, state="failed", now=1001.0)
+    for index in range(3):
+        takeover_id = f"takeover:dead_letter:owner/repo#21:{sha}:job{index}"
+        takeover = store.enqueue_review(
+            delivery_id=takeover_id,
+            payload_sha256=hashlib.sha256(takeover_id.encode("utf-8")).hexdigest(),
+            repo="owner/repo",
+            number=21,
+            head_sha=sha,
+            installation_id=3,
+            prompt_version=PROMPT_VERSION,
+            pass_mode="single",
+            spawn=True,
+            received_at=0.0,
+        )
+        assert takeover.created
+        takeover_claim = store.claim_next(
+            worker_id="seed", lease_seconds=3600, now=1010.0 + index
+        )
+        assert takeover_claim is not None and takeover_claim.job_id == takeover.job_id
+        store.finish(
+            takeover.job_id,
+            takeover_claim.lease_token,
+            state="failed",
+            now=1011.0 + index,
+        )
+    with sqlite3.connect(store.path) as conn:
+        conn.execute(
+            "UPDATE review_jobs SET repo = 'Owner/Repo', head_sha = ? "
+            "WHERE number = 21 AND head_sha = ?",
+            (sha.upper(), sha),
+        )
+        conn.execute(
+            "UPDATE webhook_deliveries SET delivery_id = replace(delivery_id, ?, ?)",
+            (sha, sha.upper()),
+        )
+        conn.execute(
+            "UPDATE automatic_generation_attempts SET repo = 'Owner/Repo', "
+            "head_sha = ? WHERE number = 21 AND head_sha = ?",
+            (sha.upper(), sha),
+        )
+        conn.commit()
+    assert store.takeover_generations("owner/repo", 21, sha, pass_mode="single") == 3
+    assert store.head_scheduled_redo("owner/repo", 21, sha) is None
+    leftover = store.head_leftover("owner/repo", 21, sha, pass_mode="single")
+    assert leftover is not None and leftover["has_reserved"] is True
+    reopened = DeliveryStore(store.path)
+    assert reopened.takeover_generations("owner/repo", 21, sha, pass_mode="single") == 3
+
+
+def test_head_scheduled_redo_caps_failed_retries_at_three(tmp_path):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    base = time.time()
+    sha = "5" * 40
+    job = _enqueue(
+        store,
+        delivery_id="failed-original",
+        digest="5" * 64,
+        number=30,
+        head_sha=sha,
+        prompt_version=PROMPT_VERSION,
+    )
+    claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=base)
+    assert claim is not None and claim.job_id == job.job_id
+    store.finish(job.job_id, claim.lease_token, state="failed", now=base + 1.0)
+    now = base + 10.0
+    for attempt in (1, 2, 3):
+        assert store.head_scheduled_redo("owner/repo", 30, sha) == attempt
+        delivery_id = f"redo:owner/repo#30:{sha}:{attempt}"
+        redo = store.enqueue_review(
+            delivery_id=delivery_id,
+            payload_sha256=hashlib.sha256(delivery_id.encode("utf-8")).hexdigest(),
+            repo="owner/repo",
+            number=30,
+            head_sha=sha,
+            installation_id=3,
+            prompt_version=PROMPT_VERSION,
+            pass_mode="single",
+            spawn=True,
+        )
+        assert redo.created
+        redo_claim = store.claim_next(worker_id="redo", lease_seconds=3600, now=now)
+        assert redo_claim is not None and redo_claim.job_id == redo.job_id
+        store.finish(redo.job_id, redo_claim.lease_token, state="failed", now=now + 1)
+        now += 10
+    assert store.head_scheduled_redo("owner/repo", 30, sha) is None
+    # Retention prunes the terminal delivery rows but not review_jobs or
+    # the durable redo-attempt log; the per-head cap must keep holding.
+    pruned = store.prune_retention(max_age_seconds=1, now=now + 1000.0)
+    assert pruned["webhook_deliveries"] == 4
+    assert store.head_scheduled_redo("owner/repo", 30, sha) is None

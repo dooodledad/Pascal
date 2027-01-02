@@ -37,6 +37,11 @@ _MAX_REVIEW_MARKER_CHARS = 2048
 # (1e308) wedged a job forever; a sub-ulp lease was born-expired by float
 # rounding. Validated in claim_next/renew_lease and the worker ctor.
 MAX_LEASE_SECONDS = 86400.0
+# #2254/#3191: per-head cap on worker-spawned automatic review
+# incarnations (dead-letter/leash takeovers and scheduled redos). Each
+# fresh incarnation resets attempt_count and gets a fresh budget, so
+# without one shared cap a poison head retries forever.
+MAX_AUTOMATIC_GENERATIONS = 3
 
 
 class StoreCorruptionError(sqlite3.DatabaseError):
@@ -76,8 +81,146 @@ _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 _REPO_PART_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 # Internal delivery-id namespaces. External webhook intake rejects these
 # so a caller-controlled header cannot impersonate reconcile/command/
-# takeover deliveries (#2234).
-RESERVED_DELIVERY_PREFIXES = ("reconcile:", "command:", "takeover:")
+# takeover/redo deliveries (#2234).
+RESERVED_DELIVERY_PREFIXES = ("reconcile:", "command:", "takeover:", "redo:")
+
+# Work that ended for a reason a fresh review cannot change: a
+# merged/closed PR or a changed head, an unknown pass mode or prompt
+# version, a git host that rejected the whole review (400/401/403/404/
+# 422), and the deterministic pre-send refusals (budget, unpriceable
+# route, spend breach). Offering such a head again only repeats the
+# refusal, so it stays explicit-retry-only (#2101). A route refusal
+# that was *provably not sent* is reported with its own reason below and
+# is handed on: that is the #2098 transient chain.
+# Shared by the worker's takeover gate and the store's scheduled-redo
+# eligibility gate: a fresh spawned redo must not bypass #2101 and
+# re-bill/re-POST a deterministic refusal.
+_NOT_HANDED_ON_REASONS = frozenset(
+    {
+        "PR head changed or no longer open",
+        "PR head changed before review submission",
+        "unknown pass mode",
+        "unsupported prompt version",
+        "unparseable model output",
+        "GitHub rejected review POST",
+        "budget exceeded",
+        "spend breach",
+        "unpriceable route",
+        # #2222: _deliver's terminal ambiguous-marker guard. A takeover is
+        # a fresh job with a fresh per-job marker, so handing this on
+        # re-bills and posts the very duplicate the guard refuses to
+        # repeat — the head stays explicit-retry-only.
+        "review marker is ambiguous on GitHub",
+        # #2223: _deliver's unresolved-POST-outcome guard. A takeover is a
+        # fresh job whose _deliver starts from `ready`, so handing this on
+        # re-bills and resubmits by the back door — the exact duplicate
+        # risk the block reason says must not happen.
+        "previous GitHub POST outcome unresolved; not resubmitting",
+        # #2206: a withheld-diff block is permanent for the head — the
+        # same takeover re-fetches the same files and re-blocks
+        # identically, queueing unbounded takeover rows and reposting
+        # pending/failure statuses on every tick.
+        "diff too large to review",
+        "spend attempt unsettled",
+        # #1803: pagination-bound overflows are permanent per head —
+        # a fresh review would hit the same bound.
+        "diff exceeds supported size bound",
+        "review history exceeds supported size bound",
+        # #2249: persisted sibling reasons for the terminal blocked
+        # rows below. Resuming a blocked row returns the stored reason,
+        # which must classify the same as the live return value —
+        # otherwise resuming an already-blocked head spawns a takeover
+        # that re-bills work that already ended.
+        "corrupt stored review result",
+        "stored review result is not an object",
+        "stored review result comments malformed",
+        "stored review result rejected_comments malformed",
+        # #1386: live _deliver block for a corrupt stored comments list;
+        # the spelling differs from the #2249 resume sibling above but is
+        # just as deterministic.
+        "stored review comments are malformed",
+        "required spend attestation unavailable",
+        "live posting disabled on recovery",
+        "stored blocked result has no reason",
+        # #347: claim_next converts an exhausted `posting` result to a
+        # blocked row; the POST outcome is unresolved, so retrying could
+        # duplicate a review already on the git host.
+        "attempts exhausted, POST outcome unresolved",
+    }
+)
+
+
+def reason_ended(reason) -> bool:
+    """True when a block reason means "a fresh review changes nothing".
+
+    The token is everything before the first ``:`` (a detail-carrying
+    variant of a known reason still classifies as itself), and the one
+    reason that always carries detail in parentheses — a review POST the
+    git host rejected, with its HTTP status — is recognised by prefix.
+    """
+    text = str(reason or "").strip()
+    if text.startswith("GitHub rejected review POST"):
+        return True
+    return text.split(":", 1)[0].strip() in _NOT_HANDED_ON_REASONS
+
+
+def stored_block_reason_ended(reason) -> bool:
+    """True when a persisted blocked result's reason is explicit-retry-only.
+
+    Mirrors the worker's #2249 resume rule: a blocked result with a NULL or
+    blank reason resumes as ``"stored blocked result has no reason"``, which
+    classifies as ended.
+    """
+    effective = reason
+    if not (isinstance(effective, str) and effective.strip()):
+        effective = "stored blocked result has no reason"
+    return reason_ended(effective)
+
+
+def _count_generation_deliveries(
+    conn: sqlite3.Connection,
+    repo: str,
+    number: int,
+    head_sha: str,
+    pass_mode: str,
+    prefixes: tuple[str, ...],
+) -> int:
+    """Count automatic spawned deliveries for one head/pass mode.
+
+    Durable ``automatic_generation_attempts`` rows survive retention
+    pruning; legacy ``webhook_deliveries`` rows not yet mirrored are
+    counted too so upgrading cannot reset the per-head cap.
+    """
+    repo_key = repo.lower() if isinstance(repo, str) else repo
+    head_key = head_sha.lower() if isinstance(head_sha, str) else head_sha
+    durable_like = " OR ".join("a.delivery_id LIKE ?" for _ in prefixes)
+    webhook_like = " OR ".join("d.delivery_id LIKE ?" for _ in prefixes)
+    row = conn.execute(
+        "SELECT "
+        "(SELECT COUNT(*) FROM automatic_generation_attempts a "
+        " WHERE LOWER(a.repo) = ? AND a.number = ? AND LOWER(a.head_sha) = ? "
+        f" AND a.pass_mode = ? AND ({durable_like})) "
+        "+ (SELECT COUNT(*) FROM webhook_deliveries d "
+        " JOIN review_jobs j ON j.job_id = d.job_id "
+        f" WHERE ({webhook_like}) AND LOWER(j.repo) = ? "
+        " AND j.number = ? AND LOWER(j.head_sha) = ? AND j.pass_mode = ? "
+        " AND NOT EXISTS (SELECT 1 FROM automatic_generation_attempts a "
+        "     WHERE LOWER(a.delivery_id) = LOWER(d.delivery_id)))",
+        (
+            repo_key,
+            number,
+            head_key,
+            pass_mode,
+            *prefixes,
+            *prefixes,
+            repo_key,
+            number,
+            head_key,
+            pass_mode,
+        ),
+    ).fetchone()
+    return int(row[0]) if row is not None else 0
+
 
 # #1793: known_repos() aggregation query, kept as a module constant so
 # the covering-index regression test explains the REAL production query
@@ -711,6 +854,22 @@ CREATE TABLE IF NOT EXISTS webhook_deliveries (
 -- migrates existing DBs at init like the other indexes.
 CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_received
     ON webhook_deliveries(received_at);
+-- #3191: durable log of worker-spawned automatic review incarnations
+-- (takeover and scheduled-redo deliveries). webhook_deliveries dedupe
+-- rows are pruned once their terminal job ages out, so both the #2254
+-- per-head generation cap and the scheduled-redo cap must live in a
+-- table retention never deletes (review_jobs is retained as audit too).
+CREATE TABLE IF NOT EXISTS automatic_generation_attempts (
+    delivery_id TEXT PRIMARY KEY,
+    repo        TEXT NOT NULL,
+    number      INTEGER NOT NULL CHECK (number > 0),
+    head_sha    TEXT NOT NULL,
+    pass_mode   TEXT NOT NULL,
+    job_id      TEXT NOT NULL REFERENCES review_jobs(job_id),
+    created_at  REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_automatic_generation_attempts_head
+    ON automatic_generation_attempts(repo, number, head_sha, pass_mode);
 -- #1609: durable outbox for terminal commit statuses. The worker queues
 -- an intent before finishing a terminal job, so a crash or transient
 -- GitHub 500 after the ledger row is terminal cannot leave the PR stuck
@@ -1460,17 +1619,34 @@ def _supersede_nonposted_marker(
     SpendSettlementConflict and re-bill forever. Rename the non-posted
     owner's marker deterministically and leave its row intact.
 
-    ``ready`` is deliberately NOT superseded: it is the pre-post state a
-    worker may be about to hand to the git host (ready -> posting), so a
-    duplicate marker owned by a ready/posting/posted row still conflicts
-    (there may be an in-flight or remote review to reconcile against);
-    existing marker-uniqueness tests pin that contract.
+    A ``ready`` result normally still conflicts: it is the pre-post state
+    a worker may be about to hand to the git host (ready -> posting), so
+    there may be an in-flight or remote review to reconcile against. Once
+    its owning job is terminal (for example the worker finished without
+    posting a rejected-only review), that pre-post window is gone and the
+    stale marker can safely be superseded too; a duplicate marker owned
+    by a live ready row or a posted row still conflicts.
     """
     row = conn.execute(
         "SELECT job_id, state FROM review_results WHERE marker = ?", (marker,)
     ).fetchone()
-    if row is None or row[0] == new_job_id or row[1] not in {"blocked", "dry_run"}:
+    if (
+        row is None
+        or row[0] == new_job_id
+        or row[1]
+        not in {
+            "blocked",
+            "dry_run",
+            "ready",
+        }
+    ):
         return
+    if row[1] == "ready":
+        owner = conn.execute(
+            "SELECT state FROM review_jobs WHERE job_id = ?", (row[0],)
+        ).fetchone()
+        if owner is None or owner[0] not in {"complete", "blocked", "failed"}:
+            return
     old_job_id, _state = row
     original = _marker_text(marker)
     taken = {
@@ -2684,6 +2860,24 @@ class DeliveryStore:
                 "CREATE INDEX IF NOT EXISTS idx_review_jobs_head_lookup "
                 "ON review_jobs(repo, number, head_sha, prompt_version, pass_mode)"
             )
+            # #3191 review: pre-upgrade takeover rows live only in
+            # webhook_deliveries, which retention prunes. Backfill them
+            # into the durable generation log on every init (idempotent)
+            # so upgrading cannot reset the shared per-head cap once
+            # those legacy delivery rows age out.
+            conn.execute(
+                "INSERT OR IGNORE INTO automatic_generation_attempts "
+                "(delivery_id, repo, number, head_sha, pass_mode, job_id, "
+                "created_at) "
+                "SELECT d.delivery_id, LOWER(j.repo), j.number, "
+                "LOWER(j.head_sha), j.pass_mode, d.job_id, d.received_at "
+                "FROM webhook_deliveries d "
+                "JOIN review_jobs j ON j.job_id = d.job_id "
+                "WHERE (d.delivery_id LIKE 'takeover:%' "
+                "OR d.delivery_id LIKE 'redo:%') "
+                "AND NOT EXISTS (SELECT 1 FROM automatic_generation_attempts a "
+                "WHERE LOWER(a.delivery_id) = LOWER(d.delivery_id))"
+            )
             conn.commit()
 
     def _connect(self) -> sqlite3.Connection:
@@ -2794,6 +2988,7 @@ class DeliveryStore:
         explicit_retry: bool = False,
         spawn: bool = False,
         requeue_blocked: bool = False,
+        supersedes_job_id: str | None = None,
     ) -> EnqueueResult:
         """Persist a webhook delivery and one job per PR head/prompt version.
 
@@ -2828,6 +3023,8 @@ class DeliveryStore:
             raise ValueError("requeue_blocked must be a bool")
         if spawn and explicit_retry:
             raise ValueError("spawn and explicit_retry are mutually exclusive")
+        if supersedes_job_id is not None and not isinstance(supersedes_job_id, str):
+            raise ValueError("supersedes_job_id must be a string or None")
         repo, head_sha = self._validate(
             delivery_id,
             payload_sha256,
@@ -2862,7 +3059,9 @@ class DeliveryStore:
             # redelivery of a different head always supersedes the old
             # row on its own and never reaches this gate. Computed
             # before the dedupe block so both gates read one flag.
-            same_head_delivery = not delivery_id.startswith(("reconcile:", "command:"))
+            same_head_delivery = not delivery_id.startswith(
+                ("reconcile:", "command:", "redo:")
+            )
             prior = conn.execute(
                 "SELECT payload_sha256, job_id FROM webhook_deliveries "
                 "WHERE delivery_id = ?",
@@ -2914,6 +3113,76 @@ class DeliveryStore:
                     conn.commit()
                     return EnqueueResult(
                         prior[1], created=False, duplicate_delivery=True
+                    )
+
+            if spawn and delivery_id.startswith(("takeover:", "redo:")):
+                # #3191 review: scheduled-redo and takeover callers check
+                # the shared #2254 cap in separate connections before
+                # landing here. Serialize the automatic-generation
+                # reservation under this write lock so two racing paths
+                # cannot both queue claimable fresh-budget jobs for one
+                # head, nor exceed the cap; also refuse to re-arm a head
+                # whose review already posted while the caller deliberated.
+                active_rows = conn.execute(
+                    "SELECT j.job_id, j.state FROM review_jobs j "
+                    "WHERE LOWER(j.repo) = ? AND j.number = ? "
+                    "AND LOWER(j.head_sha) = ? "
+                    "AND j.state IN ('queued', 'processing') "
+                    "ORDER BY j.rowid DESC",
+                    (repo, number, head_sha),
+                ).fetchall()
+                for active_row in active_rows:
+                    active_id = _coerce_text(active_row[0])
+                    active_state = _coerce_text(active_row[1])
+                    # A worker retiring its own processing incarnation
+                    # may hand the head to its successor (unparseable-
+                    # output retry, attempt hold, leash). Any other
+                    # active job — a queued twin from a racing sweep or
+                    # webhook/command, or a live non-predecessor job —
+                    # still owns the head and must not be doubled.
+                    if active_id == supersedes_job_id and active_state == "processing":
+                        continue
+                    conn.commit()
+                    return EnqueueResult(
+                        active_id,
+                        created=False,
+                        duplicate_delivery=False,
+                    )
+                latest = conn.execute(
+                    "SELECT j.job_id, r.state FROM review_jobs j "
+                    "LEFT JOIN review_results r ON r.job_id = j.job_id "
+                    "WHERE LOWER(j.repo) = ? AND j.number = ? "
+                    "AND LOWER(j.head_sha) = ? "
+                    "ORDER BY j.rowid DESC LIMIT 1",
+                    (repo, number, head_sha),
+                ).fetchone()
+                if latest is not None and latest[1] == "posted":
+                    conn.commit()
+                    return EnqueueResult(
+                        _coerce_text(latest[0]),
+                        created=False,
+                        duplicate_delivery=False,
+                    )
+                generations = _count_generation_deliveries(
+                    conn,
+                    repo,
+                    number,
+                    head_sha,
+                    pass_mode,
+                    ("takeover:%", "redo:%"),
+                )
+                if generations >= MAX_AUTOMATIC_GENERATIONS:
+                    latest = conn.execute(
+                        "SELECT job_id FROM review_jobs "
+                        "WHERE LOWER(repo) = ? AND number = ? "
+                        "AND LOWER(head_sha) = ? ORDER BY rowid DESC LIMIT 1",
+                        (repo, number, head_sha),
+                    ).fetchone()
+                    conn.commit()
+                    return EnqueueResult(
+                        _coerce_text(latest[0]) if latest is not None else "",
+                        created=False,
+                        duplicate_delivery=False,
                     )
 
             if spawn:
@@ -3277,6 +3546,23 @@ class DeliveryStore:
                     "UPDATE webhook_deliveries SET job_id = ? WHERE delivery_id = ?",
                     (job_id, delivery_id),
                 )
+            if delivery_id.startswith(("redo:", "takeover:")):
+                # #3191: durable automatic-generation record; like the
+                # delivery row, track the live incarnation if this exact id
+                # is replayed/resurrected, but never leave the table to be
+                # pruned out from under the per-head cap.
+                conn.execute(
+                    "INSERT OR IGNORE INTO automatic_generation_attempts "
+                    "(delivery_id, repo, number, head_sha, pass_mode, job_id, "
+                    "created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (delivery_id, repo, number, head_sha, pass_mode, job_id, now),
+                )
+                conn.execute(
+                    "UPDATE automatic_generation_attempts SET repo = ?, "
+                    "number = ?, head_sha = ?, pass_mode = ?, job_id = ? "
+                    "WHERE delivery_id = ?",
+                    (repo, number, head_sha, pass_mode, job_id, delivery_id),
+                )
             conn.commit()
             return EnqueueResult(
                 job_id,
@@ -3407,27 +3693,27 @@ class DeliveryStore:
         pass_mode: str = "single",
         origin: str | None = None,
     ) -> int:
-        """Count worker-spawned takeover incarnations for one head (#2254).
+        """Count worker-spawned automatic incarnations for one head (#2254).
 
-        Takeover deliveries carry the ``takeover:<origin>:`` prefix
-        (readable or digested, both start with it), so joining
-        webhook_deliveries to review_jobs scopes the count to this
-        (repo, number, head_sha, pass_mode) without counting webhook
-        deliveries or explicit command spawns. ``origin`` scopes the
-        count to one spawning path (leash, attempt_hold, dead_letter) so
-        a legitimate leash hand-on cannot consume the dead-letter
-        chain's budget (#2254 Pascal review); None counts all origins.
+        Takeover deliveries carry ``takeover:<origin>:`` (readable or
+        digested, both start with it) and scheduled redos carry ``redo:``;
+        both are fresh spawned incarnations with fresh attempt budgets, so
+        ``origin=None`` counts both against the shared per-head cap.
+        ``origin`` scopes the count to one takeover path (leash,
+        attempt_hold, dead_letter) so a legitimate leash hand-on cannot
+        consume the dead-letter chain's budget (#2254 Pascal review). The
+        count includes durable automatic_generation_attempts rows plus any
+        unmirrored legacy delivery rows, so retention pruning a terminal
+        delivery cannot reset the cap.
         """
-        prefix = "takeover:%" if origin is None else f"takeover:{origin}:%"
+        if origin is None:
+            prefixes = ("takeover:%", "redo:%")
+        else:
+            prefixes = (f"takeover:{origin}:%",)
         with closing(self._connect()) as conn:
-            row = conn.execute(
-                "SELECT COUNT(*) FROM webhook_deliveries d "
-                "JOIN review_jobs j ON j.job_id = d.job_id "
-                "WHERE d.delivery_id LIKE ? AND j.repo = ? "
-                "AND j.number = ? AND j.head_sha = ? AND j.pass_mode = ?",
-                (prefix, repo, number, head_sha, pass_mode),
-            ).fetchone()
-        return int(row[0]) if row is not None else 0
+            return _count_generation_deliveries(
+                conn, repo, number, head_sha, pass_mode, prefixes
+            )
 
     def head_leftover(
         self, repo: str, number: int, head_sha: str, *, pass_mode: str = "single"
@@ -3461,8 +3747,8 @@ class DeliveryStore:
             # has_reserved and None.
             jobs = conn.execute(
                 "SELECT job_id FROM review_jobs j "
-                "WHERE repo = ? AND number = ? AND LOWER(j.head_sha) = ? "
-                "AND pass_mode = ?",
+                "WHERE LOWER(j.repo) = ? AND j.number = ? "
+                "AND LOWER(j.head_sha) = ? AND j.pass_mode = ?",
                 (repo, number, head_sha, pass_mode),
             ).fetchall()
             if not jobs:
@@ -5719,11 +6005,14 @@ class DeliveryStore:
           than that, whatever ``max_age_seconds`` is: liveness ignores
           both, and heartbeat rows must not grow forever.
 
-        ``review_jobs``, ``review_results``, ``spend_attempts`` and
-        ``comment_feedback`` are deliberately untouched: jobs are
-        the audit trail (``review_metrics``), ``posted`` results feed
-        explain/feedback/previous-review tracking, and spend rows
-        back the shared caps. One exception inside retained spend rows
+        ``review_jobs``, ``review_results``, ``spend_attempts``,
+        ``comment_feedback`` and ``automatic_generation_attempts`` are
+        deliberately untouched: jobs are the audit trail
+        (``review_metrics``), ``posted`` results feed
+        explain/feedback/previous-review tracking, spend rows back the
+        shared caps, and automatic-generation attempts are the durable
+        per-head bound that pruning delivery rows must not reset. One
+        exception inside retained spend rows
         (#481): ``details_json.response_content`` holds the raw model
         response, needed only for same-job crash recovery/reuse, so for
         settled/breach attempts of terminal jobs older than the window
@@ -6052,6 +6341,86 @@ class DeliveryStore:
                         continue  # #2031/#2101 aged transient resurrection
                     noops.add(delivery_id)
         return noops
+
+    def head_scheduled_redo(self, repo: str, number: int, head_sha: str) -> int | None:
+        """Next automatic redo generation for an open head, or None.
+
+        The scheduled redo sweep re-checks open PR heads whose current
+        review never posted a review (failed, blocked, or a completed
+        review whose result never reached GitHub). A head with an active
+        queued/processing job is left to the normal queue, and a head
+        whose latest incarnation has a POSTED result is done (an older
+        posted result from a prior incarnation is history, not the
+        current review). A dry-run result is an intentional
+        no-post outcome and an unresolved ``posting`` result may already
+        have reached the git host, so neither is automatically retried.
+        A blocked result is skipped whenever the worker classifies its
+        reason as explicit-retry-only (#2101) — deterministic refusals,
+        ambiguous/unresolved POSTs, and blocked rows with no stored
+        reason — as is a blocked job with no stored result. Automatic
+        redos share the #2254 per-head automatic-generation cap (three
+        spawned incarnations across takeover and redo deliveries) with
+        the dead-letter takeover path, so a poison head left dead-lettered
+        at the cap is not re-armed; a completed-but-unposted result still
+        gets at most one redo, while failed jobs can use any remaining
+        automatic generations. The counts are stored durably in
+        ``automatic_generation_attempts`` so retention pruning the delivery
+        row cannot reset the cap. Every automatic retry uses a
+        deterministic ``redo:`` delivery id so concurrent sweeps dedupe
+        onto one job.
+        """
+        repo = self._validate_command(repo, number, require_number=True)
+        if not isinstance(head_sha, str) or not _SHA_RE.fullmatch(head_sha):
+            raise ValueError("head_sha must be a full SHA")
+        head_sha = head_sha.lower()
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT 1 FROM review_jobs "
+                "WHERE LOWER(repo) = ? AND number = ? AND LOWER(head_sha) = ? "
+                "AND state IN ('queued', 'processing') LIMIT 1",
+                (repo, number, head_sha),
+            ).fetchone()
+            if row is not None:
+                return None
+            latest = conn.execute(
+                "SELECT j.state, r.state, r.reason "
+                "FROM review_jobs j LEFT JOIN review_results r "
+                "ON r.job_id = j.job_id "
+                "WHERE LOWER(j.repo) = ? AND j.number = ? "
+                "AND LOWER(j.head_sha) = ? "
+                "ORDER BY j.rowid DESC LIMIT 1",
+                (repo, number, head_sha),
+            ).fetchone()
+            if latest is None:
+                return None
+            latest_state, result_state, result_reason = latest
+            if result_state == "posted":
+                return None
+            if result_state in {"dry_run", "posting"}:
+                return None
+            if result_state == "blocked" and stored_block_reason_ended(result_reason):
+                return None
+            elif latest_state == "blocked" and result_state is None:
+                # A blocked job with no stored result is a deterministic
+                # pre-save refusal or an unsafe spend state.
+                return None
+            generations = _count_generation_deliveries(
+                conn,
+                repo,
+                number,
+                head_sha,
+                "single",
+                ("takeover:%", "redo:%"),
+            )
+            redos = _count_generation_deliveries(
+                conn, repo, number, head_sha, "single", ("redo:%",)
+            )
+        if generations >= MAX_AUTOMATIC_GENERATIONS:
+            return None
+        max_redos = 1 if latest_state == "complete" else 3
+        if redos >= max_redos:
+            return None
+        return int(redos) + 1
 
     def has_other_prompt_version_jobs(
         self, repo: str, number: int, head_sha: str, prompt_version: str
