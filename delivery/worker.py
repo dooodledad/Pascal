@@ -1454,6 +1454,7 @@ class DeliveryWorker:
                     if follow.get("ramp", True) and follow.get("first_seen") is not None
                     else _NO_TAKEOVER_RAMP
                 ),
+                supersedes_job_id=follow.get("nonce"),
             )
             return {queued.job_id} if queued.created else set()
         except Exception as exc:  # noqa: BLE001 — the sweep/next tick retries
@@ -2128,6 +2129,12 @@ class DeliveryWorker:
         head_sha: str,
     ) -> bool:
         """Enqueue one bounded fresh review for an open head that never posted."""
+        if self.dry_run:
+            # Automatic retry paths (takeover, attempt-hold, dead-letter)
+            # never spawn fresh jobs under dry_run; a dry-run redo would
+            # bill a model run and then leave a dry_run result that masks
+            # the unposted head from the live sweep.
+            return False
         try:
             attempt = self.store.head_scheduled_redo(repo, number, head_sha)
         except Exception as exc:  # noqa: BLE001 — one head must not block the sweep
@@ -4999,7 +5006,7 @@ class DeliveryWorker:
             if not self._finish(claim, now=now, state="blocked"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             stored_reason = prior.get("reason")
-            if isinstance(stored_reason, str) and stored_reason:
+            if isinstance(stored_reason, str) and stored_reason.strip():
                 return {
                     "job_id": claim.job_id,
                     "status": "blocked",
@@ -5008,6 +5015,8 @@ class DeliveryWorker:
             # #2249: save_review_result(state="blocked") leaves reason
             # NULL; resuming such a row must not hand the head on as a
             # takeover (the block already ended the work for the head).
+            # A whitespace-only legacy/corrupt reason is likewise blank:
+            # classify it as ended instead of handing the head on.
             return {
                 "job_id": claim.job_id,
                 "status": "blocked",

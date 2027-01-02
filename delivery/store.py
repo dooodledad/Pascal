@@ -191,29 +191,31 @@ def _count_generation_deliveries(
     pruning; legacy ``webhook_deliveries`` rows not yet mirrored are
     counted too so upgrading cannot reset the per-head cap.
     """
+    repo_key = repo.lower() if isinstance(repo, str) else repo
+    head_key = head_sha.lower() if isinstance(head_sha, str) else head_sha
     durable_like = " OR ".join("a.delivery_id LIKE ?" for _ in prefixes)
     webhook_like = " OR ".join("d.delivery_id LIKE ?" for _ in prefixes)
     row = conn.execute(
         "SELECT "
         "(SELECT COUNT(*) FROM automatic_generation_attempts a "
-        " WHERE a.repo = ? AND a.number = ? AND a.head_sha = ? "
+        " WHERE LOWER(a.repo) = ? AND a.number = ? AND LOWER(a.head_sha) = ? "
         f" AND a.pass_mode = ? AND ({durable_like})) "
         "+ (SELECT COUNT(*) FROM webhook_deliveries d "
         " JOIN review_jobs j ON j.job_id = d.job_id "
-        f" WHERE ({webhook_like}) AND j.repo = ? "
-        " AND j.number = ? AND j.head_sha = ? AND j.pass_mode = ? "
+        f" WHERE ({webhook_like}) AND LOWER(j.repo) = ? "
+        " AND j.number = ? AND LOWER(j.head_sha) = ? AND j.pass_mode = ? "
         " AND NOT EXISTS (SELECT 1 FROM automatic_generation_attempts a "
-        "     WHERE a.delivery_id = d.delivery_id))",
+        "     WHERE LOWER(a.delivery_id) = LOWER(d.delivery_id)))",
         (
-            repo,
+            repo_key,
             number,
-            head_sha,
+            head_key,
             pass_mode,
             *prefixes,
             *prefixes,
-            repo,
+            repo_key,
             number,
-            head_sha,
+            head_key,
             pass_mode,
         ),
     ).fetchone()
@@ -2968,6 +2970,7 @@ class DeliveryStore:
         explicit_retry: bool = False,
         spawn: bool = False,
         requeue_blocked: bool = False,
+        supersedes_job_id: str | None = None,
     ) -> EnqueueResult:
         """Persist a webhook delivery and one job per PR head/prompt version.
 
@@ -3002,6 +3005,8 @@ class DeliveryStore:
             raise ValueError("requeue_blocked must be a bool")
         if spawn and explicit_retry:
             raise ValueError("spawn and explicit_retry are mutually exclusive")
+        if supersedes_job_id is not None and not isinstance(supersedes_job_id, str):
+            raise ValueError("supersedes_job_id must be a string or None")
         repo, head_sha = self._validate(
             delivery_id,
             payload_sha256,
@@ -3090,6 +3095,79 @@ class DeliveryStore:
                     conn.commit()
                     return EnqueueResult(
                         prior[1], created=False, duplicate_delivery=True
+                    )
+
+            if spawn and delivery_id.startswith(("takeover:", "redo:")):
+                # #3191 review: scheduled-redo and takeover callers check
+                # the shared #2254 cap in separate connections before
+                # landing here. Serialize the automatic-generation
+                # reservation under this write lock so two racing paths
+                # cannot both queue claimable fresh-budget jobs for one
+                # head, nor exceed the cap; also refuse to re-arm a head
+                # whose review already posted while the caller deliberated.
+                active_rows = conn.execute(
+                    "SELECT j.job_id, j.state FROM review_jobs j "
+                    "WHERE LOWER(j.repo) = ? AND j.number = ? "
+                    "AND LOWER(j.head_sha) = ? "
+                    "AND j.state IN ('queued', 'processing') "
+                    "AND EXISTS (SELECT 1 FROM webhook_deliveries d "
+                    "  WHERE d.job_id = j.job_id "
+                    "  AND (d.delivery_id LIKE 'takeover:%' "
+                    "       OR d.delivery_id LIKE 'redo:%')) "
+                    "ORDER BY j.rowid DESC",
+                    (repo, number, head_sha),
+                ).fetchall()
+                for active_row in active_rows:
+                    active_id = _coerce_text(active_row[0])
+                    active_state = _coerce_text(active_row[1])
+                    # A worker retiring its own processing automatic
+                    # incarnation may hand the head to its successor
+                    # (unparseable-output retry, attempt hold, leash).
+                    # Any other active automatic incarnation — a queued
+                    # twin from a racing sweep or a live processing job
+                    # — still owns the head and must not be doubled.
+                    if active_id == supersedes_job_id and active_state == "processing":
+                        continue
+                    conn.commit()
+                    return EnqueueResult(
+                        active_id,
+                        created=False,
+                        duplicate_delivery=False,
+                    )
+                posted = conn.execute(
+                    "SELECT j.job_id FROM review_jobs j JOIN review_results r "
+                    "ON r.job_id = j.job_id "
+                    "WHERE LOWER(j.repo) = ? AND j.number = ? "
+                    "AND LOWER(j.head_sha) = ? AND r.state = 'posted' LIMIT 1",
+                    (repo, number, head_sha),
+                ).fetchone()
+                if posted is not None:
+                    conn.commit()
+                    return EnqueueResult(
+                        _coerce_text(posted[0]),
+                        created=False,
+                        duplicate_delivery=False,
+                    )
+                generations = _count_generation_deliveries(
+                    conn,
+                    repo,
+                    number,
+                    head_sha,
+                    pass_mode,
+                    ("takeover:%", "redo:%"),
+                )
+                if generations >= MAX_AUTOMATIC_GENERATIONS:
+                    latest = conn.execute(
+                        "SELECT job_id FROM review_jobs "
+                        "WHERE LOWER(repo) = ? AND number = ? "
+                        "AND LOWER(head_sha) = ? ORDER BY rowid DESC LIMIT 1",
+                        (repo, number, head_sha),
+                    ).fetchone()
+                    conn.commit()
+                    return EnqueueResult(
+                        _coerce_text(latest[0]) if latest is not None else "",
+                        created=False,
+                        duplicate_delivery=False,
                     )
 
             if spawn:
@@ -3654,8 +3732,8 @@ class DeliveryStore:
             # has_reserved and None.
             jobs = conn.execute(
                 "SELECT job_id FROM review_jobs j "
-                "WHERE repo = ? AND number = ? AND LOWER(j.head_sha) = ? "
-                "AND pass_mode = ?",
+                "WHERE LOWER(j.repo) = ? AND j.number = ? "
+                "AND LOWER(j.head_sha) = ? AND j.pass_mode = ?",
                 (repo, number, head_sha, pass_mode),
             ).fetchall()
             if not jobs:

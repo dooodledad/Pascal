@@ -9310,6 +9310,7 @@ def test_slow_explain_handler_renews_claim_no_duplicate_reply(tmp_path, monkeypa
     [
         "non_object",
         "null_reason",
+        "whitespace_reason",
         "attestation_reason",
         "corrupt_reason",
         "comments_reason",
@@ -9338,6 +9339,16 @@ def test_resumed_blocked_result_is_not_handed_on_as_takeover_2249(tmp_path, seed
         try:
             conn.execute(
                 "UPDATE review_results SET state='blocked', reason=NULL WHERE job_id=?",
+                (job.job_id,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    elif seeded == "whitespace_reason":
+        conn = store._connect()
+        try:
+            conn.execute(
+                "UPDATE review_results SET state='blocked', reason='   ' WHERE job_id=?",
                 (job.job_id,),
             )
             conn.commit()
@@ -14802,6 +14813,7 @@ def test_reconcile_redo_enqueues_fresh_review_for_completed_unposted_head(tmp_pa
         _settings(),
         budget_usd="0.01",
         max_completion_tokens=100,
+        dry_run=False,
         redo_interval_s=600.0,
     )
     t0 = time.time()
@@ -14944,6 +14956,121 @@ def test_reconcile_redo_does_not_rearm_head_at_generation_cap(tmp_path):
     assert redo_ids == []
 
 
+def test_scheduled_redo_and_dead_letter_takeover_do_not_twin(tmp_path):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    sha = "f" * 40
+    job = store.enqueue_review(
+        delivery_id="webhook-race",
+        payload_sha256=hashlib.sha256(b"webhook-race").hexdigest(),
+        repo="owner/repo",
+        number=30,
+        head_sha=sha,
+        installation_id=3,
+        prompt_version=PROMPT_VERSION,
+        pass_mode="single",
+    )
+    claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=1000.0)
+    assert claim is not None and claim.job_id == job.job_id
+    store.save_review_result(
+        job.job_id,
+        f"<!-- pascal:{job.job_id} -->",
+        {"comments": [{"path": "a.py", "line": 1, "body": "x"}], "outcome": "ready"},
+        state="ready",
+        lease_token=claim.lease_token,
+        now=1000.5,
+    )
+    with sqlite3.connect(store.path) as conn:
+        conn.execute(
+            "UPDATE review_jobs SET attempt_count = 5 WHERE job_id = ?",
+            (job.job_id,),
+        )
+        conn.commit()
+    dead = []
+    assert (
+        store.claim_next(
+            worker_id="reaper",
+            now=5000.0,
+            max_attempts=5,
+            dead_lettered=dead,
+        )
+        is None
+    )
+    assert len(dead) == 1
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, StatusGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+        redo_interval_s=600.0,
+    )
+    assert worker._enqueue_scheduled_redo("owner/repo", 3, 30, sha) is True
+    assert worker._requeue_dead_letters(dead) == set()
+    with sqlite3.connect(store.path) as conn:
+        queued = conn.execute(
+            "SELECT COUNT(*) FROM review_jobs "
+            "WHERE repo = 'owner/repo' AND number = 30 AND state = 'queued'"
+        ).fetchone()[0]
+        auto_ids = conn.execute(
+            "SELECT delivery_id FROM webhook_deliveries "
+            "WHERE delivery_id LIKE 'redo:%' OR delivery_id LIKE 'takeover:%'"
+        ).fetchall()
+    assert queued == 1
+    assert len(auto_ids) == 1 and auto_ids[0][0].startswith("redo:")
+    first_claim = store.claim_next(worker_id="w1", lease_seconds=3600, now=5001.0)
+    assert first_claim is not None and first_claim.head_sha == sha
+    assert store.claim_next(worker_id="w2", lease_seconds=3600, now=5002.0) is None
+
+
+def test_dry_run_does_not_enqueue_scheduled_redo(tmp_path):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    sha = "a" * 40
+    delivery_id = f"reconcile:owner/repo#17:{sha}:{PROMPT_VERSION}"
+    job = store.enqueue_review(
+        delivery_id=delivery_id,
+        payload_sha256=hashlib.sha256(delivery_id.encode("utf-8")).hexdigest(),
+        repo="owner/repo",
+        number=17,
+        head_sha=sha,
+        installation_id=3,
+        prompt_version=PROMPT_VERSION,
+        pass_mode="single",
+    )
+    claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=1000.0)
+    assert claim is not None and claim.job_id == job.job_id
+    marker = f"<!-- pascal:lgtm:owner/repo#17:{sha} -->"
+    store.save_review_result(
+        job.job_id,
+        marker,
+        {"comments": [], "outcome": "ready"},
+        state="ready",
+        lease_token=claim.lease_token,
+        now=1000.5,
+    )
+    store.finish(job.job_id, claim.lease_token, state="complete", now=1001.0)
+    github = ReconcilingGitHub([_open_pull(17, sha)], head_sha=sha)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=True,
+        redo_interval_s=600.0,
+    )
+    worker._maybe_reconcile(time.time())
+    with sqlite3.connect(store.path) as conn:
+        jobs = conn.execute(
+            "SELECT state FROM review_jobs WHERE number = 17"
+        ).fetchall()
+        redo_ids = conn.execute(
+            "SELECT delivery_id FROM webhook_deliveries WHERE delivery_id LIKE 'redo:%'"
+        ).fetchall()
+    assert [row[0] for row in jobs] == ["complete"]
+    assert redo_ids == []
+
+
 def test_reconcile_redo_ramps_when_head_has_unresolved_reservation(tmp_path):
     """A scheduled redo must not be claimable immediately while the previous
     incarnation may still have a billable reservation in flight."""
@@ -14986,6 +15113,7 @@ def test_reconcile_redo_ramps_when_head_has_unresolved_reservation(tmp_path):
         _settings(),
         budget_usd="0.01",
         max_completion_tokens=100,
+        dry_run=False,
         redo_interval_s=600.0,
     )
     worker._maybe_reconcile(time.time())
@@ -15038,6 +15166,7 @@ def test_reconcile_redo_retries_failed_review_with_stored_result(tmp_path):
         _settings(),
         budget_usd="0.01",
         max_completion_tokens=100,
+        dry_run=False,
         reconcile_interval_s=300.0,
         redo_interval_s=600.0,
     )
