@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
+import hashlib
 import json
 import sqlite3
 import sys
@@ -10824,3 +10825,259 @@ def test_shorten_lease_moves_live_deadline_but_not_an_expired_one_493(tmp_path):
     # Expired at 115: the owner may no longer push the deadline out.
     assert shorten(115.0) is False
     assert store.claim_next(worker_id="worker-b", now=115.0) is not None
+
+
+def test_head_scheduled_redo_bounds_and_shapes(tmp_path):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    sha = "c" * 40
+    job = _enqueue(
+        store,
+        delivery_id=f"reconcile:owner/repo#17:{sha}:{PROMPT_VERSION}",
+        digest="c" * 64,
+        head_sha=sha,
+        prompt_version=PROMPT_VERSION,
+    )
+    # No job for the head: missing-webhook reconcile owns it, not redo.
+    assert store.head_scheduled_redo("owner/repo", 99, sha) is None
+    # Active queued job: leave it to the normal queue.
+    assert store.head_scheduled_redo("owner/repo", 17, sha) is None
+    claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=1000.0)
+    assert claim is not None and claim.job_id == job.job_id
+    marker = f"<!-- pascal:lgtm:owner/repo#17:{sha} -->"
+    store.save_review_result(
+        job.job_id,
+        marker,
+        {"comments": [], "outcome": "ready"},
+        state="ready",
+        lease_token=claim.lease_token,
+        now=1000.5,
+    )
+    store.finish(job.job_id, claim.lease_token, state="complete", now=2000.0)
+    assert store.head_scheduled_redo("owner/repo", 17, sha) == 1
+    # One automatic redo inserted via a redo delivery id: the completed
+    # head is at its cap.
+    redo_delivery = f"redo:owner/repo#17:{sha}:1"
+    redo = store.enqueue_review(
+        delivery_id=redo_delivery,
+        payload_sha256="d" * 64,
+        repo="owner/repo",
+        number=17,
+        head_sha=sha,
+        installation_id=3,
+        prompt_version=PROMPT_VERSION,
+        pass_mode="single",
+        spawn=True,
+    )
+    assert redo.created
+    assert store.head_scheduled_redo("owner/repo", 17, sha) is None
+    # A posted result ends redo eligibility entirely.
+    claim = store.claim_next(worker_id="redo", lease_seconds=3600, now=2001.0)
+    assert claim is not None and claim.job_id == redo.job_id
+    store.save_review_result(
+        claim.job_id,
+        "marker-redo",
+        {"comments": [], "outcome": "ready"},
+        state="ready",
+        lease_token=claim.lease_token,
+        now=2001.5,
+    )
+    store.mark_review_posted(
+        claim.job_id,
+        "marker-redo",
+        77,
+        lease_token=claim.lease_token,
+        now=2001.5,
+    )
+    store.finish(claim.job_id, claim.lease_token, state="complete", now=2002.0)
+    assert store.head_scheduled_redo("owner/repo", 17, sha) is None
+    with pytest.raises(ValueError):
+        store.head_scheduled_redo("bad", 17, sha)
+    with pytest.raises(ValueError):
+        store.head_scheduled_redo("owner/repo", True, sha)
+    with pytest.raises(ValueError):
+        store.head_scheduled_redo("owner/repo", 17, "not-a-sha")
+
+
+def test_terminal_ready_marker_is_superseded_by_fresh_clean_save(tmp_path):
+    """A completed no-post review kept the head-stable LGTM marker in a
+    terminal ready row; a scheduled redo's clean save must be able to take
+    it instead of conflicting forever, while a live ready owner still
+    conflicts."""
+    marker = "<!-- pascal:lgtm:owner/repo#17:" + "a" * 40 + " -->"
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    old = _enqueue(store, delivery_id="old", digest="a" * 64)
+    fresh = _enqueue(store, delivery_id="fresh", digest="b" * 64, head_sha="b" * 40)
+    claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=1000.0)
+    assert claim is not None and claim.job_id == old.job_id
+    store.save_review_result(
+        old.job_id,
+        marker,
+        {"comments": [], "outcome": "ready"},
+        state="ready",
+        lease_token=claim.lease_token,
+        now=1000.5,
+    )
+    store.finish(old.job_id, claim.lease_token, state="complete", now=2000.0)
+    assert store.save_review_result(
+        fresh.job_id, marker, {"comments": [], "outcome": "ready"}
+    )
+    assert store.get_review_result(fresh.job_id)["marker"] == marker
+    assert store.get_review_result(old.job_id)["marker"] != marker
+
+    # A second live ready owner (job still queued, not terminal) conflicts.
+    live = _enqueue(store, delivery_id="live", digest="e" * 64, head_sha="e" * 40)
+    assert store.save_review_result(
+        live.job_id,
+        "marker-live",
+        {"comments": [], "outcome": "ready"},
+        state="ready",
+    )
+    other = _enqueue(store, delivery_id="other", digest="f" * 64, head_sha="f" * 40)
+    with pytest.raises(SpendSettlementConflict):
+        store.save_review_result(
+            other.job_id, "marker-live", {"comments": [], "outcome": "ready"}
+        )
+
+
+def test_head_scheduled_redo_skips_dry_run_posting_and_ambiguous_blocks(tmp_path):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    # A dry-run result is an intentional no-post outcome, not a failure.
+    dry_sha = "1" * 40
+    dry_job = _enqueue(
+        store,
+        delivery_id="dry",
+        digest="1" * 64,
+        number=21,
+        head_sha=dry_sha,
+        prompt_version=PROMPT_VERSION,
+    )
+    claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=1000.0)
+    assert claim is not None and claim.job_id == dry_job.job_id
+    store.save_review_result(
+        dry_job.job_id,
+        "marker-dry",
+        {"comments": [], "outcome": "dry_run"},
+        state="dry_run",
+        lease_token=claim.lease_token,
+        now=1000.5,
+    )
+    store.finish(dry_job.job_id, claim.lease_token, state="complete", now=1001.0)
+    assert store.head_scheduled_redo("owner/repo", 21, dry_sha) is None
+
+    # An unresolved POST may already have reached the git host.
+    posting_sha = "2" * 40
+    posting_job = _enqueue(
+        store,
+        delivery_id="posting",
+        digest="2" * 64,
+        number=22,
+        head_sha=posting_sha,
+        prompt_version=PROMPT_VERSION,
+    )
+    claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=1010.0)
+    assert claim is not None and claim.job_id == posting_job.job_id
+    store.save_review_result(
+        posting_job.job_id,
+        "marker-posting",
+        {"comments": [], "outcome": "ready"},
+        state="ready",
+        lease_token=claim.lease_token,
+        now=1010.5,
+    )
+    assert store.begin_review_post(
+        posting_job.job_id,
+        "marker-posting",
+        lease_token=claim.lease_token,
+        now=1010.6,
+    )
+    store.finish(posting_job.job_id, claim.lease_token, state="failed", now=1011.0)
+    assert store.head_scheduled_redo("owner/repo", 22, posting_sha) is None
+
+    # An ambiguous remote marker or unresolved POST block is also safe to skip.
+    blocked_sha = "3" * 40
+    blocked_job = _enqueue(
+        store,
+        delivery_id="ambiguous",
+        digest="3" * 64,
+        number=23,
+        head_sha=blocked_sha,
+        prompt_version=PROMPT_VERSION,
+    )
+    claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=1020.0)
+    assert claim is not None and claim.job_id == blocked_job.job_id
+    store.save_review_result(
+        blocked_job.job_id,
+        "marker-ambiguous",
+        {"comments": [], "outcome": "ready"},
+        state="ready",
+        lease_token=claim.lease_token,
+        now=1020.5,
+    )
+    store.block_review_result(
+        blocked_job.job_id,
+        "marker-ambiguous",
+        "previous GitHub POST outcome unresolved; not resubmitting",
+    )
+    store.finish(blocked_job.job_id, claim.lease_token, state="blocked", now=1021.0)
+    assert store.head_scheduled_redo("owner/repo", 23, blocked_sha) is None
+
+    # A pre-post blocked result remains eligible for a bounded redo.
+    pre_sha = "4" * 40
+    pre_job = _enqueue(
+        store,
+        delivery_id="prepost",
+        digest="4" * 64,
+        number=24,
+        head_sha=pre_sha,
+        prompt_version=PROMPT_VERSION,
+    )
+    claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=1030.0)
+    assert claim is not None and claim.job_id == pre_job.job_id
+    store.save_review_result(
+        pre_job.job_id,
+        "marker-prepost",
+        {"comments": [], "outcome": "blocked"},
+        state="blocked",
+        reason="required spend attestation unavailable",
+        lease_token=claim.lease_token,
+        now=1030.5,
+    )
+    store.finish(pre_job.job_id, claim.lease_token, state="blocked", now=1031.0)
+    assert store.head_scheduled_redo("owner/repo", 24, pre_sha) == 1
+
+
+def test_head_scheduled_redo_caps_failed_retries_at_three(tmp_path):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    sha = "5" * 40
+    job = _enqueue(
+        store,
+        delivery_id="failed-original",
+        digest="5" * 64,
+        number=30,
+        head_sha=sha,
+        prompt_version=PROMPT_VERSION,
+    )
+    claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=1000.0)
+    assert claim is not None and claim.job_id == job.job_id
+    store.finish(job.job_id, claim.lease_token, state="failed", now=1001.0)
+    now = 1010.0
+    for attempt in (1, 2, 3):
+        assert store.head_scheduled_redo("owner/repo", 30, sha) == attempt
+        delivery_id = f"redo:owner/repo#30:{sha}:{attempt}"
+        redo = store.enqueue_review(
+            delivery_id=delivery_id,
+            payload_sha256=hashlib.sha256(delivery_id.encode("utf-8")).hexdigest(),
+            repo="owner/repo",
+            number=30,
+            head_sha=sha,
+            installation_id=3,
+            prompt_version=PROMPT_VERSION,
+            pass_mode="single",
+            spawn=True,
+        )
+        assert redo.created
+        redo_claim = store.claim_next(worker_id="redo", lease_seconds=3600, now=now)
+        assert redo_claim is not None and redo_claim.job_id == redo.job_id
+        store.finish(redo.job_id, redo_claim.lease_token, state="failed", now=now + 1)
+        now += 10
+    assert store.head_scheduled_redo("owner/repo", 30, sha) is None

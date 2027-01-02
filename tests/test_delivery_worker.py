@@ -7791,6 +7791,7 @@ def test_main_whitespace_gitlab_token_exits_cleanly_without_creating_ledger(
         ("REVIEW_RETENTION_DAYS", "abc", "REVIEW_RETENTION_DAYS"),
         ("REVIEW_RECONCILE_INTERVAL_S", "soon", "REVIEW_RECONCILE_INTERVAL_S"),
         ("REVIEW_RECONCILE_INTERVAL_S", "-1", "REVIEW_RECONCILE_INTERVAL_S"),
+        ("REVIEW_REDO_INTERVAL_S", "soon", "REVIEW_REDO_INTERVAL_S"),
     ],
 )
 def test_main_bad_safety_switch_exits_without_creating_ledger(
@@ -14601,3 +14602,268 @@ def test_reconcile_pass_deadline_checked_within_paginated_listing_1782(
     # Heartbeat refreshed during the single repo's pages, not just once.
     assert len(beats) >= 3
     assert all(worker_id == "w-paged" for worker_id, _ in beats)
+
+
+def test_reconcile_redo_enqueues_fresh_review_for_completed_unposted_head(tmp_path):
+    """The configured scheduled redo pass (30m default) must re-run an open
+    head whose review completed without posting a review (gated/rejected
+    findings or an unread diff), bounded to one automatic redo for a
+    completed head."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    sha = "a" * 40
+    delivery_id = f"reconcile:owner/repo#17:{sha}:{PROMPT_VERSION}"
+    old = store.enqueue_review(
+        delivery_id=delivery_id,
+        payload_sha256=hashlib.sha256(delivery_id.encode("utf-8")).hexdigest(),
+        repo="owner/repo",
+        number=17,
+        head_sha=sha,
+        installation_id=3,
+        prompt_version=PROMPT_VERSION,
+        pass_mode="single",
+    )
+    claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=1000.0)
+    assert claim is not None and claim.job_id == old.job_id
+    marker = f"<!-- pascal:lgtm:owner/repo#17:{sha} -->"
+    store.save_review_result(
+        old.job_id,
+        marker,
+        {"comments": [], "outcome": "ready"},
+        state="ready",
+        lease_token=claim.lease_token,
+        now=1000.5,
+    )
+    store.finish(old.job_id, claim.lease_token, state="complete", now=2000.0)
+
+    github = ReconcilingGitHub([_open_pull(17, sha)], head_sha=sha)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        redo_interval_s=600.0,
+    )
+    t0 = time.time()
+    worker._maybe_reconcile(t0)
+    assert worker._last_redo_at == t0
+
+    conn = sqlite3.connect(store.path)
+    try:
+        rows = conn.execute(
+            "SELECT job_id, state FROM review_jobs "
+            "WHERE repo = 'owner/repo' AND number = 17 AND head_sha = ? "
+            "ORDER BY rowid",
+            (sha,),
+        ).fetchall()
+        redo_ids = conn.execute(
+            "SELECT delivery_id FROM webhook_deliveries WHERE delivery_id LIKE 'redo:%'"
+        ).fetchall()
+    finally:
+        conn.close()
+    assert len(rows) == 2 and rows[0][0] == old.job_id
+    assert rows[1][1] == "queued"
+    assert len(redo_ids) == 1
+
+    # The fresh job is active, so a later pass does not pile up another.
+    worker._maybe_reconcile(t0 + 601.0)
+    conn = sqlite3.connect(store.path)
+    try:
+        count = conn.execute(
+            "SELECT COUNT(*) FROM review_jobs "
+            "WHERE repo = 'owner/repo' AND number = 17 AND head_sha = ?",
+            (sha,),
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    assert count == 2
+
+    # Once the redo also finishes without posting, the completed-head cap
+    # stops a third automatic review.
+    new_claim = store.claim_next(worker_id="redo", lease_seconds=3600, now=t0 + 602.0)
+    assert new_claim is not None and new_claim.job_id != old.job_id
+    store.finish(
+        new_claim.job_id, new_claim.lease_token, state="complete", now=t0 + 603.0
+    )
+    worker._maybe_reconcile(t0 + 1203.0)
+    conn = sqlite3.connect(store.path)
+    try:
+        count = conn.execute(
+            "SELECT COUNT(*) FROM review_jobs "
+            "WHERE repo = 'owner/repo' AND number = 17 AND head_sha = ?",
+            (sha,),
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    assert count == 2
+
+
+def test_reconcile_redo_retries_failed_review_with_stored_result(tmp_path):
+    """A failed job WITH a stored result is a no-op for the missed-webhook
+    reconcile path, but the scheduled redo sweep re-checks it and spawns a
+    fresh incarnation while the PR is still open at that head."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    sha = "b" * 40
+    delivery_id = f"reconcile:owner/repo#18:{sha}:{PROMPT_VERSION}"
+    old = store.enqueue_review(
+        delivery_id=delivery_id,
+        payload_sha256=hashlib.sha256(delivery_id.encode("utf-8")).hexdigest(),
+        repo="owner/repo",
+        number=18,
+        head_sha=sha,
+        installation_id=3,
+        prompt_version=PROMPT_VERSION,
+        pass_mode="single",
+    )
+    claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=1000.0)
+    assert claim is not None and claim.job_id == old.job_id
+    store.save_review_result(
+        old.job_id,
+        "marker-failed",
+        {"comments": [], "outcome": "ready"},
+        state="ready",
+        lease_token=claim.lease_token,
+        now=1000.5,
+    )
+    store.finish(old.job_id, claim.lease_token, state="failed", now=2000.0)
+    github = ReconcilingGitHub([_open_pull(18, sha)], head_sha=sha)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        reconcile_interval_s=300.0,
+        redo_interval_s=600.0,
+    )
+    worker._maybe_reconcile(time.time())
+    conn = sqlite3.connect(store.path)
+    try:
+        rows = conn.execute(
+            "SELECT state FROM review_jobs "
+            "WHERE repo = 'owner/repo' AND number = 18 AND head_sha = ? "
+            "ORDER BY rowid",
+            (sha,),
+        ).fetchall()
+        redo_id = conn.execute(
+            "SELECT delivery_id FROM webhook_deliveries WHERE delivery_id LIKE 'redo:%'"
+        ).fetchone()
+    finally:
+        conn.close()
+    assert [r[0] for r in rows] == ["failed", "queued"]
+    assert redo_id is not None
+
+
+def test_reconcile_redo_interval_cadence_and_disable_1789(tmp_path):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    github = ReconcilingGitHub([])
+    disabled = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        redo_interval_s=0.0,
+    )
+    disabled._maybe_reconcile(1000.0)
+    assert disabled._last_redo_at is None
+
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        reconcile_interval_s=1.0,
+        redo_interval_s=600.0,
+    )
+    worker._maybe_reconcile(1000.0)
+    assert worker._last_redo_at == 1000.0
+    worker._maybe_reconcile(1005.0)
+    assert worker._last_redo_at == 1000.0
+    worker._maybe_reconcile(1600.0)
+    assert worker._last_redo_at == 1600.0
+
+
+def test_redo_interval_env_parse_and_ctor_rejects_invalid(tmp_path, monkeypatch):
+    for raw, expected in (
+        (None, None),
+        ("", None),
+        ("0", 0.0),
+        ("600", 600.0),
+        (" 10.5 ", 10.5),
+    ):
+        if raw is None:
+            monkeypatch.delenv("REVIEW_REDO_INTERVAL_S", raising=False)
+        else:
+            monkeypatch.setenv("REVIEW_REDO_INTERVAL_S", raw)
+        assert worker_module._parse_redo_interval_env() == expected
+    for raw in ("soon", "inf", "nan", "-1"):
+        monkeypatch.setenv("REVIEW_REDO_INTERVAL_S", raw)
+        with pytest.raises(SystemExit, match="REVIEW_REDO_INTERVAL_S"):
+            worker_module._parse_redo_interval_env()
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    for bad in (-1, float("nan"), float("inf"), True, "10"):
+        with pytest.raises(ValueError, match="redo_interval_s"):
+            DeliveryWorker(
+                store,
+                cast(GitHubApp, FakeGitHub()),
+                _settings(),
+                budget_usd="0.01",
+                max_completion_tokens=100,
+                redo_interval_s=bad,
+            )
+
+
+def test_redo_interval_defaults_to_30_minutes(tmp_path):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    assert worker_module._REDO_INTERVAL_S == 1800.0
+    assert worker.redo_interval_s == 1800.0
+
+
+def test_redo_delivery_id_is_deterministic_and_bounded():
+    sha = "A" * 40
+    assert (
+        worker_module._redo_delivery_id("Owner/Repo", 17, sha, 1)
+        == f"redo:owner/repo#17:{'a' * 40}:1"
+    )
+    long_repo = "owner/" + "r" * 200
+    digest_id = worker_module._redo_delivery_id(long_repo, 17, sha, 2)
+    assert digest_id.startswith("redo:")
+    assert len(digest_id) <= 128
+    assert digest_id == worker_module._redo_delivery_id(long_repo.upper(), 17, sha, 2)
+
+
+def test_redo_cadence_can_be_faster_than_reconcile(tmp_path):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    github = ReconcilingGitHub([])
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        reconcile_interval_s=300.0,
+        redo_interval_s=60.0,
+    )
+    worker._maybe_reconcile(1000.0)
+    assert len(github.list_calls) == 1
+    assert worker._last_reconcile_at == 1000.0
+    assert worker._last_redo_at == 1000.0
+    # Neither cadence is due yet: no listing.
+    worker._maybe_reconcile(1030.0)
+    assert len(github.list_calls) == 1
+    # Redo cadence fires without advancing the reconcile cadence.
+    worker._maybe_reconcile(1060.0)
+    assert len(github.list_calls) == 2
+    assert worker._last_reconcile_at == 1000.0
+    assert worker._last_redo_at == 1060.0

@@ -174,6 +174,17 @@ def _takeover_delivery_id(follow: dict) -> str:
     return f"takeover:{origin}:{hashlib.sha256(seed.encode('utf-8')).hexdigest()}"
 
 
+def _redo_delivery_id(repo: str, number: int, head_sha: str, attempt: int) -> str:
+    """Deterministic delivery id for one scheduled redo generation."""
+    repo = repo.lower()
+    head_sha = head_sha.lower()
+    readable = f"redo:{repo}#{number}:{head_sha}:{attempt}"
+    if len(readable) <= 128:
+        return readable
+    seed = f"{repo}#{number}:{head_sha}:{attempt}"
+    return f"redo:{hashlib.sha256(seed.encode('utf-8')).hexdigest()}"
+
+
 # #2254: per-head cap on spawned takeover incarnations. A poison head
 # that keeps failing dead-letters, and each takeover resets attempt_count
 # to 0; without a cap the dead-letter -> takeover -> dead-letter chain is
@@ -298,6 +309,10 @@ _RETENTION_RETRY_BASE_S = 300.0
 # degrades to webhook-only behavior instead of a hot loop.
 _RECONCILE_INTERVAL_S = 300.0
 _RECONCILE_FAILURE_RETRY_S = 60.0
+# Scheduled redo sweep cadence: every 30 minutes (configurable), re-check
+# open heads whose review never posted (failed, blocked, or a completed
+# review with no posted result) and enqueue one bounded fresh review.
+_REDO_INTERVAL_S = 1800.0
 # Per-sweep bounds: repos rescanned, open heads examined PER REPO,
 # and PRs enqueued per pass, so a huge install cannot monopolize a
 # tick (the next pass continues). Examined counts already-delivered
@@ -965,6 +980,7 @@ class DeliveryWorker:
         comment_body: str = "",
         retention_days: float | None = None,
         reconcile_interval_s: float | None = None,
+        redo_interval_s: float | None = None,
         attempt_hold_s: float | None = None,
         takeover_ramp_s: float | None = None,
         app_slug: str | None = None,
@@ -1065,6 +1081,16 @@ class DeliveryWorker:
             if reconcile_interval_s is None
             else float(reconcile_interval_s)
         )
+        if redo_interval_s is not None and (
+            isinstance(redo_interval_s, bool)
+            or not isinstance(redo_interval_s, (int, float))
+            or not math.isfinite(redo_interval_s)
+            or redo_interval_s < 0
+        ):
+            raise ValueError("redo_interval_s must be a finite non-negative number")
+        self.redo_interval_s = (
+            _REDO_INTERVAL_S if redo_interval_s is None else float(redo_interval_s)
+        )
         # #2332: the bot login our own reviews carry, resolved with the
         # same PASCAL_APP_SLUG / deployed-default logic as webhook intake.
         # None when no usable slug is configured: pre-review dedupe then
@@ -1079,6 +1105,7 @@ class DeliveryWorker:
         # another head's mark.
         self._follow_up: list[tuple[dict, str]] = []
         self._last_reconcile_at: float | None = None
+        self._last_redo_at: float | None = None
         self._reconcile_cursor: int = 0
         # #2178: per-repo open-PR listing cursor so an examined-cap
         # truncation resumes at the next entry on the following pass
@@ -1659,13 +1686,22 @@ class DeliveryWorker:
         pass with a failing repo waits a bounded retry delay instead
         of being rescanned every tick against a sick API.
         """
-        # #1789: 0 disables the sweep (strict webhook-only opt-out).
+        # #1789: 0 disables the sweep (strict webhook-only opt-out),
+        # including the scheduled redo pass that shares the open-PR
+        # listing. Otherwise the two cadences are independent: redos
+        # default to 30 minutes and can be tuned faster or slower than
+        # the missed-webhook reconcile interval.
         if self.reconcile_interval_s <= 0:
             return
-        if (
-            self._last_reconcile_at is not None
-            and now - self._last_reconcile_at < self.reconcile_interval_s
-        ):
+        reconcile_due = (
+            self._last_reconcile_at is None
+            or now - self._last_reconcile_at >= self.reconcile_interval_s
+        )
+        redo_due = self.redo_interval_s > 0 and (
+            self._last_redo_at is None
+            or now - self._last_redo_at >= self.redo_interval_s
+        )
+        if not reconcile_due and not redo_due:
             return
         list_open = getattr(self.github, "list_open_pull_requests", None)
         if list_open is None:
@@ -1675,7 +1711,11 @@ class DeliveryWorker:
         except Exception as exc:  # noqa: BLE001 — sweep must not block the drain
             # A sick store gets the same bounded retry as a failing
             # repo list, not an every-tick re-query (Pascal, PR #1774).
-            self._last_reconcile_at = self._reconcile_failed_at(now)
+            if reconcile_due:
+                self._last_reconcile_at = self._reconcile_failed_at(now)
+            if redo_due:
+                retry_s = min(_RECONCILE_FAILURE_RETRY_S, self.redo_interval_s)
+                self._last_redo_at = now - (self.redo_interval_s - retry_s)
             logger.warning("reconciliation sweep skipped (%s)", exc)
             return
         # #1780: also discover repos the app is installed on with ZERO
@@ -1725,6 +1765,7 @@ class DeliveryWorker:
                 )
             known = kept
         enqueued = 0
+        redone = 0
         failed = False
         # #1782: one overall deadline for the pass (monotonic). Checked
         # before each repo so a slow/sick API cannot hold the tick for
@@ -1948,6 +1989,15 @@ class DeliveryWorker:
                 if enqueued >= _RECONCILE_MAX_ENQUEUES:
                     break
                 if delivery_id in noops:
+                    # Already delivered heads normally dedupe to a no-op,
+                    # but the slower redo cadence still checks them for a
+                    # review that never posted (complete/failed/blocked).
+                    if redo_due and enqueued < _RECONCILE_MAX_ENQUEUES:
+                        if self._enqueue_scheduled_redo(
+                            repo, installation_id, number, head_sha
+                        ):
+                            enqueued += 1
+                            redone += 1
                     continue
                 # #1785: a head already reviewed under an earlier prompt
                 # version is a prior review, not a missed webhook — a
@@ -1957,33 +2007,42 @@ class DeliveryWorker:
                 # resurrection). Checked after the batch no-op skip so
                 # already-delivered heads cost one read query per repo,
                 # not one per head (#1813).
-                try:
-                    # Reconcile-enqueued jobs carry the "single" sentinel
-                    # pass_mode, so _review resolves their mode from
-                    # settings.pass_mode (same rule as here) and records
-                    # executed_version accordingly.
-                    current_version = (
-                        EXPERTS_PROMPT_VERSION
-                        if getattr(self.settings, "pass_mode", "single") == "experts"
-                        else self.settings.prompt_version
-                    )
-                    if self.store.has_other_prompt_version_jobs(
-                        repo, number, head_sha, current_version
+                if reconcile_due:
+                    skip_reconcile = False
+                    try:
+                        # Reconcile-enqueued jobs carry the "single" sentinel
+                        # pass_mode, so _review resolves their mode from
+                        # settings.pass_mode (same rule as here) and records
+                        # executed_version accordingly.
+                        current_version = (
+                            EXPERTS_PROMPT_VERSION
+                            if getattr(self.settings, "pass_mode", "single")
+                            == "experts"
+                            else self.settings.prompt_version
+                        )
+                        if self.store.has_other_prompt_version_jobs(
+                            repo, number, head_sha, current_version
+                        ):
+                            skip_reconcile = True
+                    except Exception as exc:  # noqa: BLE001 — one head must not block the sweep
+                        logger.warning(
+                            "reconciliation prompt-version check failed for %s#%s (%s);"
+                            " skipping",
+                            repo,
+                            number,
+                            exc,
+                        )
+                        skip_reconcile = True
+                    if not skip_reconcile and self._enqueue_reconciled(
+                        repo, installation_id, number, head_sha, delivery_id
                     ):
-                        continue
-                except Exception as exc:  # noqa: BLE001 — one head must not block the sweep
-                    logger.warning(
-                        "reconciliation prompt-version check failed for %s#%s (%s);"
-                        " skipping",
-                        repo,
-                        number,
-                        exc,
-                    )
-                    continue
-                if self._enqueue_reconciled(
-                    repo, installation_id, number, head_sha, delivery_id
-                ):
-                    enqueued += 1
+                        enqueued += 1
+                if redo_due and enqueued < _RECONCILE_MAX_ENQUEUES:
+                    if self._enqueue_scheduled_redo(
+                        repo, installation_id, number, head_sha
+                    ):
+                        enqueued += 1
+                        redone += 1
         if rotated:
             if truncated_repo is not None and truncated_repo in ordered_new_set:
                 # Resume this repo's listing next pass before moving on.
@@ -2013,12 +2072,22 @@ class DeliveryWorker:
         # stale (= every-tick rescan of up to 20 repos against a
         # permanently sick API, e.g. a revoked installation).
         self._reconcile_retry = failed_repos
-        if failed and not deadline_lapsed_before_repo:
-            self._last_reconcile_at = self._reconcile_failed_at(now)
-        else:
-            self._last_reconcile_at = now
-        if enqueued:
-            logger.info("reconciliation enqueued %s missed review(s)", enqueued)
+        if reconcile_due:
+            if failed and not deadline_lapsed_before_repo:
+                self._last_reconcile_at = self._reconcile_failed_at(now)
+            else:
+                self._last_reconcile_at = now
+        if redo_due:
+            if failed and not deadline_lapsed_before_repo:
+                retry_s = min(_RECONCILE_FAILURE_RETRY_S, self.redo_interval_s)
+                self._last_redo_at = now - (self.redo_interval_s - retry_s)
+            else:
+                self._last_redo_at = now
+        missed = enqueued - redone
+        if missed:
+            logger.info("reconciliation enqueued %s missed review(s)", missed)
+        if redone:
+            logger.info("scheduled redo enqueued %s review(s)", redone)
 
     def _record_reconcile_pair_failure(self, pair: tuple[str, int], now: float) -> None:
         """Exponentially back off a failing (repo, installation_id) pair (#1791)."""
@@ -2109,6 +2178,49 @@ class DeliveryWorker:
         # (it will be claimed and billed) just like a fresh job, so it
         # must consume the per-pass reconcile enqueue budget.
         return bool(result.created or result.resurrected)
+
+    def _enqueue_scheduled_redo(
+        self,
+        repo: str,
+        installation_id: int,
+        number: int,
+        head_sha: str,
+    ) -> bool:
+        """Enqueue one bounded fresh review for an open head that never posted."""
+        try:
+            attempt = self.store.head_scheduled_redo(repo, number, head_sha)
+        except Exception as exc:  # noqa: BLE001 — one head must not block the sweep
+            logger.warning(
+                "scheduled retry lookup failed for %s#%s (%s); skipping",
+                repo,
+                number,
+                exc,
+            )
+            return False
+        if attempt is None:
+            return False
+        delivery_id = _redo_delivery_id(repo, number, head_sha, attempt)
+        try:
+            result = self.store.enqueue_review(
+                delivery_id=delivery_id,
+                payload_sha256=hashlib.sha256(delivery_id.encode("utf-8")).hexdigest(),
+                repo=repo,
+                number=number,
+                head_sha=head_sha,
+                installation_id=installation_id,
+                prompt_version=PROMPT_VERSION,
+                pass_mode="single",
+                spawn=True,
+            )
+        except Exception as exc:  # noqa: BLE001 — one bad head must not wedge the sweep
+            logger.warning(
+                "scheduled retry enqueue failed for %s#%s (%s); skipping",
+                repo,
+                number,
+                exc,
+            )
+            return False
+        return bool(result.created)
 
     def _renew_lease_loop(
         self,
@@ -5431,27 +5543,33 @@ def _parse_retention_days_env() -> float | None:
     return value if value > 0 else None
 
 
-def _parse_reconcile_interval_env() -> float | None:
-    """REVIEW_RECONCILE_INTERVAL_S, fail-closed (#1789): unset/blank
-    keeps the default cadence (returns None); 0 disables the sweep; a
-    finite positive number sets the seconds between passes. Malformed,
-    negative, or non-finite values are a SystemExit, mirroring
-    REVIEW_DRY_RUN / REVIEW_RETENTION_DAYS, so a typo cannot silently
-    disable or hammer reconciliation."""
-    raw = os.environ.get("REVIEW_RECONCILE_INTERVAL_S")
+def _parse_interval_env(name: str) -> float | None:
+    """Parse an interval env var fail-closed (#1789): unset/blank keeps
+    the default cadence (returns None); 0 disables the sweep; a finite
+    positive number sets the seconds between passes. Malformed, negative,
+    or non-finite values are a SystemExit, mirroring REVIEW_DRY_RUN /
+    REVIEW_RETENTION_DAYS, so a typo cannot silently disable or hammer
+    the sweep."""
+    raw = os.environ.get(name)
     if raw is None or not raw.strip():
         return None
     try:
         value = float(raw.strip())
     except ValueError as exc:
-        raise SystemExit(
-            f"REVIEW_RECONCILE_INTERVAL_S must be a number of seconds, got {raw!r}"
-        ) from exc
+        raise SystemExit(f"{name} must be a number of seconds, got {raw!r}") from exc
     if not math.isfinite(value) or value < 0:
-        raise SystemExit(
-            f"REVIEW_RECONCILE_INTERVAL_S must be finite and non-negative, got {raw!r}"
-        )
+        raise SystemExit(f"{name} must be finite and non-negative, got {raw!r}")
     return value
+
+
+def _parse_reconcile_interval_env() -> float | None:
+    """REVIEW_RECONCILE_INTERVAL_S, fail-closed (#1789)."""
+    return _parse_interval_env("REVIEW_RECONCILE_INTERVAL_S")
+
+
+def _parse_redo_interval_env() -> float | None:
+    """REVIEW_REDO_INTERVAL_S, fail-closed; 0 disables scheduled redos."""
+    return _parse_interval_env("REVIEW_REDO_INTERVAL_S")
 
 
 _DEFAULT_GITLAB_API_URL = "https://gitlab.com/api/v4"
@@ -5748,6 +5866,7 @@ def main(argv=None) -> int:
     dry_run = _parse_dry_run_env()
     retention_days = _parse_retention_days_env()
     reconcile_interval_s = _parse_reconcile_interval_env()
+    redo_interval_s = _parse_redo_interval_env()
     try:
         store = DeliveryStore(
             os.environ.get("REVIEW_DELIVERY_DB", "data/delivery.sqlite3")
@@ -5776,6 +5895,7 @@ def main(argv=None) -> int:
         comment_body=comment_body,
         retention_days=retention_days,
         reconcile_interval_s=reconcile_interval_s,
+        redo_interval_s=redo_interval_s,
     )
     if concurrency == 1:
         worker = DeliveryWorker(store, app, settings, **worker_kwargs)

@@ -373,6 +373,7 @@ Pascal uses a **route chain** — each entry in `engine/config.py:ROUTES` define
 | `REVIEW_COMMENT_BODY` | Pascal at your service 🐶 | Message on COMMENT reviews Pascal posts when it finds issues |
 | `REVIEW_RETENTION_DAYS` | — | Ledger retention age in days for the hourly sweep; unset or non-positive disables, invalid or non-finite values abort at worker start |
 | `REVIEW_RECONCILE_INTERVAL_S` | 300 | Seconds between missed-webhook reconciliation sweeps; `0` disables the sweep (strict webhook-only behavior), negative/invalid/non-finite values abort at worker start |
+| `REVIEW_REDO_INTERVAL_S` | 1800 | Seconds between scheduled redo sweeps that re-check open PRs whose review never posted (failed, blocked, or completed without a posted review) and enqueue a bounded fresh review (runs on the reconciliation pass, so disabled when `REVIEW_RECONCILE_INTERVAL_S=0`); `0` disables redos, negative/invalid/non-finite values abort at worker start |
 
 ### Dashboard UI
 

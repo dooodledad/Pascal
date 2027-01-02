@@ -76,8 +76,8 @@ _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 _REPO_PART_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 # Internal delivery-id namespaces. External webhook intake rejects these
 # so a caller-controlled header cannot impersonate reconcile/command/
-# takeover deliveries (#2234).
-RESERVED_DELIVERY_PREFIXES = ("reconcile:", "command:", "takeover:")
+# takeover/redo deliveries (#2234).
+RESERVED_DELIVERY_PREFIXES = ("reconcile:", "command:", "takeover:", "redo:")
 
 # #1793: known_repos() aggregation query, kept as a module constant so
 # the covering-index regression test explains the REAL production query
@@ -1460,17 +1460,34 @@ def _supersede_nonposted_marker(
     SpendSettlementConflict and re-bill forever. Rename the non-posted
     owner's marker deterministically and leave its row intact.
 
-    ``ready`` is deliberately NOT superseded: it is the pre-post state a
-    worker may be about to hand to the git host (ready -> posting), so a
-    duplicate marker owned by a ready/posting/posted row still conflicts
-    (there may be an in-flight or remote review to reconcile against);
-    existing marker-uniqueness tests pin that contract.
+    A ``ready`` result normally still conflicts: it is the pre-post state
+    a worker may be about to hand to the git host (ready -> posting), so
+    there may be an in-flight or remote review to reconcile against. Once
+    its owning job is terminal (for example the worker finished without
+    posting a rejected-only review), that pre-post window is gone and the
+    stale marker can safely be superseded too; a duplicate marker owned
+    by a live ready row or a posted row still conflicts.
     """
     row = conn.execute(
         "SELECT job_id, state FROM review_results WHERE marker = ?", (marker,)
     ).fetchone()
-    if row is None or row[0] == new_job_id or row[1] not in {"blocked", "dry_run"}:
+    if (
+        row is None
+        or row[0] == new_job_id
+        or row[1]
+        not in {
+            "blocked",
+            "dry_run",
+            "ready",
+        }
+    ):
         return
+    if row[1] == "ready":
+        owner = conn.execute(
+            "SELECT state FROM review_jobs WHERE job_id = ?", (row[0],)
+        ).fetchone()
+        if owner is None or owner[0] not in {"complete", "blocked", "failed"}:
+            return
     old_job_id, _state = row
     original = _marker_text(marker)
     taken = {
@@ -2862,7 +2879,9 @@ class DeliveryStore:
             # redelivery of a different head always supersedes the old
             # row on its own and never reaches this gate. Computed
             # before the dedupe block so both gates read one flag.
-            same_head_delivery = not delivery_id.startswith(("reconcile:", "command:"))
+            same_head_delivery = not delivery_id.startswith(
+                ("reconcile:", "command:", "redo:")
+            )
             prior = conn.execute(
                 "SELECT payload_sha256, job_id FROM webhook_deliveries "
                 "WHERE delivery_id = ?",
@@ -6052,6 +6071,85 @@ class DeliveryStore:
                         continue  # #2031/#2101 aged transient resurrection
                     noops.add(delivery_id)
         return noops
+
+    def head_scheduled_redo(self, repo: str, number: int, head_sha: str) -> int | None:
+        """Next automatic redo generation for an open head, or None.
+
+        The scheduled redo sweep re-checks open PR heads whose current
+        review never posted a review (failed, blocked, or a completed
+        review whose result never reached GitHub). A head with an active
+        queued/processing job is left to the normal queue, and any head
+        with a POSTED result is done. A dry-run result is an intentional
+        no-post outcome and an unresolved ``posting`` result may already
+        have reached the git host, so neither is automatically retried;
+        a blocked result explicitly recording an unresolved or ambiguous
+        POST is likewise left for an explicit operator retry. Automatic
+        redos are bounded per head: a completed-but-unposted result gets
+        one more run, while failed/blocked jobs get up to three so a
+        transient provider or post failure can recover without looping a
+        deterministic refusal forever. Every automatic retry uses a
+        deterministic ``redo:`` delivery id so concurrent sweeps dedupe
+        onto one job.
+        """
+        repo = self._validate_command(repo, number, require_number=True)
+        if not isinstance(head_sha, str) or not _SHA_RE.fullmatch(head_sha):
+            raise ValueError("head_sha must be a full SHA")
+        head_sha = head_sha.lower()
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT 1 FROM review_jobs j JOIN review_results r "
+                "ON r.job_id = j.job_id "
+                "WHERE LOWER(j.repo) = ? AND j.number = ? "
+                "AND LOWER(j.head_sha) = ? AND r.state = 'posted' LIMIT 1",
+                (repo, number, head_sha),
+            ).fetchone()
+            if row is not None:
+                return None
+            row = conn.execute(
+                "SELECT 1 FROM review_jobs "
+                "WHERE LOWER(repo) = ? AND number = ? AND LOWER(head_sha) = ? "
+                "AND state IN ('queued', 'processing') LIMIT 1",
+                (repo, number, head_sha),
+            ).fetchone()
+            if row is not None:
+                return None
+            latest = conn.execute(
+                "SELECT j.state, r.state, r.reason "
+                "FROM review_jobs j LEFT JOIN review_results r "
+                "ON r.job_id = j.job_id "
+                "WHERE LOWER(j.repo) = ? AND j.number = ? "
+                "AND LOWER(j.head_sha) = ? "
+                "ORDER BY j.rowid DESC LIMIT 1",
+                (repo, number, head_sha),
+            ).fetchone()
+            if latest is None:
+                return None
+            latest_state, result_state, result_reason = latest
+            if result_state in {"dry_run", "posting"}:
+                return None
+            if (
+                result_state == "blocked"
+                and isinstance(result_reason, str)
+                and result_reason.startswith(
+                    (
+                        "previous GitHub POST outcome unresolved",
+                        "review marker is ambiguous",
+                    )
+                )
+            ):
+                return None
+            redos = conn.execute(
+                "SELECT COUNT(*) FROM webhook_deliveries d "
+                "JOIN review_jobs j ON j.job_id = d.job_id "
+                "WHERE d.delivery_id LIKE 'redo:%' "
+                "AND LOWER(j.repo) = ? AND j.number = ? "
+                "AND LOWER(j.head_sha) = ?",
+                (repo, number, head_sha),
+            ).fetchone()[0]
+        max_redos = 1 if latest_state == "complete" else 3
+        if redos >= max_redos:
+            return None
+        return int(redos) + 1
 
     def has_other_prompt_version_jobs(
         self, repo: str, number: int, head_sha: str, prompt_version: str

@@ -494,9 +494,9 @@ def test_valid_pull_request_is_queued_once_and_bound_to_head(tmp_path, caplog):
 def test_webhook_rejects_reserved_delivery_prefixes_2234(tmp_path):
     """Regression #2234: X-GitHub-Delivery is caller-controlled and not
     covered by the body HMAC; it must not impersonate internal
-    reconcile:/command:/takeover: delivery ids."""
+    reconcile:/command:/takeover:/redo: delivery ids."""
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
-    for prefix in ("reconcile:", "command:", "takeover:"):
+    for prefix in ("reconcile:", "command:", "takeover:", "redo:"):
         headers, raw = _request(_payload(), delivery=prefix + "spoofed")
         assert handle_webhook(headers, raw, SECRET, store) == (
             400,
