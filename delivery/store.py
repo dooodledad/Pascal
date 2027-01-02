@@ -2860,6 +2860,24 @@ class DeliveryStore:
                 "CREATE INDEX IF NOT EXISTS idx_review_jobs_head_lookup "
                 "ON review_jobs(repo, number, head_sha, prompt_version, pass_mode)"
             )
+            # #3191 review: pre-upgrade takeover rows live only in
+            # webhook_deliveries, which retention prunes. Backfill them
+            # into the durable generation log on every init (idempotent)
+            # so upgrading cannot reset the shared per-head cap once
+            # those legacy delivery rows age out.
+            conn.execute(
+                "INSERT OR IGNORE INTO automatic_generation_attempts "
+                "(delivery_id, repo, number, head_sha, pass_mode, job_id, "
+                "created_at) "
+                "SELECT d.delivery_id, LOWER(j.repo), j.number, "
+                "LOWER(j.head_sha), j.pass_mode, d.job_id, d.received_at "
+                "FROM webhook_deliveries d "
+                "JOIN review_jobs j ON j.job_id = d.job_id "
+                "WHERE (d.delivery_id LIKE 'takeover:%' "
+                "OR d.delivery_id LIKE 'redo:%') "
+                "AND NOT EXISTS (SELECT 1 FROM automatic_generation_attempts a "
+                "WHERE LOWER(a.delivery_id) = LOWER(d.delivery_id))"
+            )
             conn.commit()
 
     def _connect(self) -> sqlite3.Connection:
@@ -3110,22 +3128,18 @@ class DeliveryStore:
                     "WHERE LOWER(j.repo) = ? AND j.number = ? "
                     "AND LOWER(j.head_sha) = ? "
                     "AND j.state IN ('queued', 'processing') "
-                    "AND EXISTS (SELECT 1 FROM webhook_deliveries d "
-                    "  WHERE d.job_id = j.job_id "
-                    "  AND (d.delivery_id LIKE 'takeover:%' "
-                    "       OR d.delivery_id LIKE 'redo:%')) "
                     "ORDER BY j.rowid DESC",
                     (repo, number, head_sha),
                 ).fetchall()
                 for active_row in active_rows:
                     active_id = _coerce_text(active_row[0])
                     active_state = _coerce_text(active_row[1])
-                    # A worker retiring its own processing automatic
-                    # incarnation may hand the head to its successor
-                    # (unparseable-output retry, attempt hold, leash).
-                    # Any other active automatic incarnation — a queued
-                    # twin from a racing sweep or a live processing job
-                    # — still owns the head and must not be doubled.
+                    # A worker retiring its own processing incarnation
+                    # may hand the head to its successor (unparseable-
+                    # output retry, attempt hold, leash). Any other
+                    # active job — a queued twin from a racing sweep or
+                    # webhook/command, or a live non-predecessor job —
+                    # still owns the head and must not be doubled.
                     if active_id == supersedes_job_id and active_state == "processing":
                         continue
                     conn.commit()
@@ -3134,17 +3148,18 @@ class DeliveryStore:
                         created=False,
                         duplicate_delivery=False,
                     )
-                posted = conn.execute(
-                    "SELECT j.job_id FROM review_jobs j JOIN review_results r "
-                    "ON r.job_id = j.job_id "
+                latest = conn.execute(
+                    "SELECT j.job_id, r.state FROM review_jobs j "
+                    "LEFT JOIN review_results r ON r.job_id = j.job_id "
                     "WHERE LOWER(j.repo) = ? AND j.number = ? "
-                    "AND LOWER(j.head_sha) = ? AND r.state = 'posted' LIMIT 1",
+                    "AND LOWER(j.head_sha) = ? "
+                    "ORDER BY j.rowid DESC LIMIT 1",
                     (repo, number, head_sha),
                 ).fetchone()
-                if posted is not None:
+                if latest is not None and latest[1] == "posted":
                     conn.commit()
                     return EnqueueResult(
-                        _coerce_text(posted[0]),
+                        _coerce_text(latest[0]),
                         created=False,
                         duplicate_delivery=False,
                     )
@@ -6333,8 +6348,10 @@ class DeliveryStore:
         The scheduled redo sweep re-checks open PR heads whose current
         review never posted a review (failed, blocked, or a completed
         review whose result never reached GitHub). A head with an active
-        queued/processing job is left to the normal queue, and any head
-        with a POSTED result is done. A dry-run result is an intentional
+        queued/processing job is left to the normal queue, and a head
+        whose latest incarnation has a POSTED result is done (an older
+        posted result from a prior incarnation is history, not the
+        current review). A dry-run result is an intentional
         no-post outcome and an unresolved ``posting`` result may already
         have reached the git host, so neither is automatically retried.
         A blocked result is skipped whenever the worker classifies its
@@ -6358,15 +6375,6 @@ class DeliveryStore:
         head_sha = head_sha.lower()
         with closing(self._connect()) as conn:
             row = conn.execute(
-                "SELECT 1 FROM review_jobs j JOIN review_results r "
-                "ON r.job_id = j.job_id "
-                "WHERE LOWER(j.repo) = ? AND j.number = ? "
-                "AND LOWER(j.head_sha) = ? AND r.state = 'posted' LIMIT 1",
-                (repo, number, head_sha),
-            ).fetchone()
-            if row is not None:
-                return None
-            row = conn.execute(
                 "SELECT 1 FROM review_jobs "
                 "WHERE LOWER(repo) = ? AND number = ? AND LOWER(head_sha) = ? "
                 "AND state IN ('queued', 'processing') LIMIT 1",
@@ -6386,6 +6394,8 @@ class DeliveryStore:
             if latest is None:
                 return None
             latest_state, result_state, result_reason = latest
+            if result_state == "posted":
+                return None
             if result_state in {"dry_run", "posting"}:
                 return None
             if result_state == "blocked" and stored_block_reason_ended(result_reason):
