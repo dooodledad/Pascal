@@ -79,6 +79,86 @@ _REPO_PART_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 # takeover/redo deliveries (#2234).
 RESERVED_DELIVERY_PREFIXES = ("reconcile:", "command:", "takeover:", "redo:")
 
+# Work that ended for a reason a fresh review cannot change: a
+# merged/closed PR or a changed head, an unknown pass mode or prompt
+# version, a git host that rejected the whole review (400/401/403/404/
+# 422), and the deterministic pre-send refusals (budget, unpriceable
+# route, spend breach). Offering such a head again only repeats the
+# refusal, so it stays explicit-retry-only (#2101). A route refusal
+# that was *provably not sent* is reported with its own reason below and
+# is handed on: that is the #2098 transient chain.
+# Shared by the worker's takeover gate and the store's scheduled-redo
+# eligibility gate: a fresh spawned redo must not bypass #2101 and
+# re-bill/re-POST a deterministic refusal.
+_NOT_HANDED_ON_REASONS = frozenset(
+    {
+        "PR head changed or no longer open",
+        "PR head changed before review submission",
+        "unknown pass mode",
+        "unsupported prompt version",
+        "unparseable model output",
+        "GitHub rejected review POST",
+        "budget exceeded",
+        "spend breach",
+        "unpriceable route",
+        # #2222: _deliver's terminal ambiguous-marker guard. A takeover is
+        # a fresh job with a fresh per-job marker, so handing this on
+        # re-bills and posts the very duplicate the guard refuses to
+        # repeat — the head stays explicit-retry-only.
+        "review marker is ambiguous on GitHub",
+        # #2223: _deliver's unresolved-POST-outcome guard. A takeover is a
+        # fresh job whose _deliver starts from `ready`, so handing this on
+        # re-bills and resubmits by the back door — the exact duplicate
+        # risk the block reason says must not happen.
+        "previous GitHub POST outcome unresolved; not resubmitting",
+        # #2206: a withheld-diff block is permanent for the head — the
+        # same takeover re-fetches the same files and re-blocks
+        # identically, queueing unbounded takeover rows and reposting
+        # pending/failure statuses on every tick.
+        "diff too large to review",
+        "spend attempt unsettled",
+        # #1803: pagination-bound overflows are permanent per head —
+        # a fresh review would hit the same bound.
+        "diff exceeds supported size bound",
+        "review history exceeds supported size bound",
+        # #2249: persisted sibling reasons for the terminal blocked
+        # rows below. Resuming a blocked row returns the stored reason,
+        # which must classify the same as the live return value —
+        # otherwise resuming an already-blocked head spawns a takeover
+        # that re-bills work that already ended.
+        "corrupt stored review result",
+        "stored review result is not an object",
+        "stored review result comments malformed",
+        "stored review result rejected_comments malformed",
+        # #1386: live _deliver block for a corrupt stored comments list;
+        # the spelling differs from the #2249 resume sibling above but is
+        # just as deterministic.
+        "stored review comments are malformed",
+        "required spend attestation unavailable",
+        "live posting disabled on recovery",
+        "stored blocked result has no reason",
+        # #347: claim_next converts an exhausted `posting` result to a
+        # blocked row; the POST outcome is unresolved, so retrying could
+        # duplicate a review already on the git host.
+        "attempts exhausted, POST outcome unresolved",
+    }
+)
+
+
+def reason_ended(reason) -> bool:
+    """True when a block reason means "a fresh review changes nothing".
+
+    The token is everything before the first ``:`` (a detail-carrying
+    variant of a known reason still classifies as itself), and the one
+    reason that always carries detail in parentheses — a review POST the
+    git host rejected, with its HTTP status — is recognised by prefix.
+    """
+    text = str(reason or "").strip()
+    if text.startswith("GitHub rejected review POST"):
+        return True
+    return text.split(":", 1)[0].strip() in _NOT_HANDED_ON_REASONS
+
+
 # #1793: known_repos() aggregation query, kept as a module constant so
 # the covering-index regression test explains the REAL production query
 # (not a hand-copied SQL string that could drift from it).
@@ -711,6 +791,20 @@ CREATE TABLE IF NOT EXISTS webhook_deliveries (
 -- migrates existing DBs at init like the other indexes.
 CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_received
     ON webhook_deliveries(received_at);
+-- #3191: durable log of automatic scheduled-redo attempts. The
+-- webhook_deliveries dedupe row is pruned once its terminal job ages out,
+-- so the per-head redo cap must live in a table retention never deletes
+-- (review_jobs is the audit trail and is also retained).
+CREATE TABLE IF NOT EXISTS scheduled_redo_attempts (
+    delivery_id TEXT PRIMARY KEY,
+    repo        TEXT NOT NULL,
+    number      INTEGER NOT NULL CHECK (number > 0),
+    head_sha    TEXT NOT NULL,
+    job_id      TEXT NOT NULL REFERENCES review_jobs(job_id),
+    created_at  REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_scheduled_redo_attempts_head
+    ON scheduled_redo_attempts(repo, number, head_sha);
 -- #1609: durable outbox for terminal commit statuses. The worker queues
 -- an intent before finishing a terminal job, so a crash or transient
 -- GitHub 500 after the ledger row is terminal cannot leave the PR stuck
@@ -3296,6 +3390,22 @@ class DeliveryStore:
                     "UPDATE webhook_deliveries SET job_id = ? WHERE delivery_id = ?",
                     (job_id, delivery_id),
                 )
+            if delivery_id.startswith("redo:"):
+                # #3191: durable redo-attempt record; like the delivery row,
+                # track the live incarnation if this exact redo id is
+                # replayed/resurrected, but never leave the table to be
+                # pruned out from under the per-head cap.
+                conn.execute(
+                    "INSERT OR IGNORE INTO scheduled_redo_attempts "
+                    "(delivery_id, repo, number, head_sha, job_id, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (delivery_id, repo, number, head_sha, job_id, now),
+                )
+                conn.execute(
+                    "UPDATE scheduled_redo_attempts SET job_id = ? "
+                    "WHERE delivery_id = ?",
+                    (job_id, delivery_id),
+                )
             conn.commit()
             return EnqueueResult(
                 job_id,
@@ -5738,11 +5848,14 @@ class DeliveryStore:
           than that, whatever ``max_age_seconds`` is: liveness ignores
           both, and heartbeat rows must not grow forever.
 
-        ``review_jobs``, ``review_results``, ``spend_attempts`` and
-        ``comment_feedback`` are deliberately untouched: jobs are
-        the audit trail (``review_metrics``), ``posted`` results feed
-        explain/feedback/previous-review tracking, and spend rows
-        back the shared caps. One exception inside retained spend rows
+        ``review_jobs``, ``review_results``, ``spend_attempts``,
+        ``comment_feedback`` and ``scheduled_redo_attempts`` are
+        deliberately untouched: jobs are the audit trail
+        (``review_metrics``), ``posted`` results feed
+        explain/feedback/previous-review tracking, spend rows back the
+        shared caps, and redo attempts are the durable per-head bound that
+        pruning delivery rows must not reset. One exception inside
+        retained spend rows
         (#481): ``details_json.response_content`` holds the raw model
         response, needed only for same-job crash recovery/reuse, so for
         settled/breach attempts of terminal jobs older than the window
@@ -6081,13 +6194,16 @@ class DeliveryStore:
         queued/processing job is left to the normal queue, and any head
         with a POSTED result is done. A dry-run result is an intentional
         no-post outcome and an unresolved ``posting`` result may already
-        have reached the git host, so neither is automatically retried;
-        a blocked result explicitly recording an unresolved or ambiguous
-        POST is likewise left for an explicit operator retry. Automatic
+        have reached the git host, so neither is automatically retried.
+        A blocked result is skipped whenever the worker classifies its
+        reason as explicit-retry-only (#2101) — deterministic refusals,
+        ambiguous/unresolved POSTs, and blocked rows with no stored
+        reason — as is a blocked job with no stored result. Automatic
         redos are bounded per head: a completed-but-unposted result gets
-        one more run, while failed/blocked jobs get up to three so a
-        transient provider or post failure can recover without looping a
-        deterministic refusal forever. Every automatic retry uses a
+        one more run, while failed jobs get up to three so a transient
+        provider or post failure can recover. The count is stored durably
+        in ``scheduled_redo_attempts`` so retention pruning the delivery
+        row cannot reset the cap. Every automatic retry uses a
         deterministic ``redo:`` delivery id so concurrent sweeps dedupe
         onto one job.
         """
@@ -6127,24 +6243,33 @@ class DeliveryStore:
             latest_state, result_state, result_reason = latest
             if result_state in {"dry_run", "posting"}:
                 return None
-            if (
-                result_state == "blocked"
-                and isinstance(result_reason, str)
-                and result_reason.startswith(
-                    (
-                        "previous GitHub POST outcome unresolved",
-                        "review marker is ambiguous",
-                    )
-                )
-            ):
+            if result_state == "blocked":
+                # Match the worker's explicit-retry-only classification,
+                # including the #2249 resume reason for a blocked result
+                # with a NULL reason (a fresh spawned redo has a fresh
+                # budget and must not bypass #2101's deterministic-refusal
+                # gate).
+                effective_reason = result_reason
+                if not (isinstance(effective_reason, str) and effective_reason.strip()):
+                    effective_reason = "stored blocked result has no reason"
+                if reason_ended(effective_reason):
+                    return None
+            elif latest_state == "blocked" and result_state is None:
+                # A blocked job with no stored result is a deterministic
+                # pre-save refusal or an unsafe spend state.
                 return None
             redos = conn.execute(
-                "SELECT COUNT(*) FROM webhook_deliveries d "
-                "JOIN review_jobs j ON j.job_id = d.job_id "
-                "WHERE d.delivery_id LIKE 'redo:%' "
-                "AND LOWER(j.repo) = ? AND j.number = ? "
-                "AND LOWER(j.head_sha) = ?",
-                (repo, number, head_sha),
+                "SELECT "
+                "(SELECT COUNT(*) FROM scheduled_redo_attempts "
+                " WHERE repo = ? AND number = ? AND head_sha = ?) "
+                "+ (SELECT COUNT(*) FROM webhook_deliveries d "
+                "   JOIN review_jobs j ON j.job_id = d.job_id "
+                "   WHERE d.delivery_id LIKE 'redo:%' "
+                "   AND LOWER(j.repo) = ? AND j.number = ? "
+                "   AND LOWER(j.head_sha) = ? "
+                "   AND NOT EXISTS (SELECT 1 FROM scheduled_redo_attempts a "
+                "       WHERE a.delivery_id = d.delivery_id))",
+                (repo, number, head_sha, repo, number, head_sha),
             ).fetchone()[0]
         max_redos = 1 if latest_state == "complete" else 3
         if redos >= max_redos:

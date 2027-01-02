@@ -11021,7 +11021,7 @@ def test_head_scheduled_redo_skips_dry_run_posting_and_ambiguous_blocks(tmp_path
     store.finish(blocked_job.job_id, claim.lease_token, state="blocked", now=1021.0)
     assert store.head_scheduled_redo("owner/repo", 23, blocked_sha) is None
 
-    # A pre-post blocked result remains eligible for a bounded redo.
+    # A transient pre-post blocked result remains eligible for a bounded redo.
     pre_sha = "4" * 40
     pre_job = _enqueue(
         store,
@@ -11038,7 +11038,7 @@ def test_head_scheduled_redo_skips_dry_run_posting_and_ambiguous_blocks(tmp_path
         "marker-prepost",
         {"comments": [], "outcome": "blocked"},
         state="blocked",
-        reason="required spend attestation unavailable",
+        reason="route refused every send before it was dispatched",
         lease_token=claim.lease_token,
         now=1030.5,
     )
@@ -11046,8 +11046,156 @@ def test_head_scheduled_redo_skips_dry_run_posting_and_ambiguous_blocks(tmp_path
     assert store.head_scheduled_redo("owner/repo", 24, pre_sha) == 1
 
 
+def test_head_scheduled_redo_skips_exhausted_unresolved_post(tmp_path):
+    """An exhausted posting result is converted to a blocked row with the
+    unresolved-POST reason; a redo could duplicate a review already on the
+    git host."""
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    sha = "6" * 40
+    job = _enqueue(
+        store,
+        delivery_id="exhausted-posting",
+        digest="6" * 64,
+        number=31,
+        head_sha=sha,
+        prompt_version=PROMPT_VERSION,
+    )
+    claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=1000.0)
+    assert claim is not None and claim.job_id == job.job_id
+    store.save_review_result(
+        job.job_id,
+        "marker-exhausted",
+        {"comments": [], "outcome": "ready"},
+        state="ready",
+        lease_token=claim.lease_token,
+        now=1000.5,
+    )
+    assert store.begin_review_post(
+        job.job_id,
+        "marker-exhausted",
+        lease_token=claim.lease_token,
+        now=1000.6,
+    )
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "UPDATE review_jobs SET attempt_count = 5 WHERE job_id = ?",
+            (job.job_id,),
+        )
+        conn.commit()
+    dead_lettered: list[DeadLetter] = []
+    assert (
+        store.claim_next(
+            worker_id="reaper",
+            now=5000.0,
+            max_attempts=5,
+            dead_lettered=dead_lettered,
+        )
+        is None
+    )
+    assert [d.job_id for d in dead_lettered] == [job.job_id]
+    result = store.get_review_result(job.job_id)
+    assert result["state"] == "blocked"
+    assert result["reason"] == "attempts exhausted, POST outcome unresolved"
+    assert store.head_scheduled_redo("owner/repo", 31, sha) is None
+
+
+def test_head_scheduled_redo_skips_deterministic_blocked_results(tmp_path):
+    """Blocked results whose reason is explicit-retry-only (#2101) must
+    not be auto-redone with a fresh budget."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    reasons = [
+        "GitHub rejected review POST (HTTP 422)",
+        "unparseable model output",
+        "diff too large to review: package-lock.json",
+        "diff exceeds supported size bound: too many files",
+        "review history exceeds supported size bound: 30",
+        "review marker is ambiguous on GitHub",
+        "previous GitHub POST outcome unresolved; not resubmitting",
+        "attempts exhausted, POST outcome unresolved",
+        "required spend attestation unavailable",
+        "spend breach",
+        "budget exceeded",
+        "unpriceable route",
+        "stored review result comments malformed",
+        "stored review comments are malformed",
+        "live posting disabled on recovery",
+        "PR head changed or no longer open",
+        "PR head changed before review submission",
+    ]
+    for index, reason in enumerate(reasons, start=41):
+        sha = f"{index:040x}"
+        job = _enqueue(
+            store,
+            delivery_id=f"deterministic-{index}",
+            digest=f"{index:064x}",
+            number=index,
+            head_sha=sha,
+            prompt_version=PROMPT_VERSION,
+        )
+        claim = store.claim_next(
+            worker_id="seed", lease_seconds=3600, now=1000.0 + index
+        )
+        assert claim is not None and claim.job_id == job.job_id
+        store.save_review_result(
+            job.job_id,
+            f"marker-deterministic-{index}",
+            {"comments": [], "outcome": "blocked"},
+            state="blocked",
+            reason=reason,
+            lease_token=claim.lease_token,
+            now=1000.5 + index,
+        )
+        store.finish(job.job_id, claim.lease_token, state="blocked", now=1001.0 + index)
+        assert store.head_scheduled_redo("owner/repo", index, sha) is None, reason
+
+
+def test_head_scheduled_redo_skips_blocked_rows_without_a_result_or_reason(tmp_path):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    # A blocked result with no stored reason resumes as an explicit-retry-only
+    # block in the worker, so automatic redo must not bill it again.
+    no_reason_sha = "7" * 40
+    no_reason = _enqueue(
+        store,
+        delivery_id="blocked-no-reason",
+        digest="7" * 64,
+        number=32,
+        head_sha=no_reason_sha,
+        prompt_version=PROMPT_VERSION,
+    )
+    claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=1000.0)
+    assert claim is not None and claim.job_id == no_reason.job_id
+    store.save_review_result(
+        no_reason.job_id,
+        "marker-no-reason",
+        {"comments": [], "outcome": "blocked"},
+        state="blocked",
+        lease_token=claim.lease_token,
+        now=1000.5,
+    )
+    store.finish(no_reason.job_id, claim.lease_token, state="blocked", now=1001.0)
+    assert store.head_scheduled_redo("owner/repo", 32, no_reason_sha) is None
+
+    # A blocked job with no result is a deterministic pre-save refusal or an
+    # unsafe spend state, never an automatic redo candidate.
+    no_result_sha = "8" * 40
+    no_result = _enqueue(
+        store,
+        delivery_id="blocked-no-result",
+        digest="8" * 64,
+        number=33,
+        head_sha=no_result_sha,
+        prompt_version=PROMPT_VERSION,
+    )
+    claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=1010.0)
+    assert claim is not None and claim.job_id == no_result.job_id
+    store.finish(no_result.job_id, claim.lease_token, state="blocked", now=1011.0)
+    assert store.head_scheduled_redo("owner/repo", 33, no_result_sha) is None
+
+
 def test_head_scheduled_redo_caps_failed_retries_at_three(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    base = time.time()
     sha = "5" * 40
     job = _enqueue(
         store,
@@ -11057,10 +11205,10 @@ def test_head_scheduled_redo_caps_failed_retries_at_three(tmp_path):
         head_sha=sha,
         prompt_version=PROMPT_VERSION,
     )
-    claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=1000.0)
+    claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=base)
     assert claim is not None and claim.job_id == job.job_id
-    store.finish(job.job_id, claim.lease_token, state="failed", now=1001.0)
-    now = 1010.0
+    store.finish(job.job_id, claim.lease_token, state="failed", now=base + 1.0)
+    now = base + 10.0
     for attempt in (1, 2, 3):
         assert store.head_scheduled_redo("owner/repo", 30, sha) == attempt
         delivery_id = f"redo:owner/repo#30:{sha}:{attempt}"
@@ -11080,4 +11228,9 @@ def test_head_scheduled_redo_caps_failed_retries_at_three(tmp_path):
         assert redo_claim is not None and redo_claim.job_id == redo.job_id
         store.finish(redo.job_id, redo_claim.lease_token, state="failed", now=now + 1)
         now += 10
+    assert store.head_scheduled_redo("owner/repo", 30, sha) is None
+    # Retention prunes the terminal delivery rows but not review_jobs or
+    # the durable redo-attempt log; the per-head cap must keep holding.
+    pruned = store.prune_retention(max_age_seconds=1, now=now + 1000.0)
+    assert pruned["webhook_deliveries"] == 4
     assert store.head_scheduled_redo("owner/repo", 30, sha) is None

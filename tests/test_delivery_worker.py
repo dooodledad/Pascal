@@ -4639,6 +4639,9 @@ def test_worker_blocks_deterministic_budget_refusals_before_send(
         ("GitHub rejected review POST (HTTP 422)", True),
         ("diff exceeds supported size bound: PR exceeds the 3000-file bound", True),
         ("review history exceeds supported size bound: too many reviews", True),
+        ("stored review comments are malformed", True),
+        ("stored blocked result has no reason", True),
+        ("attempts exhausted, POST outcome unresolved", True),
         # Transport/config blocks: the head is handed on.
         ("attempt timed out", False),
         ("route refused every send before it was dispatched", False),

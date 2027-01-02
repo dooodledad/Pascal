@@ -71,23 +71,15 @@ from .store import (
     StoreCorruptionError,
     UNPARSEABLE_OUTPUT_REASON,
     WALHeaderInvalidError,
+    reason_ended,
 )
 
 logger = logging.getLogger(__name__)
 
 
 def _reason_ended(reason) -> bool:
-    """True when a block reason means "a fresh review changes nothing".
-
-    The token is everything before the first ``:`` (a detail-carrying
-    variant of a known reason still classifies as itself), and the one
-    reason that always carries detail in parentheses — a review POST the
-    git host rejected, with its HTTP status — is recognised by prefix.
-    """
-    text = str(reason or "").strip()
-    if text.startswith("GitHub rejected review POST"):
-        return True
-    return text.split(":", 1)[0].strip() in _NOT_HANDED_ON_REASONS
+    """True when a block reason means "a fresh review changes nothing"."""
+    return reason_ended(reason)
 
 
 # Clean-PR LGTM markers interpolate the repo path; GitLab paths are not
@@ -371,59 +363,6 @@ _TAKEOVER_RAMP_S = 1800.0
 # ramp bound a caller can pass, so the row is claimable at once. It is a
 # real timestamp, never a "missing" sentinel — only NULL means that.
 _NO_TAKEOVER_RAMP = 0.0
-# Work that ended for a reason a fresh review cannot change: a
-# merged/closed PR or a changed head, an unknown pass mode or prompt
-# version, a git host that rejected the whole review (400/401/403/404/
-# 422), and the deterministic pre-send refusals (budget, unpriceable
-# route, spend breach). Offering such a head again only repeats the
-# refusal, so it stays explicit-retry-only (#2101). A route refusal
-# that was *provably not sent* is reported with its own reason below and
-# is handed on: that is the #2098 transient chain.
-_NOT_HANDED_ON_REASONS = frozenset(
-    {
-        "PR head changed or no longer open",
-        "PR head changed before review submission",
-        "unknown pass mode",
-        "unsupported prompt version",
-        "unparseable model output",
-        "GitHub rejected review POST",
-        "budget exceeded",
-        "spend breach",
-        "unpriceable route",
-        # #2222: _deliver's terminal ambiguous-marker guard. A takeover is
-        # a fresh job with a fresh per-job marker, so handing this on
-        # re-bills and posts the very duplicate the guard refuses to
-        # repeat — the head stays explicit-retry-only.
-        "review marker is ambiguous on GitHub",
-        # #2223: _deliver's unresolved-POST-outcome guard. A takeover is a
-        # fresh job whose _deliver starts from `ready`, so handing this on
-        # re-bills and resubmits by the back door — the exact duplicate
-        # risk the block reason says must not happen.
-        "previous GitHub POST outcome unresolved; not resubmitting",
-        # #2206: a withheld-diff block is permanent for the head — the
-        # same takeover re-fetches the same files and re-blocks
-        # identically, queueing unbounded takeover rows and reposting
-        # pending/failure statuses on every tick.
-        "diff too large to review",
-        "spend attempt unsettled",
-        # #1803: pagination-bound overflows are permanent per head —
-        # a fresh review would hit the same bound.
-        "diff exceeds supported size bound",
-        "review history exceeds supported size bound",
-        # #2249: persisted sibling reasons for the terminal blocked
-        # rows below. Resuming a blocked row returns the stored reason,
-        # which must classify the same as the live return value —
-        # otherwise resuming an already-blocked head spawns a takeover
-        # that re-bills work that already ended.
-        "corrupt stored review result",
-        "stored review result is not an object",
-        "stored review result comments malformed",
-        "stored review result rejected_comments malformed",
-        "required spend attestation unavailable",
-        "live posting disabled on recovery",
-        "stored blocked result has no reason",
-    }
-)
 # Worker-level terminal result for the permanent pagination-bound
 # store-conflict path (#1803). The job row is finished `failed`; this
 # distinct status (not `blocked`, so the #2101 hand-on never picks it
