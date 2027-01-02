@@ -27,11 +27,8 @@ def _pr():
     }
 
 
-def test_parse_findings_handles_prose_and_bad_json():
-    assert reviewer.parse_findings("no json here") == []
-    assert reviewer.parse_findings(
-        '```json\n[{"path": "a.py", "line": 1, "confidence": 0.9}]\n```'
-    ) == [{"path": "a.py", "line": 1, "confidence": 0.9}]
+def test_legacy_parse_findings_parser_is_removed():
+    assert not hasattr(reviewer, "parse_findings")
 
 
 def test_to_comment_clamps_and_defaults():
@@ -1952,19 +1949,6 @@ def test_parse_findings_ignores_bracketed_prose_around_payload_220():
     """Regression #220: first-bracket-to-last-bracket slicing broke on
     any bracketed prose outside the JSON payload (citations before,
     markers after), turning a real review into a false-clean []."""
-    payload = '[{"path": "a.py", "line": 1, "confidence": 0.9}]'
-    assert reviewer.parse_findings("See [1] " + payload) == [
-        {"path": "a.py", "line": 1, "confidence": 0.9}
-    ]
-    assert reviewer.parse_findings(payload + " done [ok]") == [
-        {"path": "a.py", "line": 1, "confidence": 0.9}
-    ]
-    assert reviewer.parse_findings("See [1] " + payload + " done [ok]") == [
-        {"path": "a.py", "line": 1, "confidence": 0.9}
-    ]
-    # A genuinely empty review still parses cleanly after prose.
-    assert reviewer.parse_findings("See [1] []") == []
-
     pr = {"files": [{"path": "a.py", "patch": "@@ -1 +1 @@\n+x"}]}
     finding = {
         "path": "a.py",
@@ -2002,9 +1986,8 @@ def test_review_parsers_tolerate_deep_and_huge_int_model_output():
     RecursionError (deep nesting) / ValueError (>4300-digit int)
     out of every parser, killing the whole review instead of
     degrading to no-findings — unlike the experts path (#654).
-    All five parse sites must return their fail-open result."""
+    Every parse site must return its fail-open result."""
     from engine.reviewer import (
-        parse_findings,
         parse_findings_v7,
         parse_findings_v8,
         parse_review_v15,
@@ -2013,7 +1996,6 @@ def test_review_parsers_tolerate_deep_and_huge_int_model_output():
     deep_array = "[" * 5000 + "]" * 5000
     huge_int_array = '[{"path":"a.py","line":' + "9" * 5000 + "}]"
     for text in (deep_array, huge_int_array):
-        assert parse_findings(text) == []
         assert parse_findings_v7(text, {"files": []}) == []
         assert parse_findings_v8(text, {"files": []}) == []
     for text in (
@@ -3540,14 +3522,6 @@ def test_duplicate_json_keys_are_first_wins():
         '[{"path": "a.py", "line": 2, "line": 999, '
         '"severity": "blocker", "severity": "nit", "confidence": 0.6}]'
     )
-    assert reviewer.parse_findings(dup_finding) == [
-        {
-            "path": "a.py",
-            "line": 2,
-            "severity": "blocker",
-            "confidence": 0.6,
-        }
-    ]
     assert reviewer.parse_findings_v8(dup_finding, _pr()) == [
         {
             "path": "a.py",
@@ -3611,11 +3585,10 @@ def test_expert_categories_dedupes_duplicate_specialists_1538(monkeypatch):
 
 def test_parsers_skip_non_dict_entries_429():
     """Regression #429: junk entries in the model's findings array must
-    be skipped by parse_findings, parse_findings_v8 and the v15 envelope,
-    not crash with AttributeError on dict.get."""
+    be skipped by parse_findings_v8 and the v15 envelope, not crash with
+    AttributeError on dict.get."""
     good = {"path": "a.py", "line": 1, "confidence": 0.9}
     text = '[{"path": "a.py", "line": 1, "confidence": 0.9}, "junk", 42, null, []]'
-    assert reviewer.parse_findings(text) == [good]
     assert reviewer.parse_findings_v8(text, _pr()) == [good]
     summary, raw, extras = reviewer.parse_review_v15(
         '{"summary": "s", "findings": ' + text + "}", _pr()
